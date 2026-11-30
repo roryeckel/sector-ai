@@ -284,7 +284,16 @@ on a schedule: compaction detaches all but the newest photo message and
 `SECTOR_AI_IMAGE_HISTORY_LIMIT` earlier photos, at a point where the prompt
 prefix changes anyway. `SECTOR_AI_IMAGE_MAX_ATTACHED` is a safety cap for
 servers that limit images per request (vLLM's `--limit-mm-per-prompt`) and for
-memory; exceeding it detaches down to the history limit in one step.
+memory; exceeding it detaches older answered media first.
+
+A message with media stays marked pending until a turn that owns it, or
+superseded it, delivers a visible reply. Pending media are kept whole ahead of
+the ordinary history budget, so one member's burst cannot evict another
+member's GIF before the bot has answered it. If the hard request cap still
+forces a reduction, a pending GIF keeps one still frame and its `file_id`
+rather than becoming a bare marker. Replying to a detached message restores
+its frames before that turn because Telegram includes the media object in
+`reply_to_message`; the reply target is released after delivery.
 
 ## GIFs
 

@@ -78,6 +78,14 @@ class LazyReply:
             logger.error("Could not post a notice to the chat: %s", error)
             return False
 
+    async def _send_without_reply(self, text: str, entities: list[MessageEntity] | None):
+        """Deliver to the conversation when the original message is gone."""
+        kwargs = {"chat_id": self.chat_id, "text": text, "entities": entities}
+        thread_id = self.message_thread_id
+        if type(thread_id) is int:
+            kwargs["message_thread_id"] = thread_id
+        return await self.context.application.bot.send_message(**kwargs)
+
     async def write(self, text: str, entities: list[MessageEntity] | None = None):
         # Claimed before the request goes out: a newer message can never cancel a
         # turn while its first send is in flight, and a write queued by a turn
@@ -85,7 +93,13 @@ class LazyReply:
         commit_or_stop(self.context)
         if self.message is not None:
             return await self.message.edit_text(text, entities=entities)
-        sent = await self.source.reply_text(text, entities=entities)
+        try:
+            sent = await self.source.reply_text(text, entities=entities)
+        except BadRequest as error:
+            if "replied not found" not in str(error).lower() and "reply message not found" not in str(error).lower():
+                raise
+            logger.warning("Reply target was deleted; sending the answer without a reply")
+            sent = await self._send_without_reply(text, entities)
         if sent is not None:
             self.message = sent
             self.context.remember_sent(sent)

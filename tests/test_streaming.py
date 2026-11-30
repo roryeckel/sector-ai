@@ -114,6 +114,23 @@ async def test_network_error_from_an_edit_is_retried_then_returns_empty(make_con
     assert message.edit_text.await_count == 3
 
 
+async def test_a_deleted_reply_target_falls_back_to_a_plain_message(make_context, recording_message):
+    context = make_context()
+    source = recording_message(fail_times=0)
+    source.reply_text = AsyncMock(side_effect=BadRequest("Message to be replied not found"))
+    reply = LazyReply(context, source)
+
+    sent = await reply.write("the answer", None)
+
+    source.reply_text.assert_awaited_once()
+    context.application.bot.send_message.assert_awaited_once()
+    kwargs = context.application.bot.send_message.await_args.kwargs
+    assert kwargs["chat_id"] == source.chat_id
+    assert kwargs["text"] == "the answer"
+    assert sent.message_id == 0
+    assert reply.message is sent
+
+
 async def test_a_permanent_edit_failure_is_not_delivered(make_context, quiet_settings):
     context = make_context(settings=quiet_settings)
     message = SimpleNamespace(edit_text=AsyncMock(side_effect=BadRequest("Message to edit not found")))

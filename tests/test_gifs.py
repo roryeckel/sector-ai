@@ -4,6 +4,7 @@ import base64
 import math
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.messages import HumanMessage
@@ -270,6 +271,76 @@ def test_a_replied_gif_is_marked_as_a_gif(make_animation):
 
     assert target["gif"] is True
     assert "excerpt" in target
+
+
+async def test_replying_to_a_detached_gif_restores_its_frames(
+    make_context, make_settings, make_update, make_animation, monkeypatch
+):
+    context = make_context(settings=make_settings())
+    stored = sample_animation(
+        {"type": "gif", "id": "g", "width": 480, "height": 270, "duration": 2.0, "status": "detached"}
+    )
+    stored.additional_kwargs["telegram"] = {"message_id": 7}
+    stored.additional_kwargs["media_pending"] = False
+    context.chat_message_history = [stored]
+    restored = {
+        "type": "gif",
+        "id": "g",
+        "file_id": "file-7",
+        "width": 480,
+        "height": 270,
+        "duration": 2.0,
+        "frames": [encoded(b"one"), encoded(b"two")],
+        "frame_width": 480,
+        "frame_height": 270,
+    }
+    loader = AsyncMock(return_value=[restored])
+    monkeypatch.setattr("sector_ai.gifs.load_animations", loader)
+    reply = make_update(text=None, animation=make_animation(file_unique_id="g"), message_id=7).message
+
+    assert await context.refresh_replied_media(reply) is True
+    updated = context.chat_message_history[0].additional_kwargs["images"][0]
+    assert updated["frames"] == [encoded(b"one"), encoded(b"two")]
+    assert updated["file_id"] == "file-7"
+    assert context.chat_message_history[0].additional_kwargs["media_pending"] is True
+    loader.assert_awaited_once()
+
+
+async def test_a_reply_restores_the_detached_gif_for_the_answering_turn(
+    gif_context, make_update, make_animation, monkeypatch
+):
+    context, model = gif_context("It is a cat.")
+    stored = sample_animation(
+        {"type": "gif", "id": "g", "width": 480, "height": 270, "duration": 2.0, "status": "detached"}
+    )
+    stored.additional_kwargs["telegram"] = {"message_id": 7}
+    stored.additional_kwargs["media_pending"] = False
+    context.chat_message_history = [stored]
+    restored = {
+        "type": "gif",
+        "id": "g",
+        "file_id": "file-7",
+        "width": 480,
+        "height": 270,
+        "duration": 2.0,
+        "frames": [encoded(b"one"), encoded(b"two")],
+        "frame_width": 480,
+        "frame_height": 270,
+    }
+    monkeypatch.setattr("sector_ai.gifs.load_animations", AsyncMock(return_value=[restored]))
+    reply = make_update(text=None, animation=make_animation(file_unique_id="g"), message_id=7).message
+    update = make_update(text="what was that gif?", reply_to_message=reply, message_id=8)
+
+    await run_agent(update, context, force=True)
+
+    attached = [
+        part["base64"]
+        for message in model.received[-1]
+        if isinstance(message, HumanMessage) and isinstance(message.content, list)
+        for part in image_parts(message)
+    ]
+    assert encoded(b"one") in attached
+    assert context.chat_message_history[0].additional_kwargs["media_pending"] is False
 
 
 def test_gif_frames_count_toward_tokens_and_are_detached_as_a_unit(make_context):

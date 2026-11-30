@@ -118,6 +118,15 @@ async def test_photo_is_sent_inline_with_its_caption(photo_context, make_update,
     assert [photo.downloads for photo in update.message.photo] == [[], [], ["photo-1"], []]
 
 
+async def test_a_delivered_photo_turn_releases_its_pending_media(photo_context, make_update, make_photo):
+    context, model = photo_context("A red bicycle.")
+    update = make_update(text=None, caption="@testbot what is this?", photos=sizes(make_photo), message_id=5)
+
+    await handle_photo(update, context)
+
+    assert context.chat_message_history[0].additional_kwargs["media_pending"] is False
+
+
 async def test_photo_without_caption_is_recorded_and_can_trigger_tools(photo_context, make_update, make_photo):
     context, model = photo_context("Nice photo.")
     update = make_update(text=None, photos=sizes(make_photo))
@@ -282,10 +291,79 @@ def test_cap_detaches_in_one_step(make_context, make_settings, make_update, make
             images=[{"id": str(index), "width": 10, "height": 10, "data": "QUJD"}],
         )
 
-    # Four exceed the cap of three: keep the newest plus one earlier photo.
-    assert attached_count(context.chat_message_history) == 2
+    # Four exceed the cap of three. Pending photos are protected ahead of the
+    # ordinary history budget, so only the oldest one is detached.
+    assert attached_count(context.chat_message_history) == 3
     statuses = [m.additional_kwargs["images"][0].get("status") for m in context.chat_message_history]
-    assert statuses == ["detached", "detached", None, None]
+    assert statuses == ["detached", None, None, None]
+
+
+def _save_gif(context, make_update, make_animation, index, message_id):
+    update = make_update(
+        text=None,
+        animation=make_animation(file_unique_id=f"gif-{index}"),
+        message_id=message_id,
+    )
+    record = {
+        "type": "gif",
+        "id": f"gif-{index}",
+        "width": 480,
+        "height": 270,
+        "duration": 2.0,
+        "frames": [encoded(f"gif-{index}-{frame}".encode()) for frame in range(8)],
+        "frame_width": 480,
+        "frame_height": 270,
+    }
+    context.save_user_message(update.message, images=[record])
+
+
+def test_a_gif_burst_keeps_pending_gifs_whole(make_context, make_settings, make_update, make_animation):
+    context = make_context(settings=make_settings(image_max_attached=48, image_history_limit=4))
+    for index in range(5):
+        _save_gif(context, make_update, make_animation, index, index + 1)
+
+    # Five 8-frame GIFs fit in the raised cap; none may be detached before its
+    # own turn has answered it.
+    assert attached_count(context.chat_message_history) == 40
+    assert all(
+        image.get("status") != "detached"
+        for message in context.chat_message_history
+        for image in message.additional_kwargs["images"]
+    )
+
+
+def test_a_pending_gif_is_reduced_to_a_still_before_it_is_detached(
+    make_context, make_settings, make_update, make_animation
+):
+    context = make_context(settings=make_settings(image_max_attached=32, image_history_limit=4))
+    for index in range(5):
+        _save_gif(context, make_update, make_animation, index, index + 1)
+
+    # The hard cap cannot keep five full GIFs. Every pending GIF still keeps one
+    # frame; the oldest two are stills, never bare detached markers.
+    assert attached_count(context.chat_message_history) <= 32
+    assert all(message.additional_kwargs["images"] for message in context.chat_message_history)
+    assert all(
+        image.get("status") != "detached"
+        for message in context.chat_message_history
+        for image in message.additional_kwargs["images"]
+    )
+    assert context.chat_message_history[-1].additional_kwargs["images"][0].get("still") is not True
+    assert any(
+        image.get("still") is True
+        for message in context.chat_message_history[:-1]
+        for image in message.additional_kwargs["images"]
+    )
+
+
+def test_marking_media_answered_releases_the_pending_flag(make_context, make_settings, make_update, make_photo):
+    context = make_context(settings=make_settings())
+    update = make_update(text=None, caption="look", photos=[make_photo()], message_id=7)
+    context.save_user_message(update.message, images=[{"id": "p", "width": 10, "height": 10, "data": "QUJD"}])
+
+    assert context.chat_message_history[0].additional_kwargs["media_pending"] is True
+    context.mark_media_answered({7})
+    assert context.chat_message_history[0].additional_kwargs["media_pending"] is False
 
 
 async def test_compaction_detaches_older_photos(make_context, make_settings, fake_model):

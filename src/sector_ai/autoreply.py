@@ -39,7 +39,7 @@ async def should_respond(update: Update, context: SectorContext) -> bool | str:
         if should_respond is None:
             return False
         if isinstance(should_respond, str):
-            logger.error(f"Autorespond Decision Error: {should_respond}")
+            logger.error("Autorespond Decision Error: model did not return a boolean decision")
             return False
         return should_respond
 

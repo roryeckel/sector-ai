@@ -1,6 +1,7 @@
 import logging
 
 from langchain_core.exceptions import OutputParserException
+from langchain_core.messages import HumanMessage
 from langchain_core.output_parsers import PydanticOutputParser
 from langchain_core.prompts import PromptTemplate
 from pydantic import BaseModel, Field
@@ -38,29 +39,42 @@ async def make_decision(prompt: str, context: SectorContext, partial_variables=N
         partial_variables={"format_instructions": parser.get_format_instructions(), **partial_variables},
     )
     logger.info(f"Decide Prompt: {prompt}")
-    try:
-        values = {"input": prompt, **system_template_dict, **partial_variables}
-        if update is not None:
-            from .engagement import engagement_messages
+    values = {"input": prompt, **system_template_dict, **partial_variables}
+    if update is not None:
+        from .engagement import engagement_messages
 
-            messages = await engagement_messages(update, context, template.format(**values))
-            response = await context.bind_cache(context.bot_llm, "engage").ainvoke(messages)
-            record_usage(context, "engage", response)
-            response = response.model_copy(update={"content": strip_internal_envelope(message_text(response))})
-            decision = parser.invoke(response)
-        else:
-            messages = with_context(
-                instruction_messages(template, values, input_key="input", input_text=prompt),
-                context,
+        messages = await engagement_messages(update, context, template.format(**values))
+        workload = "engage"
+    else:
+        messages = with_context(
+            instruction_messages(template, values, input_key="input", input_text=prompt),
+            context,
+        )
+        workload = "decide"
+
+    async def attempt(prompt_messages):
+        response = await context.bind_cache(context.bot_llm, workload).ainvoke(prompt_messages)
+        record_usage(context, workload, response)
+        response = response.model_copy(update={"content": strip_internal_envelope(message_text(response))})
+        return parser.invoke(response)
+
+    try:
+        try:
+            decision = await attempt(messages)
+        except OutputParserException:
+            # A chat model occasionally answers the decision prompt in prose.
+            # One strict retry is much cheaper than a silently ignored message.
+            reminder = HumanMessage(
+                content=(
+                    "Your previous answer was not valid JSON. Return only one JSON object "
+                    "that matches the schema in the instructions, with no prose or markdown."
+                )
             )
-            response = await context.bind_cache(context.bot_llm, "decide").ainvoke(messages)
-            record_usage(context, "decide", response)
-            response = response.model_copy(update={"content": strip_internal_envelope(message_text(response))})
-            decision = parser.invoke(response)
+            decision = await attempt([*messages, reminder])
         logger.info(f"Decision: {decision.result}")
         return decision.result
     except OutputParserException as e:
-        logger.exception(f"Decision Error: {e.llm_output}", exc_info=e)
+        logger.error("Decision Error: model did not return a valid JSON decision")
         return e.llm_output
 
 

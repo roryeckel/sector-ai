@@ -274,8 +274,13 @@ async def handle_message_edit(update, context) -> bool:
             break
         event["previous_excerpt"] = item.content[:600]
         if images:
-            # A caption edit keeps the photos (and any album) already stored.
-            extra = {**replacement.additional_kwargs, "images": images}
+            # A caption edit keeps the photos (and any album) already stored,
+            # including whether a reply has already released their pixels.
+            extra = {
+                **replacement.additional_kwargs,
+                "images": images,
+                "media_pending": item.additional_kwargs.get("media_pending", True),
+            }
             if album_ids:
                 extra["album_message_ids"] = album_ids
             replacement = replacement.model_copy(update={"additional_kwargs": extra})

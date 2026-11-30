@@ -157,6 +157,7 @@ async def _run_turn(
         pending_message = None
         model_key = context._model_config(context.get_model())
         unsupported = context.bot_data.setdefault("non_tool_models", set())
+        answered_extra: set[int] = set()
 
         async def ingest_node(state):
             nonlocal update
@@ -164,6 +165,8 @@ async def _run_turn(
             if accepted and ingest:
                 message = update.effective_message
                 reply = getattr(message, "reply_to_message", None)
+                if reply is not None and await context.refresh_replied_media(reply):
+                    answered_extra.add(reply.message_id)
                 if reply and getattr(getattr(reply, "from_user", None), "id", None) == context.bot.id:
                     text = getattr(reply, "text", None)
                     if isinstance(text, str) and text and not context.message_exists(AIMessage(content=text)):
@@ -518,7 +521,7 @@ async def _run_turn(
 
         async def run_graph():
             async with asyncio.timeout(context.settings.agent_timeout):
-                await graph.ainvoke(
+                return await graph.ainvoke(
                     {"conversation": context.conversation_data},
                     {"recursion_limit": context.settings.agent_max_iterations * 3 + 12},
                 )
@@ -531,7 +534,7 @@ async def _run_turn(
             turn.task = graph_task
         try:
             try:
-                await graph_task
+                graph_result = await graph_task
             except asyncio.CancelledError:
                 current = asyncio.current_task()
                 if (
@@ -547,6 +550,13 @@ async def _run_turn(
                     logger.info("Turn for message(s) %s was superseded before replying", sorted(turn.message_ids))
                     return
                 raise
+            delivered = bool(placeholder is not None and placeholder.message is not None)
+            if isinstance(graph_result, dict) and graph_result.get("delivered"):
+                delivered = True
+            if delivered:
+                context.mark_media_answered(
+                    _answered_message_ids(turn, update, photos, animations, answered_extra)
+                )
         except Exception as error:
             # A timed-out/cancelled batch must still have a result per call.
             if turn is not None and turn.superseded and not turn.committed:
@@ -588,6 +598,30 @@ async def _run_turn(
             context._turn = None
             context._request_model = None
             context._request_model_name = None
+
+
+def _answered_message_ids(turn, update, photos, animations, extra=()) -> set[int]:
+    """Messages a delivered reply can be said to have answered.
+
+    A turn owns its trigger messages and everything it superseded. Direct
+    command turns have no Turn object, so their own message and explicit media
+    inputs stand in for that set. ``extra`` covers a replied-to media message
+    that was re-downloaded for this turn.
+    """
+    identifiers: set[int] = set(identifier for identifier in extra if type(identifier) is int)
+    if turn is not None:
+        identifiers.update(turn.message_ids)
+        for replaced in turn.replaced:
+            identifiers.update(replaced.message_ids)
+    else:
+        message_id = getattr(getattr(update, "effective_message", None), "message_id", None)
+        if type(message_id) is int:
+            identifiers.add(message_id)
+    for item in [*(photos or []), *(animations or [])]:
+        message_id = getattr(item, "message_id", None)
+        if type(message_id) is int:
+            identifiers.add(message_id)
+    return identifiers
 
 
 class _WithMessage:

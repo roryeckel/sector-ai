@@ -79,6 +79,10 @@ def animation_record(message) -> dict | None:
     identifier = getattr(animation, "file_unique_id", None) or getattr(animation, "file_id", None)
     if isinstance(identifier, str) and identifier:
         record["id"] = identifier
+    # Kept after detaching so a reply can ask Telegram for the animation again.
+    file_id = getattr(animation, "file_id", None)
+    if isinstance(file_id, str) and file_id:
+        record["file_id"] = file_id
     width, height = _positive_int(getattr(animation, "width", None)), _positive_int(getattr(animation, "height", None))
     if not width or not height:
         thumbnail = getattr(animation, "thumbnail", None)

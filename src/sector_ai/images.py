@@ -82,6 +82,10 @@ def image_record(size) -> dict:
     identifier = getattr(size, "file_unique_id", None)
     if isinstance(identifier, str) and identifier:
         record["id"] = identifier
+    # Kept after detaching so a later reply can ask Telegram for the file again.
+    file_id = getattr(size, "file_id", None)
+    if isinstance(file_id, str) and file_id:
+        record["file_id"] = file_id
     for key in ("width", "height"):
         value = _int(getattr(size, key, None))
         if value:
@@ -255,28 +259,113 @@ def _detached(image: dict) -> dict:
     return result
 
 
-def detach_images(history: list, keep: int) -> tuple[list, int]:
+def _pending(message) -> bool:
+    """An image message the model has not answered yet is not eviction fodder."""
+    return bool(getattr(message, "additional_kwargs", {}).get("media_pending"))
+
+
+def _first_frame(images: list[dict], reason: str) -> list[dict]:
+    """Reduce a pending GIF to one still instead of dropping it entirely."""
+    updated = []
+    for image in images:
+        data = record_data(image)
+        if not data or not is_gif(image):
+            updated.append(image)
+            continue
+        still = dict(image)
+        still["frames"] = data[:1]
+        still["still"] = True
+        still["still_reason"] = reason
+        updated.append(still)
+    return updated
+
+
+def detach_images(
+    history: list,
+    keep: int,
+    *,
+    preserve_pending: bool = False,
+    max_attached: int | None = None,
+    keep_still_pending: bool = False,
+) -> tuple[list, int]:
     """Keep the newest image-bearing message whole and ``keep`` frames before it.
 
     A GIF counts by its sampled frames, so a single long-animation turn cannot
-    keep every frame of several older messages attached.
+    keep every frame of several older messages attached. With
+    ``preserve_pending``, messages the bot has not answered yet are kept whole
+    ahead of the ``keep`` budget; if the hard request cap forces a reduction,
+    they are reduced to one still rather than silently detached.
     """
     result = list(history)
-    seen_newest = False
-    kept = 0
+    image_indices = [
+        index
+        for index, message in enumerate(result)
+        if any(record_data(image) for image in message_images(message))
+    ]
+    if not image_indices:
+        return result, 0
+
+    newest = image_indices[-1]
+    attached = sum(len(record_data(image)) for image in message_images(result[newest]))
+    older = list(reversed(image_indices[:-1]))
+    pending = [index for index in older if preserve_pending and _pending(result[index])]
+    answered = [index for index in older if index not in pending]
+    replacement: dict[int, list[dict]] = {}
     detached = 0
-    for index in range(len(result) - 1, -1, -1):
+
+    # Pending media get the first claim on the hard cap; a later turn still has
+    # to be able to answer about them. Reserve one still per pending message
+    # first, then upgrade the newest ones to full frames with the space left.
+    if pending and keep_still_pending and max_attached is not None:
+        for index in pending:
+            images = message_images(result[index])
+            still = _first_frame(images, "older pending media reduced to a still")
+            still_frames = sum(len(record_data(image)) for image in still)
+            if attached + still_frames <= max_attached:
+                attached += still_frames
+                replacement[index] = still
+            else:
+                replacement[index] = [_detached(image) for image in images]
+                detached += len(images)
+        for index in pending:
+            if index not in replacement:
+                continue
+            images = message_images(result[index])
+            frames = sum(len(record_data(image)) for image in images)
+            still = replacement[index]
+            reserved = sum(len(record_data(image)) for image in still)
+            if frames > reserved and attached + (frames - reserved) <= max_attached:
+                attached += frames - reserved
+                del replacement[index]
+    else:
+        for index in pending:
+            images = message_images(result[index])
+            frames = sum(len(record_data(image)) for image in images)
+            if max_attached is None or attached + frames <= max_attached:
+                attached += frames
+                continue
+            if keep_still_pending:
+                still = _first_frame(images, "older pending media reduced to a still")
+                still_frames = sum(len(record_data(image)) for image in still)
+                if max_attached is None or attached + still_frames <= max_attached:
+                    attached += still_frames
+                    replacement[index] = still
+                    continue
+            replacement[index] = [_detached(image) for image in images]
+            detached += len(images)
+
+    # Only answered/described media are subject to the ordinary history budget.
+    kept = 0
+    for index in answered:
         images = message_images(result[index])
-        if not any(record_data(image) for image in images):
-            continue
-        if not seen_newest:
-            seen_newest = True
-            continue
         updated = []
         for image in images:
             pixels = len(record_data(image))
-            if pixels and kept + pixels <= keep:
+            fits_history = pixels and kept + pixels <= keep
+            fits_request = max_attached is None or attached + pixels <= max_attached
+            if fits_history and fits_request:
                 kept += pixels
+                attached += pixels
                 updated.append(image)
             elif pixels:
                 updated.append(_detached(image))
@@ -284,7 +373,10 @@ def detach_images(history: list, keep: int) -> tuple[list, int]:
             else:
                 updated.append(image)
         if updated != images:
-            result[index] = with_images(result[index], updated)
+            replacement[index] = updated
+
+    for index, images in replacement.items():
+        result[index] = with_images(result[index], images)
     return result, detached
 
 
