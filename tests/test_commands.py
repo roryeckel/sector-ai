@@ -65,6 +65,10 @@ async def test_make_decision_retries_once_after_a_prose_answer(mock_context):
 
     assert result is False
     assert mock_context.bot_llm.ainvoke.await_count == 2
+    first_messages = mock_context.bot_llm.ainvoke.await_args_list[0].args[0]
+    retry_messages = mock_context.bot_llm.ainvoke.await_args_list[1].args[0]
+    assert retry_messages[-1].content == first_messages[-1].content
+    assert "Return only one JSON object" in retry_messages[0].content
 
 
 async def test_make_decision_returns_string_on_parse_error(mock_context):

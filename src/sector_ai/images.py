@@ -280,6 +280,38 @@ def _first_frame(images: list[dict], reason: str) -> list[dict]:
     return updated
 
 
+def _limit_frames(images: list[dict], limit: int) -> tuple[list[dict], int]:
+    """Trim the newest message itself so a single large GIF cannot exceed the cap."""
+    updated = []
+    remaining = max(0, limit)
+    detached = 0
+    for image in images:
+        data = record_data(image)
+        if not data:
+            updated.append(image)
+            continue
+        if remaining <= 0:
+            updated.append(_detached(image))
+            detached += 1
+            continue
+        if len(data) <= remaining:
+            updated.append(image)
+            remaining -= len(data)
+            continue
+        kept = data[:remaining]
+        if is_gif(image):
+            trimmed = dict(image)
+            trimmed["frames"] = kept
+            if len(kept) == 1:
+                trimmed["still"] = True
+                trimmed["still_reason"] = "newest media trimmed to the request cap"
+            updated.append(trimmed)
+        else:
+            updated.append(image)
+        remaining = 0
+    return updated, detached
+
+
 def detach_images(
     history: list,
     keep: int,
@@ -306,12 +338,20 @@ def detach_images(
         return result, 0
 
     newest = image_indices[-1]
-    attached = sum(len(record_data(image)) for image in message_images(result[newest]))
+    newest_images = message_images(result[newest])
+    attached = sum(len(record_data(image)) for image in newest_images)
+    replacement: dict[int, list[dict]] = {}
+    detached = 0
+    # Even the newest message must fit the request cap; a single eight-frame
+    # GIF against a four-image cap must be trimmed, not sent whole.
+    if max_attached is not None and attached > max_attached:
+        newest_images, trimmed = _limit_frames(newest_images, max_attached)
+        replacement[newest] = newest_images
+        attached = sum(len(record_data(image)) for image in newest_images)
+        detached += trimmed
     older = list(reversed(image_indices[:-1]))
     pending = [index for index in older if preserve_pending and _pending(result[index])]
     answered = [index for index in older if index not in pending]
-    replacement: dict[int, list[dict]] = {}
-    detached = 0
 
     # Pending media get the first claim on the hard cap; a later turn still has
     # to be able to answer about them. Reserve one still per pending message

@@ -24,7 +24,7 @@ from .autoreply import should_respond
 from .capabilities import builtin_tools
 from .chat_metadata import is_message_edit, message_metadata, utc_now
 from .errors import UserFacingError
-from .gifs import load_animations
+from .gifs import load_animations, message_animation
 from .images import image_mode, load_photos
 from .logging_utils import user_error_text
 from .mcp_tools import MCPRegistry
@@ -151,6 +151,9 @@ async def _run_turn(
         bound_model = None
         # Posted on the first visible text; never an empty placeholder.
         placeholder = None
+        # Accumulated over the whole turn: text or a tool can deliver, then a
+        # later step may fail. Media release must not depend on the last step.
+        delivered_any = False
         # Typing starts once the turn has committed to responding.
         indicator = contextlib.AsyncExitStack()
         executions = {}
@@ -158,6 +161,7 @@ async def _run_turn(
         model_key = context._model_config(context.get_model())
         unsupported = context.bot_data.setdefault("non_tool_models", set())
         answered_extra: set[int] = set()
+        context.conversation_data.pop("reply_target", None)
 
         async def ingest_node(state):
             nonlocal update
@@ -165,8 +169,15 @@ async def _run_turn(
             if accepted and ingest:
                 message = update.effective_message
                 reply = getattr(message, "reply_to_message", None)
-                if reply is not None and await context.refresh_replied_media(reply):
+                has_reply_media = reply is not None and (
+                    message_animation(reply) is not None or bool(getattr(reply, "photo", None))
+                )
+                if has_reply_media:
+                    # Keep the target even if it was already compacted out of
+                    # history; ensure_reply_target() can insert a fresh copy.
+                    context.conversation_data["reply_target"] = reply
                     answered_extra.add(reply.message_id)
+                    await context.refresh_replied_media(reply)
                 if reply and getattr(getattr(reply, "from_user", None), "id", None) == context.bot.id:
                     text = getattr(reply, "text", None)
                     if isinstance(text, str) and text and not context.message_exists(AIMessage(content=text)):
@@ -292,7 +303,7 @@ async def _run_turn(
             return {}
 
         async def model_node(state):
-            nonlocal bound_model, placeholder, pending_message
+            nonlocal bound_model, placeholder, pending_message, delivered_any
             if state.get("iterations", 0) >= context.settings.agent_max_iterations:
                 text = "Stopped after reaching the configured agent iteration limit."
                 await placeholder.write(text)
@@ -312,10 +323,14 @@ async def _run_turn(
                         "\nA tool's side effect is uncertain. Do not claim success or retry. "
                         "Explain the uncertainty to the user. No more tools are available this turn."
                     )
-                await stream_chat(update, context, final_prompt, save_ai_message, response_message=placeholder)
+                chat_delivered = await stream_chat(
+                    update, context, final_prompt, save_ai_message, response_message=placeholder
+                )
+                delivered_any = delivered_any or bool(chat_delivered)
                 return {"finished": True}
 
             await context.maybe_compact()
+            await context.ensure_reply_target()
             # Compaction cannot make an oversized tool schema or the newest
             # atomic tool transaction smaller. Fail clearly rather than send
             # an invalid request or let the backend silently truncate it.
@@ -356,6 +371,7 @@ async def _run_turn(
                 "Agent",
                 allow_empty=True,
             )
+            delivered_any = delivered_any or bool(delivered_text)
             if stream_error is not None and unsupported_tools(stream_error) and not state.get("calls"):
                 unsupported.add(model_key)
                 bound_model = None
@@ -414,7 +430,7 @@ async def _run_turn(
             return {"finished": True}
 
         async def tool_node(state):
-            nonlocal pending_message
+            nonlocal pending_message, delivered_any
             calls = state.get("calls", 0)
             delivered = state.get("delivered", False)
             blocked = state.get("tools_blocked", False)
@@ -473,6 +489,7 @@ async def _run_turn(
                         result = {"status": "error", "error": user_error_text(error, context.settings)}
                     executions[signature] = result
                 delivered = delivered or result.get("status") == "delivered"
+                delivered_any = delivered_any or delivered
                 blocked = blocked or result.get("status") in {"execution_uncertain", "delivery_uncertain"}
                 context.chat_message_history.append(
                     ToolMessage(
@@ -550,13 +567,8 @@ async def _run_turn(
                     logger.info("Turn for message(s) %s was superseded before replying", sorted(turn.message_ids))
                     return
                 raise
-            delivered = bool(placeholder is not None and placeholder.message is not None)
             if isinstance(graph_result, dict) and graph_result.get("delivered"):
-                delivered = True
-            if delivered:
-                context.mark_media_answered(
-                    _answered_message_ids(turn, update, photos, animations, answered_extra)
-                )
+                delivered_any = True
         except Exception as error:
             # A timed-out/cancelled batch must still have a result per call.
             if turn is not None and turn.superseded and not turn.committed:
@@ -591,6 +603,11 @@ async def _run_turn(
                 graph_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await graph_task
+            if delivered_any:
+                context.mark_media_answered(
+                    _answered_message_ids(turn, update, photos, animations, answered_extra)
+                )
+            context.conversation_data.pop("reply_target", None)
             # Forget every delivered reply, on every exit path; only a message
             # whose final edit failed stays tracked for cleanup.
             context.finish_placeholder()

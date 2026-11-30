@@ -1,7 +1,7 @@
 import logging
 
 from langchain_core.exceptions import OutputParserException
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import SystemMessage
 from langchain_core.output_parsers import PydanticOutputParser
 from langchain_core.prompts import PromptTemplate
 from pydantic import BaseModel, Field
@@ -64,13 +64,20 @@ async def make_decision(prompt: str, context: SectorContext, partial_variables=N
         except OutputParserException:
             # A chat model occasionally answers the decision prompt in prose.
             # One strict retry is much cheaper than a silently ignored message.
-            reminder = HumanMessage(
-                content=(
-                    "Your previous answer was not valid JSON. Return only one JSON object "
-                    "that matches the schema in the instructions, with no prose or markdown."
-                )
+            # Keep the real incoming message last so the decision target does
+            # not become the retry instruction.
+            reminder = (
+                "Return only one JSON object that matches the schema in the instructions, "
+                "with no prose or markdown."
             )
-            decision = await attempt([*messages, reminder])
+            retry_messages = list(messages)
+            if retry_messages and isinstance(retry_messages[0], SystemMessage):
+                retry_messages[0] = retry_messages[0].model_copy(
+                    update={"content": retry_messages[0].content + "\n\n" + reminder}
+                )
+            else:
+                retry_messages.insert(0, SystemMessage(content=reminder))
+            decision = await attempt(retry_messages)
         logger.info(f"Decision: {decision.result}")
         return decision.result
     except OutputParserException as e:

@@ -291,6 +291,7 @@ async def handle_message_edit(update, context) -> bool:
     _record_edit_version(context, message_id, version)
     context.chat_message_history.append(observed_event(event, metadata))
     context._enforce_history_cap()
+    context._enforce_image_cap()
     return True
 
 

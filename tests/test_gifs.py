@@ -306,6 +306,87 @@ async def test_replying_to_a_detached_gif_restores_its_frames(
     loader.assert_awaited_once()
 
 
+async def test_a_restored_gif_is_trimmed_to_the_request_cap(
+    make_context, make_settings, make_update, make_animation, monkeypatch
+):
+    context = make_context(settings=make_settings(image_max_attached=4))
+    stored = sample_animation(
+        {"type": "gif", "id": "g", "width": 480, "height": 270, "duration": 2.0, "status": "detached"}
+    )
+    stored.additional_kwargs["telegram"] = {"message_id": 7}
+    context.chat_message_history = [stored]
+    restored = {
+        "type": "gif",
+        "id": "g",
+        "file_id": "file-7",
+        "width": 480,
+        "height": 270,
+        "duration": 2.0,
+        "frames": [encoded(f"frame-{index}".encode()) for index in range(8)],
+        "frame_width": 480,
+        "frame_height": 270,
+    }
+    monkeypatch.setattr("sector_ai.gifs.load_animations", AsyncMock(return_value=[restored]))
+    reply = make_update(text=None, animation=make_animation(file_unique_id="g"), message_id=7).message
+
+    assert await context.refresh_replied_media(reply) is True
+    assert attached_count(context.chat_message_history) <= 4
+
+
+async def test_compaction_cannot_remove_the_reply_target_from_the_prompt(
+    make_context, make_settings, make_update, make_animation, fake_model, monkeypatch
+):
+    context = make_context(
+        model=fake_model("summary"),
+        settings=make_settings(compaction_keep_messages=1),
+    )
+    gif = sample_animation(
+        {
+            "type": "gif",
+            "id": "g",
+            "width": 480,
+            "height": 270,
+            "duration": 2.0,
+            "frames": [encoded(b"old")],
+            "frame_width": 480,
+            "frame_height": 270,
+        }
+    )
+    gif.additional_kwargs["telegram"] = {"message_id": 7}
+    gif.additional_kwargs["media_pending"] = True
+    current = HumanMessage(content="testuser: what was that gif?")
+    current.additional_kwargs["telegram"] = {"message_id": 9}
+    context.chat_message_history = [gif, HumanMessage(content="testuser: background"), current]
+    reply = make_update(text=None, animation=make_animation(file_unique_id="g"), message_id=7).message
+    context.conversation_data["reply_target"] = reply
+    restored = {
+        "type": "gif",
+        "id": "g",
+        "file_id": "file-7",
+        "width": 480,
+        "height": 270,
+        "duration": 2.0,
+        "frames": [encoded(b"one"), encoded(b"two")],
+        "frame_width": 480,
+        "frame_height": 270,
+    }
+    monkeypatch.setattr("sector_ai.gifs.load_animations", AsyncMock(return_value=[restored]))
+
+    assert (await context.compact())["compacted"] is True
+    assert all(
+        (message.additional_kwargs.get("telegram") or {}).get("message_id") != 7
+        for message in context.chat_message_history
+    )
+
+    assert await context.ensure_reply_target() is True
+    assert context.chat_message_history[-1] is current
+    assert any(
+        image.get("file_id") == "file-7"
+        for message in context.chat_message_history
+        for image in message.additional_kwargs.get("images", [])
+    )
+
+
 async def test_a_reply_restores_the_detached_gif_for_the_answering_turn(
     gif_context, make_update, make_animation, monkeypatch
 ):

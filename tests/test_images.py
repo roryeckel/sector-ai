@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import math
+from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.language_models import BaseChatModel
@@ -356,6 +357,31 @@ def test_a_pending_gif_is_reduced_to_a_still_before_it_is_detached(
     )
 
 
+def test_the_newest_gif_is_trimmed_to_the_hard_request_cap():
+    record = {
+        "type": "gif",
+        "id": "newest",
+        "width": 480,
+        "height": 270,
+        "duration": 2.0,
+        "frames": [encoded(f"frame-{index}".encode()) for index in range(8)],
+        "frame_width": 480,
+        "frame_height": 270,
+    }
+    message = HumanMessage(
+        content="user: look",
+        additional_kwargs={"images": [record], "media_pending": True},
+    )
+
+    kept, detached = detach_images(
+        [message], 4, preserve_pending=True, max_attached=4, keep_still_pending=True
+    )
+
+    assert detached == 0
+    assert attached_count(kept) == 4
+    assert len(kept[0].additional_kwargs["images"][0]["frames"]) == 4
+
+
 def test_marking_media_answered_releases_the_pending_flag(make_context, make_settings, make_update, make_photo):
     context = make_context(settings=make_settings())
     update = make_update(text=None, caption="look", photos=[make_photo()], message_id=7)
@@ -364,6 +390,36 @@ def test_marking_media_answered_releases_the_pending_flag(make_context, make_set
     assert context.chat_message_history[0].additional_kwargs["media_pending"] is True
     context.mark_media_answered({7})
     assert context.chat_message_history[0].additional_kwargs["media_pending"] is False
+
+
+async def test_reply_restores_one_album_member_without_dropping_siblings(
+    make_context, make_settings, make_update, make_photo, monkeypatch
+):
+    context = make_context(settings=make_settings())
+    album = HumanMessage(
+        content="testuser: two photos",
+        additional_kwargs={
+            "images": [
+                {"id": "first", "width": 10, "height": 10, "data": "QUJD"},
+                {"id": "second", "width": 10, "height": 10, "status": "detached"},
+            ],
+            "telegram": {"message_id": 10},
+            "album_message_ids": [10, 11],
+            "media_pending": False,
+        },
+    )
+    context.chat_message_history = [album]
+    restored = [{"id": "second", "width": 10, "height": 10, "data": "REVG"}]
+    loader = AsyncMock(return_value=restored)
+    monkeypatch.setattr("sector_ai.images.load_photos", loader)
+    reply = make_update(text=None, photos=[make_photo()], message_id=11).message
+
+    assert await context.refresh_replied_media(reply) is True
+
+    images = context.chat_message_history[0].additional_kwargs["images"]
+    assert [image["id"] for image in images] == ["first", "second"]
+    assert images[1]["data"] == "REVG"
+    assert context.chat_message_history[0].additional_kwargs["album_message_ids"] == [10, 11]
 
 
 async def test_compaction_detaches_older_photos(make_context, make_settings, fake_model):

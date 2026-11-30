@@ -1196,7 +1196,7 @@ class SectorContext(CallbackContext):
         routine way old messages disappear.
         """
         cap = self.settings.compaction_max_messages
-        return cap > 0 and len(self.chat_message_history) >= max(1, int(cap * 0.8))
+        return cap > 0 and len(self.chat_message_history) >= max(1, math.ceil(cap * 0.8))
 
     async def maybe_compact(self) -> bool:
         """Compact the history when the next request would approach the budget.
@@ -1213,6 +1213,9 @@ class SectorContext(CallbackContext):
         except Exception:
             logger.warning("Describing pending photos failed", exc_info=True)
         try:
+            # Restored media, edits and passive ingestion can leave history over
+            # the request cap without going through save_user_message().
+            self._enforce_image_cap()
             if not self.settings.compaction_enabled:
                 self._enforce_history_cap()
                 return False
@@ -1237,7 +1240,8 @@ class SectorContext(CallbackContext):
                 tokens = estimate
             else:
                 tokens = await self.count_context_tokens()
-            if not message_pressure and tokens <= budget * threshold:
+            token_pressure = tokens > budget * threshold
+            if not message_pressure and not token_pressure:
                 return False
 
             compacted = False
@@ -1246,9 +1250,11 @@ class SectorContext(CallbackContext):
                 compacted = bool(result.get("compacted"))
             except Exception:
                 logger.warning("Context compaction failed; dropping the oldest messages", exc_info=True)
-            # Keeping the newest messages verbatim can still leave an oversized
-            # prompt, and a failed summary leaves the old transcript in place.
-            await self._trim_to_budget(budget)
+            # Count pressure alone only asks for a summary. Trimming is for a
+            # prompt that actually risks the token window, not a failed summary
+            # on a transcript that still fits.
+            if token_pressure:
+                await self._trim_to_budget(budget)
             return compacted
         except Exception:
             logger.warning("Context compaction check failed; keeping the transcript", exc_info=True)
@@ -1422,6 +1428,50 @@ class SectorContext(CallbackContext):
             messages.insert(1, SystemMessage(content=AGENT_SYSTEM_PROMPT))
         return messages
 
+    async def ensure_reply_target(self) -> bool:
+        """Put the media the user replied to back in front of the prompt.
+
+        Compaction, token trimming or the message cap may remove the target
+        between ingestion and the model request. Telegram still carries the
+        media object, so re-add a compact copy just before the current message.
+        """
+        from .gifs import load_animations, message_animation
+        from .images import image_mode, load_photos
+
+        reply = self.conversation_data.get("reply_target")
+        identifier = getattr(reply, "message_id", None)
+        if reply is None or type(identifier) is not int:
+            return False
+        history = self.chat_message_history
+        for item in history:
+            metadata = item.additional_kwargs.get("telegram") or {}
+            album_ids = item.additional_kwargs.get("album_message_ids") or []
+            if metadata.get("message_id") == identifier or identifier in album_ids:
+                if await self.refresh_replied_media(reply):
+                    return True
+                return False
+        event = self.make_user_message(reply, include_command=True)
+        if event is None:
+            return False
+        if message_animation(reply) is not None:
+            records = await load_animations([reply], self.settings, image_mode(self.settings))
+        else:
+            records = await load_photos([reply], self.settings)
+        if not records or not any(record_data(record) for record in records):
+            return False
+        event = with_images(event, records)
+        event.additional_kwargs["media_pending"] = True
+        position = len(history)
+        for index in range(len(history) - 1, -1, -1):
+            if isinstance(history[index], HumanMessage):
+                position = index
+                break
+        history.insert(position, event)
+        self.conversation_data.pop("token_count", None)
+        self._enforce_image_cap()
+        logger.info("Re-inserted replied media %s for the prompt", identifier)
+        return True
+
     async def refresh_replied_media(self, reply) -> bool:
         """Re-open a detached GIF/photo the user just replied to.
 
@@ -1439,25 +1489,45 @@ class SectorContext(CallbackContext):
         history = self.chat_message_history
         for index, item in enumerate(history):
             metadata = item.additional_kwargs.get("telegram") or {}
-            if metadata.get("message_id") != identifier:
+            album_ids = item.additional_kwargs.get("album_message_ids") or []
+            if metadata.get("message_id") != identifier and identifier not in album_ids:
                 continue
             images = message_images(item)
             if not images:
                 return False
-            # Only restore media that lost its pixels; attached frames are
-            # already the best copy of the file.
-            if all(record_data(image) and not image.get("still") for image in images):
-                return False
+            refresh = False
+            for image in images:
+                reason = image.get("still_reason") or ""
+                if (
+                    not record_data(image)
+                    or image.get("status") == "detached"
+                    or reason.startswith("older pending media")
+                    or reason == "newest media trimmed to the request cap"
+                ):
+                    refresh = True
+                    break
+            if not refresh:
+                # Attached pixels are already the best copy. This is still a
+                # usable reply target for ownership, even without a download.
+                return all(record_data(image) for image in images)
             if message_animation(reply) is not None:
                 records = await load_animations([reply], self.settings, image_mode(self.settings))
             else:
                 records = await load_photos([reply], self.settings)
-            if not records:
+            if not records or not any(record_data(record) for record in records):
+                # A failed/off-mode refresh must not overwrite a usable still or
+                # description with an empty failure marker.
                 return False
+            if len(images) > 1 and identifier in album_ids:
+                position = album_ids.index(identifier)
+                if position >= len(images):
+                    return False
+                records = [*images[:position], *records, *images[position + 1 :]]
             updated = with_images(item, records)
             updated.additional_kwargs["media_pending"] = True
             history[index] = updated
             self.conversation_data.pop("token_count", None)
+            self._enforce_image_cap()
             logger.info("Restored media from replied message %s", identifier)
             return True
         return False

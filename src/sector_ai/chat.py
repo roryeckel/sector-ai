@@ -24,15 +24,15 @@ async def stream_chat(
     if response_message is None:
         await context.remove_pending_placeholder()
         async with typing(update.effective_message):
-            await stream_chat(
+            return await stream_chat(
                 update,
                 context,
                 system_prompt,
                 save_ai_message,
                 response_message=LazyReply(context, update.effective_message),
             )
-        return
 
+    delivered = False
     try:
         for attempt in range(3):
             try:
@@ -40,6 +40,7 @@ async def stream_chat(
                 # have an uncertain side effect. Their new results must be
                 # compacted and checked before sending another model request.
                 await context.maybe_compact()
+                await context.ensure_reply_target()
                 messages = context.get_templated_messages(system_prompt=system_prompt).format_messages(
                     **await context.get_system_template_dict()
                 )
@@ -64,12 +65,14 @@ async def stream_chat(
 
         if save_ai_message and response:
             context.save_assistant_message(response, response_message.message)
+        delivered = bool(response)
     except NetworkError:
         raise
     except Exception as e:
         await response_message.notify(f"Error processing chat response: {user_error_text(e, context.settings)}")
     finally:
         context.finish_placeholder()
+    return delivered
 
 
 async def chat_cmd(update: Update, context: SectorContext) -> None:

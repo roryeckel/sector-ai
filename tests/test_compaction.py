@@ -337,6 +337,20 @@ def test_zero_message_cap_keeps_everything_for_the_token_guardrail(make_context,
     assert len(context.chat_message_history) == 12
 
 
+async def test_a_failed_count_pressure_summary_does_not_trim_a_small_transcript(
+    make_context, make_settings, monkeypatch
+):
+    context = make_context(
+        model=ExplodingModel(),
+        settings=make_settings(compaction_max_messages=5, compaction_keep_messages=1),
+    )
+    _fill(context, 4)
+    monkeypatch.setattr(context, "get_context_budget", AsyncMock(return_value=100000))
+
+    assert await context.maybe_compact() is False
+    assert len(context.chat_message_history) == 4
+
+
 async def test_message_pressure_compacts_before_the_cap(make_context, make_settings, fake_model, monkeypatch):
     context = make_context(
         model=fake_model("summary"),
