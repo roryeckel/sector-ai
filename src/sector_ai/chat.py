@@ -5,6 +5,7 @@ from telegram import Update
 from telegram.error import NetworkError
 
 from .errors import UserFacingError
+from .images import describe_pending_images
 from .logging_utils import user_error_text
 from .sector_context import SectorContext
 from .streaming_handler import LazyReply, handle_streaming_response
@@ -15,8 +16,8 @@ logger = logging.getLogger(__name__)
 
 async def stream_chat(
     update: Update, context: SectorContext, system_prompt: str = None, save_ai_message=True, *, response_message=None
-) -> None:
-    """Stream a plain reply into ``response_message``, a ``LazyReply`` the caller owns.
+) -> bool:
+    """Stream a plain reply into ``response_message``; report visible delivery.
 
     Without one, the reply is posted when the first text arrives and the chat
     shows "typing" until then (and while it streams).
@@ -41,6 +42,7 @@ async def stream_chat(
                 # compacted and checked before sending another model request.
                 await context.maybe_compact()
                 await context.ensure_reply_target()
+                await describe_pending_images(context)
                 messages = context.get_templated_messages(system_prompt=system_prompt).format_messages(
                     **await context.get_system_template_dict()
                 )
@@ -70,6 +72,7 @@ async def stream_chat(
         raise
     except Exception as e:
         await response_message.notify(f"Error processing chat response: {user_error_text(e, context.settings)}")
+        delivered = getattr(response_message, "delivered", False)
     finally:
         context.finish_placeholder()
     return delivered

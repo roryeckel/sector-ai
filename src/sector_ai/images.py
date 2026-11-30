@@ -264,6 +264,14 @@ def _pending(message) -> bool:
     return bool(getattr(message, "additional_kwargs", {}).get("media_pending"))
 
 
+def _message_ids(message) -> set[int]:
+    metadata = getattr(message, "additional_kwargs", {}).get("telegram") or {}
+    identifiers = set(getattr(message, "additional_kwargs", {}).get("album_message_ids") or [])
+    if type(metadata.get("message_id")) is int:
+        identifiers.add(metadata["message_id"])
+    return identifiers
+
+
 def _first_frame(images: list[dict], reason: str) -> list[dict]:
     """Reduce a pending GIF to one still instead of dropping it entirely."""
     updated = []
@@ -272,11 +280,44 @@ def _first_frame(images: list[dict], reason: str) -> list[dict]:
         if not data or not is_gif(image):
             updated.append(image)
             continue
+        existing = image.get("still_reason") or ""
+        if image.get("still") and existing and not existing.startswith("older pending media") and existing != "newest media trimmed to the request cap":
+            # A thumbnail or a deliberate still is already the permanent
+            # fallback; do not relabel it as a retryable cap reduction.
+            updated.append(image)
+            continue
         still = dict(image)
         still["frames"] = data[:1]
         still["still"] = True
         still["still_reason"] = reason
         updated.append(still)
+    return updated
+
+
+def _prioritize_album(message, images: list[dict], priority_ids, limit: int) -> list[dict] | None:
+    """Keep the exact album member the user replied to before its siblings."""
+    album_ids = getattr(message, "additional_kwargs", {}).get("album_message_ids") or []
+    if len(album_ids) != len(images):
+        return None
+    targets = [index for index, identifier in enumerate(album_ids) if identifier in priority_ids]
+    if not targets:
+        return None
+    updated = [_detached(image) if record_data(image) else image for image in images]
+    remaining = max(0, limit)
+    for index in targets:
+        if remaining <= 0:
+            continue
+        trimmed, _ = _limit_frames([images[index]], remaining)
+        kept = trimmed[0]
+        remaining -= len(record_data(kept))
+        updated[index] = kept
+    for index, image in enumerate(images):
+        if index in targets or not record_data(image) or remaining <= 0:
+            continue
+        trimmed, _ = _limit_frames([image], remaining)
+        kept = trimmed[0]
+        remaining -= len(record_data(kept))
+        updated[index] = kept
     return updated
 
 
@@ -302,6 +343,7 @@ def _limit_frames(images: list[dict], limit: int) -> tuple[list[dict], int]:
         if is_gif(image):
             trimmed = dict(image)
             trimmed["frames"] = kept
+            trimmed["trimmed_from"] = len(data)
             if len(kept) == 1:
                 trimmed["still"] = True
                 trimmed["still_reason"] = "newest media trimmed to the request cap"
@@ -319,6 +361,7 @@ def detach_images(
     preserve_pending: bool = False,
     max_attached: int | None = None,
     keep_still_pending: bool = False,
+    priority_ids=None,
 ) -> tuple[list, int]:
     """Keep the newest image-bearing message whole and ``keep`` frames before it.
 
@@ -339,19 +382,60 @@ def detach_images(
 
     newest = image_indices[-1]
     newest_images = message_images(result[newest])
-    attached = sum(len(record_data(image)) for image in newest_images)
+    newest_frames = sum(len(record_data(image)) for image in newest_images)
     replacement: dict[int, list[dict]] = {}
     detached = 0
-    # Even the newest message must fit the request cap; a single eight-frame
-    # GIF against a four-image cap must be trimmed, not sent whole.
-    if max_attached is not None and attached > max_attached:
-        newest_images, trimmed = _limit_frames(newest_images, max_attached)
-        replacement[newest] = newest_images
-        attached = sum(len(record_data(image)) for image in newest_images)
-        detached += trimmed
     older = list(reversed(image_indices[:-1]))
-    pending = [index for index in older if preserve_pending and _pending(result[index])]
-    answered = [index for index in older if index not in pending]
+    priority = set(priority_ids or ())
+    priority_older = [index for index in older if _message_ids(result[index]) & priority]
+    attached = 0
+    if priority_older:
+        # A direct reply target gets the cap before the newest background GIF.
+        # Otherwise one member's burst can still hide the media they replied to.
+        for index in priority_older:
+            images = message_images(result[index])
+            frames = sum(len(record_data(image)) for image in images)
+            if max_attached is None or attached + frames <= max_attached:
+                attached += frames
+                continue
+            available = 0 if max_attached is None else max_attached - attached
+            if available > 0:
+                prioritized = _prioritize_album(result[index], images, priority, available)
+                if prioritized is not None:
+                    images = prioritized
+                    attached += sum(len(record_data(image)) for image in images)
+                    detached += sum(1 for image in images if image.get("status") == "detached")
+                else:
+                    images, dropped = _limit_frames(images, available)
+                    attached += sum(len(record_data(image)) for image in images)
+                    detached += dropped
+            else:
+                images = [_detached(image) for image in images]
+                detached += len(images)
+            replacement[index] = images
+        available = None if max_attached is None else max_attached - attached
+        if max_attached is None or newest_frames <= available:
+            attached += newest_frames
+        else:
+            newest_images, dropped = _limit_frames(newest_images, max(0, available))
+            replacement[newest] = newest_images
+            attached += sum(len(record_data(image)) for image in newest_images)
+            detached += dropped
+    else:
+        attached = newest_frames
+        # Even the newest message must fit the request cap; a single eight-frame
+        # GIF against a four-image cap must be trimmed, not sent whole.
+        if max_attached is not None and attached > max_attached:
+            newest_images, trimmed = _limit_frames(newest_images, max_attached)
+            replacement[newest] = newest_images
+            attached = sum(len(record_data(image)) for image in newest_images)
+            detached += trimmed
+    pending = [
+        index
+        for index in older
+        if index not in priority_older and preserve_pending and _pending(result[index])
+    ]
+    answered = [index for index in older if index not in priority_older and index not in pending]
 
     # Pending media get the first claim on the hard cap; a later turn still has
     # to be able to answer about them. Reserve one still per pending message

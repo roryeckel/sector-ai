@@ -25,7 +25,7 @@ from .capabilities import builtin_tools
 from .chat_metadata import is_message_edit, message_metadata, utc_now
 from .errors import UserFacingError
 from .gifs import load_animations, message_animation
-from .images import image_mode, load_photos
+from .images import describe_pending_images, image_mode, load_photos
 from .logging_utils import user_error_text
 from .mcp_tools import MCPRegistry
 from .prompts import AGENT_SYSTEM_PROMPT
@@ -174,10 +174,10 @@ async def _run_turn(
                 )
                 if has_reply_media:
                     # Keep the target even if it was already compacted out of
-                    # history; ensure_reply_target() can insert a fresh copy.
+                    # history; ensure_reply_target() refreshes or inserts it
+                    # only once the engagement decision actually answers.
                     context.conversation_data["reply_target"] = reply
                     answered_extra.add(reply.message_id)
-                    await context.refresh_replied_media(reply)
                 if reply and getattr(getattr(reply, "from_user", None), "id", None) == context.bot.id:
                     text = getattr(reply, "text", None)
                     if isinstance(text, str) and text and not context.message_exists(AIMessage(content=text)):
@@ -331,10 +331,11 @@ async def _run_turn(
 
             await context.maybe_compact()
             await context.ensure_reply_target()
+            await describe_pending_images(context)
+            budget = await context.get_context_budget()
             # Compaction cannot make an oversized tool schema or the newest
             # atomic tool transaction smaller. Fail clearly rather than send
             # an invalid request or let the backend silently truncate it.
-            budget = await context.get_context_budget()
             estimate = context._estimate_token_count(await context._current_context_messages(), include_tools=True)
             if await context.prompt_exceeds(estimate, budget):
                 raise UserFacingError(
@@ -603,6 +604,8 @@ async def _run_turn(
                 graph_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await graph_task
+            if placeholder is not None and placeholder.delivered:
+                delivered_any = True
             if delivered_any:
                 context.mark_media_answered(
                     _answered_message_ids(turn, update, photos, animations, answered_extra)

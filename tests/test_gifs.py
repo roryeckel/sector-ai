@@ -387,6 +387,44 @@ async def test_compaction_cannot_remove_the_reply_target_from_the_prompt(
     )
 
 
+async def test_reply_recovery_skips_an_edit_event_with_the_same_message_id(
+    make_context, make_settings, make_update, make_animation, monkeypatch
+):
+    context = make_context(settings=make_settings())
+    event = HumanMessage(
+        content="Telegram event (observed data): edited",
+        additional_kwargs={"telegram": {"kind": "chat_event", "message_id": 7}},
+    )
+    target = sample_animation(
+        {"type": "gif", "id": "g", "width": 480, "height": 270, "duration": 2.0, "status": "detached"}
+    )
+    target.additional_kwargs["telegram"] = {"message_id": 7}
+    current = HumanMessage(content="testuser: what was it?")
+    current.additional_kwargs["telegram"] = {"message_id": 9}
+    context.chat_message_history = [event, target, current]
+    reply = make_update(text=None, animation=make_animation(file_unique_id="g"), message_id=7).message
+    context.conversation_data["reply_target"] = reply
+    restored = {
+        "type": "gif",
+        "id": "g",
+        "file_id": "file-7",
+        "width": 480,
+        "height": 270,
+        "duration": 2.0,
+        "frames": [encoded(b"one")],
+        "frame_width": 480,
+        "frame_height": 270,
+    }
+    monkeypatch.setattr("sector_ai.gifs.load_animations", AsyncMock(return_value=[restored]))
+
+    assert await context.ensure_reply_target() is True
+    assert any(
+        image.get("file_id") == "file-7"
+        for message in context.chat_message_history
+        for image in message.additional_kwargs.get("images", [])
+    )
+
+
 async def test_a_reply_restores_the_detached_gif_for_the_answering_turn(
     gif_context, make_update, make_animation, monkeypatch
 ):

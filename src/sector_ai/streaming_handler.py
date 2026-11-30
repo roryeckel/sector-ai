@@ -30,6 +30,8 @@ class LazyReply:
         self.context = context
         self.source = source
         self.message = message
+        #: A visible answer reached the chat, as opposed to a status notice.
+        self.delivered = message is not None
         #: The last streamed response was not fully delivered. Its text must not
         #: be replaced by a fallback such as "empty response".
         self.failed = False
@@ -72,19 +74,28 @@ class LazyReply:
                 sent = await self.source.reply_text(text)
                 self.context.remember_sent(sent)
             else:
-                await self.write(text)
+                await self.write(text, delivered=False)
             return True
         except TelegramError as error:
             logger.error("Could not post a notice to the chat: %s", error)
             return False
 
-    async def write(self, text: str, entities: list[MessageEntity] | None = None):
+    async def write(
+        self,
+        text: str,
+        entities: list[MessageEntity] | None = None,
+        *,
+        delivered: bool = True,
+    ):
         # Claimed before the request goes out: a newer message can never cancel a
         # turn while its first send is in flight, and a write queued by a turn
         # that was just superseded never goes out.
         commit_or_stop(self.context)
         if self.message is not None:
-            return await self.message.edit_text(text, entities=entities)
+            result = await self.message.edit_text(text, entities=entities)
+            if delivered:
+                self.delivered = True
+            return result
         try:
             sent = await self.source.reply_text(text, entities=entities)
         except BadRequest as error:
@@ -96,6 +107,8 @@ class LazyReply:
             sent = await self.source.reply_text(text, entities=entities, do_quote=False)
         if sent is not None:
             self.message = sent
+            if delivered:
+                self.delivered = True
             self.context.remember_sent(sent)
             # Tracked so a cursor left behind by a failed edit can be removed.
             self.context.remember_placeholder(sent)

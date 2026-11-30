@@ -265,7 +265,9 @@ def gif_marker(record: dict, number: int, total: int) -> str:
         return f"[{label}, {meta}: still preview only{'; ' + reason if reason else ''}]"
     count = len(record_data(record))
     if count:
-        return f"[{label}, {meta}, {count} frame{'s' if count != 1 else ''}: attached]"
+        note = record.get("trimmed_from")
+        suffix = f" (trimmed from {note} frames to fit the request)" if note and note > count else ""
+        return f"[{label}, {meta}, {count} frame{'s' if count != 1 else ''}: attached{suffix}]"
     return f"[{label}, {meta}]"
 
 

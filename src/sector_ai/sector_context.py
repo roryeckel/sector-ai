@@ -39,6 +39,7 @@ from .images import (
     image_mode,
     image_signature,
     message_image_tokens,
+    message_images,
     photo_records,
     with_images,
 )
@@ -1428,6 +1429,17 @@ class SectorContext(CallbackContext):
             messages.insert(1, SystemMessage(content=AGENT_SYSTEM_PROMPT))
         return messages
 
+    def media_available(self, identifier: int) -> bool:
+        """Whether a message still has at least one pixel block after a cap pass."""
+        for item in self.chat_message_history:
+            metadata = item.additional_kwargs.get("telegram") or {}
+            if metadata.get("kind") == "chat_event":
+                continue
+            album_ids = item.additional_kwargs.get("album_message_ids") or []
+            if metadata.get("message_id") == identifier or identifier in album_ids:
+                return any(record_data(image) for image in message_images(item))
+        return False
+
     async def ensure_reply_target(self) -> bool:
         """Put the media the user replied to back in front of the prompt.
 
@@ -1445,11 +1457,13 @@ class SectorContext(CallbackContext):
         history = self.chat_message_history
         for item in history:
             metadata = item.additional_kwargs.get("telegram") or {}
+            if metadata.get("kind") == "chat_event":
+                continue
             album_ids = item.additional_kwargs.get("album_message_ids") or []
             if metadata.get("message_id") == identifier or identifier in album_ids:
                 if await self.refresh_replied_media(reply):
                     return True
-                return False
+                continue
         event = self.make_user_message(reply, include_command=True)
         if event is None:
             return False
@@ -1468,9 +1482,9 @@ class SectorContext(CallbackContext):
                 break
         history.insert(position, event)
         self.conversation_data.pop("token_count", None)
-        self._enforce_image_cap()
+        self._enforce_image_cap(priority_ids={identifier})
         logger.info("Re-inserted replied media %s for the prompt", identifier)
-        return True
+        return self.media_available(identifier)
 
     async def refresh_replied_media(self, reply) -> bool:
         """Re-open a detached GIF/photo the user just replied to.
@@ -1489,12 +1503,19 @@ class SectorContext(CallbackContext):
         history = self.chat_message_history
         for index, item in enumerate(history):
             metadata = item.additional_kwargs.get("telegram") or {}
+            if metadata.get("kind") == "chat_event":
+                continue
             album_ids = item.additional_kwargs.get("album_message_ids") or []
             if metadata.get("message_id") != identifier and identifier not in album_ids:
                 continue
             images = message_images(item)
             if not images:
                 return False
+            if all(image.get("description") or record_data(image) for image in images):
+                # Text descriptions are already usable by a text-only model;
+                # do not replace them with raw pixels just because they arrived
+                # through a different mode.
+                return True
             refresh = False
             for image in images:
                 reason = image.get("still_reason") or ""
@@ -1527,9 +1548,9 @@ class SectorContext(CallbackContext):
             updated.additional_kwargs["media_pending"] = True
             history[index] = updated
             self.conversation_data.pop("token_count", None)
-            self._enforce_image_cap()
+            self._enforce_image_cap(priority_ids={identifier})
             logger.info("Restored media from replied message %s", identifier)
-            return True
+            return self.media_available(identifier)
         return False
 
     def save_user_message(self, message: Message, *, include_command: bool = False, album=None, images=None) -> bool:
@@ -1566,7 +1587,7 @@ class SectorContext(CallbackContext):
             self._enforce_image_cap()
         return True
 
-    def _enforce_image_cap(self) -> None:
+    def _enforce_image_cap(self, priority_ids=None) -> None:
         """Bound attached images (and their memory) even when the bot stays silent.
 
         Detaching goes down to ``image_history_limit`` in one step, so the
@@ -1576,12 +1597,18 @@ class SectorContext(CallbackContext):
         history = self.chat_message_history
         if not cap or attached_count(history) <= cap:
             return
+        priority = set(priority_ids or ())
+        reply = self.conversation_data.get("reply_target")
+        reply_id = getattr(reply, "message_id", None)
+        if type(reply_id) is int:
+            priority.add(reply_id)
         kept, detached = detach_images(
             history,
             min(self.settings.image_history_limit, cap),
             preserve_pending=True,
             max_attached=cap,
             keep_still_pending=True,
+            priority_ids=priority,
         )
         if kept != history:
             self.chat_message_history = kept
