@@ -574,6 +574,38 @@ async def test_a_described_reply_target_is_not_replaced_with_raw_pixels(
     assert context.chat_message_history[0].additional_kwargs["images"][0]["description"] == "A blue boat."
 
 
+async def test_a_described_album_member_is_not_refreshed_for_a_broken_sibling(
+    make_context, make_settings, make_update, make_photo, monkeypatch
+):
+    context = make_context(settings=make_settings())
+    album = HumanMessage(
+        content="testuser: album",
+        additional_kwargs={
+            "images": [
+                {
+                    "id": "first",
+                    "width": 10,
+                    "height": 10,
+                    "description": "A blue boat.",
+                    "described_by": "eyes",
+                },
+                {"id": "second", "width": 10, "height": 10, "status": "detached"},
+            ],
+            "telegram": {"message_id": 10},
+            "album_message_ids": [10, 11],
+            "media_pending": False,
+        },
+    )
+    context.chat_message_history = [album]
+    loader = AsyncMock(side_effect=AssertionError("the replied-to member is already described"))
+    monkeypatch.setattr("sector_ai.images.load_photos", loader)
+    reply = make_update(text=None, photos=[make_photo()], message_id=10).message
+
+    assert await context.refresh_replied_media(reply) is True
+    assert loader.await_count == 0
+    assert context.chat_message_history[0].additional_kwargs["images"][0]["description"] == "A blue boat."
+
+
 async def test_compaction_detaches_older_photos(make_context, make_settings, fake_model):
     model = fake_model("summary of earlier talk")
     context = make_context(

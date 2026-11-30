@@ -1520,26 +1520,21 @@ class SectorContext(CallbackContext):
             images = message_images(item)
             if not images:
                 return False
-            if all(image.get("description") or record_data(image) for image in images):
-                # Text descriptions are already usable by a text-only model;
-                # do not replace them with raw pixels just because they arrived
-                # through a different mode.
+            # Judge only the exact replied-to member. A failed sibling must not
+            # force a download or replace this member's usable description.
+            if identifier in album_ids and len(album_ids) == len(images):
+                positions = [album_ids.index(identifier)]
+            else:
+                positions = list(range(len(images)))
+            target_images = [images[position] for position in positions if position < len(images)]
+            if not target_images:
+                return False
+            if any(image.get("description") or record_data(image) for image in target_images):
+                # Attached pixels or a text description are already usable.
                 return True
-            refresh = False
-            for image in images:
-                reason = image.get("still_reason") or ""
-                if (
-                    not record_data(image)
-                    or image.get("status") == "detached"
-                    or reason.startswith("older pending media")
-                    or reason == "newest media trimmed to the request cap"
-                ):
-                    refresh = True
-                    break
+            refresh = any(not record_data(image) for image in target_images)
             if not refresh:
-                # Attached pixels are already the best copy. This is still a
-                # usable reply target for ownership, even without a download.
-                return all(record_data(image) for image in images)
+                return False
             if message_animation(reply) is not None:
                 records = await load_animations([reply], self.settings, image_mode(self.settings))
             else:

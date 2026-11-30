@@ -291,12 +291,13 @@ superseded it, delivers a visible reply. Pending media are kept ahead of the
 ordinary image-history budget, so one member's burst does not normally evict
 another member's GIF while it is still in history. If the hard request cap
 still forces a reduction, a pending GIF keeps one still frame when the cap has
-room and retains its `file_id` rather than becoming a bare marker. Replying to
-a detached message restores its frames before that turn because Telegram
-includes the media object in `reply_to_message`; an explicitly replied-to
-target gets cap priority and is re-inserted even if compaction removed it.
-Very old pending media with no explicit reply can still be summarized away, so
-the explicit reply is the durable recovery path.
+room and retains its `file_id`; if even one frame cannot fit, it can still be
+detached. Replying to a detached message restores its frames before that turn
+because Telegram includes the media object in `reply_to_message`; an
+explicitly replied-to target gets cap priority and is re-inserted even if
+compaction removed it, though it remains subject to the prompt's token
+budget. Very old pending media with no explicit reply can still be summarized
+away, so the explicit reply is the durable recovery path.
 
 ## GIFs
 
