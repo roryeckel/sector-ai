@@ -94,8 +94,7 @@ async def test_gif_frames_are_stored_and_attached_in_order(gif_context, make_upd
     }
     prompt = last_user_prompt(model)
     assert (
-        "[gif, 480x270, 2s, 2 sampled frames, evenly spaced ~0.25s apart: attached; "
-        "motion between frames not seen]"
+        "[gif, 480x270, 2s, 2 sampled frames, evenly spaced ~0.25s apart: attached; motion between frames not seen]"
     ) in prompt.content[0]["text"]
     assert [part["base64"] for part in image_parts(prompt)] == [encoded(b"one"), encoded(b"two")]
     stored = context.chat_message_history[0].additional_kwargs["images"][0]
@@ -529,10 +528,9 @@ async def test_describe_mode_describes_all_frames_in_one_call(
     assert stored["sampled_frames"] == 2
     assert stored["described_frames"] == 2
     assert "sample_interval" not in stored
-    assert (
-        "described from 2 sampled frames by eyes; "
-        "you did not see it directly"
-    ) in history_text(context.chat_message_history[0])
+    assert ("described from 2 sampled frames by eyes; you did not see it directly") in history_text(
+        context.chat_message_history[0]
+    )
 
 
 async def test_describe_mode_does_not_call_a_thumbnail_a_sampled_frame(
@@ -568,9 +566,7 @@ async def test_describe_mode_does_not_call_a_thumbnail_a_sampled_frame(
     assert "sampled frames" not in rendered
 
 
-async def test_describe_mode_keeps_a_trimmed_sample_as_sampled(
-    make_context, make_settings, fake_model, monkeypatch
-):
+async def test_describe_mode_keeps_a_trimmed_sample_as_sampled(make_context, make_settings, fake_model, monkeypatch):
     context = make_context(settings=make_settings(default_model_vision=False, vision_model="eyes"))
     record = {
         "type": "gif",
@@ -601,10 +597,9 @@ async def test_describe_mode_keeps_a_trimmed_sample_as_sampled(
     assert stored["described_frames"] == 1
     assert stored["sampled_frames"] == 8
     assert stored["trimmed_from"] == 8
-    assert (
-        "described from 1 of 8 sampled frames by eyes; "
-        "you did not see it directly"
-    ) in history_text(context.chat_message_history[0])
+    assert ("described from 1 of 8 sampled frames by eyes; you did not see it directly") in history_text(
+        context.chat_message_history[0]
+    )
 
 
 async def test_describe_mode_recognises_a_legacy_reduced_gif_as_sampled(
@@ -635,10 +630,9 @@ async def test_describe_mode_recognises_a_legacy_reduced_gif_as_sampled(
     stored = context.chat_message_history[0].additional_kwargs["images"][0]
     assert "still" not in stored
     assert stored["sampled_frames"] == 1
-    assert (
-        "described from 1 sampled frame by eyes; "
-        "you did not see it directly"
-    ) in history_text(context.chat_message_history[0])
+    assert ("described from 1 sampled frame by eyes; you did not see it directly") in history_text(
+        context.chat_message_history[0]
+    )
 
 
 def test_extract_frames_asks_for_evenly_spaced_frames(monkeypatch):
@@ -800,7 +794,6 @@ async def test_the_animation_handler_runs_the_agent(gif_context, make_update, ma
     await handle_animation(update, context)
 
     assert model.received
-    assert (
-        "[gif, 480x270, 2s, 1 sampled frame: attached; motion beyond this frame not seen]"
-        in prompt_text(last_user_prompt(model))
+    assert "[gif, 480x270, 2s, 1 sampled frame: attached; motion beyond this frame not seen]" in prompt_text(
+        last_user_prompt(model)
     )

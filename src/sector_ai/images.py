@@ -376,9 +376,7 @@ def detach_images(
     """
     result = list(history)
     image_indices = [
-        index
-        for index, message in enumerate(result)
-        if any(record_data(image) for image in message_images(message))
+        index for index, message in enumerate(result) if any(record_data(image) for image in message_images(message))
     ]
     if not image_indices:
         return result, 0
@@ -443,11 +441,7 @@ def detach_images(
                 detached += dropped
             replacement[newest] = newest_images
             attached = sum(len(record_data(image)) for image in newest_images)
-    pending = [
-        index
-        for index in older
-        if index not in priority_older and preserve_pending and _pending(result[index])
-    ]
+    pending = [index for index in older if index not in priority_older and preserve_pending and _pending(result[index])]
     answered = [index for index in older if index not in priority_older and index not in pending]
 
     # Pending media get the first claim on the hard cap; a later turn still has

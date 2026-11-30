@@ -117,9 +117,7 @@ async def test_network_error_from_an_edit_is_retried_then_returns_empty(make_con
 async def test_a_deleted_reply_target_falls_back_to_the_same_chat(make_context, recording_message):
     context = make_context()
     source = recording_message(fail_times=0)
-    source.reply_text = AsyncMock(
-        side_effect=[BadRequest("Message to be replied not found"), source]
-    )
+    source.reply_text = AsyncMock(side_effect=[BadRequest("Message to be replied not found"), source])
     reply = LazyReply(context, source)
 
     sent = await reply.write("the answer", None)

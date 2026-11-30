@@ -618,9 +618,7 @@ async def _run_turn(
             if placeholder is not None and placeholder.delivered:
                 delivered_any = True
             if delivered_any:
-                context.mark_media_answered(
-                    _answered_message_ids(turn, update, photos, animations, answered_extra)
-                )
+                context.mark_media_answered(_answered_message_ids(turn, update, photos, animations, answered_extra))
             context.conversation_data.pop("reply_target", None)
             # Forget every delivered reply, on every exit path; only a message
             # whose final edit failed stays tracked for cleanup.

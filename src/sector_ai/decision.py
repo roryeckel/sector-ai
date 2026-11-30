@@ -67,8 +67,7 @@ async def make_decision(prompt: str, context: SectorContext, partial_variables=N
             # Keep the real incoming message last so the decision target does
             # not become the retry instruction.
             reminder = (
-                "Return only one JSON object that matches the schema in the instructions, "
-                "with no prose or markdown."
+                "Return only one JSON object that matches the schema in the instructions, with no prose or markdown."
             )
             retry_messages = list(messages)
             if retry_messages and isinstance(retry_messages[0], SystemMessage):
