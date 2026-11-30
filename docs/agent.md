@@ -337,6 +337,44 @@ a `video_url` part. Sending more frames costs prompt tokens linearly and gives
 diminishing returns; four to eight frames already distinguish a short action,
 while twelve to sixteen mostly add tokens.
 
+## Voice and audio
+
+Voice notes (`message.voice`) and audio files (`message.audio`) carry no text,
+so they are transcribed before they join the conversation. The transcription
+endpoint is configured independently of the main chat LLM:
+`SECTOR_AI_TRANSCRIPTION_BASE_URL`, `SECTOR_AI_TRANSCRIPTION_API_KEY` and
+`SECTOR_AI_TRANSCRIPTION_MODEL` select and authenticate a separate
+OpenAI-compatible server. The main `SECTOR_AI_OPENAI_*` settings and the main
+model are never reused, and an empty base URL disables transcription: the
+message is still recorded, with a marker saying so, so the bot can acknowledge
+it instead of silently dropping it.
+
+The bot POSTs the original bytes to `{base_url}/audio/transcriptions` (a
+missing `/v1` is added) with multipart `file` and `model` fields and reads the
+standard `{"text": ...}` response. Telegram voice notes are OGG/Opus and are
+sent as `voice.ogg`; audio files keep their own name and MIME type. If the
+endpoint rejects the original format and ffmpeg is available
+(`SECTOR_AI_FFMPEG_PATH`, the same setting the GIF sampler uses), the audio is
+re-encoded as mono 16 kHz WAV once and tried again; ffmpeg is never required.
+
+The transcript becomes a provenance marker on the user's message, for example
+`[voice, 4s, transcribed by whisper-1: Can you check the schedule?]` or
+`[audio: song.mp3, 3:12, transcribed by whisper-1: ...]`; a caption is kept in
+the marker. The marker is part of the message text everywhere, so engagement
+decisions, compaction and follow-up turns all see it. Files longer than
+`SECTOR_AI_TRANSCRIPTION_MAX_DURATION` (10 minutes) or larger than
+`SECTOR_AI_TRANSCRIPTION_MAX_BYTES` (20 MB) are not uploaded; a failed or
+disabled transcription records
+`[voice, 4s: transcription unavailable (reason)]` and the turn still proceeds.
+One bounded retry follows a network error, a 429 or a 5xx, within
+`SECTOR_AI_TRANSCRIPTION_TIMEOUT` seconds; 4xx answers, auth failures included,
+are final.
+
+Privacy: transcript text lives in conversation history only. Logs record the
+kind, duration, size and status; they never contain the words, the endpoint or
+the key. There is no outbound speech synthesis, and video or generic document
+messages are not transcribed.
+
 ## Prompt caching and usage
 
 Prompt assembly is ordered for prefix reuse: static instructions first, then the

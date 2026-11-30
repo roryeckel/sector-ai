@@ -89,6 +89,12 @@ Telegram delivers a GIF as a short MP4 (plus a still thumbnail); the model reads
 
 Sampling requires ffmpeg (`SECTOR_AI_FFMPEG_PATH`, or `ffmpeg` on `PATH`). Without it, or for a file over `SECTOR_AI_GIF_MAX_BYTES`, a failed download or a decode timeout, the thumbnail is kept as one still and the marker says `still preview only`; `SECTOR_AI_GIF_MAX_FRAMES=0` selects still-only deliberately. Frames count individually toward the image history and request caps. A GIF document (`image/gif`) is handled the same way. Video messages are not sampled.
 
+### Voice and audio
+
+Voice notes (`message.voice`) and audio files (`message.audio`) are transcribed to text so they join the conversation like any other message. Transcription uses a **separate OpenAI-compatible endpoint, configured independently of the main chat LLM**: `SECTOR_AI_TRANSCRIPTION_BASE_URL`, `SECTOR_AI_TRANSCRIPTION_API_KEY` and `SECTOR_AI_TRANSCRIPTION_MODEL`. The main `SECTOR_AI_OPENAI_*` settings and model are never reused, and an empty base URL disables transcription entirely — the message is then recorded with a `[voice, 4s: transcription unavailable (…)]` marker so the bot still knows something was sent and can acknowledge it.
+
+The bot POSTs the original bytes to `{base_url}/audio/transcriptions` (`/v1` is added when the base URL omits it) with multipart `file` and `model` fields and reads the standard `{"text": …}` response. Telegram voice notes are OGG/Opus and are sent as `voice.ogg`; audio files keep their own filename and MIME type. Clips longer than `SECTOR_AI_TRANSCRIPTION_MAX_DURATION` (10 minutes) or larger than `SECTOR_AI_TRANSCRIPTION_MAX_BYTES` (20 MB) are recorded without a transcript. If the endpoint rejects the original format and ffmpeg is available (`SECTOR_AI_FFMPEG_PATH`, shared with the GIF sampler), the audio is re-encoded as WAV once and tried again; ffmpeg is never required. Requests are retried once on network errors, 429 and 5xx only. Transcript text stays in conversation history; logs record duration, size and status, never the words, and errors never name the endpoint or key. The transcription happens inside the message's turn, which is registered on arrival, so a text sent right after a voice note cannot overtake it.
+
 ### Agent and tool-aware history
 
 Ask naturally for a drawing, page, poll, or reaction; a tool-capable model can choose the appropriate capability itself. `/svg`, `/html`, `/poll`, and `/topic` explicitly select the same capabilities and work even with autoreply disabled or a model that cannot call tools.
@@ -269,6 +275,12 @@ Bot settings come from environment variables, an optional `.env` file in the wor
 | `SECTOR_AI_GIF_MAX_BYTES` | `15728640` | Largest GIF clip downloaded for sampling; larger files use the thumbnail. |
 | `SECTOR_AI_GIF_TIMEOUT` | `20.0` | Seconds allowed for ffmpeg to sample one GIF. |
 | `SECTOR_AI_FFMPEG_PATH` | `ffmpeg` | ffmpeg executable or absolute path. Missing ffmpeg means still previews. |
+| `SECTOR_AI_TRANSCRIPTION_BASE_URL` | *empty* | OpenAI-compatible endpoint for voice/audio transcription, independent of the main LLM (`/v1` optional). Empty disables transcription. |
+| `SECTOR_AI_TRANSCRIPTION_API_KEY` | *empty* | Key for the transcription endpoint. Never the main LLM key. |
+| `SECTOR_AI_TRANSCRIPTION_MODEL` | *empty* | Model name sent with each transcription request, e.g. `whisper-1`. |
+| `SECTOR_AI_TRANSCRIPTION_TIMEOUT` | `60.0` | Seconds allowed for one transcription request. |
+| `SECTOR_AI_TRANSCRIPTION_MAX_DURATION` | `600.0` | Longest voice/audio clip transcribed, in seconds. |
+| `SECTOR_AI_TRANSCRIPTION_MAX_BYTES` | `20971520` | Largest file uploaded for transcription, in bytes. |
 | `SECTOR_AI_ALBUM_WAIT` | `1.5` | Seconds to collect an album before answering it as one turn. |
 | `SECTOR_AI_DEBOUNCE_MAX_RESTARTS` | `3` | How many times a newer relevant message, or an edit, may restart a turn that has not replied yet (`0` disables debouncing). |
 | `SECTOR_AI_ADMIN_USERNAMES` | `ex0dus` | Comma separated usernames (without `@`) allowed to use admin commands. |
