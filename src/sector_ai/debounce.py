@@ -53,6 +53,9 @@ class Turn:
     #: Edits that arrived before the message was stored, by message ID. The
     #: turn stores these versions instead of the originals.
     edits: dict = field(default_factory=dict, repr=False)
+    #: The media message this turn's user replied to, if any. Carried across
+    #: takeovers and edit restarts so compaction cannot lose it.
+    reply_target: object | None = field(default=None, repr=False)
     stored_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
 
     @property
@@ -180,6 +183,9 @@ async def take_over(update, context, turn: Turn) -> bool:
     if not targets:
         return False
     supersede(targets)
+    for item in targets:
+        if item.reply_target is not None:
+            turn.reply_target = item.reply_target
     turn.replaced.extend(targets)
     turn.restarts = max(turn.restarts, *(item.restarts + 1 for item in targets))
     logger.info(

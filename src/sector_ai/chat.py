@@ -67,7 +67,7 @@ async def stream_chat(
 
         if save_ai_message and response:
             context.save_assistant_message(response, response_message.message)
-        delivered = bool(response)
+        delivered = bool(response) or bool(getattr(response_message, "delivered", False))
     except NetworkError:
         raise
     except Exception as e:

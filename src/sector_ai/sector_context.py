@@ -1436,8 +1436,12 @@ class SectorContext(CallbackContext):
             if metadata.get("kind") == "chat_event":
                 continue
             album_ids = item.additional_kwargs.get("album_message_ids") or []
-            if metadata.get("message_id") == identifier or identifier in album_ids:
-                return any(record_data(image) for image in message_images(item))
+            images = message_images(item)
+            if identifier in album_ids:
+                position = album_ids.index(identifier)
+                return position < len(images) and bool(record_data(images[position]))
+            if metadata.get("message_id") == identifier:
+                return any(record_data(image) for image in images)
         return False
 
     async def ensure_reply_target(self) -> bool:
@@ -1455,15 +1459,20 @@ class SectorContext(CallbackContext):
         if reply is None or type(identifier) is not int:
             return False
         history = self.chat_message_history
+        saw_media_entry = False
         for item in history:
             metadata = item.additional_kwargs.get("telegram") or {}
             if metadata.get("kind") == "chat_event":
                 continue
             album_ids = item.additional_kwargs.get("album_message_ids") or []
             if metadata.get("message_id") == identifier or identifier in album_ids:
+                saw_media_entry = True
                 if await self.refresh_replied_media(reply):
                     return True
-                continue
+        if saw_media_entry:
+            # The real entry exists but could not be refreshed; inserting a
+            # second copy would duplicate the same message ID.
+            return False
         event = self.make_user_message(reply, include_command=True)
         if event is None:
             return False

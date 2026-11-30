@@ -196,6 +196,8 @@ async def handle_edited_message(update, context):
     supersede([turn])
     # Registered before any await, so it keeps this edit's place in arrival order.
     replacement = register(update, context, restarts=turn.restarts + 1, edited=True)
+    if replacement is not None:
+        replacement.reply_target = turn.reply_target
     logger.info("Edit of message %s restarted its unanswered turn", message_id)
     try:
         await handle_message_edit(update, context)

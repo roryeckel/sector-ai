@@ -31,7 +31,7 @@ class LazyReply:
         self.source = source
         self.message = message
         #: A visible answer reached the chat, as opposed to a status notice.
-        self.delivered = message is not None
+        self.delivered = message is not None and bool(getattr(message, "text", None))
         #: The last streamed response was not fully delivered. Its text must not
         #: be replaced by a fallback such as "empty response".
         self.failed = False

@@ -467,6 +467,41 @@ def test_a_replied_to_album_member_keeps_the_exact_member_at_a_tight_cap():
     assert detached == 2
 
 
+def test_the_newest_album_keeps_the_exact_replied_to_member_at_cap_one(make_context):
+    context = make_context()
+    album = HumanMessage(
+        content="user: album",
+        additional_kwargs={
+            "images": [
+                {"id": "first", "width": 10, "height": 10, "data": "QUJD"},
+                {"id": "second", "width": 10, "height": 10, "data": "REVG"},
+            ],
+            "telegram": {"message_id": 1},
+            "album_message_ids": [1, 2],
+            "media_pending": True,
+        },
+    )
+
+    kept, detached = detach_images(
+        [album],
+        1,
+        preserve_pending=True,
+        max_attached=1,
+        keep_still_pending=True,
+        priority_ids={2},
+    )
+
+    assert attached_count(kept) == 1
+    first, second = kept[0].additional_kwargs["images"]
+    assert first.get("status") == "detached"
+    assert second["data"] == "REVG"
+    assert detached == 1
+
+    context.chat_message_history = kept
+    assert context.media_available(2) is True
+    assert context.media_available(1) is False
+
+
 def test_marking_media_answered_releases_the_pending_flag(make_context, make_settings, make_update, make_photo):
     context = make_context(settings=make_settings())
     update = make_update(text=None, caption="look", photos=[make_photo()], message_id=7)

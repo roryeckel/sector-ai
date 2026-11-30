@@ -161,23 +161,29 @@ async def _run_turn(
         model_key = context._model_config(context.get_model())
         unsupported = context.bot_data.setdefault("non_tool_models", set())
         answered_extra: set[int] = set()
+        reply_target = None if command else getattr(turn, "reply_target", None)
+        if reply_target is not None:
+            answered_extra.add(getattr(reply_target, "message_id", None))
         context.conversation_data.pop("reply_target", None)
 
         async def ingest_node(state):
-            nonlocal update
+            nonlocal update, reply_target
+            message = update.effective_message
+            reply = getattr(message, "reply_to_message", None)
+            has_reply_media = reply is not None and (
+                message_animation(reply) is not None or bool(getattr(reply, "photo", None))
+            )
+            if has_reply_media and not command:
+                # Keep the target even if it was already compacted out of
+                # history; ensure_reply_target() refreshes or inserts it only
+                # once the engagement decision actually answers. A slash
+                # command is not an answer about the replied-to media.
+                reply_target = reply
+                answered_extra.add(reply.message_id)
+            if turn is not None and reply_target is not None:
+                turn.reply_target = reply_target
             accepted = context.accept_update(update) if ingest else True
             if accepted and ingest:
-                message = update.effective_message
-                reply = getattr(message, "reply_to_message", None)
-                has_reply_media = reply is not None and (
-                    message_animation(reply) is not None or bool(getattr(reply, "photo", None))
-                )
-                if has_reply_media:
-                    # Keep the target even if it was already compacted out of
-                    # history; ensure_reply_target() refreshes or inserts it
-                    # only once the engagement decision actually answers.
-                    context.conversation_data["reply_target"] = reply
-                    answered_extra.add(reply.message_id)
                 if reply and getattr(getattr(reply, "from_user", None), "id", None) == context.bot.id:
                     text = getattr(reply, "text", None)
                     if isinstance(text, str) and text and not context.message_exists(AIMessage(content=text)):
@@ -234,6 +240,11 @@ async def _run_turn(
                 if turn.superseded:
                     return {"engage": False}
                 turn.engaged = result
+            if result and reply_target is not None:
+                # Only an answering turn may give the reply target priority in
+                # the image cap; a silent turn must not evict its own incoming
+                # photo for a target it will not download.
+                context.conversation_data["reply_target"] = reply_target
             return {"engage": result}
 
         async def decide() -> bool:
@@ -306,7 +317,7 @@ async def _run_turn(
             nonlocal bound_model, placeholder, pending_message, delivered_any
             if state.get("iterations", 0) >= context.settings.agent_max_iterations:
                 text = "Stopped after reaching the configured agent iteration limit."
-                await placeholder.write(text)
+                await placeholder.notify(text)
                 context.save_assistant_message(text, placeholder.message)
                 return {"finished": True}
             if state.get("tools_blocked") or state.get("calls", 0) >= context.settings.agent_max_tool_calls:

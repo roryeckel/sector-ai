@@ -417,19 +417,29 @@ def detach_images(
         if max_attached is None or newest_frames <= available:
             attached += newest_frames
         else:
-            newest_images, dropped = _limit_frames(newest_images, max(0, available))
+            trimmed = _prioritize_album(result[newest], newest_images, priority, max(0, available))
+            if trimmed is not None:
+                newest_images = trimmed
+                detached += sum(1 for image in newest_images if image.get("status") == "detached")
+            else:
+                newest_images, dropped = _limit_frames(newest_images, max(0, available))
+                detached += dropped
             replacement[newest] = newest_images
             attached += sum(len(record_data(image)) for image in newest_images)
-            detached += dropped
     else:
         attached = newest_frames
         # Even the newest message must fit the request cap; a single eight-frame
         # GIF against a four-image cap must be trimmed, not sent whole.
         if max_attached is not None and attached > max_attached:
-            newest_images, trimmed = _limit_frames(newest_images, max_attached)
+            trimmed = _prioritize_album(result[newest], newest_images, priority, max_attached)
+            if trimmed is not None:
+                newest_images = trimmed
+                detached += sum(1 for image in newest_images if image.get("status") == "detached")
+            else:
+                newest_images, dropped = _limit_frames(newest_images, max_attached)
+                detached += dropped
             replacement[newest] = newest_images
             attached = sum(len(record_data(image)) for image in newest_images)
-            detached += trimmed
     pending = [
         index
         for index in older
