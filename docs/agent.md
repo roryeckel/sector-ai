@@ -310,11 +310,13 @@ frames join the same `images` list as photos and are re-sent on later turns; a
 prefix-caching server then reuses them like any other image.
 
 One marker line describes the whole GIF, for example
-`[gif, 480x270, 2s, 8 frames: attached]`. The frames count individually toward
-the token estimate, `SECTOR_AI_IMAGE_HISTORY_LIMIT` and
-`SECTOR_AI_IMAGE_MAX_ATTACHED`, so a long animation cannot quietly consume the
-whole image budget. Compaction detaches the sampled frames as a unit and leaves
-a text marker.
+`[gif, 480x270, 2s, 8 sampled frames, evenly spaced ~0.25s apart: attached; motion between frames not seen]`.
+The count is how many samples are attached, not the animation's original frame
+count; when the request cap trims them, the marker says `first 4 of 8 sampled
+frames`. The frames count individually toward the token estimate,
+`SECTOR_AI_IMAGE_HISTORY_LIMIT` and `SECTOR_AI_IMAGE_MAX_ATTACHED`, so a long
+animation cannot quietly consume the whole image budget. Compaction detaches
+the sampled frames as a unit and leaves a text marker.
 
 Sampling needs ffmpeg, either on `PATH` or at `SECTOR_AI_FFMPEG_PATH`. Without
 it, or when the clip exceeds `SECTOR_AI_GIF_MAX_BYTES`, cannot be downloaded, or
@@ -326,8 +328,9 @@ targets and engagement decisions follow the photo rules: an uncaptioned GIF is
 judged as `[gif without a caption]`, and a replied GIF is marked `"gif":true`.
 
 Motion between the sampled frames is not observed. The marker says how many
-frames were sampled, and the static trust note tells the model that a GIF marker
-lists stills rather than a video.
+samples were attached and their spacing, and the static trust note tells the
+model that these are evenly spaced stills rather than the animation's full
+frame count or a video.
 
 There is no native video path: the supported backends accept image content, not
 a `video_url` part. Sending more frames costs prompt tokens linearly and gives

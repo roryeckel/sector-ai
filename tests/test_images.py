@@ -16,6 +16,7 @@ from sector_ai.chat_events import handle_message_edit
 from sector_ai.chat_metadata import render_metadata
 from sector_ai.history import history_text
 from sector_ai.images import (
+    _first_frame,
     attach_images,
     attached_count,
     detach_images,
@@ -314,6 +315,9 @@ def _save_gif(context, make_update, make_animation, index, message_id):
         "frames": [encoded(f"gif-{index}-{frame}".encode()) for frame in range(8)],
         "frame_width": 480,
         "frame_height": 270,
+        "sampled": True,
+        "sampled_frames": 8,
+        "sample_interval": 0.25,
     }
     context.save_user_message(update.message, images=[record])
 
@@ -357,6 +361,27 @@ def test_a_pending_gif_is_reduced_to_a_still_before_it_is_detached(
     )
 
 
+def test_reducing_an_older_pending_gif_keeps_its_sample_provenance():
+    record = {
+        "type": "gif",
+        "id": "old",
+        "width": 480,
+        "height": 270,
+        "duration": 2.0,
+        "frames": [encoded(f"frame-{index}".encode()) for index in range(8)],
+        "frame_width": 480,
+        "frame_height": 270,
+    }
+
+    reduced = _first_frame([record], "older pending media reduced to a still")[0]
+
+    assert reduced["still"] is True
+    assert reduced["sampled"] is True
+    assert reduced["sampled_frames"] == 8
+    assert reduced["trimmed_from"] == 8
+    assert reduced["frames"] == record["frames"][:1]
+
+
 def test_the_newest_gif_is_trimmed_to_the_hard_request_cap():
     record = {
         "type": "gif",
@@ -367,6 +392,8 @@ def test_the_newest_gif_is_trimmed_to_the_hard_request_cap():
         "frames": [encoded(f"frame-{index}".encode()) for index in range(8)],
         "frame_width": 480,
         "frame_height": 270,
+        "sampled_frames": 8,
+        "sample_interval": 0.25,
     }
     message = HumanMessage(
         content="user: look",
@@ -380,6 +407,38 @@ def test_the_newest_gif_is_trimmed_to_the_hard_request_cap():
     assert detached == 0
     assert attached_count(kept) == 4
     assert len(kept[0].additional_kwargs["images"][0]["frames"]) == 4
+
+
+def test_a_gif_trimmed_to_one_still_keeps_its_sample_count():
+    record = {
+        "type": "gif",
+        "id": "newest",
+        "width": 480,
+        "height": 270,
+        "duration": 2.0,
+        "frames": [encoded(f"frame-{index}".encode()) for index in range(8)],
+        "frame_width": 480,
+        "frame_height": 270,
+        "sampled_frames": 8,
+        "sample_interval": 0.25,
+    }
+    message = HumanMessage(
+        content="user: look",
+        additional_kwargs={"images": [record], "media_pending": True},
+    )
+
+    kept, detached = detach_images(
+        [message], 4, preserve_pending=True, max_attached=1, keep_still_pending=True
+    )
+
+    assert detached == 0
+    assert attached_count(kept) == 1
+    image = kept[0].additional_kwargs["images"][0]
+    assert image["still"] is True
+    assert (
+        "still preview only (1 of 8 sampled frames); newest media trimmed to the request cap"
+        in render_metadata(kept[0]).content
+    )
 
 
 def test_a_replied_to_gif_gets_cap_priority_over_a_newer_gif():

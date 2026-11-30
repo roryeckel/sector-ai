@@ -10,8 +10,11 @@ and the marker says so instead of pretending the motion was seen.
 A GIF record lives in the same ``additional_kwargs["images"]`` list as photos::
 
     {"type": "gif", "id": "...", "width": 480, "height": 270, "duration": 2.0,
-     "frames": ["<base64 jpeg>", ...], "frame_width": 480, "frame_height": 270}
+     "frames": ["<base64 jpeg>", ...], "frame_width": 480, "frame_height": 270,
+     "sampled_frames": 8, "sample_interval": 0.25}
 
+``sampled_frames`` and ``sample_interval`` let the text marker say that the
+model received evenly spaced samples, not the animation's full frame count.
 ``still`` marks a thumbnail-only fallback and ``status``/``error`` report a
 failure. Frames are JPEG, so every existing image block and token estimate
 applies unchanged.
@@ -220,11 +223,12 @@ async def load_animations(messages, settings, mode: str) -> list[dict]:
             await _still(animation, record, "too large")
             continue
         try:
+            requested = min(int(settings.gif_max_frames), MAX_FRAMES)
             frames = await asyncio.to_thread(
                 extract_frames,
                 data,
                 record.get("duration"),
-                max_frames=min(int(settings.gif_max_frames), MAX_FRAMES),
+                max_frames=requested,
                 side=int(settings.gif_frame_side),
                 timeout=float(settings.gif_timeout),
                 ffmpeg=ffmpeg,
@@ -234,8 +238,67 @@ async def load_animations(messages, settings, mode: str) -> list[dict]:
             await _still(animation, record, "could not decode motion")
             continue
         width, height = frame_size(record, int(settings.gif_frame_side))
-        record.update(frames=frames, frame_width=width, frame_height=height)
+        duration = record.get("duration")
+        interval = float(duration) / requested if duration and requested else 0.5
+        record.update(
+            frames=frames,
+            frame_width=width,
+            frame_height=height,
+            sampled=True,
+            sampled_frames=len(frames),
+            sample_interval=interval,
+        )
     return records
+
+
+def frame_interval(record: dict, count: int | None = None) -> float | None:
+    """Seconds between adjacent samples, when the record knows it.
+
+    Older records have no stored rate. Deriving it from duration and the
+    number of frames returned would guess wrong whenever ffmpeg returned fewer
+    frames than requested, so those records omit the interval.
+    """
+    if count is None:
+        count = len(record_data(record))
+    if count < 2:
+        return None
+    interval = record.get("sample_interval")
+    if isinstance(interval, (int, float)) and not isinstance(interval, bool) and interval > 0:
+        return float(interval)
+    return None
+
+
+def _sampled_total(record: dict, count: int) -> int:
+    return max(
+        count,
+        _positive_int(record.get("sampled_frames")),
+        _positive_int(record.get("trimmed_from")),
+    )
+
+
+def is_trimmed_sample(record: dict) -> bool:
+    """A sampled frame kept as a still because a request cap reduced it."""
+    if not record.get("still"):
+        return False
+    if record.get("sampled"):
+        return True
+    if _sampled_total(record, len(record_data(record))) > 1:
+        return True
+    reason = record.get("still_reason") or ""
+    return reason == "newest media trimmed to the request cap" or reason.startswith("older pending media")
+
+
+def _sampling_phrase(record: dict, count: int) -> str:
+    """How many samples were attached, and how far apart they are."""
+    total = _sampled_total(record, count)
+    interval = frame_interval(record, count)
+    timing = f", evenly spaced ~{interval:.3g}s apart" if interval else ""
+    if total > count:
+        first = "first " if count > 1 else ""
+        return f"{first}{count} of {total} sampled frames{timing}"
+    if count == 1:
+        return "1 sampled frame"
+    return f"{count} sampled frames{timing}"
 
 
 def gif_marker(record: dict, number: int, total: int) -> str:
@@ -250,6 +313,16 @@ def gif_marker(record: dict, number: int, total: int) -> str:
     description = record.get("description")
     if isinstance(description, str) and description:
         source = record.get("described_by") or "a separate vision model"
+        if record.get("still"):
+            reason = record.get("still_reason")
+            note = f"still preview only{'; ' + reason if reason else ''}"
+            return f"[{label}, {meta}: {note}; described by {source}; you did not see it directly: {description}]"
+        described = _positive_int(record.get("described_frames")) or _positive_int(record.get("sampled_frames"))
+        if described:
+            return (
+                f"[{label}, {meta}, described from {_sampling_phrase(record, described)} by {source}; "
+                f"you did not see it directly: {description}]"
+            )
         return f"[{label}, {meta}, described by {source}; you did not see it directly: {description}]"
     status = record.get("status")
     if status == "failed":
@@ -262,12 +335,15 @@ def gif_marker(record: dict, number: int, total: int) -> str:
         return f"[{label}, {meta}: frames are no longer attached; rely on the earlier conversation about it]"
     if record.get("still"):
         reason = record.get("still_reason")
-        return f"[{label}, {meta}: still preview only{'; ' + reason if reason else ''}]"
+        kept = _positive_int(record.get("trimmed_from")) or _positive_int(record.get("sampled_frames"))
+        origin = f" ({_sampling_phrase(record, 1)})" if kept > 1 else ""
+        return f"[{label}, {meta}: still preview only{origin}{'; ' + reason if reason else ''}]"
     count = len(record_data(record))
     if count:
-        note = record.get("trimmed_from")
-        suffix = f" (trimmed from {note} frames to fit the request)" if note and note > count else ""
-        return f"[{label}, {meta}, {count} frame{'s' if count != 1 else ''}: attached{suffix}]"
+        trimmed = _sampled_total(record, count) > count
+        suffix = " (trimmed to fit the request)" if trimmed else ""
+        motion = "motion beyond this frame not seen" if count == 1 else "motion between frames not seen"
+        return f"[{label}, {meta}, {_sampling_phrase(record, count)}: attached{suffix}; {motion}]"
     return f"[{label}, {meta}]"
 
 
