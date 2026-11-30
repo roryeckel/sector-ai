@@ -28,7 +28,7 @@ from .chat_metadata import (
     text_value,
     utc_now,
 )
-from .gifs import animation_record
+from .gifs import animation_record, is_gif, record_data
 from .history import history_groups, history_text, plain_history, prompt_history_text, safe_cut
 from .images import (
     attach_images,
@@ -39,6 +39,7 @@ from .images import (
     image_mode,
     image_signature,
     message_image_tokens,
+    message_images,
     photo_records,
     with_images,
 )
@@ -377,6 +378,9 @@ class SectorContext(CallbackContext):
             additional_kwargs["album_message_ids"] = album_ids
         if images:
             additional_kwargs["images"] = images
+            # Until a turn that owns this message delivers a reply, the media
+            # must not be evicted by a newer message's image budget.
+            additional_kwargs["media_pending"] = True
         return HumanMessage(
             name=name,
             content=f"{label}: {text}" if text.strip() else f"{label}:",
@@ -388,6 +392,25 @@ class SectorContext(CallbackContext):
         metadata.setdefault("sent_at", utc_now())
         metadata["sender"] = {"is_bot": True}
         self.chat_message_history.append(AIMessage(content=content, additional_kwargs={"telegram": metadata}))
+
+    def mark_media_answered(self, message_ids) -> None:
+        """Release pending media once a turn that owns those messages replied.
+
+        Images stay protected while the bot has only seen them as background:
+        a newer conversation must not evict a GIF nobody has answered yet.
+        """
+        identifiers = {identifier for identifier in message_ids or () if type(identifier) is int}
+        if not identifiers:
+            return
+        for item in self.chat_message_history:
+            if not item.additional_kwargs.get("media_pending"):
+                continue
+            metadata = item.additional_kwargs.get("telegram") or {}
+            owned = set(item.additional_kwargs.get("album_message_ids") or [])
+            if type(metadata.get("message_id")) is int:
+                owned.add(metadata["message_id"])
+            if owned & identifiers:
+                item.additional_kwargs["media_pending"] = False
 
     @property
     def conversation_data(self) -> dict:
@@ -1166,6 +1189,16 @@ class SectorContext(CallbackContext):
         except Exception:
             return False
 
+    def _message_pressure(self) -> bool:
+        """Whether the configured message cap is close enough to compact first.
+
+        A zero cap means the token budget is the only guardrail. With a positive
+        cap, compacting at 80% keeps the cap a true safety net instead of the
+        routine way old messages disappear.
+        """
+        cap = self.settings.compaction_max_messages
+        return cap > 0 and len(self.chat_message_history) >= max(1, math.ceil(cap * 0.8))
+
     async def maybe_compact(self) -> bool:
         """Compact the history when the next request would approach the budget.
 
@@ -1181,6 +1214,9 @@ class SectorContext(CallbackContext):
         except Exception:
             logger.warning("Describing pending photos failed", exc_info=True)
         try:
+            # Restored media, edits and passive ingestion can leave history over
+            # the request cap without going through save_user_message().
+            self._enforce_image_cap()
             if not self.settings.compaction_enabled:
                 self._enforce_history_cap()
                 return False
@@ -1189,17 +1225,24 @@ class SectorContext(CallbackContext):
 
             budget = await self.get_context_budget()
             threshold = self.settings.compaction_threshold
+            message_pressure = self._message_pressure()
             estimate = self._estimate_token_count(await self._current_context_messages(), include_tools=True)
             # A cheap preflight that scales with the configured threshold. The
             # real window and the exact count are resolved past this point.
-            if estimate < budget * threshold * 0.5:
+            if not message_pressure and estimate < budget * threshold * 0.5:
                 return False
 
             # A one-token counting probe is itself an inference request. Do
             # not send an already oversized prompt merely to discover its
             # exact size; compact using the conservative estimate instead.
-            tokens = estimate if estimate > budget * 0.9 else await self.count_context_tokens()
-            if tokens <= budget * threshold:
+            # Message pressure also skips the probe: the point is to summarize
+            # before the cap, not to prove that a small transcript is small.
+            if message_pressure or estimate > budget * 0.9:
+                tokens = estimate
+            else:
+                tokens = await self.count_context_tokens()
+            token_pressure = tokens > budget * threshold
+            if not message_pressure and not token_pressure:
                 return False
 
             compacted = False
@@ -1208,9 +1251,11 @@ class SectorContext(CallbackContext):
                 compacted = bool(result.get("compacted"))
             except Exception:
                 logger.warning("Context compaction failed; dropping the oldest messages", exc_info=True)
-            # Keeping the newest messages verbatim can still leave an oversized
-            # prompt, and a failed summary leaves the old transcript in place.
-            await self._trim_to_budget(budget)
+            # Count pressure alone only asks for a summary. Trimming is for a
+            # prompt that actually risks the token window, not a failed summary
+            # on a transcript that still fits.
+            if token_pressure:
+                await self._trim_to_budget(budget)
             return compacted
         except Exception:
             logger.warning("Context compaction check failed; keeping the transcript", exc_info=True)
@@ -1248,7 +1293,13 @@ class SectorContext(CallbackContext):
 
         # The prompt prefix changes here anyway, so this is where older photos
         # are detached without costing an extra cache miss.
-        kept, detached = detach_images(history[cut:], self.settings.image_history_limit)
+        kept, detached = detach_images(
+            history[cut:],
+            self.settings.image_history_limit,
+            preserve_pending=True,
+            max_attached=self.settings.image_max_attached or None,
+            keep_still_pending=True,
+        )
         if detached:
             logger.info("Detached %s older photos during compaction", detached)
         self.chat_message_history = kept
@@ -1357,10 +1408,14 @@ class SectorContext(CallbackContext):
             logger.warning("The context still estimates %s tokens over the window", final - limit)
 
     def _enforce_history_cap(self) -> None:
-        """Bound memory when compaction is off or failed."""
+        """Bound memory when compaction is off or failed.
+
+        A zero cap disables this safety net entirely; startup validation then
+        requires compaction to be enabled so the token guardrail remains.
+        """
         history = self.chat_message_history
         cap = self.settings.compaction_max_messages
-        if len(history) > cap:
+        if cap > 0 and len(history) > cap:
             self.chat_message_history = history[safe_cut(history, len(history) - cap) :]
             self.conversation_data.pop("token_count", None)
             logger.warning("History exceeded %s messages; dropped the oldest ones", cap)
@@ -1373,6 +1428,134 @@ class SectorContext(CallbackContext):
         if has_tools:
             messages.insert(1, SystemMessage(content=AGENT_SYSTEM_PROMPT))
         return messages
+
+    def media_available(self, identifier: int) -> bool:
+        """Whether a message still has at least one pixel block after a cap pass."""
+        for item in self.chat_message_history:
+            metadata = item.additional_kwargs.get("telegram") or {}
+            if metadata.get("kind") == "chat_event":
+                continue
+            album_ids = item.additional_kwargs.get("album_message_ids") or []
+            images = message_images(item)
+            if identifier in album_ids:
+                position = album_ids.index(identifier)
+                return position < len(images) and bool(record_data(images[position]))
+            if metadata.get("message_id") == identifier:
+                return any(record_data(image) for image in images)
+        return False
+
+    async def ensure_reply_target(self) -> bool:
+        """Put the media the user replied to back in front of the prompt.
+
+        Compaction, token trimming or the message cap may remove the target
+        between ingestion and the model request. Telegram still carries the
+        media object, so re-add a compact copy just before the current message.
+        """
+        from .gifs import load_animations, message_animation
+        from .images import image_mode, load_photos
+
+        reply = self.conversation_data.get("reply_target")
+        identifier = getattr(reply, "message_id", None)
+        if reply is None or type(identifier) is not int:
+            return False
+        history = self.chat_message_history
+        saw_media_entry = False
+        for item in history:
+            metadata = item.additional_kwargs.get("telegram") or {}
+            if metadata.get("kind") == "chat_event":
+                continue
+            album_ids = item.additional_kwargs.get("album_message_ids") or []
+            if metadata.get("message_id") == identifier or identifier in album_ids:
+                saw_media_entry = True
+                if await self.refresh_replied_media(reply):
+                    return True
+        if saw_media_entry:
+            # The real entry exists but could not be refreshed; inserting a
+            # second copy would duplicate the same message ID.
+            return False
+        event = self.make_user_message(reply, include_command=True)
+        if event is None:
+            return False
+        if message_animation(reply) is not None:
+            records = await load_animations([reply], self.settings, image_mode(self.settings))
+        else:
+            records = await load_photos([reply], self.settings)
+        if not records or not any(record_data(record) for record in records):
+            return False
+        event = with_images(event, records)
+        event.additional_kwargs["media_pending"] = True
+        position = len(history)
+        for index in range(len(history) - 1, -1, -1):
+            if isinstance(history[index], HumanMessage):
+                position = index
+                break
+        history.insert(position, event)
+        self.conversation_data.pop("token_count", None)
+        self._enforce_image_cap(priority_ids={identifier})
+        logger.info("Re-inserted replied media %s for the prompt", identifier)
+        return self.media_available(identifier)
+
+    async def refresh_replied_media(self, reply) -> bool:
+        """Re-open a detached GIF/photo the user just replied to.
+
+        The original message is still in history, but its pixels may have been
+        released. Telegram includes the media object in ``reply_to_message``,
+        so this is the one case where a detached file can be restored without
+        an extra tool.
+        """
+        from .gifs import load_animations, message_animation, record_data
+        from .images import image_mode, load_photos, message_images, with_images
+
+        identifier = getattr(reply, "message_id", None)
+        if type(identifier) is not int:
+            return False
+        history = self.chat_message_history
+        for index, item in enumerate(history):
+            metadata = item.additional_kwargs.get("telegram") or {}
+            if metadata.get("kind") == "chat_event":
+                continue
+            album_ids = item.additional_kwargs.get("album_message_ids") or []
+            if metadata.get("message_id") != identifier and identifier not in album_ids:
+                continue
+            images = message_images(item)
+            if not images:
+                return False
+            # Judge only the exact replied-to member. A failed sibling must not
+            # force a download or replace this member's usable description.
+            if identifier in album_ids and len(album_ids) == len(images):
+                positions = [album_ids.index(identifier)]
+            else:
+                positions = list(range(len(images)))
+            target_images = [images[position] for position in positions if position < len(images)]
+            if not target_images:
+                return False
+            if any(image.get("description") or record_data(image) for image in target_images):
+                # Attached pixels or a text description are already usable.
+                return True
+            refresh = any(not record_data(image) for image in target_images)
+            if not refresh:
+                return False
+            if message_animation(reply) is not None:
+                records = await load_animations([reply], self.settings, image_mode(self.settings))
+            else:
+                records = await load_photos([reply], self.settings)
+            if not records or not any(record_data(record) for record in records):
+                # A failed/off-mode refresh must not overwrite a usable still or
+                # description with an empty failure marker.
+                return False
+            if len(images) > 1 and identifier in album_ids:
+                position = album_ids.index(identifier)
+                if position >= len(images):
+                    return False
+                records = [*images[:position], *records, *images[position + 1 :]]
+            updated = with_images(item, records)
+            updated.additional_kwargs["media_pending"] = True
+            history[index] = updated
+            self.conversation_data.pop("token_count", None)
+            self._enforce_image_cap(priority_ids={identifier})
+            logger.info("Restored media from replied message %s", identifier)
+            return self.media_available(identifier)
+        return False
 
     def save_user_message(self, message: Message, *, include_command: bool = False, album=None, images=None) -> bool:
         """Append one incoming message; ``images`` are downloaded photo records."""
@@ -1391,6 +1574,16 @@ class SectorContext(CallbackContext):
                 seen.append(identifier)
         del seen[:-512]
         self.chat_message_history.append(event)
+        if images:
+            # Metadata only: makes "who sent which GIF when" auditable without
+            # putting chat text or pixels in the journal.
+            media = []
+            for image in images:
+                kind = "gif" if is_gif(image) else "photo"
+                size = f"{image.get('width')}x{image.get('height')}"
+                frames = len(record_data(image))
+                media.append(f"{kind} {size} ({frames} frame{'s' if frames != 1 else ''})")
+            logger.info("Media in message %s from %s: %s", message_id, event.name, ", ".join(media))
         # Messages arrive even when autoreply stays silent, so the cap cannot
         # wait for the reply path.
         self._enforce_history_cap()
@@ -1398,7 +1591,7 @@ class SectorContext(CallbackContext):
             self._enforce_image_cap()
         return True
 
-    def _enforce_image_cap(self) -> None:
+    def _enforce_image_cap(self, priority_ids=None) -> None:
         """Bound attached images (and their memory) even when the bot stays silent.
 
         Detaching goes down to ``image_history_limit`` in one step, so the
@@ -1408,10 +1601,23 @@ class SectorContext(CallbackContext):
         history = self.chat_message_history
         if not cap or attached_count(history) <= cap:
             return
-        kept, detached = detach_images(history, min(self.settings.image_history_limit, cap))
-        if detached:
+        priority = set(priority_ids or ())
+        reply = self.conversation_data.get("reply_target")
+        reply_id = getattr(reply, "message_id", None)
+        if type(reply_id) is int:
+            priority.add(reply_id)
+        kept, detached = detach_images(
+            history,
+            min(self.settings.image_history_limit, cap),
+            preserve_pending=True,
+            max_attached=cap,
+            keep_still_pending=True,
+            priority_ids=priority,
+        )
+        if kept != history:
             self.chat_message_history = kept
             self.conversation_data.pop("token_count", None)
+        if detached:
             logger.info("More than %s images attached; detached %s older ones", cap, detached)
 
     def _prompt_projection(self, messages: list) -> list:

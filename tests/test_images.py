@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import math
+from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.language_models import BaseChatModel
@@ -15,6 +16,7 @@ from sector_ai.chat_events import handle_message_edit
 from sector_ai.chat_metadata import render_metadata
 from sector_ai.history import history_text
 from sector_ai.images import (
+    _first_frame,
     attach_images,
     attached_count,
     detach_images,
@@ -116,6 +118,15 @@ async def test_photo_is_sent_inline_with_its_caption(photo_context, make_update,
     assert context.chat_message_history[-1].content == "A red bicycle."
     # Only the chosen rendition is downloaded.
     assert [photo.downloads for photo in update.message.photo] == [[], [], ["photo-1"], []]
+
+
+async def test_a_delivered_photo_turn_releases_its_pending_media(photo_context, make_update, make_photo):
+    context, model = photo_context("A red bicycle.")
+    update = make_update(text=None, caption="@testbot what is this?", photos=sizes(make_photo), message_id=5)
+
+    await handle_photo(update, context)
+
+    assert context.chat_message_history[0].additional_kwargs["media_pending"] is False
 
 
 async def test_photo_without_caption_is_recorded_and_can_trigger_tools(photo_context, make_update, make_photo):
@@ -282,10 +293,480 @@ def test_cap_detaches_in_one_step(make_context, make_settings, make_update, make
             images=[{"id": str(index), "width": 10, "height": 10, "data": "QUJD"}],
         )
 
-    # Four exceed the cap of three: keep the newest plus one earlier photo.
-    assert attached_count(context.chat_message_history) == 2
+    # Four exceed the cap of three. Pending photos are protected ahead of the
+    # ordinary history budget, so only the oldest one is detached.
+    assert attached_count(context.chat_message_history) == 3
     statuses = [m.additional_kwargs["images"][0].get("status") for m in context.chat_message_history]
-    assert statuses == ["detached", "detached", None, None]
+    assert statuses == ["detached", None, None, None]
+
+
+def _save_gif(context, make_update, make_animation, index, message_id):
+    update = make_update(
+        text=None,
+        animation=make_animation(file_unique_id=f"gif-{index}"),
+        message_id=message_id,
+    )
+    record = {
+        "type": "gif",
+        "id": f"gif-{index}",
+        "width": 480,
+        "height": 270,
+        "duration": 2.0,
+        "frames": [encoded(f"gif-{index}-{frame}".encode()) for frame in range(8)],
+        "frame_width": 480,
+        "frame_height": 270,
+        "sampled": True,
+        "sampled_frames": 8,
+        "sample_interval": 0.25,
+    }
+    context.save_user_message(update.message, images=[record])
+
+
+def test_a_gif_burst_keeps_pending_gifs_whole(make_context, make_settings, make_update, make_animation):
+    context = make_context(settings=make_settings(image_max_attached=48, image_history_limit=4))
+    for index in range(5):
+        _save_gif(context, make_update, make_animation, index, index + 1)
+
+    # Five 8-frame GIFs fit in the raised cap; none may be detached before its
+    # own turn has answered it.
+    assert attached_count(context.chat_message_history) == 40
+    assert all(
+        image.get("status") != "detached"
+        for message in context.chat_message_history
+        for image in message.additional_kwargs["images"]
+    )
+
+
+def test_a_pending_gif_is_reduced_to_a_still_before_it_is_detached(
+    make_context, make_settings, make_update, make_animation
+):
+    context = make_context(settings=make_settings(image_max_attached=32, image_history_limit=4))
+    for index in range(5):
+        _save_gif(context, make_update, make_animation, index, index + 1)
+
+    # The hard cap cannot keep five full GIFs. Every pending GIF still keeps one
+    # frame; the oldest two are stills, never bare detached markers.
+    assert attached_count(context.chat_message_history) <= 32
+    assert all(message.additional_kwargs["images"] for message in context.chat_message_history)
+    assert all(
+        image.get("status") != "detached"
+        for message in context.chat_message_history
+        for image in message.additional_kwargs["images"]
+    )
+    assert context.chat_message_history[-1].additional_kwargs["images"][0].get("still") is not True
+    assert any(
+        image.get("still") is True
+        for message in context.chat_message_history[:-1]
+        for image in message.additional_kwargs["images"]
+    )
+
+
+def test_reducing_an_older_pending_gif_keeps_its_sample_provenance():
+    record = {
+        "type": "gif",
+        "id": "old",
+        "width": 480,
+        "height": 270,
+        "duration": 2.0,
+        "frames": [encoded(f"frame-{index}".encode()) for index in range(8)],
+        "frame_width": 480,
+        "frame_height": 270,
+    }
+
+    reduced = _first_frame([record], "older pending media reduced to a still")[0]
+
+    assert reduced["still"] is True
+    assert reduced["sampled"] is True
+    assert reduced["sampled_frames"] == 8
+    assert reduced["trimmed_from"] == 8
+    assert reduced["frames"] == record["frames"][:1]
+
+
+def test_the_newest_gif_is_trimmed_to_the_hard_request_cap():
+    record = {
+        "type": "gif",
+        "id": "newest",
+        "width": 480,
+        "height": 270,
+        "duration": 2.0,
+        "frames": [encoded(f"frame-{index}".encode()) for index in range(8)],
+        "frame_width": 480,
+        "frame_height": 270,
+        "sampled_frames": 8,
+        "sample_interval": 0.25,
+    }
+    message = HumanMessage(
+        content="user: look",
+        additional_kwargs={"images": [record], "media_pending": True},
+    )
+
+    kept, detached = detach_images([message], 4, preserve_pending=True, max_attached=4, keep_still_pending=True)
+
+    assert detached == 0
+    assert attached_count(kept) == 4
+    assert len(kept[0].additional_kwargs["images"][0]["frames"]) == 4
+
+
+def test_a_gif_trimmed_to_one_still_keeps_its_sample_count():
+    record = {
+        "type": "gif",
+        "id": "newest",
+        "width": 480,
+        "height": 270,
+        "duration": 2.0,
+        "frames": [encoded(f"frame-{index}".encode()) for index in range(8)],
+        "frame_width": 480,
+        "frame_height": 270,
+        "sampled_frames": 8,
+        "sample_interval": 0.25,
+    }
+    message = HumanMessage(
+        content="user: look",
+        additional_kwargs={"images": [record], "media_pending": True},
+    )
+
+    kept, detached = detach_images([message], 4, preserve_pending=True, max_attached=1, keep_still_pending=True)
+
+    assert detached == 0
+    assert attached_count(kept) == 1
+    image = kept[0].additional_kwargs["images"][0]
+    assert image["still"] is True
+    assert (
+        "still preview only (1 of 8 sampled frames); newest media trimmed to the request cap"
+        in render_metadata(kept[0]).content
+    )
+
+
+def test_a_replied_to_gif_gets_cap_priority_over_a_newer_gif():
+    def gif(identifier, frames):
+        return HumanMessage(
+            content=f"user: {identifier}",
+            additional_kwargs={
+                "images": [
+                    {
+                        "type": "gif",
+                        "id": identifier,
+                        "width": 480,
+                        "height": 270,
+                        "duration": 2.0,
+                        "frames": [encoded(f"{identifier}-{index}".encode()) for index in range(frames)],
+                    }
+                ],
+                "telegram": {"message_id": int(identifier)},
+                "media_pending": True,
+            },
+        )
+
+    target = gif("1", 8)
+    newer = gif("2", 4)
+
+    kept, detached = detach_images(
+        [target, newer],
+        4,
+        preserve_pending=True,
+        max_attached=4,
+        keep_still_pending=True,
+        priority_ids={1},
+    )
+
+    assert attached_count(kept) == 4
+    assert len(kept[0].additional_kwargs["images"][0]["frames"]) == 4
+    assert kept[1].additional_kwargs["images"][0].get("status") == "detached"
+    assert detached == 1
+
+
+def test_a_replied_to_album_member_keeps_the_exact_member_at_a_tight_cap():
+    album = HumanMessage(
+        content="user: album",
+        additional_kwargs={
+            "images": [
+                {"id": "first", "width": 10, "height": 10, "data": "QUJD"},
+                {"id": "second", "width": 10, "height": 10, "data": "REVG"},
+            ],
+            "telegram": {"message_id": 1},
+            "album_message_ids": [1, 2],
+            "media_pending": True,
+        },
+    )
+    newer = HumanMessage(
+        content="user: newer",
+        additional_kwargs={
+            "images": [
+                {
+                    "type": "gif",
+                    "id": "newer",
+                    "width": 480,
+                    "height": 270,
+                    "frames": [encoded(b"a"), encoded(b"b")],
+                }
+            ],
+            "telegram": {"message_id": 3},
+            "media_pending": True,
+        },
+    )
+
+    kept, detached = detach_images(
+        [album, newer],
+        1,
+        preserve_pending=True,
+        max_attached=1,
+        keep_still_pending=True,
+        priority_ids={2},
+    )
+
+    assert attached_count(kept) == 1
+    first, second = kept[0].additional_kwargs["images"]
+    assert first.get("status") == "detached"
+    assert second["data"] == "REVG"
+    assert kept[1].additional_kwargs["images"][0].get("status") == "detached"
+    assert detached == 2
+
+
+def test_the_newest_album_keeps_the_exact_replied_to_member_at_cap_one(make_context):
+    context = make_context()
+    album = HumanMessage(
+        content="user: album",
+        additional_kwargs={
+            "images": [
+                {"id": "first", "width": 10, "height": 10, "data": "QUJD"},
+                {"id": "second", "width": 10, "height": 10, "data": "REVG"},
+            ],
+            "telegram": {"message_id": 1},
+            "album_message_ids": [1, 2],
+            "media_pending": True,
+        },
+    )
+
+    kept, detached = detach_images(
+        [album],
+        1,
+        preserve_pending=True,
+        max_attached=1,
+        keep_still_pending=True,
+        priority_ids={2},
+    )
+
+    assert attached_count(kept) == 1
+    first, second = kept[0].additional_kwargs["images"]
+    assert first.get("status") == "detached"
+    assert second["data"] == "REVG"
+    assert detached == 1
+
+    context.chat_message_history = kept
+    assert context.media_available(2) is True
+    assert context.media_available(1) is False
+
+
+def test_marking_media_answered_releases_the_pending_flag(make_context, make_settings, make_update, make_photo):
+    context = make_context(settings=make_settings())
+    update = make_update(text=None, caption="look", photos=[make_photo()], message_id=7)
+    context.save_user_message(update.message, images=[{"id": "p", "width": 10, "height": 10, "data": "QUJD"}])
+
+    assert context.chat_message_history[0].additional_kwargs["media_pending"] is True
+    context.mark_media_answered({7})
+    assert context.chat_message_history[0].additional_kwargs["media_pending"] is False
+
+
+async def test_reply_restores_one_album_member_without_dropping_siblings(
+    make_context, make_settings, make_update, make_photo, monkeypatch
+):
+    context = make_context(settings=make_settings())
+    album = HumanMessage(
+        content="testuser: two photos",
+        additional_kwargs={
+            "images": [
+                {"id": "first", "width": 10, "height": 10, "data": "QUJD"},
+                {"id": "second", "width": 10, "height": 10, "status": "detached"},
+            ],
+            "telegram": {"message_id": 10},
+            "album_message_ids": [10, 11],
+            "media_pending": False,
+        },
+    )
+    context.chat_message_history = [album]
+    restored = [{"id": "second", "width": 10, "height": 10, "data": "REVG"}]
+    loader = AsyncMock(return_value=restored)
+    monkeypatch.setattr("sector_ai.images.load_photos", loader)
+    reply = make_update(text=None, photos=[make_photo()], message_id=11).message
+
+    assert await context.refresh_replied_media(reply) is True
+
+    images = context.chat_message_history[0].additional_kwargs["images"]
+    assert [image["id"] for image in images] == ["first", "second"]
+    assert images[1]["data"] == "REVG"
+    assert context.chat_message_history[0].additional_kwargs["album_message_ids"] == [10, 11]
+
+
+async def test_a_described_reply_target_is_not_replaced_with_raw_pixels(
+    make_context, make_settings, make_update, make_photo, monkeypatch
+):
+    context = make_context(settings=make_settings(default_model_vision=False, vision_model="eyes"))
+    target = HumanMessage(
+        content="testuser: look",
+        additional_kwargs={
+            "images": [
+                {
+                    "id": "photo-1",
+                    "width": 1280,
+                    "height": 960,
+                    "description": "A blue boat.",
+                    "described_by": "eyes",
+                }
+            ],
+            "telegram": {"message_id": 7},
+            "media_pending": False,
+        },
+    )
+    context.chat_message_history = [target]
+    loader = AsyncMock(side_effect=AssertionError("a description is already usable"))
+    monkeypatch.setattr("sector_ai.images.load_photos", loader)
+    reply = make_update(text=None, photos=[make_photo()], message_id=7).message
+
+    assert await context.refresh_replied_media(reply) is True
+    assert loader.await_count == 0
+    assert context.chat_message_history[0].additional_kwargs["images"][0]["description"] == "A blue boat."
+
+
+async def test_a_described_album_member_is_not_refreshed_for_a_broken_sibling(
+    make_context, make_settings, make_update, make_photo, monkeypatch
+):
+    context = make_context(settings=make_settings())
+    album = HumanMessage(
+        content="testuser: album",
+        additional_kwargs={
+            "images": [
+                {
+                    "id": "first",
+                    "width": 10,
+                    "height": 10,
+                    "description": "A blue boat.",
+                    "described_by": "eyes",
+                },
+                {"id": "second", "width": 10, "height": 10, "status": "detached"},
+            ],
+            "telegram": {"message_id": 10},
+            "album_message_ids": [10, 11],
+            "media_pending": False,
+        },
+    )
+    context.chat_message_history = [album]
+    loader = AsyncMock(side_effect=AssertionError("the replied-to member is already described"))
+    monkeypatch.setattr("sector_ai.images.load_photos", loader)
+    reply = make_update(text=None, photos=[make_photo()], message_id=10).message
+
+    assert await context.refresh_replied_media(reply) is True
+    assert loader.await_count == 0
+    assert context.chat_message_history[0].additional_kwargs["images"][0]["description"] == "A blue boat."
+
+
+def stored_media(identifier, frames=1, *, album=None):
+    """A pending stored message: one GIF, or one single-pixel photo per album member."""
+    if album:
+        images = [{"id": str(member), "width": 10, "height": 10, "data": "QUJD"} for member in album]
+    else:
+        images = [{"type": "gif", "id": str(identifier), "frames": ["QUJD"] * frames}]
+    extra = {"images": images, "telegram": {"message_id": identifier}, "media_pending": True}
+    if album:
+        extra["album_message_ids"] = list(album)
+    return HumanMessage(content=f"user: {identifier}", additional_kwargs=extra)
+
+
+@pytest.mark.parametrize(("cap", "expected"), [(12, [8, 4, 0]), (8, [8, 0, 0])])
+def test_several_priority_targets_share_the_request_cap(cap, expected):
+    history = [stored_media(1, 8), stored_media(2, 8), stored_media(3, 8)]
+
+    kept, _ = detach_images(history, 4, preserve_pending=True, max_attached=cap, priority_ids={1, 2})
+
+    # The newer target is served first, then the older one, then the newest message.
+    assert [attached_count([message]) for message in (kept[1], kept[0], kept[2])] == expected
+
+
+@pytest.mark.parametrize("priority", [{1, 10}, {10}])
+def test_an_album_shares_the_cap_around_the_replied_to_member(priority):
+    target = stored_media(1, 1)
+    album = stored_media(10, album=[10, 11, 12])
+    history = [target, album] if 1 in priority else [album]
+
+    kept, detached = detach_images(history, 4, preserve_pending=True, max_attached=3, priority_ids=priority)
+
+    assert attached_count(kept) == 3
+    assert detached == (1 if 1 in priority else 0)
+
+
+def test_an_older_replied_to_album_keeps_the_exact_member():
+    history = [stored_media(10, album=[10, 11]), stored_media(20, 4)]
+
+    kept, detached = detach_images(history, 4, preserve_pending=True, max_attached=1, priority_ids={11})
+
+    first, second = kept[0].additional_kwargs["images"]
+    assert first["status"] == "detached"
+    assert second["data"] == "QUJD"
+    assert attached_count(kept) == 1
+    assert detached == 2
+
+
+def test_pending_media_stay_whole_without_a_hard_cap():
+    history = [stored_media(1, 8), stored_media(2, 1)]
+
+    kept, detached = detach_images(history, 0, preserve_pending=True, keep_still_pending=True)
+
+    assert attached_count(kept) == 9
+    assert detached == 0
+
+
+def test_pending_media_over_the_cap_are_detached_when_stills_are_not_requested():
+    history = [stored_media(1, 8), stored_media(2, 1)]
+
+    kept, detached = detach_images(history, 0, preserve_pending=True, max_attached=2)
+
+    assert attached_count([kept[0]]) == 0
+    assert detached == 1
+
+
+async def test_a_replied_photo_missing_from_history_is_reinserted(make_context, make_settings, make_update, make_photo):
+    context = make_context(settings=make_settings())
+    current = HumanMessage(content="testuser: what was that?")
+    context.chat_message_history = [current]
+    reply = make_update(text=None, photos=[make_photo(data=b"jpeg")], message_id=7).message
+    context.conversation_data["reply_target"] = reply
+
+    assert await context.ensure_reply_target() is True
+
+    restored, last = context.chat_message_history
+    assert restored.additional_kwargs["images"][0]["data"] == encoded(b"jpeg")
+    assert restored.additional_kwargs["media_pending"] is True
+    assert last is current
+
+
+async def test_a_reply_target_that_cannot_be_downloaded_is_not_inserted(
+    make_context, make_settings, make_update, make_photo
+):
+    context = make_context(settings=make_settings())
+    assert await context.ensure_reply_target() is False
+
+    context.conversation_data["reply_target"] = make_update(
+        text=None, photos=[make_photo(fail=True)], message_id=7
+    ).message
+
+    assert await context.ensure_reply_target() is False
+    assert context.chat_message_history == []
+
+
+async def test_a_failed_refresh_leaves_the_stored_entry_alone(make_context, make_settings, make_update, make_photo):
+    context = make_context(settings=make_settings())
+    stored = HumanMessage(
+        content="testuser: look",
+        additional_kwargs={
+            "images": [{"id": "p", "status": "detached"}],
+            "telegram": {"message_id": 7},
+        },
+    )
+    context.chat_message_history = [stored]
+    reply = make_update(text=None, photos=[make_photo(fail=True)], message_id=7).message
+    context.conversation_data["reply_target"] = reply
+
+    assert await context.ensure_reply_target() is False
+    assert context.chat_message_history == [stored]
 
 
 async def test_compaction_detaches_older_photos(make_context, make_settings, fake_model):

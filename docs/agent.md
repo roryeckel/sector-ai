@@ -284,7 +284,20 @@ on a schedule: compaction detaches all but the newest photo message and
 `SECTOR_AI_IMAGE_HISTORY_LIMIT` earlier photos, at a point where the prompt
 prefix changes anyway. `SECTOR_AI_IMAGE_MAX_ATTACHED` is a safety cap for
 servers that limit images per request (vLLM's `--limit-mm-per-prompt`) and for
-memory; exceeding it detaches down to the history limit in one step.
+memory; exceeding it detaches older answered media first.
+
+A message with media stays marked pending until a turn that owns it, or
+superseded it, delivers a visible reply. Pending media are kept ahead of the
+ordinary image-history budget, so one member's burst does not normally evict
+another member's GIF while it is still in history. If the hard request cap
+still forces a reduction, a pending GIF keeps one still frame when the cap has
+room and retains its `file_id`; if even one frame cannot fit, it can still be
+detached. Replying to a detached message restores its frames before that turn
+because Telegram includes the media object in `reply_to_message`; an
+explicitly replied-to target gets cap priority and is re-inserted even if
+compaction removed it, though it remains subject to the prompt's token
+budget. Very old pending media with no explicit reply can still be summarized
+away, so the explicit reply is the durable recovery path.
 
 ## GIFs
 
@@ -297,11 +310,13 @@ frames join the same `images` list as photos and are re-sent on later turns; a
 prefix-caching server then reuses them like any other image.
 
 One marker line describes the whole GIF, for example
-`[gif, 480x270, 2s, 8 frames: attached]`. The frames count individually toward
-the token estimate, `SECTOR_AI_IMAGE_HISTORY_LIMIT` and
-`SECTOR_AI_IMAGE_MAX_ATTACHED`, so a long animation cannot quietly consume the
-whole image budget. Compaction detaches the sampled frames as a unit and leaves
-a text marker.
+`[gif, 480x270, 2s, 8 sampled frames, evenly spaced ~0.25s apart: attached; motion between frames not seen]`.
+The count is how many samples are attached, not the animation's original frame
+count; when the request cap trims them, the marker says `first 4 of 8 sampled
+frames`. The frames count individually toward the token estimate,
+`SECTOR_AI_IMAGE_HISTORY_LIMIT` and `SECTOR_AI_IMAGE_MAX_ATTACHED`, so a long
+animation cannot quietly consume the whole image budget. Compaction detaches
+the sampled frames as a unit and leaves a text marker.
 
 Sampling needs ffmpeg, either on `PATH` or at `SECTOR_AI_FFMPEG_PATH`. Without
 it, or when the clip exceeds `SECTOR_AI_GIF_MAX_BYTES`, cannot be downloaded, or
@@ -313,8 +328,9 @@ targets and engagement decisions follow the photo rules: an uncaptioned GIF is
 judged as `[gif without a caption]`, and a replied GIF is marked `"gif":true`.
 
 Motion between the sampled frames is not observed. The marker says how many
-frames were sampled, and the static trust note tells the model that a GIF marker
-lists stills rather than a video.
+samples were attached and their spacing, and the static trust note tells the
+model that these are evenly spaced stills rather than the animation's full
+frame count or a video.
 
 There is no native video path: the supported backends accept image content, not
 a `video_url` part. Sending more frames costs prompt tokens linearly and gives

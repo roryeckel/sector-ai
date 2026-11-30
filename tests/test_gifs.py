@@ -4,6 +4,7 @@ import base64
 import math
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.messages import HumanMessage
@@ -92,12 +93,16 @@ async def test_gif_frames_are_stored_and_attached_in_order(gif_context, make_upd
         "ffmpeg": "ffmpeg",
     }
     prompt = last_user_prompt(model)
-    assert "[gif, 480x270, 2s, 2 frames: attached]" in prompt.content[0]["text"]
+    assert (
+        "[gif, 480x270, 2s, 2 sampled frames, evenly spaced ~0.25s apart: attached; motion between frames not seen]"
+    ) in prompt.content[0]["text"]
     assert [part["base64"] for part in image_parts(prompt)] == [encoded(b"one"), encoded(b"two")]
     stored = context.chat_message_history[0].additional_kwargs["images"][0]
     assert stored["frames"] == [encoded(b"one"), encoded(b"two")]
     assert stored["frame_width"] == 480
     assert stored["frame_height"] == 270
+    assert stored["sampled_frames"] == 2
+    assert stored["sample_interval"] == pytest.approx(0.25)
     assert animation.downloads == ["anim-1"]
 
 
@@ -272,6 +277,195 @@ def test_a_replied_gif_is_marked_as_a_gif(make_animation):
     assert "excerpt" in target
 
 
+async def test_replying_to_a_detached_gif_restores_its_frames(
+    make_context, make_settings, make_update, make_animation, monkeypatch
+):
+    context = make_context(settings=make_settings())
+    stored = sample_animation(
+        {"type": "gif", "id": "g", "width": 480, "height": 270, "duration": 2.0, "status": "detached"}
+    )
+    stored.additional_kwargs["telegram"] = {"message_id": 7}
+    stored.additional_kwargs["media_pending"] = False
+    context.chat_message_history = [stored]
+    restored = {
+        "type": "gif",
+        "id": "g",
+        "file_id": "file-7",
+        "width": 480,
+        "height": 270,
+        "duration": 2.0,
+        "frames": [encoded(b"one"), encoded(b"two")],
+        "frame_width": 480,
+        "frame_height": 270,
+    }
+    loader = AsyncMock(return_value=[restored])
+    monkeypatch.setattr("sector_ai.gifs.load_animations", loader)
+    reply = make_update(text=None, animation=make_animation(file_unique_id="g"), message_id=7).message
+
+    assert await context.refresh_replied_media(reply) is True
+    updated = context.chat_message_history[0].additional_kwargs["images"][0]
+    assert updated["frames"] == [encoded(b"one"), encoded(b"two")]
+    assert updated["file_id"] == "file-7"
+    assert context.chat_message_history[0].additional_kwargs["media_pending"] is True
+    loader.assert_awaited_once()
+
+
+async def test_a_restored_gif_is_trimmed_to_the_request_cap(
+    make_context, make_settings, make_update, make_animation, monkeypatch
+):
+    context = make_context(settings=make_settings(image_max_attached=4))
+    stored = sample_animation(
+        {"type": "gif", "id": "g", "width": 480, "height": 270, "duration": 2.0, "status": "detached"}
+    )
+    stored.additional_kwargs["telegram"] = {"message_id": 7}
+    context.chat_message_history = [stored]
+    restored = {
+        "type": "gif",
+        "id": "g",
+        "file_id": "file-7",
+        "width": 480,
+        "height": 270,
+        "duration": 2.0,
+        "frames": [encoded(f"frame-{index}".encode()) for index in range(8)],
+        "frame_width": 480,
+        "frame_height": 270,
+    }
+    monkeypatch.setattr("sector_ai.gifs.load_animations", AsyncMock(return_value=[restored]))
+    reply = make_update(text=None, animation=make_animation(file_unique_id="g"), message_id=7).message
+
+    assert await context.refresh_replied_media(reply) is True
+    assert attached_count(context.chat_message_history) <= 4
+
+
+async def test_compaction_cannot_remove_the_reply_target_from_the_prompt(
+    make_context, make_settings, make_update, make_animation, fake_model, monkeypatch
+):
+    context = make_context(
+        model=fake_model("summary"),
+        settings=make_settings(compaction_keep_messages=1),
+    )
+    gif = sample_animation(
+        {
+            "type": "gif",
+            "id": "g",
+            "width": 480,
+            "height": 270,
+            "duration": 2.0,
+            "frames": [encoded(b"old")],
+            "frame_width": 480,
+            "frame_height": 270,
+        }
+    )
+    gif.additional_kwargs["telegram"] = {"message_id": 7}
+    gif.additional_kwargs["media_pending"] = True
+    current = HumanMessage(content="testuser: what was that gif?")
+    current.additional_kwargs["telegram"] = {"message_id": 9}
+    context.chat_message_history = [gif, HumanMessage(content="testuser: background"), current]
+    reply = make_update(text=None, animation=make_animation(file_unique_id="g"), message_id=7).message
+    context.conversation_data["reply_target"] = reply
+    restored = {
+        "type": "gif",
+        "id": "g",
+        "file_id": "file-7",
+        "width": 480,
+        "height": 270,
+        "duration": 2.0,
+        "frames": [encoded(b"one"), encoded(b"two")],
+        "frame_width": 480,
+        "frame_height": 270,
+    }
+    monkeypatch.setattr("sector_ai.gifs.load_animations", AsyncMock(return_value=[restored]))
+
+    assert (await context.compact())["compacted"] is True
+    assert all(
+        (message.additional_kwargs.get("telegram") or {}).get("message_id") != 7
+        for message in context.chat_message_history
+    )
+
+    assert await context.ensure_reply_target() is True
+    assert context.chat_message_history[-1] is current
+    assert any(
+        image.get("file_id") == "file-7"
+        for message in context.chat_message_history
+        for image in message.additional_kwargs.get("images", [])
+    )
+
+
+async def test_reply_recovery_skips_an_edit_event_with_the_same_message_id(
+    make_context, make_settings, make_update, make_animation, monkeypatch
+):
+    context = make_context(settings=make_settings())
+    event = HumanMessage(
+        content="Telegram event (observed data): edited",
+        additional_kwargs={"telegram": {"kind": "chat_event", "message_id": 7}},
+    )
+    target = sample_animation(
+        {"type": "gif", "id": "g", "width": 480, "height": 270, "duration": 2.0, "status": "detached"}
+    )
+    target.additional_kwargs["telegram"] = {"message_id": 7}
+    current = HumanMessage(content="testuser: what was it?")
+    current.additional_kwargs["telegram"] = {"message_id": 9}
+    context.chat_message_history = [event, target, current]
+    reply = make_update(text=None, animation=make_animation(file_unique_id="g"), message_id=7).message
+    context.conversation_data["reply_target"] = reply
+    restored = {
+        "type": "gif",
+        "id": "g",
+        "file_id": "file-7",
+        "width": 480,
+        "height": 270,
+        "duration": 2.0,
+        "frames": [encoded(b"one")],
+        "frame_width": 480,
+        "frame_height": 270,
+    }
+    monkeypatch.setattr("sector_ai.gifs.load_animations", AsyncMock(return_value=[restored]))
+
+    assert await context.ensure_reply_target() is True
+    assert any(
+        image.get("file_id") == "file-7"
+        for message in context.chat_message_history
+        for image in message.additional_kwargs.get("images", [])
+    )
+
+
+async def test_a_reply_restores_the_detached_gif_for_the_answering_turn(
+    gif_context, make_update, make_animation, monkeypatch
+):
+    context, model = gif_context("It is a cat.")
+    stored = sample_animation(
+        {"type": "gif", "id": "g", "width": 480, "height": 270, "duration": 2.0, "status": "detached"}
+    )
+    stored.additional_kwargs["telegram"] = {"message_id": 7}
+    stored.additional_kwargs["media_pending"] = False
+    context.chat_message_history = [stored]
+    restored = {
+        "type": "gif",
+        "id": "g",
+        "file_id": "file-7",
+        "width": 480,
+        "height": 270,
+        "duration": 2.0,
+        "frames": [encoded(b"one"), encoded(b"two")],
+        "frame_width": 480,
+        "frame_height": 270,
+    }
+    monkeypatch.setattr("sector_ai.gifs.load_animations", AsyncMock(return_value=[restored]))
+    reply = make_update(text=None, animation=make_animation(file_unique_id="g"), message_id=7).message
+    update = make_update(text="what was that gif?", reply_to_message=reply, message_id=8)
+
+    await run_agent(update, context, force=True)
+
+    attached = [
+        part["base64"]
+        for message in model.received[-1]
+        if isinstance(message, HumanMessage) and isinstance(message.content, list)
+        for part in image_parts(message)
+    ]
+    assert encoded(b"one") in attached
+    assert context.chat_message_history[0].additional_kwargs["media_pending"] is False
+
+
 def test_gif_frames_count_toward_tokens_and_are_detached_as_a_unit(make_context):
     context = make_context()
     record = {
@@ -326,10 +520,119 @@ async def test_describe_mode_describes_all_frames_in_one_call(
     sent = describer.received[0][-1]
     assert [part["type"] for part in sent.content] == ["text", "image", "image"]
     assert [part["base64"] for part in sent.content if part["type"] == "image"] == ["QUJD", "REVG"]
+    assert "2 evenly spaced frames sampled from the animation, in order." in sent.content[0]["text"]
+    assert "You did not see what happens between them." in sent.content[0]["text"]
     stored = context.chat_message_history[0].additional_kwargs["images"][0]
     assert "frames" not in stored
     assert stored["description"] == "A cat batting at a laptop."
-    assert "described by eyes; you did not see it directly" in history_text(context.chat_message_history[0])
+    assert stored["sampled_frames"] == 2
+    assert stored["described_frames"] == 2
+    assert "sample_interval" not in stored
+    assert ("described from 2 sampled frames by eyes; you did not see it directly") in history_text(
+        context.chat_message_history[0]
+    )
+
+
+async def test_describe_mode_does_not_call_a_thumbnail_a_sampled_frame(
+    make_context, make_settings, fake_model, monkeypatch
+):
+    context = make_context(settings=make_settings(default_model_vision=False, vision_model="eyes"))
+    record = {
+        "type": "gif",
+        "id": "g",
+        "width": 480,
+        "height": 270,
+        "duration": 2.0,
+        "frames": ["QUJD"],
+        "still": True,
+        "still_reason": "ffmpeg not available",
+        "frame_width": 320,
+        "frame_height": 180,
+    }
+    context.chat_message_history = [sample_animation(record)]
+    describer = fake_model("A still cat.")
+    monkeypatch.setattr(context, "create_model", lambda name: describer)
+
+    assert await images_module.describe_pending_images(context) == 1
+
+    sent = describer.received[0][-1]
+    assert "still thumbnail, not a sampled animation frame" in sent.content[0]["text"]
+    stored = context.chat_message_history[0].additional_kwargs["images"][0]
+    assert stored["still"] is True
+    assert stored["still_reason"] == "ffmpeg not available"
+    assert "sampled_frames" not in stored
+    rendered = history_text(context.chat_message_history[0])
+    assert "still preview only; ffmpeg not available; described by eyes" in rendered
+    assert "sampled frames" not in rendered
+
+
+async def test_describe_mode_keeps_a_trimmed_sample_as_sampled(make_context, make_settings, fake_model, monkeypatch):
+    context = make_context(settings=make_settings(default_model_vision=False, vision_model="eyes"))
+    record = {
+        "type": "gif",
+        "id": "g",
+        "width": 480,
+        "height": 270,
+        "duration": 2.0,
+        "frames": ["QUJD"],
+        "still": True,
+        "still_reason": "newest media trimmed to the request cap",
+        "trimmed_from": 8,
+        "sampled_frames": 8,
+        "sample_interval": 0.25,
+        "frame_width": 480,
+        "frame_height": 270,
+    }
+    context.chat_message_history = [sample_animation(record)]
+    describer = fake_model("A cat mid-jump.")
+    monkeypatch.setattr(context, "create_model", lambda name: describer)
+
+    assert await images_module.describe_pending_images(context) == 1
+
+    sent = describer.received[0][-1]
+    assert "This is one frame sampled from the animation" in sent.content[0]["text"]
+    assert "still thumbnail" not in sent.content[0]["text"]
+    stored = context.chat_message_history[0].additional_kwargs["images"][0]
+    assert "still" not in stored
+    assert stored["described_frames"] == 1
+    assert stored["sampled_frames"] == 8
+    assert stored["trimmed_from"] == 8
+    assert ("described from 1 of 8 sampled frames by eyes; you did not see it directly") in history_text(
+        context.chat_message_history[0]
+    )
+
+
+async def test_describe_mode_recognises_a_legacy_reduced_gif_as_sampled(
+    make_context, make_settings, fake_model, monkeypatch
+):
+    context = make_context(settings=make_settings(default_model_vision=False, vision_model="eyes"))
+    record = {
+        "type": "gif",
+        "id": "g",
+        "width": 480,
+        "height": 270,
+        "duration": 2.0,
+        "frames": ["QUJD"],
+        "still": True,
+        "still_reason": "older pending media reduced to a still",
+        "frame_width": 480,
+        "frame_height": 270,
+    }
+    context.chat_message_history = [sample_animation(record)]
+    describer = fake_model("A cat mid-jump.")
+    monkeypatch.setattr(context, "create_model", lambda name: describer)
+
+    assert await images_module.describe_pending_images(context) == 1
+
+    sent = describer.received[0][-1]
+    assert "This is one frame sampled from the animation" in sent.content[0]["text"]
+    assert "still thumbnail" not in sent.content[0]["text"]
+    stored = context.chat_message_history[0].additional_kwargs["images"][0]
+    assert "still" not in stored
+    assert stored["sampled_frames"] == 1
+    assert ("described from 1 sampled frame by eyes; you did not see it directly") in history_text(
+        context.chat_message_history[0]
+    )
 
 
 def test_extract_frames_asks_for_evenly_spaced_frames(monkeypatch):
@@ -387,6 +690,27 @@ def test_animation_metadata_falls_back_to_thumbnail_dimensions(make_animation):
     assert record["height"] == 180
     assert frame_size({}, 480) == (480, 480)
     assert "not described" in gif_marker({"type": "gif", "id": "g", "status": "skipped"}, 1, 1)
+
+
+def test_the_marker_names_the_sampled_subset_and_its_spacing():
+    record = {
+        "type": "gif",
+        "id": "g",
+        "width": 480,
+        "height": 270,
+        "duration": 2.0,
+        "frames": ["QUJD"] * 4,
+        "sampled_frames": 8,
+        "sample_interval": 0.25,
+        "trimmed_from": 8,
+    }
+
+    marker = gif_marker(record, 1, 1)
+
+    assert (
+        "[gif, 480x270, 2s, first 4 of 8 sampled frames, evenly spaced ~0.25s apart: "
+        "attached (trimmed to fit the request); motion between frames not seen]"
+    ) == marker
 
 
 async def test_load_animations_ignores_messages_without_a_gif(make_settings):
@@ -470,4 +794,6 @@ async def test_the_animation_handler_runs_the_agent(gif_context, make_update, ma
     await handle_animation(update, context)
 
     assert model.received
-    assert "[gif, 480x270, 2s, 1 frame: attached]" in prompt_text(last_user_prompt(model))
+    assert "[gif, 480x270, 2s, 1 sampled frame: attached; motion beyond this frame not seen]" in prompt_text(
+        last_user_prompt(model)
+    )

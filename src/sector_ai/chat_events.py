@@ -196,6 +196,8 @@ async def handle_edited_message(update, context):
     supersede([turn])
     # Registered before any await, so it keeps this edit's place in arrival order.
     replacement = register(update, context, restarts=turn.restarts + 1, edited=True)
+    if replacement is not None:
+        replacement.reply_target = turn.reply_target
     logger.info("Edit of message %s restarted its unanswered turn", message_id)
     try:
         await handle_message_edit(update, context)
@@ -274,8 +276,13 @@ async def handle_message_edit(update, context) -> bool:
             break
         event["previous_excerpt"] = item.content[:600]
         if images:
-            # A caption edit keeps the photos (and any album) already stored.
-            extra = {**replacement.additional_kwargs, "images": images}
+            # A caption edit keeps the photos (and any album) already stored,
+            # including whether a reply has already released their pixels.
+            extra = {
+                **replacement.additional_kwargs,
+                "images": images,
+                "media_pending": item.additional_kwargs.get("media_pending", True),
+            }
             if album_ids:
                 extra["album_message_ids"] = album_ids
             replacement = replacement.model_copy(update={"additional_kwargs": extra})
@@ -286,6 +293,7 @@ async def handle_message_edit(update, context) -> bool:
     _record_edit_version(context, message_id, version)
     context.chat_message_history.append(observed_event(event, metadata))
     context._enforce_history_cap()
+    context._enforce_image_cap()
     return True
 
 

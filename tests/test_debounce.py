@@ -96,6 +96,20 @@ async def until(condition, timeout=10.0):
         await asyncio.sleep(0.005)
 
 
+#: Generous for a loaded machine, but finite: a lost event must fail the test.
+TASK_TIMEOUT = 20.0
+
+
+async def finish(*tasks, timeout=TASK_TIMEOUT):
+    """Join turn tasks with a deadline, so a missed event cannot hang the suite."""
+    return await asyncio.wait_for(asyncio.gather(*tasks), timeout=timeout)
+
+
+async def settle(awaitable, timeout=TASK_TIMEOUT):
+    """Await one handler call with a deadline."""
+    return await asyncio.wait_for(awaitable, timeout=timeout)
+
+
 def humans(context):
     return [message.content for message in context.chat_message_history if isinstance(message, HumanMessage)]
 
@@ -108,8 +122,8 @@ async def test_a_relevant_message_restarts_an_unanswered_turn(chat, make_update)
 
     task = asyncio.create_task(run_agent(one, first, debounce=True))
     await until(lambda: len(model.received) == 1)
-    await run_agent(two, second, debounce=True)
-    await task
+    await settle(run_agent(two, second, debounce=True))
+    await finish(task)
 
     # The first turn said nothing; the second answers with both messages read.
     assert one.message.shown() == []
@@ -139,7 +153,7 @@ async def test_a_turn_that_already_acted_is_not_restarted(chat, make_update):
     for _ in range(20):
         await asyncio.sleep(0)
     gate.set()
-    await asyncio.gather(task, waiting)
+    await finish(task, waiting)
 
     first.bot.set_message_reaction.assert_awaited_once()
     assert one.message.texts("reply_text") == ["first done"]
@@ -169,7 +183,7 @@ async def test_an_irrelevant_message_does_not_restart(chat, make_update, decide)
     waiting = asyncio.create_task(run_agent(other, second, debounce=True))
     await until(lambda: decide.await_count >= 2)
     gate.set()
-    await asyncio.gather(task, waiting)
+    await finish(task, waiting)
 
     assert one.message.texts("reply_text") == ["answer to one"]
     assert other.message.shown() == []
@@ -187,7 +201,7 @@ async def test_a_burst_waiting_for_the_lock_collapses_into_one_answer(chat, make
     task_two = asyncio.create_task(run_agent(two, second, debounce=True))
     await until(lambda: first.conversation_data[debounce.TURNS][0].superseded)
     first.conversation_lock.release()
-    await asyncio.gather(task_one, task_two)
+    await finish(task_one, task_two)
 
     assert one.message.shown() == []
     assert two.message.texts("reply_text") == ["one answer"]
@@ -260,7 +274,7 @@ async def test_a_newer_message_never_loses_one_still_being_checked(chat, make_up
     await until(lambda: turn_a.superseded and turn_b.superseded)
     # B's decision now returns "relevant", but B must not cancel the newer C.
     decision_gates[b_text].set()
-    await asyncio.gather(task_a, task_b, task_c)
+    await finish(task_a, task_b, task_c)
 
     assert a.message.shown() == [] and b.message.shown() == []
     assert c.message.texts("reply_text") == ["all three"]
@@ -280,7 +294,7 @@ async def test_a_duplicate_delivery_does_not_cancel_the_original(chat, make_upda
         await asyncio.sleep(0)
     assert not first.conversation_data[debounce.TURNS][0].superseded
     gate.set()
-    await asyncio.gather(task, duplicate)
+    await finish(task, duplicate)
 
     assert one.message.texts("reply_text") == ["answer"]
     assert len(model.received) == 1
@@ -300,11 +314,11 @@ async def test_cancelling_during_the_relevance_check_unregisters_the_turn(chat, 
     await until(lambda: len(first.conversation_data[debounce.TURNS]) == 2)
     checking.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await checking
+        await asyncio.wait_for(checking, timeout=TASK_TIMEOUT)
 
     assert [sorted(turn.message_ids) for turn in first.conversation_data[debounce.TURNS]] == [[10]]
     gate.set()
-    await task
+    await finish(task)
 
 
 async def test_an_edit_restarts_an_unanswered_turn(chat, make_update, recording_message):
@@ -327,8 +341,8 @@ async def test_an_edit_restarts_an_unanswered_turn(chat, make_update, recording_
 
     task = asyncio.create_task(run_agent(one, first, debounce=True))
     await until(lambda: len(model.received) == 1)
-    await handle_edited_message(edit, second)
-    await task
+    await settle(handle_edited_message(edit, second))
+    await finish(task)
 
     assert one.message.shown() == []
     assert edited.texts("reply_text") == ["answer to the edit"]
@@ -340,7 +354,7 @@ async def test_an_edit_restarts_an_unanswered_turn(chat, make_update, recording_
 async def test_an_edit_after_the_reply_only_updates_history(chat, make_update, recording_message):
     model, (first, second, *_) = chat((AIMessage(content="answered"), None))
     one = make_update(text="hello", message_id=10)
-    await run_agent(one, first, debounce=True)
+    await settle(run_agent(one, first, debounce=True))
     edited = recording_message(text="hello there")
     edited.message_id = 10
     edit = SimpleNamespace(
@@ -353,7 +367,7 @@ async def test_an_edit_after_the_reply_only_updates_history(chat, make_update, r
         callback_query=None,
     )
 
-    await handle_edited_message(edit, second)
+    await settle(handle_edited_message(edit, second))
 
     assert edited.shown() == []
     assert len(model.received) == 1
@@ -400,7 +414,7 @@ async def test_messages_are_stored_in_arrival_order_without_a_takeover(chat, mak
     for _ in range(50):
         await asyncio.sleep(0)
     decision_gates[b_text].set()
-    await asyncio.gather(task_a, task_b, task_c)
+    await finish(task_a, task_b, task_c)
 
     assert position(first, "part one") < position(first, b_text) < position(first, "an irrelevant aside")
     assert b.message.texts("reply_text") == ["answer to A and B"]
@@ -425,9 +439,9 @@ async def test_an_edit_before_the_turn_stores_its_message_is_answered_as_edited(
     await until(lambda: len(model.received) == 1)
     task_b = asyncio.create_task(run_agent(b, second, debounce=True))
     await until(lambda: len(first.conversation_data[debounce.TURNS]) == 2)
-    await handle_edited_message(edit_update(edited, update_id=700, like=b), third)
+    await settle(handle_edited_message(edit_update(edited, update_id=700, like=b), third))
     gate.set()
-    await asyncio.gather(task_a, task_b)
+    await finish(task_a, task_b)
 
     assert any("relevant v2" in content for content in humans(first))
     assert not any("irrelevant v1" in content for content in humans(first))
@@ -452,9 +466,9 @@ async def test_a_redelivered_edit_does_not_restart_the_turn(chat, make_update, r
     await until(lambda: len(model.received) == 2)
     restarted_turn = first.conversation_data[debounce.TURNS][-1]
     # The same edit delivered again: no second restart, no extra model call.
-    await handle_edited_message(edit, third)
+    await settle(handle_edited_message(edit, third))
     assert not restarted_turn.superseded
-    await asyncio.gather(task, restarted)
+    await finish(task, restarted)
 
     assert len(model.received) == 2
     assert edited.texts("reply_text") == ["answer to the edit"]
@@ -482,7 +496,7 @@ async def test_a_second_edit_during_an_edit_restart_is_not_lost(make_context, ma
     second = recording_message(text="version two")
     second.message_id = 10
 
-    await handle_edited_message(edit_update(second, update_id=502, like=original), context)
+    await settle(handle_edited_message(edit_update(second, update_id=502, like=original), context))
 
     assert replacement.edits == {}
     assert humans(context)[0] == "testuser: version two"
@@ -502,7 +516,7 @@ async def test_a_context_only_turn_never_takes_over_another(chat, make_update, m
     context_only = asyncio.create_task(run_agent(late, second, photos=[late.message], engage=False, debounce=True))
     await until(lambda: len(first.conversation_data[debounce.TURNS]) == 2)
     gate.set()
-    await asyncio.gather(task, context_only)
+    await finish(task, context_only)
 
     assert turn.superseded is False
     assert late.message.shown() == []

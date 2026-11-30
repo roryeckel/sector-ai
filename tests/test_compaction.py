@@ -328,6 +328,45 @@ def test_passive_messages_respect_the_cap(make_context, make_settings):
     assert context.chat_message_history[-1].content == "alice: hello 11"
 
 
+def test_zero_message_cap_keeps_everything_for_the_token_guardrail(make_context, make_settings):
+    context = make_context(settings=make_settings(compaction_max_messages=0))
+
+    for i in range(12):
+        context.save_user_message(SimpleNamespace(text=f"hello {i}", from_user=SimpleNamespace(username="alice")))
+
+    assert len(context.chat_message_history) == 12
+
+
+async def test_a_failed_count_pressure_summary_does_not_trim_a_small_transcript(
+    make_context, make_settings, monkeypatch
+):
+    context = make_context(
+        model=ExplodingModel(),
+        settings=make_settings(compaction_max_messages=5, compaction_keep_messages=1),
+    )
+    _fill(context, 4)
+    monkeypatch.setattr(context, "get_context_budget", AsyncMock(return_value=100000))
+
+    assert await context.maybe_compact() is False
+    assert len(context.chat_message_history) == 4
+
+
+async def test_message_pressure_compacts_before_the_cap(make_context, make_settings, fake_model, monkeypatch):
+    context = make_context(
+        model=fake_model("summary"),
+        settings=make_settings(compaction_max_messages=5, compaction_keep_messages=1),
+    )
+    _fill(context, 4)
+    monkeypatch.setattr(context, "get_context_budget", AsyncMock(return_value=100000))
+    count = AsyncMock(side_effect=AssertionError("message pressure should not probe tokens"))
+    monkeypatch.setattr(context, "count_context_tokens", count)
+
+    assert await context.maybe_compact() is True
+    assert context.context_summary == "summary"
+    assert len(context.chat_message_history) == 1
+    count.assert_not_awaited()
+
+
 async def test_disabling_compaction_only_enforces_the_cap(make_context, make_settings):
     context = make_context("summary", settings=make_settings(compaction_enabled=False, compaction_max_messages=5))
     _fill(context, 8)

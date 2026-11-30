@@ -180,7 +180,8 @@ class Settings(BaseSettings):
     compaction_enabled: bool = True
     compaction_threshold: float = Field(default=0.75, gt=0, le=1)
     compaction_keep_messages: int = Field(default=8, ge=1)
-    compaction_max_messages: int = Field(default=500, ge=1)
+    #: 0 means no hard message cap: the token guardrail and compaction decide.
+    compaction_max_messages: int = Field(default=500, ge=0)
     compaction_summary_max_chars: int = Field(default=4000, ge=200)
 
     system_prompts: SystemPrompts = Field(default_factory=SystemPrompts)
@@ -261,6 +262,11 @@ class Settings(BaseSettings):
             raise ValueError(
                 "SECTOR_AI_IMAGE_MAX_ATTACHED=0 (no cap) needs compaction enabled in native photo mode; "
                 "otherwise attached photos are never released"
+            )
+        if self.compaction_max_messages == 0 and not self.compaction_enabled:
+            raise ValueError(
+                "SECTOR_AI_COMPACTION_MAX_MESSAGES=0 (no cap) needs compaction enabled; "
+                "otherwise history is never released"
             )
         return self
 

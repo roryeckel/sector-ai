@@ -305,6 +305,19 @@ def test_uncapped_photos_need_compaction_only_in_native_mode(make_settings):
     assert settings.image_max_attached == 0
 
 
+def test_zero_message_cap_is_allowed_with_compaction(make_settings):
+    settings = make_settings(compaction_max_messages=0)
+
+    assert settings.compaction_max_messages == 0
+
+
+def test_zero_message_cap_requires_compaction(make_settings):
+    import pytest
+
+    with pytest.raises(ValueError, match="COMPACTION_MAX_MESSAGES=0"):
+        make_settings(compaction_max_messages=0, compaction_enabled=False)
+
+
 def test_invalid_cache_settings_are_rejected_before_startup(make_settings):
     import pytest
     from pydantic import ValidationError
