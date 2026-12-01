@@ -32,6 +32,8 @@ dependencies = [
     "jsonschema==4.26.0",
     "referencing==0.37.0",
     "python-telegram-bot==22.8",
+    # Backs the outbound limiter, which extends PTB's AIORateLimiter.
+    "aiolimiter==1.2.1",
     "telegramify-markdown==1.4.2",
     "svglib==2.4.0",
     "reportlab==5.1.0",

@@ -137,6 +137,15 @@ class Settings(BaseSettings):
     streaming_cursor: str = "🦙"
     streaming_interval_sec: float = Field(default=0.7, ge=0)
     streaming_chunk_size: int = Field(default=150, ge=0)
+    # Native live drafts are private-chat only and are replaced by the final
+    # message. Groups keep edit streaming, paced below Telegram's edit limits.
+    streaming_drafts: bool = True
+    # Safety floors for preview edits. Telegram shares edit and send limits, so
+    # a faster preview would spend the chat's message budget and earn 429s.
+    streaming_private_min_interval_sec: float = Field(default=1.0, ge=0)
+    streaming_group_min_interval_sec: float = Field(default=4.0, ge=0)
+    # Live drafts have their own per-peer limits (20/5s and 40/30s).
+    streaming_draft_interval_sec: float = Field(default=2.0, ge=0)
     # Render model markdown as Telegram entities (bold, code, lists, quotes).
     markdown: bool = True
 

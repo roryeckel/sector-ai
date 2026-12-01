@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.messages import AIMessageChunk
-from telegram.error import BadRequest, NetworkError
+from telegram.error import BadRequest, InvalidToken, NetworkError, RetryAfter
 
 from sector_ai.streaming_handler import LazyReply, handle_streaming_response
 
@@ -563,6 +563,62 @@ async def test_a_notice_after_visible_text_is_posted_separately(make_context, re
     assert source.texts("edit_text") == []
 
 
+async def test_a_notice_falls_back_when_the_reply_target_is_deleted(make_context, recording_message):
+    context = make_context()
+    source = recording_message()
+    source.reply_text = AsyncMock(side_effect=[BadRequest("Message to be replied not found"), source])
+    reply = LazyReply(context, source)
+
+    assert await reply.notify("Error") is True
+
+    assert source.reply_text.await_count == 2
+    assert source.reply_text.await_args.kwargs["do_quote"] is False
+
+
+async def test_an_empty_response_with_drafts_is_a_real_message(make_context, recording_message, make_settings):
+    settings = make_settings(streaming_drafts=True)
+    context = make_context(settings=settings)
+    source = recording_message()
+
+    response = await handle_streaming_response(
+        context, LazyReply(context, source), aiter_chunks([AIMessageChunk(content="")]), "Chat"
+    )
+
+    assert response == ""
+    context.bot.send_message_draft.assert_not_awaited()
+    assert source.texts("reply_text")[-1] == "The model returned an empty response."
+
+
+async def test_a_draft_that_fails_after_a_successful_draft_falls_back_to_edits(
+    make_context, recording_message, make_settings
+):
+    settings = make_settings(
+        streaming_drafts=True,
+        streaming_interval_sec=0,
+        streaming_chunk_size=0,
+        streaming_draft_interval_sec=0,
+    )
+    context = make_context(settings=settings)
+    context.bot.send_message_draft = AsyncMock(side_effect=[True, BadRequest("not supported")])
+    source = recording_message()
+    reply = LazyReply(context, source)
+
+    async def stream():
+        yield SimpleNamespace(content="alpha")
+        for _ in range(200):
+            if context.bot.send_message_draft.await_count:
+                break
+            await asyncio.sleep(0.005)
+        yield SimpleNamespace(content=" beta")
+
+    response = await handle_streaming_response(context, reply, stream(), "Chat")
+
+    assert response == "alpha beta"
+    assert source.texts("reply_text") == ["alpha beta" + context.settings.streaming_cursor]
+    assert source.texts("edit_text")[-1] == "alpha beta"
+    assert reply.draft is False
+
+
 async def test_a_notice_that_telegram_rejects_never_raises(make_context, recording_message):
     context = make_context()
     reply = LazyReply(context, recording_message(fail_times=1))
@@ -663,6 +719,425 @@ async def test_a_transient_delete_failure_is_retried_on_the_next_turn(make_conte
 
     await context.remove_pending_placeholder()
     assert context.conversation_data["pending_placeholder"]["message_id"] == 42
+
+
+def test_preview_intervals_use_chat_specific_floors(make_settings):
+    from sector_ai.streaming_handler import _preview_interval
+
+    settings = make_settings(
+        streaming_interval_sec=0.7,
+        streaming_private_min_interval_sec=1.0,
+        streaming_group_min_interval_sec=4.0,
+        streaming_draft_interval_sec=2.0,
+    )
+
+    assert _preview_interval(settings, draft=False, group=False) == 1.0
+    assert _preview_interval(settings, draft=False, group=True) == 4.0
+    assert _preview_interval(settings, draft=True, group=False) == 2.0
+
+    slower = make_settings(
+        streaming_interval_sec=10.0,
+        streaming_private_min_interval_sec=1.0,
+        streaming_group_min_interval_sec=4.0,
+        streaming_draft_interval_sec=2.0,
+    )
+    assert _preview_interval(slower, draft=False, group=False) == 10.0
+    assert _preview_interval(slower, draft=False, group=True) == 10.0
+    assert _preview_interval(slower, draft=True, group=False) == 10.0
+
+
+async def test_a_private_chat_streams_through_native_drafts(make_context, recording_message, make_settings):
+    settings = make_settings(
+        streaming_drafts=True,
+        streaming_interval_sec=0,
+        streaming_chunk_size=0,
+        streaming_draft_interval_sec=0,
+    )
+    context = make_context(settings=settings)
+    source = recording_message()
+    reply = LazyReply(context, source)
+
+    response = await handle_streaming_response(context, reply, aiter_chunks(chunks("alpha", " ", "beta")), "Chat")
+
+    assert response == "alpha beta"
+    drafts = context.bot.send_message_draft.await_args_list
+    assert drafts
+    assert all(call.kwargs["chat_id"] == 1 for call in drafts)
+    assert all(call.kwargs["draft_id"] != 0 for call in drafts)
+    # The final answer is a real message; the draft is ephemeral.
+    assert source.texts("reply_text") == ["alpha beta"]
+    assert source.texts("edit_text") == []
+    assert reply.message is source
+    assert reply.draft is False
+
+
+async def test_a_group_chat_keeps_edit_streaming(make_context, recording_message, make_settings):
+    settings = make_settings(
+        streaming_drafts=True,
+        streaming_interval_sec=0,
+        streaming_chunk_size=0,
+        streaming_group_min_interval_sec=0,
+    )
+    context = make_context(settings=settings)
+    source = recording_message()
+    source.chat = SimpleNamespace(id=-100, type="group")
+    source.chat_id = -100
+    reply = LazyReply(context, source)
+
+    response = await handle_streaming_response(context, reply, aiter_chunks(chunks("alpha", " ", "beta")), "Chat")
+
+    assert response == "alpha beta"
+    context.bot.send_message_draft.assert_not_awaited()
+    assert source.texts("reply_text") == ["alpha" + context.settings.streaming_cursor]
+    assert source.texts("edit_text")[-1] == "alpha beta"
+
+
+async def test_a_draft_that_telegram_rejects_falls_back_to_edits(make_context, recording_message, make_settings):
+    settings = make_settings(
+        streaming_drafts=True,
+        streaming_interval_sec=0,
+        streaming_chunk_size=0,
+        streaming_draft_interval_sec=0,
+    )
+    context = make_context(settings=settings)
+    context.bot.send_message_draft = AsyncMock(side_effect=BadRequest("draft streaming is not supported"))
+    source = recording_message()
+    reply = LazyReply(context, source)
+
+    response = await handle_streaming_response(context, reply, aiter_chunks(chunks("alpha", " ", "beta")), "Chat")
+
+    assert response == "alpha beta"
+    assert source.texts("reply_text") == ["alpha" + context.settings.streaming_cursor]
+    assert source.texts("edit_text")[-1] == "alpha beta"
+    assert reply.message is source
+    assert reply.draft is False
+
+
+async def test_a_404_from_the_draft_method_falls_back_to_edits(make_context, recording_message, make_settings):
+    settings = make_settings(
+        streaming_drafts=True,
+        streaming_interval_sec=0,
+        streaming_chunk_size=0,
+        streaming_draft_interval_sec=0,
+    )
+    context = make_context(settings=settings)
+    context.bot.send_message_draft = AsyncMock(side_effect=InvalidToken("Not Found"))
+    source = recording_message()
+    reply = LazyReply(context, source)
+
+    response = await handle_streaming_response(context, reply, aiter_chunks(chunks("alpha", " ", "beta")), "Chat")
+
+    assert response == "alpha beta"
+    assert source.texts("reply_text") == ["alpha" + context.settings.streaming_cursor]
+    assert source.texts("edit_text")[-1] == "alpha beta"
+    assert reply.draft is False
+
+
+async def test_a_rejected_draft_formatting_retries_the_draft_plain(make_context, recording_message, make_settings):
+    settings = make_settings(
+        streaming_drafts=True,
+        streaming_interval_sec=0,
+        streaming_chunk_size=0,
+        streaming_draft_interval_sec=0,
+    )
+    context = make_context(settings=settings)
+    drafts = []
+
+    async def send_draft(**kwargs):
+        drafts.append(kwargs)
+        if kwargs.get("entities"):
+            raise BadRequest("can't parse entities")
+        return True
+
+    context.bot.send_message_draft = send_draft
+    source = recording_message()
+
+    response = await handle_streaming_response(
+        context, LazyReply(context, source), aiter_chunks(chunks("**bold**")), "Chat"
+    )
+
+    assert response == "**bold**"
+    assert drafts[0]["entities"]
+    assert drafts[-1]["entities"] is None
+    assert source.texts("reply_text") == ["bold"]
+
+
+async def test_group_previews_obey_the_safety_floor(make_context, recording_message, make_settings):
+    settings = make_settings(
+        streaming_drafts=False,
+        streaming_interval_sec=0,
+        streaming_chunk_size=999_999,
+        streaming_group_min_interval_sec=999,
+    )
+    context = make_context(settings=settings)
+    source = recording_message()
+    source.chat = SimpleNamespace(id=-100, type="group")
+    source.chat_id = -100
+
+    response = await handle_streaming_response(context, source, aiter_chunks(chunks("alpha", " ", "beta")), "Chat")
+
+    assert response == "alpha beta"
+    assert source.texts("reply_text") == []
+    assert source.texts("edit_text") == ["alpha beta"]
+
+
+async def test_private_previews_obey_the_safety_floor(make_context, recording_message, make_settings):
+    settings = make_settings(
+        streaming_drafts=False,
+        streaming_interval_sec=0,
+        streaming_chunk_size=999_999,
+        streaming_private_min_interval_sec=999,
+    )
+    context = make_context(settings=settings)
+    source = recording_message()
+
+    response = await handle_streaming_response(context, source, aiter_chunks(chunks("alpha", " ", "beta")), "Chat")
+
+    assert response == "alpha beta"
+    assert source.texts("reply_text") == []
+    assert source.texts("edit_text") == ["alpha beta"]
+
+
+async def test_a_flooded_draft_preview_is_skipped_and_the_final_sends(
+    make_context, recording_message, make_settings, monkeypatch
+):
+    sleep = AsyncMock()
+    monkeypatch.setattr("sector_ai.retry.asyncio.sleep", sleep)
+    settings = make_settings(
+        streaming_drafts=True,
+        streaming_interval_sec=0,
+        streaming_chunk_size=0,
+        streaming_draft_interval_sec=0,
+    )
+    context = make_context(settings=settings)
+    context.bot.send_message_draft = AsyncMock(side_effect=[RetryAfter(5), True])
+    source = recording_message()
+
+    response = await handle_streaming_response(
+        context, LazyReply(context, source), aiter_chunks(chunks("alpha", " ", "beta")), "Chat"
+    )
+
+    assert response == "alpha beta"
+    assert source.texts("reply_text") == ["alpha beta"]
+    sleep.assert_not_awaited()
+
+
+async def test_a_flooded_edit_preview_is_skipped_and_the_final_still_lands(
+    make_context, recording_message, make_settings, monkeypatch
+):
+    sleep = AsyncMock()
+    monkeypatch.setattr("sector_ai.retry.asyncio.sleep", sleep)
+    settings = make_settings(streaming_drafts=False, streaming_interval_sec=0, streaming_chunk_size=0)
+    context = make_context(settings=settings)
+    source = recording_message()
+    source.edit_text = AsyncMock(side_effect=[RetryAfter(5), source])
+
+    response = await handle_streaming_response(
+        context, LazyReply(context, message=source), aiter_chunks(chunks("alpha", " ", "beta")), "Chat"
+    )
+
+    assert response == "alpha beta"
+    assert source.edit_text.await_count == 2
+    sleep.assert_not_awaited()
+
+
+async def test_a_final_edit_waits_out_a_long_flood_window(make_context, recording_message, quiet_settings, monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr("sector_ai.retry.asyncio.sleep", sleep)
+    context = make_context(settings=quiet_settings)
+    source = recording_message()
+    source.edit_text = AsyncMock(side_effect=[RetryAfter(120), source])
+
+    response = await handle_streaming_response(
+        context, LazyReply(context, message=source), aiter_chunks(chunks("hello")), "Chat"
+    )
+
+    assert response == "hello"
+    assert source.edit_text.await_count == 2
+    sleep.assert_awaited_once_with(120.0)
+
+
+def test_draft_payload_matches_ptbs_signature(make_context, recording_message, make_settings):
+    import inspect
+
+    from telegram import Bot
+
+    context = make_context(settings=make_settings(streaming_drafts=True))
+    source = recording_message()
+    source.message_thread_id = 42
+    source.is_topic_message = True
+    reply = LazyReply(context, source)
+
+    inspect.signature(Bot.send_message_draft).bind(None, **reply._draft_kwargs("hello", None))
+
+
+async def test_draft_previews_resume_after_a_flood_window(make_context, recording_message, make_settings):
+    settings = make_settings(
+        streaming_drafts=True,
+        streaming_interval_sec=0,
+        streaming_chunk_size=0,
+        streaming_draft_interval_sec=0,
+    )
+    context = make_context(settings=settings)
+    context.bot.send_message_draft = AsyncMock(side_effect=[RetryAfter(0), True, True])
+    source = recording_message()
+
+    seen = []
+
+    async def slow_stream():
+        yield SimpleNamespace(content="alpha")
+        for _ in range(200):
+            if context.bot.send_message_draft.await_count:
+                break
+            await asyncio.sleep(0.005)
+        seen.append(context.bot.send_message_draft.await_count)
+        yield SimpleNamespace(content=" beta")
+        await asyncio.sleep(0.4)
+        seen.append(context.bot.send_message_draft.await_count)
+        yield SimpleNamespace(content=" gamma")
+
+    response = await handle_streaming_response(context, LazyReply(context, source), slow_stream(), "Chat")
+
+    assert seen == [1, 1]
+    assert response == "alpha beta gamma"
+    assert context.bot.send_message_draft.await_count >= 2
+    assert source.texts("reply_text") == ["alpha beta gamma"]
+
+
+async def test_edit_previews_resume_after_a_flood_window(make_context, recording_message, make_settings):
+    settings = make_settings(streaming_drafts=False, streaming_interval_sec=0, streaming_chunk_size=0)
+    context = make_context(settings=settings)
+    source = recording_message()
+    source.edit_text = AsyncMock(side_effect=[RetryAfter(0), source, source])
+
+    seen = []
+
+    async def slow_stream():
+        yield SimpleNamespace(content="alpha")
+        for _ in range(200):
+            if source.edit_text.await_count:
+                break
+            await asyncio.sleep(0.005)
+        seen.append(source.edit_text.await_count)
+        yield SimpleNamespace(content=" beta")
+        await asyncio.sleep(0.4)
+        seen.append(source.edit_text.await_count)
+        yield SimpleNamespace(content=" gamma")
+
+    response = await handle_streaming_response(context, LazyReply(context, message=source), slow_stream(), "Chat")
+
+    assert seen == [1, 1]
+    assert response == "alpha beta gamma"
+    assert source.edit_text.await_count >= 3
+
+
+async def test_a_draft_for_a_private_topic_passes_the_thread_id(make_context, recording_message, make_settings):
+    settings = make_settings(
+        streaming_drafts=True,
+        streaming_interval_sec=0,
+        streaming_chunk_size=0,
+        streaming_draft_interval_sec=0,
+    )
+    context = make_context(settings=settings)
+    source = recording_message()
+    source.message_thread_id = 42
+    source.is_topic_message = True
+
+    response = await handle_streaming_response(
+        context, LazyReply(context, source), aiter_chunks(chunks("hello")), "Chat"
+    )
+
+    assert response == "hello"
+    assert context.bot.send_message_draft.await_args.kwargs["message_thread_id"] == 42
+
+
+async def test_a_draft_not_modified_counts_as_sent(make_context, recording_message, make_settings):
+    settings = make_settings(streaming_drafts=True)
+    context = make_context(settings=settings)
+    context.bot.send_message_draft = AsyncMock(side_effect=BadRequest("Message is not modified"))
+    reply = LazyReply(context, recording_message())
+    reply.draft = reply.can_use_drafts()
+
+    assert await reply.write("hello", None) is True
+    assert reply.message is None
+
+
+async def test_write_ignores_empty_text(make_context, recording_message):
+    context = make_context()
+    reply = LazyReply(context, recording_message())
+
+    assert await reply.write("   ") is None
+    assert reply.message is None
+
+
+async def test_notify_without_a_chat_returns_false(make_context):
+    context = make_context()
+
+    assert await LazyReply(context).notify("Error") is False
+
+
+async def test_a_failed_final_draft_message_is_not_reported_as_delivered(
+    make_context, recording_message, make_settings
+):
+    settings = make_settings(streaming_drafts=True, streaming_interval_sec=999, streaming_chunk_size=999_999)
+    context = make_context(settings=settings)
+    source = recording_message()
+    source.reply_text = AsyncMock(side_effect=BadRequest("no rights"))
+    reply = LazyReply(context, source)
+
+    response = await handle_streaming_response(context, reply, aiter_chunks(chunks("hello")), "Chat")
+
+    assert response == ""
+    assert reply.failed is True
+
+
+async def test_a_final_draft_that_returns_no_message_is_not_delivered(make_context, recording_message, make_settings):
+    settings = make_settings(streaming_drafts=True, streaming_interval_sec=999, streaming_chunk_size=999_999)
+    context = make_context(settings=settings)
+    source = recording_message()
+    source.reply_text = AsyncMock(return_value=None)
+    reply = LazyReply(context, source)
+
+    response = await handle_streaming_response(context, reply, aiter_chunks(chunks("hello")), "Chat")
+
+    assert response == ""
+    assert reply.failed is True
+
+
+async def test_a_rejected_formatted_draft_final_is_sent_plain(make_context, recording_message, make_settings):
+    settings = make_settings(streaming_drafts=True, streaming_interval_sec=999, streaming_chunk_size=999_999)
+    context = make_context(settings=settings)
+    source = recording_message()
+    calls = []
+
+    async def reply_text(text, **kwargs):
+        if kwargs.get("entities"):
+            raise BadRequest("can't parse entities")
+        calls.append((text, kwargs))
+        return source
+
+    source.reply_text = reply_text
+
+    response = await handle_streaming_response(
+        context, LazyReply(context, source), aiter_chunks(chunks("**bold**")), "Chat"
+    )
+
+    assert response == "**bold**"
+    assert calls[-1][0] == "bold"
+    assert calls[-1][1]["entities"] is None
+
+
+async def test_an_unexpected_edit_error_pauses_previews(make_context, recording_message, make_settings):
+    settings = make_settings(streaming_drafts=False, streaming_interval_sec=0, streaming_chunk_size=0)
+    context = make_context(settings=settings)
+    source = recording_message()
+    source.edit_text = AsyncMock(side_effect=ValueError("boom"))
+
+    response = await handle_streaming_response(
+        context, LazyReply(context, message=source), aiter_chunks(chunks("hello")), "Chat"
+    )
+
+    assert response == ""
 
 
 async def test_a_network_error_after_delivery_keeps_the_delivered_text(

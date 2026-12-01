@@ -67,9 +67,15 @@ If summarization fails, the oldest messages are dropped to fit the window instea
 
 Model replies are rendered with Telegram formatting: bold and italic, inline and fenced code with the language label, links, block quotes, spoilers, and list markers. Headings become bold or underlined text and tables become monospace blocks, because Telegram has no heading, list or table entities.
 
-Rendering uses Telegram message entities rather than `parse_mode`, so nothing is escaped and a half-written reply cannot break delivery. If Telegram rejects a formatted edit, the same text is sent without formatting and the rest of that reply stays plain; formatting is never allowed to cost a message. Set `SECTOR_AI_MARKDOWN=false` to send raw text.
+Rendering uses Telegram message entities rather than `parse_mode`, so nothing is escaped and a half-written reply cannot break delivery. If Telegram rejects a formatted update, the same text is sent without formatting and the rest of that reply stays plain; formatting is never allowed to cost a message. Set `SECTOR_AI_MARKDOWN=false` to send raw text.
 
 Replies longer than Telegram's 4096-character limit are split across messages at line breaks, with entities continuing across the split.
+
+### Outbound rate limits
+
+Every outgoing chat request shares a small PTB `BaseRateLimiter` budget of about 30 requests per second. New messages and edits share one request per second per chat and 20 per minute per group or channel (groups and channels share a negative chat ID, so both receive the group quota); Telegram counts edits against the same limits as messages. Live drafts and typing actions have their own documented budget of 20 calls per five seconds and 40 per thirty seconds per peer. Deletes, reactions and other chat-scoped calls are only subject to the bot-wide budget. `getUpdates` and other chat-less calls are untouched.
+
+A streaming reply in a private chat uses Telegram's native live draft (`sendMessageDraft`) and posts the final answer as a normal message; drafts are private-chat only. Groups keep edit streaming, paced at `SECTOR_AI_STREAMING_GROUP_MIN_INTERVAL_SEC` (default 4s, 15 previews per minute) so a long answer leaves room for the group's new-message quota. When drafts are disabled or unavailable, private edits are paced at `SECTOR_AI_STREAMING_PRIVATE_MIN_INTERVAL_SEC` (default 1s). The effective interval is the larger of `SECTOR_AI_STREAMING_INTERVAL_SEC` and the chat's floor. A preview that hits flood control is skipped until Telegram's window expires; the final delivery waits and retries instead of dropping the answer on the first flood. Continuation parts and other new messages wait for a free slot. Calls that already retry network and flood-control errors keep that behavior.
 
 ## Features
 
@@ -294,8 +300,12 @@ Bot settings come from environment variables, an optional `.env` file in the wor
 | `SECTOR_AI_ADMIN_USER_IDS` | *empty* | Comma separated Telegram user IDs allowed to use admin commands, checked alongside the usernames. Use this for an admin whose account has no username, and to try giving an admin the menu at startup. Telegram only accepts the scope once that private chat is known, so an admin can still get it on their first private `/start` or `/help`. Removing an admin does not clear a menu Telegram has already stored. |
 | `SECTOR_AI_DEFAULT_SVG_SIZE` | `250` | Base size for `/svg`; the rendered PNG is twice this. |
 | `SECTOR_AI_STREAMING_CURSOR` | `🦙` | Cursor shown while a reply streams. |
-| `SECTOR_AI_STREAMING_INTERVAL_SEC` | `0.7` | Minimum seconds between Telegram edits. |
-| `SECTOR_AI_STREAMING_CHUNK_SIZE` | `150` | Characters buffered before an edit. |
+| `SECTOR_AI_STREAMING_INTERVAL_SEC` | `0.7` | Preferred seconds between preview updates; the chat-type floor wins when larger. |
+| `SECTOR_AI_STREAMING_CHUNK_SIZE` | `150` | Characters buffered before the first preview; later previews follow the interval. |
+| `SECTOR_AI_STREAMING_DRAFTS` | `true` | Use Telegram live drafts for private-chat previews; `false` edits a normal message instead. |
+| `SECTOR_AI_STREAMING_PRIVATE_MIN_INTERVAL_SEC` | `1.0` | Safety floor between private-chat preview edits. |
+| `SECTOR_AI_STREAMING_GROUP_MIN_INTERVAL_SEC` | `4.0` | Safety floor between group and channel preview edits (15 per minute). |
+| `SECTOR_AI_STREAMING_DRAFT_INTERVAL_SEC` | `2.0` | Minimum seconds between live-draft updates. |
 | `SECTOR_AI_MARKDOWN` | `true` | Render model markdown as Telegram formatting. `false` sends raw text. |
 | `SECTOR_AI_LLM_TIMEOUT` | `200.0` | Request timeout in seconds. `SECTOR_AI_OLLAMA_TIMEOUT` is also accepted. |
 | `SECTOR_AI_LLM_DISALLOWED_MODELS` | *empty* | Comma separated models hidden from `/models`. `SECTOR_AI_OLLAMA_DISALLOWED_MODELS` is also accepted. |

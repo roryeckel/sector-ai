@@ -19,6 +19,7 @@ from telegram.ext import (
 from sector_ai import __main__ as entrypoint
 from sector_ai.__main__ import error_handler, handle_message, help_cmd, start_cmd
 from sector_ai.bot_profile import ADMIN_COMMANDS, COMMAND_NAMES, USER_COMMANDS, help_text
+from sector_ai.rate_limit import OutboundRateLimiter
 
 EXPECTED_COMMANDS = {
     "start",
@@ -250,6 +251,7 @@ class FakeApplication:
         self.error_handler = None
         self.bot_data = {}
         self.polling = False
+        self.rate_limiter = None
 
     def add_handler(self, handler):
         self.handlers.append(handler)
@@ -283,6 +285,10 @@ class FakeBuilder:
         return self
 
     def pool_timeout(self, timeout):
+        return self
+
+    def rate_limiter(self, rate_limiter):
+        self.application.rate_limiter = rate_limiter
         return self
 
     def post_init(self, callback):
@@ -342,6 +348,8 @@ def test_main_registers_every_command(tmp_path, monkeypatch):
     assert not {"chat_member", "message_reaction"} & set(application.allowed_updates)
     assert application.error_handler is error_handler
     assert application.post_init_callback is entrypoint.schedule_bot_profile
+    # Concurrent handlers and streaming edits share one throttled Bot API.
+    assert isinstance(application.rate_limiter, OutboundRateLimiter)
     assert application.polling is True
     settings = application.bot_data["settings"]
     assert settings.telegram_bot_token.get_secret_value() == "123:abc"
