@@ -61,6 +61,7 @@ from .images import handle_photo, image_mode
 from .logging_utils import configure_logging, user_error_text
 from .mcp_tools import MCPRegistry
 from .poll import poll_cmd
+from .rate_limit import OutboundRateLimiter
 from .sector_context import SectorContext
 from .settings import LLM_PROVIDERS, LOG_LEVELS, Settings
 from .summarize import summarize_cmd
@@ -245,6 +246,11 @@ def main(argv: list[str] | None = None) -> None:
         .read_timeout(30.0)
         .write_timeout(60.0)
         .pool_timeout(10.0)
+        # Every handler runs concurrently and a streaming reply repaints as
+        # tokens arrive. Throttle sends and edits per chat and group, keep live
+        # drafts and typing on their own action budget, and leave headroom in
+        # the group's new-message quota for actual replies.
+        .rate_limiter(OutboundRateLimiter())
         .build()
     )
     application.bot_data["settings"] = settings

@@ -1,21 +1,58 @@
 import asyncio
 import contextlib
+import itertools
 import logging
 from collections.abc import AsyncIterator
 
 from telegram import Message, MessageEntity
-from telegram.error import BadRequest, NetworkError, TelegramError
+from telegram.error import BadRequest, Forbidden, InvalidToken, NetworkError, RetryAfter, TelegramError
 
 from .chat_metadata import strip_internal_envelope
 from .debounce import commit_or_stop
 from .logging_utils import user_error_text
 from .message_text import message_text
-from .retry import retry_on_network_error
+from .retry import MAX_FINAL_RETRY_AFTER, MAX_RETRY_AFTER, retry_after_seconds, retry_on_network_error
 from .sector_context import SectorContext
 from .telegram_format import render_chunks, render_preview, telegram_entities
 from .usage import record_usage, usage_details
 
 logger = logging.getLogger(__name__)
+
+#: Draft IDs only need to be unique within a chat while a draft exists. A
+#: process-wide counter is simpler than deriving one from the incoming message,
+#: which an edit can reuse.
+_DRAFT_IDS = itertools.count(1)
+
+
+def _is_private_source(source) -> bool:
+    """Whether a message came from a private chat, without requiring a Chat type."""
+    chat = getattr(source, "chat", None)
+    chat_type = getattr(chat, "type", None)
+    if chat_type is not None:
+        return str(chat_type) == "private"
+    chat_id = getattr(source, "chat_id", None)
+    return type(chat_id) is int and chat_id > 0
+
+
+def _is_group_chat(chat_id) -> bool:
+    """Groups, supergroups and channels all use negative or @username IDs."""
+    return (type(chat_id) is int and chat_id < 0) or isinstance(chat_id, str)
+
+
+def _preview_interval(settings, *, draft: bool, group: bool) -> float:
+    """The effective minimum time between preview updates.
+
+    Telegram shares edit and send limits, so a preview cannot be faster than
+    the chat's content budget. Groups get a slower floor because their budget
+    is 20 per minute and a stream should not spend all of it on previews.
+    """
+    if draft:
+        floor = settings.streaming_draft_interval_sec
+    elif group:
+        floor = settings.streaming_group_min_interval_sec
+    else:
+        floor = settings.streaming_private_min_interval_sec
+    return max(settings.streaming_interval_sec, floor)
 
 
 class LazyReply:
@@ -24,6 +61,11 @@ class LazyReply:
     The first write sends a reply; later writes edit it. A turn that never
     produces visible text, such as one that only sends a poll, leaves nothing
     behind in the chat.
+
+    In a private chat it can use Telegram's live drafts instead: previews are
+    ephemeral and the final delivery sends a normal message, which replaces
+    the draft. If drafts are unavailable, it falls back to editing a sent
+    message for the rest of the turn.
     """
 
     def __init__(self, context: SectorContext, source=None, *, message=None):
@@ -35,6 +77,9 @@ class LazyReply:
         #: The last streamed response was not fully delivered. Its text must not
         #: be replaced by a fallback such as "empty response".
         self.failed = False
+        #: Preview through ``sendMessageDraft`` instead of editing a message.
+        self.draft = False
+        self.draft_id = next(_DRAFT_IDS)
 
     @classmethod
     def wrap(cls, context: SectorContext, target) -> "LazyReply":
@@ -59,26 +104,75 @@ class LazyReply:
                     return thread if type(thread) is int else None
         return None
 
-    async def notify(self, text: str) -> bool:
-        """Best-effort status or error text; never raises a Telegram error.
+    def can_use_drafts(self) -> bool:
+        """Whether this turn should preview through native live drafts."""
+        return (
+            self.message is None
+            and self.source is not None
+            and self.context.settings.streaming_drafts
+            and hasattr(self.context.bot, "send_message_draft")
+            and _is_private_source(self.source)
+        )
 
-        If this reply already shows text, the notice is posted as a new message
-        instead of replacing what the user is reading.
-        """
-        if self.message is None and self.source is None:
-            # No chat to post into (a reply built without a source).
-            return False
+    def _draft_kwargs(self, text: str, entities: list[MessageEntity] | None) -> dict:
+        kwargs = {
+            "chat_id": self.chat_id,
+            "draft_id": self.draft_id,
+            "text": text,
+            "entities": entities or None,
+        }
+        thread_id = self.message_thread_id
+        if type(thread_id) is int:
+            kwargs["message_thread_id"] = thread_id
+        return kwargs
+
+    def _draft_unavailable(self, error: TelegramError) -> bool:
+        logger.warning("Draft streaming is unavailable (%s); falling back to message edits", error)
+        self.draft = False
+        return False
+
+    async def _write_draft(self, text: str, entities: list[MessageEntity] | None) -> bool:
         try:
-            if self.message is not None and self.source is not None:
-                commit_or_stop(self.context)
-                sent = await self.source.reply_text(text)
-                self.context.remember_sent(sent)
-            else:
-                await self.write(text, delivered=False)
-            return True
-        except TelegramError as error:
-            logger.error("Could not post a notice to the chat: %s", error)
-            return False
+            await self.context.bot.send_message_draft(**self._draft_kwargs(text, entities))
+        except BadRequest as error:
+            if "not modified" in str(error).lower():
+                return True
+            if entities:
+                # Let the caller retry the same text without formatting.
+                raise
+            return self._draft_unavailable(error)
+        except (Forbidden, InvalidToken) as error:
+            # A local Bot API server older than the draft method answers 404,
+            # which PTB reports as InvalidToken. The chat can still be edited.
+            return self._draft_unavailable(error)
+        return True
+
+    async def _reply(self, text: str, entities: list[MessageEntity] | None = None):
+        try:
+            return await self.source.reply_text(text, entities=entities)
+        except BadRequest as error:
+            if "replied not found" not in str(error).lower() and "reply message not found" not in str(error).lower():
+                raise
+            logger.warning("Reply target was deleted; sending the answer without a reply")
+            # PTB's shortcut carries direct-message and business routing fields
+            # that a raw bot.send_message would drop.
+            return await self.source.reply_text(text, entities=entities, do_quote=False)
+
+    async def _write_real(self, text: str, entities: list[MessageEntity] | None, *, delivered: bool = True):
+        if self.message is not None:
+            result = await self.message.edit_text(text, entities=entities)
+            if delivered:
+                self.delivered = True
+            return result
+        sent = await self._reply(text, entities)
+        if sent is not None:
+            self.message = sent
+            if delivered:
+                self.delivered = True
+            self.context.remember_sent(sent)
+            # Tracked so a cursor left behind by a failed edit can be removed.
+            self.context.remember_placeholder(sent)
+        return sent
 
     async def write(
         self,
@@ -91,28 +185,42 @@ class LazyReply:
         # turn while its first send is in flight, and a write queued by a turn
         # that was just superseded never goes out.
         commit_or_stop(self.context)
-        if self.message is not None:
-            result = await self.message.edit_text(text, entities=entities)
-            if delivered:
-                self.delivered = True
-            return result
+        if not text.strip():
+            return None
+        if self.draft and self.message is None:
+            if await self._write_draft(text, entities):
+                return True
+        return await self._write_real(text, entities, delivered=delivered)
+
+    async def send_real(self, text: str, entities: list[MessageEntity] | None = None, *, delivered: bool = True):
+        """Post a normal message; used for the final delivery of a draft stream."""
+        commit_or_stop(self.context)
+        self.draft = False
+        return await self._write_real(text, entities, delivered=delivered)
+
+    async def notify(self, text: str) -> bool:
+        """Best-effort status or error text; never raises a Telegram error.
+
+        If this reply already shows text, the notice is posted as a new message
+        instead of replacing what the user is reading.
+        """
+        if self.message is None and self.source is None:
+            # No chat to post into (a reply built without a source).
+            return False
         try:
-            sent = await self.source.reply_text(text, entities=entities)
-        except BadRequest as error:
-            if "replied not found" not in str(error).lower() and "reply message not found" not in str(error).lower():
-                raise
-            logger.warning("Reply target was deleted; sending the answer without a reply")
-            # PTB's shortcut carries direct-message and business routing fields
-            # that a raw bot.send_message would drop.
-            sent = await self.source.reply_text(text, entities=entities, do_quote=False)
-        if sent is not None:
-            self.message = sent
-            if delivered:
-                self.delivered = True
-            self.context.remember_sent(sent)
-            # Tracked so a cursor left behind by a failed edit can be removed.
-            self.context.remember_placeholder(sent)
-        return sent
+            if self.source is not None:
+                commit_or_stop(self.context)
+                if self.message is not None:
+                    sent = await self._reply(text)
+                    self.context.remember_sent(sent)
+                else:
+                    await self.send_real(text, delivered=False)
+            else:
+                await self.write(text, delivered=False)
+            return True
+        except TelegramError as error:
+            logger.error("Could not post a notice to the chat: %s", error)
+            return False
 
 
 def _payload_key(text: str, entities: list[MessageEntity] | None) -> tuple:
@@ -135,15 +243,21 @@ async def handle_streaming_response(
     allow_empty: bool = False,
 ) -> str:
     reply = LazyReply.wrap(context, response_message)
+    reply.draft = reply.can_use_drafts()
     response = ""
     buffer = ""
     last_sent = None
     last_update = asyncio.get_running_loop().time()
+    preview_paused_until = 0.0
     update_task = None
     saw_chunk = False
+    saw_preview = False
     ended_with_falsy = False
     finish_reason = None
     paused = False
+    # The last preview did not reach Telegram because of a flood window. It is
+    # not a failed stream: the next due tick should try again after the pause.
+    preview_skipped = False
     entities_ok = True
     usage_chunk = None
     markdown_enabled = context.settings.markdown
@@ -154,9 +268,11 @@ async def handle_streaming_response(
     # Texts of the messages the final delivery got onto the screen.
     delivered_parts: list[str] = []
     reply.failed = False
+    group_chat = _is_group_chat(reply.chat_id)
+    preview_interval = _preview_interval(context.settings, draft=reply.draft, group=group_chat)
 
-    async def edit(text: str, entities: list[MessageEntity] | None) -> bool:
-        nonlocal last_sent, last_update, entities_ok
+    async def edit(text: str, entities: list[MessageEntity] | None, *, final: bool = False) -> bool:
+        nonlocal last_sent, last_update, entities_ok, preview_paused_until, preview_skipped
         key = _payload_key(text, entities)
         if not text.strip() or key == last_sent:
             return True
@@ -165,7 +281,15 @@ async def handle_streaming_response(
                 lambda: reply.write(text, entities or None),
                 what="Telegram edit",
                 delays=(2.0, 5.0),
+                retry_after_waits=final,
+                max_retry_after=MAX_FINAL_RETRY_AFTER if final else MAX_RETRY_AFTER,
             )
+        except RetryAfter as error:
+            delay = retry_after_seconds(error)
+            preview_paused_until = asyncio.get_running_loop().time() + delay + 0.1
+            preview_skipped = True
+            logger.warning("Telegram preview hit flood control; pausing updates for %.0fs", delay)
+            return False
         except BadRequest as error:
             if "not modified" in str(error).lower():
                 last_sent = key
@@ -175,7 +299,7 @@ async def handle_streaming_response(
                 # same text plainly and stop attaching entities to this reply.
                 entities_ok = False
                 logger.warning("Telegram rejected formatted text (%s); falling back to plain", error)
-                return await edit(text, None)
+                return await edit(text, None, final=final)
             logger.error("Error updating message: %s", error)
             return False
         except Exception as error:
@@ -196,6 +320,28 @@ async def handle_streaming_response(
         text, entities = render_preview(strip_internal_envelope(response), enabled=markdown_enabled, cursor=cursor)
         return await edit(text, telegram_entities(entities) if entities_ok else None)
 
+    async def send_first(text: str, entities) -> bool:
+        """Post the first real message when the preview was only a draft."""
+        nonlocal entities_ok
+        try:
+            sent = await retry_on_network_error(
+                lambda: reply.send_real(text, entities or None),
+                what="Telegram message",
+                delays=(2.0, 5.0),
+                retry_after_waits=True,
+                max_retry_after=MAX_FINAL_RETRY_AFTER,
+            )
+        except BadRequest as error:
+            if not entities:
+                logger.error("%s message was rejected: %s", log_prefix, error)
+                return False
+            entities_ok = False
+            logger.warning("Telegram rejected formatted text (%s); falling back to plain", error)
+            return await send_first(text, None)
+        if sent is None:
+            return False
+        return True
+
     async def send_part(text: str, entities) -> bool:
         """Send one continuation message; formatting is dropped if Telegram rejects it."""
         kwargs = {"chat_id": reply.chat_id, "text": text, "entities": entities}
@@ -207,6 +353,8 @@ async def handle_streaming_response(
                 lambda: context.bot.send_message(**kwargs),
                 what="Telegram message",
                 delays=(2.0, 5.0),
+                retry_after_waits=True,
+                max_retry_after=MAX_FINAL_RETRY_AFTER,
             )
         except BadRequest as error:
             if not entities:
@@ -233,7 +381,11 @@ async def handle_streaming_response(
             return True
 
         text, entities = chunks[0]
-        if not await edit(text, telegram_entities(entities) if entities_ok else None):
+        rendered_entities = telegram_entities(entities) if entities_ok else None
+        if reply.draft and reply.message is None:
+            if not await send_first(text, rendered_entities):
+                return False
+        elif not await edit(text, rendered_entities, final=True):
             return False
         # The cursor is gone from the first message; a later part failing does
         # not put it back.
@@ -269,7 +421,7 @@ async def handle_streaming_response(
         if not chunks:
             return
         text, entities = chunks[0]
-        if await edit(text, telegram_entities(entities) if entities_ok else None):
+        if await edit(text, telegram_entities(entities) if entities_ok else None, final=True):
             final_edit_ok = True
 
     try:
@@ -287,15 +439,26 @@ async def handle_streaming_response(
                 buffer += message_text(chunk)
 
             current_time = asyncio.get_running_loop().time()
-            if not paused and (
-                current_time - last_update >= context.settings.streaming_interval_sec
-                or len(buffer) >= context.settings.streaming_chunk_size
-            ):
+            first_preview = (
+                not saw_preview
+                and context.settings.streaming_chunk_size
+                and len(buffer) >= context.settings.streaming_chunk_size
+            )
+            due = current_time - last_update >= preview_interval
+            if not paused and current_time >= preview_paused_until and (due or first_preview):
                 if update_task and not await update_task:
-                    # Keep consuming the model stream so the final flush can
-                    # still deliver the whole answer.
-                    paused = True
-                if not paused:
+                    if preview_skipped:
+                        # A flood pause is not a failed stream. Drop the stale
+                        # task and try again when the window expires.
+                        preview_skipped = False
+                        update_task = None
+                    else:
+                        # Keep consuming the model stream so the final flush can
+                        # still deliver the whole answer.
+                        paused = True
+                if not paused and asyncio.get_running_loop().time() >= preview_paused_until:
+                    preview_skipped = False
+                    saw_preview = True
                     update_task = asyncio.create_task(update_message())
 
         if update_task:
@@ -344,7 +507,7 @@ async def handle_streaming_response(
             update_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await update_task
-        if reply.message is not None and reply.source is not None:
+        if reply.source is not None and (reply.message is not None or reply.draft):
             if not final_edit_ok:
                 # Nothing complete is on screen yet: finish the partial text.
                 # A reply that was already delivered must never be sent again.

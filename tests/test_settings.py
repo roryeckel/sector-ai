@@ -48,6 +48,29 @@ def test_defaults_match_the_shipped_configuration(make_settings):
     assert settings.system_prompts.vision == VISION_SYSTEM_PROMPT
 
 
+def test_streaming_defaults_match_the_shipped_configuration():
+    settings = env_only()
+
+    assert settings.streaming_drafts is True
+    assert settings.streaming_private_min_interval_sec == 1.0
+    assert settings.streaming_group_min_interval_sec == 4.0
+    assert settings.streaming_draft_interval_sec == 2.0
+
+
+def test_streaming_transport_can_be_configured(monkeypatch):
+    monkeypatch.setenv("SECTOR_AI_STREAMING_DRAFTS", "false")
+    monkeypatch.setenv("SECTOR_AI_STREAMING_PRIVATE_MIN_INTERVAL_SEC", "2.5")
+    monkeypatch.setenv("SECTOR_AI_STREAMING_GROUP_MIN_INTERVAL_SEC", "6")
+    monkeypatch.setenv("SECTOR_AI_STREAMING_DRAFT_INTERVAL_SEC", "3")
+
+    settings = env_only()
+
+    assert settings.streaming_drafts is False
+    assert settings.streaming_private_min_interval_sec == 2.5
+    assert settings.streaming_group_min_interval_sec == 6.0
+    assert settings.streaming_draft_interval_sec == 3.0
+
+
 def test_token_is_secret_and_hidden_from_repr(make_settings):
     settings = make_settings()
 

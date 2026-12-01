@@ -68,7 +68,16 @@ def make_settings():
     """
 
     def _make(**overrides) -> Settings:
-        return Settings(telegram_bot_token=TEST_TOKEN, _env_file=None, **overrides)
+        # Streaming tests need deterministic cadence and the edit transport by
+        # default; tests that exercise drafts or the safety floors opt in.
+        defaults = {
+            "streaming_drafts": False,
+            "streaming_private_min_interval_sec": 0,
+            "streaming_group_min_interval_sec": 0,
+            "streaming_draft_interval_sec": 0,
+        }
+        defaults.update(overrides)
+        return Settings(telegram_bot_token=TEST_TOKEN, _env_file=None, **defaults)
 
     return _make
 
@@ -494,6 +503,7 @@ def make_application(settings, model=None, bot_id: int = 42, username: str = "te
             id=bot_id,
             get_me=get_me,
             send_message=AsyncMock(return_value=SimpleNamespace(message_id=0)),
+            send_message_draft=AsyncMock(return_value=True),
             delete_message=AsyncMock(),
             set_message_reaction=AsyncMock(return_value=True),
             set_my_commands=AsyncMock(return_value=True),
