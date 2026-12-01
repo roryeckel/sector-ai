@@ -22,10 +22,26 @@ from telegram.ext import (
 )
 
 from . import __version__
-from .admin import clear_cmd, compact_cmd, model_callback, models_cmd, system_prompt_cmd, temperature_cmd, usage_cmd
+from .admin import (
+    clear_cmd,
+    compact_cmd,
+    is_admin,
+    model_callback,
+    models_cmd,
+    system_prompt_cmd,
+    temperature_cmd,
+    usage_cmd,
+)
 from .agent import run_agent
 from .audio import handle_audio, transcription_enabled
 from .autoreply import autoreply_cmd
+from .bot_profile import (
+    ADMIN_MENU_REFRESHED_KEY,
+    ADMIN_MENU_REFRESHING_KEY,
+    help_text,
+    refresh_admin_menu,
+    schedule_bot_profile,
+)
 from .characterize import characterize_cmd
 from .chat import chat_cmd
 from .chat_events import (
@@ -65,9 +81,43 @@ ALLOWED_UPDATES = [
 ]
 
 
-# Command handler for /start
+# Onboarding commands: /start and /help
+async def _send_help(update: Update, context: SectorContext) -> None:
+    """Show the command list, adding the admin section for a private admin."""
+    private = getattr(getattr(update, "effective_chat", None), "type", None) == "private"
+    admin = private and is_admin(update, context.settings)
+    await update.message.reply_text(help_text(admin=admin))
+    if admin:
+        # Reply first: repairing the menu is useful, but it must not delay the
+        # user-visible answer when Telegram is slow.
+        await _refresh_admin_menu_once(update, context)
+
+
+async def _refresh_admin_menu_once(update: Update, context: SectorContext) -> None:
+    """Give an admin their full menu once per process, even after a failed startup sync."""
+    user_id = getattr(getattr(update, "effective_user", None), "id", None)
+    if not isinstance(user_id, int):
+        return
+    refreshed = context.bot_data.setdefault(ADMIN_MENU_REFRESHED_KEY, set())
+    refreshing = context.bot_data.setdefault(ADMIN_MENU_REFRESHING_KEY, set())
+    if user_id in refreshed or user_id in refreshing:
+        return
+    # Mark the call in flight so two concurrent handlers for the same admin do
+    # not both hit setMyCommands. A failure is removed and retried next time.
+    refreshing.add(user_id)
+    try:
+        if await refresh_admin_menu(context.bot, user_id):
+            refreshed.add(user_id)
+    finally:
+        refreshing.discard(user_id)
+
+
 async def start_cmd(update: Update, context: SectorContext) -> None:
-    await update.message.reply_text("Hi! I'm a bot that can chat with you. Use /chat to start a conversation.")
+    await _send_help(update, context)
+
+
+async def help_cmd(update: Update, context: SectorContext) -> None:
+    await _send_help(update, context)
 
 
 # Message handler for non-command messages
@@ -187,6 +237,9 @@ def main(argv: list[str] | None = None) -> None:
         Application.builder()
         .token(settings.telegram_bot_token.get_secret_value())
         .context_types(context_types)
+        # Apply the command menus, descriptions and menu button alongside
+        # polling, so a slow Telegram call does not delay the first update.
+        .post_init(schedule_bot_profile)
         # Photo/document uploads need more than the library's 5-second default.
         .connect_timeout(15.0)
         .read_timeout(30.0)
@@ -252,6 +305,7 @@ def main(argv: list[str] | None = None) -> None:
     # events take it too.
     application.add_handler(MessageHandler(MESSAGE_EDIT_FILTER, handle_edited_message, block=False))
     application.add_handler(CommandHandler("start", start_cmd, block=False))
+    application.add_handler(CommandHandler("help", help_cmd, block=False))
     application.add_handler(CommandHandler("chat", chat_cmd, block=False))
     application.add_handler(CommandHandler("summarize", summarize_cmd, block=False))
     application.add_handler(CommandHandler("poll", poll_cmd, block=False))

@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
+from telegram.error import BadRequest
 from telegram.ext import (
     CallbackQueryHandler,
     ChatMemberHandler,
@@ -16,10 +17,12 @@ from telegram.ext import (
 )
 
 from sector_ai import __main__ as entrypoint
-from sector_ai.__main__ import error_handler, handle_message, start_cmd
+from sector_ai.__main__ import error_handler, handle_message, help_cmd, start_cmd
+from sector_ai.bot_profile import ADMIN_COMMANDS, COMMAND_NAMES, USER_COMMANDS, help_text
 
 EXPECTED_COMMANDS = {
     "start",
+    "help",
     "chat",
     "summarize",
     "poll",
@@ -41,15 +44,81 @@ EXPECTED_COMMANDS = {
 }
 
 
-async def test_start_sends_intro(make_context, make_update):
+async def test_start_shows_public_commands(make_context, make_update):
     context = make_context("unused")
     update = make_update(text="/start")
 
     await start_cmd(update, context)
 
-    assert update.message.texts("reply_text") == [
-        "Hi! I'm a bot that can chat with you. Use /chat to start a conversation."
-    ]
+    assert update.message.texts("reply_text") == [help_text(admin=False)]
+
+
+async def test_username_only_admin_gets_the_menu_on_first_private_help(make_context, make_update, make_settings):
+    settings = make_settings(admin_usernames=["testuser"], admin_user_ids=[])
+    context = make_context("unused", settings=settings)
+    update = make_update(text="/help")
+
+    await help_cmd(update, context)
+
+    assert "Admin commands:" in update.message.last_text()
+    assert context.bot.set_my_commands.await_count == 1
+    assert context.bot.set_my_commands.await_args.kwargs["scope"].chat_id == 99
+
+
+async def test_group_help_does_not_expose_admin_commands(make_context, make_update, make_settings):
+    settings = make_settings(admin_user_ids=[99])
+    context = make_context("unused", settings=settings)
+    update = make_update(text="/help")
+    update.effective_chat.type = "supergroup"
+
+    await help_cmd(update, context)
+
+    shown = update.message.last_text()
+    assert "Admin commands:" not in shown
+    assert "/models" not in shown
+    context.bot.set_my_commands.assert_not_awaited()
+
+
+async def test_failed_admin_menu_refresh_is_retried(make_context, make_update, make_settings):
+    settings = make_settings(admin_user_ids=[99])
+    context = make_context("unused", settings=settings)
+    context.bot.set_my_commands.side_effect = [BadRequest("temporary"), True]
+    update = make_update(text="/help")
+
+    await help_cmd(update, context)
+    await help_cmd(update, context)
+
+    assert context.bot.set_my_commands.await_count == 2
+    assert 99 in context.bot_data["admin_menu_refreshed"]
+
+
+async def test_admin_without_a_numeric_id_does_not_scope_a_menu(make_context, make_update, make_settings):
+    settings = make_settings(admin_usernames=["testuser"], admin_user_ids=[])
+    context = make_context("unused", settings=settings)
+    update = make_update(text="/help")
+    update.effective_user = SimpleNamespace(username="testuser", id=None)
+
+    await help_cmd(update, context)
+
+    assert "Admin commands:" in update.message.last_text()
+    context.bot.set_my_commands.assert_not_awaited()
+
+
+async def test_help_shows_admin_commands_and_refreshes_menu_once(make_context, make_update, make_settings):
+    settings = make_settings(admin_user_ids=[99])
+    context = make_context("unused", settings=settings)
+    update = make_update(text="/help")
+
+    await help_cmd(update, context)
+    await help_cmd(update, context)
+
+    shown = update.message.last_text()
+    assert "Admin commands:" in shown
+    assert "/models [page] — Choose the model" in shown
+    # The first call repairs a menu that could not be set at startup; the
+    # second must not spend another API call.
+    assert context.bot.set_my_commands.await_count == 1
+    assert context.bot.set_my_commands.await_args.kwargs["scope"].chat_id == 99
 
 
 async def test_handle_message_records_reply_to_bot(make_context, make_update, monkeypatch):
@@ -216,6 +285,10 @@ class FakeBuilder:
     def pool_timeout(self, timeout):
         return self
 
+    def post_init(self, callback):
+        self.application.post_init_callback = callback
+        return self
+
     def build(self):
         return self.application
 
@@ -234,6 +307,18 @@ def test_main_registers_every_command(tmp_path, monkeypatch):
             commands |= set(handler.commands)
 
     assert commands == EXPECTED_COMMANDS
+    # The command menu is maintained in bot_profile; it must not drift from
+    # the handlers registered here, and an admin-only handler must never land
+    # in the public scope.
+    assert COMMAND_NAMES == EXPECTED_COMMANDS
+    admin_commands = set()
+    public_commands = set()
+    for handler in application.handlers:
+        if isinstance(handler, CommandHandler):
+            target = admin_commands if getattr(handler.callback, "is_admin_only", False) else public_commands
+            target.update(handler.commands)
+    assert admin_commands == {command.command for command in ADMIN_COMMANDS}
+    assert public_commands == {command.command for command in USER_COMMANDS}
     assert any(isinstance(handler, CallbackQueryHandler) for handler in application.handlers)
     # Edits, text, photos, animations, GIF documents, chat events, voice/audio.
     assert len([handler for handler in application.handlers if isinstance(handler, MessageHandler)]) == 7
@@ -256,6 +341,7 @@ def test_main_registers_every_command(tmp_path, monkeypatch):
     )
     assert not {"chat_member", "message_reaction"} & set(application.allowed_updates)
     assert application.error_handler is error_handler
+    assert application.post_init_callback is entrypoint.schedule_bot_profile
     assert application.polling is True
     settings = application.bot_data["settings"]
     assert settings.telegram_bot_token.get_secret_value() == "123:abc"

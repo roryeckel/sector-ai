@@ -111,11 +111,17 @@ Prompt assembly keeps static instructions and retained history before the changi
 
 MCP is opt-in through a separate JSON file, with explicit tool allowlists and optional chat restrictions. See [agent configuration and behavior](docs/agent.md) and [`mcp.example.json`](mcp.example.json).
 
-This project uses the `python-telegram-bot` library, with various command handlers and message handlers to manage different interactions. Below is a summary of each command:
+This project uses the `python-telegram-bot` library, with various command handlers and message handlers to manage different interactions. At startup the bot also registers its command menu with Telegram: everyone sees the public commands, and each numeric ID in `SECTOR_AI_ADMIN_USER_IDS` sees the admin commands in their private chat once Telegram knows that chat. The same pass sets the bot's description and short description, and resets the menu button to the command list. A username-only admin, or an admin who has not started the bot yet, gets the admin menu after their first private `/start` or `/help`, because the bot learns their numeric ID from that update. A failed profile update is logged without stopping polling; the next restart retries it, and a failed admin menu is repaired on that admin's next private `/start` or `/help`.
 
-### Introduction (`/start`)
-- **Description**: Sends a welcome message introducing the bot and its basic commands.
+Below is a summary of each command:
+
+### Start (`/start`)
+- **Description**: Shows the command reference. In a private chat it includes the admin commands when the sender is an admin.
 - **Usage**: `/start`
+
+### Help (`/help`)
+- **Description**: Shows the same command reference as `/start`, with the same private-chat admin section.
+- **Usage**: `/help`
 
 ### Generate Response (`/chat`)
 - **Description**: Initiates or continues a chat interaction with the user, using AI to generate responses based on the context of the conversation.
@@ -174,20 +180,21 @@ This project uses the `python-telegram-bot` library, with various command handle
 - **Description**: Resets the context of the conversation, effectively starting a new chat from scratch.
 - **Usage**: `/clear`
 
-### View This Model (`/model`)
-- **Description**: Displays information about the current AI model being used by the bot.
-- **Usage**: `/model`
-
 ### Set System Prompt (Admin Only) (`/system`)
 - **Description**: Allows administrators to set or modify the system prompt that guides the behavior of the AI within the chat context.
 - **Usage**: `/system [prompt]` where `[prompt]` is the new system message you want the bot to follow.
 
 ### Generate System Prompt (Admin Only) (`/characterize`)
-- **Description**: Similar to setting a system prompt but might be used for generating more detailed or specialized instructions for the AI based on specific user requirements.
+- **Description**: Uses the model to write a system prompt from the requested persona, then replaces this chat's system prompt with it and clears the conversation history.
 - **Usage**: `/characterize [details]` where `[details]` are a thing for the LLM to roleplay as.
+
+### Set the Model Temperature (Admin Only) (`/temperature`)
+- **Description**: Sets the model temperature for subsequent replies in every chat. Call it without a value to clear the setting and use the model's default.
+- **Usage**: `/temperature [value]`
 
 ### Set the Model (Admin Only) (`/models`)
 - **Description**: Lists available models in pages of 40 and switches the bot to the selected one. Use `/models 2` to open a later page directly.
+- **Usage**: `/models [page]`
 
 ## Getting Started
 
@@ -283,8 +290,8 @@ Bot settings come from environment variables, an optional `.env` file in the wor
 | `SECTOR_AI_TRANSCRIPTION_MAX_BYTES` | `20971520` | Largest file uploaded for transcription, in bytes. |
 | `SECTOR_AI_ALBUM_WAIT` | `1.5` | Seconds to collect an album before answering it as one turn. |
 | `SECTOR_AI_DEBOUNCE_MAX_RESTARTS` | `3` | How many times a newer relevant message, or an edit, may restart a turn that has not replied yet (`0` disables debouncing). |
-| `SECTOR_AI_ADMIN_USERNAMES` | `ex0dus` | Comma separated usernames (without `@`) allowed to use admin commands. |
-| `SECTOR_AI_ADMIN_USER_IDS` | *empty* | Comma separated Telegram user IDs allowed to use admin commands, checked alongside the usernames. Use this for an admin whose account has no username. |
+| `SECTOR_AI_ADMIN_USERNAMES` | `ex0dus` | Comma separated usernames (without `@`) allowed to use admin commands. A username-only admin gets the admin menu after their first private `/start` or `/help`; set `SECTOR_AI_ADMIN_USER_IDS` to try at startup too. |
+| `SECTOR_AI_ADMIN_USER_IDS` | *empty* | Comma separated Telegram user IDs allowed to use admin commands, checked alongside the usernames. Use this for an admin whose account has no username, and to try giving an admin the menu at startup. Telegram only accepts the scope once that private chat is known, so an admin can still get it on their first private `/start` or `/help`. Removing an admin does not clear a menu Telegram has already stored. |
 | `SECTOR_AI_DEFAULT_SVG_SIZE` | `250` | Base size for `/svg`; the rendered PNG is twice this. |
 | `SECTOR_AI_STREAMING_CURSOR` | `🦙` | Cursor shown while a reply streams. |
 | `SECTOR_AI_STREAMING_INTERVAL_SEC` | `0.7` | Minimum seconds between Telegram edits. |
@@ -320,6 +327,6 @@ Context length is detected from the server when possible; see [Context length](#
 
 **Upgrading:** `SECTOR_AI_OLLAMA_CONTEXT_LENGTH` is no longer read. Remove it and configure the context length on the Ollama server or in a Modelfile.
 
-The flags worth changing per run are also on the command line: `--model`, `--vision-model`, `--provider`, `--ollama-url`, `--openai-url`, `--admin` (repeatable), `--log-level` and `--version`. Secrets are intentionally environment-only, so a bot token or API key never lands in shell history or `ps` output.
+The flags worth changing per run are also on the command line: `--model`, `--vision-model`, `--provider`, `--ollama-url`, `--openai-url`, `--admin` and `--admin-id` (both repeatable), `--log-level` and `--version`. Secrets are intentionally environment-only, so a bot token or API key never lands in shell history or `ps` output.
 
 ## Contributions Welcome
