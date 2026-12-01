@@ -395,7 +395,7 @@ the stored message keeps every word.
 Privacy: the transcript is message content and is logged like any other text —
 the success line and the ingestion journal carry the words, as logged prompts
 do. The API key never appears in logs (the endpoint URL itself can appear in
-standard `httpx` request lines, as it does for the main LLM), and errors never
+the HTTP client's request lines, as it does for the main LLM), and errors never
 name the endpoint or key. Sender-defined file names are flattened before they
 are quoted in a marker. There is no outbound speech synthesis, and video or
 generic document messages are not transcribed.

@@ -15,7 +15,7 @@ instead of silently ignoring it.
 
 Transcript text is logged like any other message content: the success line
 records kind, duration, size and model, then the words. Errors never name the
-endpoint or key (the URL itself can appear in standard ``httpx`` request lines,
+endpoint or key (the URL itself can appear in the HTTP client's request lines,
 as it does for the main LLM).
 """
 
@@ -26,7 +26,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-import httpx
+import httpx2
+import openai
 
 from .gifs import find_ffmpeg
 
@@ -51,7 +52,12 @@ FORMAT_REJECTION_STATUSES = {415, 422}
 #: Multipart part headers cannot carry CRLF; a sender-defined MIME type must look like one.
 MIME_TYPE_PATTERN = re.compile(r"^[\w.+-]+/[\w.+-]+$")
 
-# Test hook: an ``httpx.MockTransport`` (or any async transport) used instead
+#: The SDK insists on a credential even when the endpoint needs none; this
+#: placeholder never leaves the process, because the header is omitted per
+#: request when no key is configured.
+NO_AUTH_KEY = "not-needed"
+
+# Test hook: an ``httpx2.MockTransport`` (or any async transport) used instead
 # of a real connection.
 _transport = None
 
@@ -188,13 +194,26 @@ def transcription_enabled(settings) -> bool:
     return bool((getattr(settings, "transcription_base_url", "") or "").strip())
 
 
-def _sanitize(error: Exception) -> str:
-    """A few words about a failed request, without the endpoint or key."""
-    if isinstance(error, httpx.TimeoutException):
-        return "timed out"
-    if isinstance(error, httpx.NetworkError):
-        return "network error"
-    return "request failed"
+def _transcription_failure(error: Exception) -> TranscriptionError | None:
+    """Map an SDK error to our bounded-retry failure, without its details.
+
+    The exception carries the endpoint and sometimes the request body; only the
+    status and its retryability are kept.
+    """
+    if isinstance(error, openai.APIStatusError):
+        status = error.status_code
+        retry_after = _retry_after_seconds(error.response) if status == 429 else None
+        return TranscriptionError(
+            f"HTTP {status}",
+            retryable=status == 429 or status >= 500,
+            status=status,
+            retry_after=retry_after,
+        )
+    if isinstance(error, openai.APITimeoutError):
+        return TranscriptionError("timed out", retryable=True)
+    if isinstance(error, openai.APIConnectionError):
+        return TranscriptionError("network error", retryable=True)
+    return None
 
 
 def _retry_after_seconds(response) -> float | None:
@@ -208,28 +227,23 @@ def _retry_after_seconds(response) -> float | None:
         return None
 
 
-async def _request_transcription(client, url, headers, data, *, filename: str, mime_type: str, model: str) -> str:
-    """One POST to ``/audio/transcriptions``; parses ``{"text": "..."}``."""
-    response = await client.post(
-        url,
-        headers=headers,
-        data={"model": model},
-        files={"file": (filename, data, mime_type)},
+async def _request_transcription(client, data, *, filename: str, mime_type: str, model: str, key: str) -> str:
+    """One POST to ``/audio/transcriptions``; reads the ``text`` field."""
+    # The SDK refuses to build a request without a credential. With no key
+    # configured the header is omitted explicitly, so an unauthenticated
+    # endpoint sees exactly what it saw before: no Authorization header.
+    extra_headers = None if key else {"Authorization": openai.Omit()}
+    response = await client.audio.transcriptions.create(
+        file=(filename, data, mime_type),
+        model=model,
+        extra_headers=extra_headers,
     )
-    status = response.status_code
-    if not 200 <= status < 300:
-        # Only a 3xx without a redirect target reaches here; like a 4xx other
-        # than 429 it is final.
-        retryable = status == 429 or status >= 500
-        retry_after = _retry_after_seconds(response) if status == 429 else None
-        raise TranscriptionError(f"HTTP {status}", retryable=retryable, status=status, retry_after=retry_after)
-    try:
-        payload = response.json()
-    except ValueError:
-        raise TranscriptionError("invalid response", status=response.status_code) from None
-    text = payload.get("text") if isinstance(payload, dict) else None
+    if isinstance(response, str):
+        # A 200 whose body is not the JSON document the endpoint promises.
+        raise TranscriptionError("invalid response")
+    text = getattr(response, "text", None)
     if not isinstance(text, str):
-        raise TranscriptionError("response without text", status=response.status_code)
+        raise TranscriptionError("response without text")
     return text
 
 
@@ -260,27 +274,37 @@ async def transcribe_bytes(data: bytes, *, filename: str, mime_type: str, settin
     name neither the endpoint nor the key.
     """
     url = transcription_url(settings.transcription_base_url)
+    base = url[: -len("/audio/transcriptions")]
     model = (getattr(settings, "transcription_model", "") or "").strip()
     key = transcription_key(settings)
-    headers = {"Authorization": f"Bearer {key}"} if key else {}
     timeout = float(settings.transcription_timeout)
-    for attempt in range(2):
-        try:
-            async with httpx.AsyncClient(timeout=timeout, transport=_transport) as client:
+    # The SDK's own retries, redirects and timeouts are all replaced by ours:
+    # max_retries=0, a client that does not follow a 3xx, and transcription_timeout.
+    async with httpx2.AsyncClient(timeout=timeout, transport=_transport, follow_redirects=False) as http_client:
+        client = openai.AsyncOpenAI(
+            base_url=base,
+            api_key=key or NO_AUTH_KEY,
+            max_retries=0,
+            http_client=http_client,
+        )
+        for attempt in range(2):
+            try:
                 return await _request_transcription(
-                    client, url, headers, data, filename=filename, mime_type=mime_type, model=model
+                    client, data, filename=filename, mime_type=mime_type, model=model, key=key
                 )
-        except TranscriptionError as error:
-            if not error.retryable or attempt == 1:
-                raise
-            failure = error
-        except httpx.HTTPError as error:
-            failure = TranscriptionError(_sanitize(error), retryable=True)
-            if attempt == 1:
-                raise failure from None
-        # One bounded retry, then the failure is recorded on the message.
-        await asyncio.sleep(_retry_delay(failure))
-    raise failure
+            except TranscriptionError as error:
+                if not error.retryable or attempt == 1:
+                    raise
+                failure = error
+            except openai.OpenAIError as error:
+                failure = _transcription_failure(error)
+                if failure is None:
+                    raise
+                if not failure.retryable or attempt == 1:
+                    raise failure from None
+            # One bounded retry, then the failure is recorded on the message.
+            await asyncio.sleep(_retry_delay(failure))
+        raise failure
 
 
 def convert_to_wav(data: bytes, *, timeout: float, ffmpeg: str) -> bytes:

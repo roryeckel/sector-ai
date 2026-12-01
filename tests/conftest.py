@@ -16,6 +16,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, PropertyMock
 
 import httpx
+import httpx2
 import pytest
 from langchain_core.language_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
@@ -46,6 +47,16 @@ def _no_network(monkeypatch):
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", refuse)
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", refuse_async)
+
+    # The OpenAI SDK uses httpx2, a separate package, so one guard is not enough.
+    def refuse2(self, request):
+        raise httpx2.ConnectError("network disabled in tests", request=request)
+
+    async def refuse_async2(self, request):
+        refuse2(self, request)
+
+    monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", refuse2)
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", refuse_async2)
 
 
 @pytest.fixture

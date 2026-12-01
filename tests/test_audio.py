@@ -9,7 +9,7 @@ import asyncio
 import logging
 from unittest.mock import AsyncMock
 
-import httpx
+import httpx2 as httpx
 import pytest
 from langchain_core.messages import HumanMessage
 
