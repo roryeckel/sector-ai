@@ -735,6 +735,31 @@ async def test_a_hostile_mime_type_cannot_inject_part_headers(
     assert context.chat_message_history[-1].content == "Nice song."
 
 
+async def test_a_hanging_endpoint_hits_the_overall_bound(make_settings, make_update, make_voice, monkeypatch):
+    settings = make_settings(**ENABLED, transcription_timeout=60.0)
+    monkeypatch.setattr(audio_module, "_overall_timeout", lambda current: 0.05)
+
+    async def handler(request):
+        request.read()
+        await asyncio.sleep(5)
+        return json_response("late")
+
+    use_transport(monkeypatch, httpx.MockTransport(handler))
+    message = make_update(text=None, voice=make_voice()).message
+
+    [record] = await load_audios([message], settings)
+
+    assert record["status"] == "failed"
+    assert record["error"] == "timed out"
+
+
+def test_a_mime_type_with_a_trailing_newline_is_rejected():
+    from sector_ai.audio import _upload_name
+
+    assert _upload_name({"type": "voice", "mime_type": "audio/ogg\n"}) == ("voice.ogg", "audio/ogg")
+    assert _upload_name({"type": "voice", "mime_type": "audio/ogg"}) == ("voice.ogg", "audio/ogg")
+
+
 async def test_an_empty_download_is_not_reported_as_too_large(make_settings, make_update, make_voice):
     settings = make_settings(**ENABLED)
     message = make_update(text=None, voice=make_voice(data=b"")).message
@@ -837,3 +862,23 @@ async def test_a_topic_voice_turn_is_registered_in_its_own_topic(
     assert stored[1].content == "testuser: hello"
     # The chat-wide store never saw the topic's voice turn.
     assert context.chat_data.get("turns") is None
+
+
+def test_stored_audio_lookup_skips_edit_events(make_context, make_update, make_voice):
+    from langchain_core.messages import HumanMessage
+
+    from sector_ai.engagement import stored_audio_records
+
+    context = make_context()
+    update = make_update(text=None, voice=make_voice(), message_id=7)
+    records = [{"type": "voice", "status": "transcribed", "transcript": "the words"}]
+    context.save_user_message(update.message, audios=records)
+    # A caption edit appends an event entry carrying the same message id.
+    context.chat_message_history.append(
+        HumanMessage(
+            content='{"event": "message_edited", "message_id": 7}',
+            additional_kwargs={"telegram": {"kind": "chat_event", "message_id": 7}},
+        )
+    )
+
+    assert stored_audio_records(context, update.message) == records

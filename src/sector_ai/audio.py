@@ -318,7 +318,8 @@ def _upload_name(record: dict) -> tuple[str, str]:
     headers into the multipart request.
     """
     mime = record.get("mime_type")
-    safe_mime = mime if isinstance(mime, str) and MIME_TYPE_PATTERN.match(mime) else None
+    # fullmatch: ``$`` alone would accept a trailing newline.
+    safe_mime = mime if isinstance(mime, str) and MIME_TYPE_PATTERN.fullmatch(mime) else None
     if record.get("type") == "voice":
         return VOICE_FILENAME, safe_mime or VOICE_MIME_TYPE
     return (
@@ -374,6 +375,15 @@ def _size_text(size) -> str:
     return f"{max(1, size // 1024)} KB"
 
 
+def _overall_timeout(settings) -> float:
+    """The bound for the whole download+transcribe sequence of one message.
+
+    Two request attempts plus a possible conversion. The bound keeps a slow or
+    hanging endpoint from holding the conversation lock indefinitely.
+    """
+    return float(settings.transcription_timeout) * 2 + 10.0
+
+
 async def _transcribe_record(record: dict, message, settings) -> None:
     """Fill ``record`` in place: transcript plus model, or a failure reason.
 
@@ -414,11 +424,8 @@ async def _transcribe_record(record: dict, message, settings) -> None:
         record.update(status="failed", error="too large")
         return
     record["size_bytes"] = len(data)
-    # Two request attempts plus a possible conversion: the overall bound keeps
-    # a slow or hanging endpoint from holding the conversation indefinitely.
-    overall = float(settings.transcription_timeout) * 2 + 10.0
     try:
-        async with asyncio.timeout(overall):
+        async with asyncio.timeout(_overall_timeout(settings)):
             text = await _transcribe_with_fallback(record, data, settings, limit_bytes)
     except TranscriptionError as error:
         record.update(status="failed", error=str(error))

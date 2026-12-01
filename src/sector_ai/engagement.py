@@ -107,6 +107,10 @@ def stored_audio_records(context, message) -> list[dict] | None:
         return None
     for item in reversed(context.chat_message_history):
         metadata = getattr(item, "additional_kwargs", {}).get("telegram") or {}
+        # An edit event carries the edited message's id; the real entry with
+        # the transcript sits earlier.
+        if metadata.get("kind") == "chat_event":
+            continue
         if metadata.get("message_id") == identifier:
             records = getattr(item, "additional_kwargs", {}).get("audio")
             if isinstance(records, list) and records:
