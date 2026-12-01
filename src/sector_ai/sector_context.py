@@ -1604,17 +1604,21 @@ class SectorContext(CallbackContext):
                 media.append(f"{kind} {size} ({frames} frame{'s' if frames != 1 else ''})")
             logger.info("Media in message %s from %s: %s", message_id, event.name, ", ".join(media))
         for record in audios or []:
-            # Duration and status only: transcript text is never logged.
+            # The words are message content, logged like any other text;
+            # a failed record carries its error instead.
             if record.get("status") == "transcribed":
                 outcome = f"transcribed by {record.get('transcribed_by') or 'a transcription model'}"
+                transcript = record.get("transcript")
             else:
                 outcome = f"not transcribed ({record.get('error') or 'no transcript'})"
+                transcript = None
             logger.info(
-                "Audio in message %s from %s: %s, %s",
+                "Audio in message %s from %s: %s, %s%s",
                 message_id,
                 event.name,
                 duration_text(record.get("duration")),
                 outcome,
+                f": {transcript}" if isinstance(transcript, str) and transcript else "",
             )
         # Messages arrive even when autoreply stays silent, so the cap cannot
         # wait for the reply path.

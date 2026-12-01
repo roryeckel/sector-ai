@@ -223,7 +223,7 @@ async def test_voice_is_transcribed_via_the_separate_endpoint(
     use_transport(monkeypatch, canned([json_response("Hello there")], requests))
     update = make_update(text=None, voice=make_voice(duration=4))
 
-    with caplog.at_level(logging.DEBUG, logger="sector_ai.audio"):
+    with caplog.at_level(logging.DEBUG):
         await handle_audio(update, context)
 
     [request] = requests
@@ -242,9 +242,13 @@ async def test_voice_is_transcribed_via_the_separate_endpoint(
     assert stored.additional_kwargs["audio"][0]["status"] == "transcribed"
     # The bot can still answer the turn.
     assert context.chat_message_history[-1].content == "Heard you."
-    # Privacy: the transcript text is never logged, only duration and model.
-    assert not any("Hello there" in record.getMessage() for record in caplog.records)
+    # The transcript is message content: it is logged like any other text.
+    assert any("Hello there" in record.getMessage() for record in caplog.records)
     assert any("whisper-1" in record.getMessage() for record in caplog.records)
+    # Including the ingestion journal line, which text messages never get.
+    assert any(
+        "Audio in message" in record.getMessage() and "Hello there" in record.getMessage() for record in caplog.records
+    )
 
 
 async def test_the_transcript_reaches_the_model_prompt(audio_context, make_update, make_voice, monkeypatch):

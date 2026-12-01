@@ -13,8 +13,10 @@ An empty base URL disables transcription: the message is still stored, with a
 marker saying transcription is unavailable, so the bot can acknowledge it
 instead of silently ignoring it.
 
-Transcript text is conversation content, not log material: only kind,
-duration, size and status are logged. Errors never name the endpoint or key.
+Transcript text is logged like any other message content: the success line
+records kind, duration, size and model, then the words. Errors never name the
+endpoint or key (the URL itself can appear in standard ``httpx`` request lines,
+as it does for the main LLM).
 """
 
 import asyncio
@@ -254,8 +256,7 @@ async def transcribe_bytes(data: bytes, *, filename: str, mime_type: str, settin
 
     Retried on network errors, 429 and 5xx only; a 4xx answer (an auth
     failure, a rejected format) is final. Error details are redacted: they
-    name neither the endpoint nor the key, and transcript text is never
-    logged.
+    name neither the endpoint nor the key.
     """
     url = transcription_url(settings.transcription_base_url)
     model = (getattr(settings, "transcription_model", "") or "").strip()
@@ -352,11 +353,12 @@ async def load_audios(messages, settings) -> list[dict]:
         await _transcribe_record(record, message, settings)
         if record.get("status") == "transcribed":
             logger.info(
-                "Transcribed %s (%s, %s) via %s",
+                "Transcribed %s (%s, %s) via %s: %s",
                 record.get("type"),
                 duration_text(record.get("duration")),
                 _size_text(record.pop("size_bytes", None)),
                 record.get("transcribed_by"),
+                record.get("transcript"),
             )
         elif record.get("status"):
             logger.info(
