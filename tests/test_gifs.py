@@ -1,5 +1,6 @@
 """GIFs as sampled frames: ingestion, markers, fallbacks, tokens and edits."""
 
+import asyncio
 import base64
 import math
 from pathlib import Path
@@ -775,6 +776,34 @@ async def test_an_empty_gif_download_still_uses_the_thumbnail(gif_context, make_
 
     # An empty payload is its own failure reason, not "too large".
     assert "still preview only; empty download" in prompt_text(last_user_prompt(model))
+
+
+async def test_gif_loading_is_bounded_overall(make_settings, monkeypatch):
+    from types import SimpleNamespace
+
+    from sector_ai import gifs as gifs_module
+    from sector_ai.gifs import load_animations
+
+    settings = make_settings()
+    monkeypatch.setattr(gifs_module, "find_ffmpeg", lambda current: "ffmpeg")
+    monkeypatch.setattr(gifs_module, "MEDIA_LOAD_TIMEOUT", 0.05)
+
+    async def get_file(read_timeout=None, connect_timeout=None):
+        async def download_as_bytearray():
+            await asyncio.sleep(5)
+            return bytearray(b"x")
+
+        return SimpleNamespace(download_as_bytearray=download_as_bytearray)
+
+    animation = SimpleNamespace(
+        file_size=100, width=480, height=270, duration=2, file_unique_id="a1", mime_type="video/mp4", get_file=get_file
+    )
+    message = SimpleNamespace(animation=animation, document=None)
+
+    [record] = await load_animations([message], settings, "native")
+
+    assert record["status"] == "failed"
+    assert record["error"] == "media load timed out"
 
 
 async def test_a_still_falls_back_to_the_animation_dimensions(gif_context, make_update, make_animation, monkeypatch):
