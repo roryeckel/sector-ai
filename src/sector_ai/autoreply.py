@@ -23,13 +23,12 @@ async def should_respond(update: Update, context: SectorContext) -> bool | str:
     has_animation = message_animation(message) is not None
     has_voice = message_voice(message)[0] is not None
     if context.chat_autoreply_mode and (text or has_photo or has_animation or has_voice) and not text.startswith("/"):
-        incoming = text or (
-            "[gif without a caption]"
-            if has_animation
-            else "[voice message without a caption]"
-            if has_voice
-            else "[photo without a caption]"
-        )
+        # The autoreply prompt has no {input} placeholder: the incoming text
+        # only satisfies the template's input list, and the message itself
+        # (with its photo/GIF/voice markers) reaches the model as the latest
+        # entry instead. Do not invent a placeholder here that would never be
+        # shown and, for a voice note, would contradict its transcript.
+        incoming = text
         try:
             context.bind_update(update)
             should_respond = await retry_on_network_error(

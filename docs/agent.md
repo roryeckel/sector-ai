@@ -376,9 +376,13 @@ disabled transcription records
 `[voice, 4s: transcription unavailable (reason)]` and the turn still proceeds.
 One bounded retry follows a network error, a 429 (honoring a `Retry-After` of
 up to 30 seconds) or a 5xx; a 415 or a 422 may trigger the single ffmpeg
-re-encode instead. The whole sequence is bounded by roughly twice
-`SECTOR_AI_TRANSCRIPTION_TIMEOUT`, so a slow endpoint cannot hold the
-conversation lock indefinitely.
+re-encode instead. The whole sequence — the Telegram download included — is
+bounded by roughly twice `SECTOR_AI_TRANSCRIPTION_TIMEOUT` plus ten seconds, so
+a slow download or endpoint cannot hold the conversation lock indefinitely.
+A transcript is capped at 8,000 characters. The engagement decision sees the
+marker like any other text, but a very long transcript is shortened there to
+fit the autoreply budget (with the omitted length stated) rather than dropped;
+the stored message keeps every word.
 
 Privacy: the transcript is message content and is logged like any other text —
 the success line and the ingestion journal carry the words, as logged prompts

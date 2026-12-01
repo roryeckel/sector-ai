@@ -114,6 +114,9 @@ def test_the_transcription_key_is_registered_for_redaction(make_settings):
     assert "secret-key" in settings_secrets(settings)
     # An empty key must not add an empty string to the redactor.
     assert "" not in settings_secrets(make_settings())
+    # The key is sent stripped, so a padded value must be redacted in that form.
+    padded = make_settings(**{**ENABLED, "transcription_api_key": "  secret-key\n"})
+    assert "secret-key" in settings_secrets(padded)
 
 
 def test_transcription_url_accepts_base_urls_with_or_without_v1():
@@ -666,6 +669,29 @@ async def test_a_voice_message_without_a_caption_gets_a_decision(audio_context, 
     assert context.chat_message_history[-1].content == "Heard you."
 
 
+async def test_a_long_transcript_reaches_the_decision_trimmed_not_dropped(
+    audio_context, make_update, make_voice, monkeypatch
+):
+    """A ten-minute note must not lose its words, or blow the decision budget."""
+    context, model = audio_context('{"result": true}', "Heard you.", **ENABLED)
+    context.chat_autoreply_mode = True
+    transcript = " ".join(f"word{number}" for number in range(900))[:7000]
+    use_transport(monkeypatch, canned([json_response(transcript)], []))
+    update = make_update(text=None, voice=make_voice(duration=540), message_id=12)
+
+    await handle_audio(update, context)
+
+    decision_prompt = "\n".join(message.content for message in model.received[0] if isinstance(message.content, str))
+    # The marker survived, carrying the start of the words and an honest note
+    # that the rest was shortened to fit.
+    assert "transcribed by whisper-1" in decision_prompt
+    assert "word0" in decision_prompt
+    assert "characters omitted" in decision_prompt
+    # Only the projection is shortened; the stored record keeps every word.
+    stored = context.chat_message_history[0]
+    assert stored.additional_kwargs["audio"][0]["transcript"].startswith("word0")
+
+
 # --- History correctness ---------------------------------------------------
 
 
@@ -755,6 +781,39 @@ async def test_a_hanging_endpoint_hits_the_overall_bound(make_settings, make_upd
 
     assert record["status"] == "failed"
     assert record["error"] == "timed out"
+
+
+async def test_a_stalled_download_hits_the_overall_bound(make_settings, monkeypatch):
+    """The bound must cover the Telegram fetch, not just the request."""
+    from types import SimpleNamespace
+
+    settings = make_settings(**ENABLED)
+    monkeypatch.setattr(audio_module, "_overall_timeout", lambda current: 0.05)
+
+    async def stalled_get_file(read_timeout=None, connect_timeout=None):
+        async def download_as_bytearray():
+            await asyncio.sleep(5)
+            return bytearray(b"x" * 10)
+
+        return SimpleNamespace(download_as_bytearray=download_as_bytearray)
+
+    media = SimpleNamespace(
+        duration=4,
+        file_size=100,
+        file_id="f1",
+        file_unique_id="u1",
+        mime_type="audio/ogg",
+        get_file=stalled_get_file,
+    )
+    message = SimpleNamespace(voice=media, audio=None, caption=None)
+
+    started = asyncio.get_running_loop().time()
+    [record] = await load_audios([message], settings)
+    elapsed = asyncio.get_running_loop().time() - started
+
+    assert record["status"] == "failed"
+    assert record["error"] == "timed out"
+    assert elapsed < 2
 
 
 def test_a_mime_type_with_a_trailing_newline_is_rejected():

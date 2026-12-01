@@ -220,7 +220,9 @@ async def test_engagement_considers_uncaptioned_gifs(make_context, make_update, 
     update = make_update(text=None, animation=make_animation())
 
     assert await should_respond(update, context) is True
-    assert seen["input"] == "[gif without a caption]"
+    # The autoreply prompt has no {input} placeholder; the marker reaches the
+    # model as the latest message. Nothing is invented for the template here.
+    assert seen["input"] == ""
 
 
 async def test_the_gif_document_form_is_recognised(make_context, make_update, make_animation):

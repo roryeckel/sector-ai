@@ -80,16 +80,46 @@ def metadata_variants(metadata):
     return variants
 
 
+def transcript_trim(message, keep: int):
+    """A copy whose transcripts are shortened to ``keep`` characters.
+
+    A long transcript is part of the marker line, so leaving it out would hide
+    the words from the decision while the token estimate still counted them.
+    Shortening keeps the marker valid and the estimate honest.
+    """
+    records = message.additional_kwargs.get("audio")
+    if not isinstance(records, list) or not records:
+        return message
+    trimmed = []
+    for record in records:
+        text = record.get("transcript") if isinstance(record, dict) else None
+        if isinstance(text, str) and len(text) > keep:
+            if keep <= 1:
+                shortened = f"[{len(text)} characters omitted]"
+            else:
+                head = max(1, keep // 2)
+                shortened = f"{text[:head]} … [{len(text) - keep} characters omitted] … {text[-head:]}"
+            record = {**record, "transcript": shortened}
+        trimmed.append(record)
+    return message.model_copy(update={"additional_kwargs": {**message.additional_kwargs, "audio": trimmed}})
+
+
 def latest_message(message, text: str, budget: int, estimate):
     """Reserve raw incoming text first; sender identity stays optional metadata."""
     body = without_metadata(message)
     body = body.model_copy(update={"content": LATEST_PREFIX + text})
     if estimate([body]) > budget:
         body = clip_message(body, budget, estimate)
-    for metadata in metadata_variants(message.additional_kwargs.get("telegram")):
-        rendered = with_metadata(body, metadata)
-        if estimate([rendered]) <= budget:
-            return rendered
+    variants = metadata_variants(message.additional_kwargs.get("telegram")) or [None]
+    # The media markers are rendered after the text was measured, so a long
+    # transcript can make every variant overflow. Shorten it step by step
+    # rather than losing the marker (and with it the words) entirely.
+    for keep in (None, 1000, 400, 160, 0):
+        candidate = body if keep is None else transcript_trim(body, keep)
+        for metadata in variants:
+            rendered = with_metadata(candidate, metadata)
+            if estimate([rendered]) <= budget:
+                return rendered
     return body
 
 
@@ -153,14 +183,20 @@ async def engagement_messages(update, context, instructions: str):
     current = context.make_user_message(update.effective_message, audios=audios)
     if history and history[-1].type == "human":
         latest_id = current.additional_kwargs.get("telegram", {}).get("message_id")
-        previous_id = history[-1].additional_kwargs.get("telegram", {}).get("message_id")
+        previous_meta = history[-1].additional_kwargs.get("telegram") or {}
+        previous_id = previous_meta.get("message_id")
         # Matching IDs suffice: an album's ingested entry carries every photo,
         # so its content differs from the single update being decided about.
-        if (latest_id is not None and latest_id == previous_id) or (
-            latest_id is None
-            and previous_id is None
-            and history[-1].content == current.content
-            and current.additional_kwargs.get("telegram") == history[-1].additional_kwargs.get("telegram")
+        # An edit event carries the edited message's id too; popping it would
+        # drop the event and repeat the stored entry's transcript.
+        if previous_meta.get("kind") != "chat_event" and (
+            (latest_id is not None and latest_id == previous_id)
+            or (
+                latest_id is None
+                and previous_id is None
+                and history[-1].content == current.content
+                and current.additional_kwargs.get("telegram") == history[-1].additional_kwargs.get("telegram")
+            )
         ):
             history.pop()
     recent = []

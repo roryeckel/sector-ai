@@ -110,7 +110,8 @@ def audio_record(message) -> dict | None:
     identifier = getattr(media, "file_unique_id", None) or getattr(media, "file_id", None)
     if isinstance(identifier, str) and identifier:
         record["id"] = identifier
-    # Kept after storing so a later turn can ask Telegram for the file again.
+    # Kept with the record like photos' and GIFs' ids; nothing re-fetches it
+    # yet (a reply to a compacted voice note relies on the summary instead).
     file_id = getattr(media, "file_id", None)
     if isinstance(file_id, str) and file_id:
         record["file_id"] = file_id
@@ -415,19 +416,22 @@ async def _transcribe_record(record: dict, message, settings) -> None:
     if media is None:
         record.update(status="failed", error="media missing")
         return
-    data = await _download(media)
-    if data is None:
-        record.update(status="failed", error="download failed")
-        return
-    if not data:
-        record.update(status="failed", error="empty download")
-        return
-    if limit_bytes and len(data) > limit_bytes:
-        record.update(status="failed", error="too large")
-        return
-    record["size_bytes"] = len(data)
+    # The bound covers the download too: a slow-trickling Telegram fetch runs
+    # while the conversation lock is held, so the per-read timeout alone is
+    # not enough (a read timeout only fires when the stream stalls).
     try:
         async with asyncio.timeout(_overall_timeout(settings)):
+            data = await _download(media)
+            if data is None:
+                record.update(status="failed", error="download failed")
+                return
+            if not data:
+                record.update(status="failed", error="empty download")
+                return
+            if limit_bytes and len(data) > limit_bytes:
+                record.update(status="failed", error="too large")
+                return
+            record["size_bytes"] = len(data)
             text = await _transcribe_with_fallback(record, data, settings, limit_bytes)
     except TranscriptionError as error:
         record.update(status="failed", error=str(error))

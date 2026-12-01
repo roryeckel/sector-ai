@@ -920,7 +920,9 @@ async def test_engagement_considers_uncaptioned_photos(make_context, make_update
     update = make_update(text=None, photos=[make_photo()])
 
     assert await should_respond(update, context) is True
-    assert seen["input"] == "[photo without a caption]"
+    # The autoreply prompt has no {input} placeholder; the marker reaches the
+    # model as the latest message. Nothing is invented for the template here.
+    assert seen["input"] == ""
 
 
 async def test_caption_edit_keeps_the_stored_photo(make_context, make_update, make_photo):
