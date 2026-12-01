@@ -23,6 +23,7 @@ from .chat_metadata import (
     actor_metadata,
     context_message,
     context_messages,
+    is_message_edit,
     message_metadata,
     render_prompt_message,
     strip_internal_envelope,
@@ -57,6 +58,10 @@ DEFAULT_CONTEXT_LENGTH = 8192
 
 # Placeholders awaiting cleanup. Old ones are dropped rather than retried forever.
 MAX_ABANDONED_PLACEHOLDERS = 16
+
+# Reaction updates carry no forum-topic ID; this bounded chat-wide map remembers
+# which conversation saw a message so the event lands in the right topic.
+MAX_MESSAGE_ROUTES = 2048
 
 
 def _positive_int(value: object) -> Optional[int]:
@@ -173,6 +178,18 @@ class SectorContext(CallbackContext):
         thread = getattr(message, "message_thread_id", None)
         self.bind_topic(thread if getattr(message, "is_topic_message", False) is True else None)
         chat = getattr(update, "effective_chat", None) or getattr(update.effective_message, "chat", None)
+        self.bind_chat(chat)
+        new_title = text_value(getattr(update.effective_message, "new_chat_title", None))
+        if new_title:
+            self.chat_data.setdefault("chat_metadata", {})["title"] = new_title
+        if not is_message_edit(update):
+            # An edit of a message sent before /clear must not recreate a route
+            # that /clear removed. An applied correction remains findable in
+            # history; an unstored, textless edit changes nothing.
+            self.remember_message_route(getattr(message, "message_id", None))
+
+    def bind_chat(self, chat) -> None:
+        """Record observed chat labels, including for updates without a message."""
         metadata = self.chat_data.setdefault("chat_metadata", {})
         identifier = getattr(chat, "id", None)
         if type(identifier) is int:
@@ -181,9 +198,60 @@ class SectorContext(CallbackContext):
             value = text_value(getattr(chat, key, None))
             if value:
                 metadata[key] = value
-        new_title = text_value(getattr(update.effective_message, "new_chat_title", None))
-        if new_title:
-            metadata["title"] = new_title
+
+    def remember_message_route(self, message_id) -> None:
+        """Remember which conversation saw a message, for reaction updates.
+
+        Reaction updates name a chat and message but no forum topic. The route
+        is recorded when a message is first seen, stored or sent. Bounded and
+        process-local like the transcript it serves.
+        """
+        if type(message_id) is not int:
+            return
+        if not (self.settings.observe_reactions or self.settings.observe_reaction_counts):
+            return
+        self._store_message_route(message_id, self._message_thread_id)
+
+    def _store_message_route(self, message_id: int, thread_id: int) -> None:
+        routes = self.chat_data.setdefault("message_routes", {})
+        routes.pop(message_id, None)
+        routes[message_id] = thread_id
+        if len(routes) > MAX_MESSAGE_ROUTES:
+            routes.pop(next(iter(routes)))
+
+    def message_route(self, message_id) -> int | None:
+        """The thread that saw ``message_id``, or None when it was never routed."""
+        if type(message_id) is not int:
+            return None
+        routes = self.chat_data.get("message_routes")
+        if isinstance(routes, dict) and message_id in routes:
+            thread_id = routes.pop(message_id)
+            routes[message_id] = thread_id
+            return thread_id
+        # A bounded route map can evict a message that is still in a topic's
+        # retained history. Message IDs are unique per chat, so an exact scan
+        # recovers the topic without guessing.
+        return self._route_from_history(message_id)
+
+    def _route_from_history(self, message_id: int) -> int | None:
+        topics = self.chat_data.get("topics")
+        candidates = [(0, self.chat_data)]
+        if isinstance(topics, dict):
+            candidates.extend(
+                (thread_id, data)
+                for thread_id, data in topics.items()
+                if type(thread_id) is int and isinstance(data, dict)
+            )
+        for thread_id, data in candidates:
+            for item in data.get("message_history") or []:
+                metadata = item.additional_kwargs.get("telegram") or {}
+                if metadata.get("message_id") == message_id:
+                    self._store_message_route(message_id, thread_id)
+                    return thread_id
+                if message_id in (item.additional_kwargs.get("album_message_ids") or []):
+                    self._store_message_route(message_id, thread_id)
+                    return thread_id
+        return None
 
     def bind_topic(self, thread_id=0) -> None:
         """Bind updates such as poll results that have no effective message."""
@@ -406,6 +474,8 @@ class SectorContext(CallbackContext):
         metadata = message_metadata(message) if message is not None else {}
         metadata.setdefault("sent_at", utc_now())
         metadata["sender"] = {"is_bot": True}
+        if message is not None:
+            self.remember_message_route(getattr(message, "message_id", None))
         self.chat_message_history.append(AIMessage(content=content, additional_kwargs={"telegram": metadata}))
 
     def mark_media_answered(self, message_ids) -> None:
@@ -456,6 +526,7 @@ class SectorContext(CallbackContext):
         identifier = getattr(message, "message_id", None)
         if type(identifier) is not int:
             return
+        self.remember_message_route(identifier)
         sent = self.conversation_data.setdefault("sent_message_ids", [])
         if identifier not in sent:
             sent.append(identifier)
@@ -569,13 +640,23 @@ class SectorContext(CallbackContext):
             "interrupted_delivery",
             "ingested_messages",
             "message_edits",
+            "reaction_count_state",
         ):
             self.conversation_data.pop(key, None)
         self.conversation_data["shared_events_after"] = self.chat_data.get("chat_event_sequence", 0)
+        # A monotonic marker lets a reaction that arrived before this clear
+        # detect it after waiting for the conversation lock. Ordinary history
+        # trimming does not bump it.
+        self.conversation_data["clear_epoch"] = self.conversation_data.get("clear_epoch", 0) + 1
         polls = self.bot_data.get("tracked_polls", {})
         for poll_id, origin in list(polls.items()):
             if origin["chat_id"] == self._chat_id and origin["thread_id"] == self._message_thread_id:
                 polls.pop(poll_id, None)
+        routes = self.chat_data.get("message_routes")
+        if isinstance(routes, dict):
+            for message_id, thread_id in list(routes.items()):
+                if thread_id == self._message_thread_id:
+                    routes.pop(message_id, None)
 
     @property
     def chat_svg_size(self) -> int:
@@ -1585,6 +1666,8 @@ class SectorContext(CallbackContext):
             event = with_images(event, images)
         seen = self.conversation_data.setdefault("ingested_messages", [])
         message_id = getattr(message, "message_id", None)
+        for item in album or [message]:
+            self.remember_message_route(getattr(item, "message_id", None))
         if type(message_id) is int and message_id in seen:
             return True
         for item in album or [message]:

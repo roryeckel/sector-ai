@@ -127,6 +127,12 @@ class Settings(BaseSettings):
     # How many times a newer relevant message (or an edit) may restart a turn
     # that has not sent anything yet. 0 disables debouncing.
     debounce_max_restarts: int = Field(default=3, ge=0, le=20)
+    # Reaction observation. Telegram delivers user reaction changes only in
+    # chats where the bot is an administrator, and never for reactions set by
+    # bots. Anonymous reaction-count snapshots are grouped and delayed by
+    # Telegram; both kinds are recorded as silent context events.
+    observe_reactions: bool = True
+    observe_reaction_counts: bool = True
     default_svg_size: int = Field(default=250, ge=16, le=2048)
 
     admin_usernames: Annotated[list[str], NoDecode] = ["ex0dus"]
