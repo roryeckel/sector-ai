@@ -178,7 +178,10 @@ async def _still(animation, record: dict, reason: str | None) -> dict:
         logger.warning("Could not download a GIF thumbnail: %s", error)
         record.update(status="failed", error="download failed")
         return record
-    if not data or len(data) > MAX_STILL_BYTES:
+    if not data:
+        record.update(status="failed", error="empty download")
+        return record
+    if len(data) > MAX_STILL_BYTES:
         record.update(status="failed", error="preview too large")
         return record
     width = _positive_int(getattr(thumbnail, "width", None))
@@ -198,17 +201,21 @@ async def load_animations(messages, settings, mode: str) -> list[dict]:
 
     The whole call is bounded by ``MEDIA_LOAD_TIMEOUT``, so a stalled download
     cannot hold the conversation lock indefinitely; unfinished records are
-    marked failed, never left looking attached.
+    marked failed, never left looking attached. One record is produced per
+    message that has a GIF, even when the bound cuts the batch short.
     """
+    targets = []
     records = []
+    for message in messages or []:
+        record = animation_record(message)
+        if record is None:
+            continue
+        targets.append(message)
+        records.append(record)
     ffmpeg = find_ffmpeg(settings) if mode != "off" else None
     try:
         async with asyncio.timeout(MEDIA_LOAD_TIMEOUT):
-            for message in messages or []:
-                record = animation_record(message)
-                if record is None:
-                    continue
-                records.append(record)
+            for record, message in zip(records, targets):
                 if mode == "off":
                     record["status"] = "unavailable"
                     continue

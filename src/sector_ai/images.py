@@ -29,14 +29,8 @@ import math
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from .gifs import (
-    MEDIA_LOAD_TIMEOUT,
-    frame_interval,
-    gif_marker,
-    is_gif,
-    is_trimmed_sample,
-    record_data,
-)
+from . import gifs
+from .gifs import frame_interval, gif_marker, is_gif, is_trimmed_sample, record_data
 from .message_text import message_text
 
 logger = logging.getLogger(__name__)
@@ -118,21 +112,24 @@ def photo_records(messages, max_side: int) -> list[dict]:
 async def load_photos(messages, settings) -> list[dict]:
     """Download the chosen rendition of every photo, recording failures in place.
 
-    The whole call is bounded by ``MEDIA_LOAD_TIMEOUT``, so a stalled download
+    The whole call is bounded by ``gifs.MEDIA_LOAD_TIMEOUT``, so a stalled download
     cannot hold the conversation lock indefinitely; unfinished records are
-    marked failed, never left looking attached.
+    marked failed, never left looking attached. One record is produced per
+    message that has a photo, even when the bound cuts the batch short, so an
+    album keeps its shape.
     """
     mode = image_mode(settings)
-    records = []
+    targets = []
+    for message in messages or []:
+        size = select_photo_size(message_photos(message), settings.image_max_side)
+        if size is None:
+            continue
+        targets.append((message, size))
+    records = [image_record(size) for _, size in targets]
     total = 0
     try:
-        async with asyncio.timeout(MEDIA_LOAD_TIMEOUT):
-            for message in messages or []:
-                size = select_photo_size(message_photos(message), settings.image_max_side)
-                if size is None:
-                    continue
-                record = image_record(size)
-                records.append(record)
+        async with asyncio.timeout(gifs.MEDIA_LOAD_TIMEOUT):
+            for record, (_, size) in zip(records, targets):
                 if mode == "off":
                     record["status"] = "unavailable"
                     continue
@@ -159,7 +156,7 @@ async def load_photos(messages, settings) -> list[dict]:
                 total += len(data)
                 record["data"] = base64.b64encode(data).decode("ascii")
     except TimeoutError:
-        logger.warning("Photo loading hit its %.0fs overall bound", MEDIA_LOAD_TIMEOUT)
+        logger.warning("Photo loading hit its %.0fs overall bound", gifs.MEDIA_LOAD_TIMEOUT)
     for record in records:
         # An unfinished record (the bound hit mid-download) must not render as
         # an ordinary attachment.

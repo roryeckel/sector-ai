@@ -282,10 +282,12 @@ async def test_an_empty_photo_download_is_recorded_as_failed(photo_context, make
 async def test_photo_loading_is_bounded_overall(make_settings, monkeypatch):
     from types import SimpleNamespace
 
+    from sector_ai import gifs as gifs_module
     from sector_ai import images as images_module
 
     settings = make_settings()
-    monkeypatch.setattr(images_module, "MEDIA_LOAD_TIMEOUT", 0.05)
+    # The bound is looked up live from gifs, so the patch targets gifs.
+    monkeypatch.setattr(gifs_module, "MEDIA_LOAD_TIMEOUT", 0.05)
 
     async def get_file(read_timeout=None, connect_timeout=None):
         async def download_as_bytearray():
@@ -301,6 +303,57 @@ async def test_photo_loading_is_bounded_overall(make_settings, monkeypatch):
 
     assert record["status"] == "failed"
     assert record["error"] == "media load timed out"
+
+
+async def test_a_bound_hit_keeps_one_record_per_photo(make_settings, monkeypatch):
+    """The album must keep its shape: every message keeps a record, failed or not."""
+    from types import SimpleNamespace
+
+    from sector_ai import gifs as gifs_module
+    from sector_ai import images as images_module
+
+    settings = make_settings()
+    monkeypatch.setattr(gifs_module, "MEDIA_LOAD_TIMEOUT", 0.15)
+
+    async def quick_get_file(read_timeout=None, connect_timeout=None):
+        async def download_as_bytearray():
+            return bytearray(b"abc")
+
+        return SimpleNamespace(download_as_bytearray=download_as_bytearray)
+
+    async def stalled_get_file(read_timeout=None, connect_timeout=None):
+        async def download_as_bytearray():
+            await asyncio.sleep(5)
+            return bytearray(b"x")
+
+        return SimpleNamespace(download_as_bytearray=download_as_bytearray)
+
+    def photo(identifier, get_file):
+        return SimpleNamespace(
+            file_size=100,
+            width=100,
+            height=100,
+            file_unique_id=identifier,
+            file_id=f"f-{identifier}",
+            get_file=get_file,
+        )
+
+    messages = [
+        SimpleNamespace(photo=[photo("p1", quick_get_file)]),
+        SimpleNamespace(photo=[photo("p2", stalled_get_file)]),
+        SimpleNamespace(photo=[photo("p3", quick_get_file)]),
+    ]
+
+    records = await images_module.load_photos(messages, settings)
+
+    assert len(records) == 3
+    assert records[0].get("data")
+    assert records[1]["status"] == "failed"
+    assert records[1]["error"] == "media load timed out"
+    # The stalled second download cut the batch short; the third still has its
+    # own (failed) record, so the album does not silently shrink.
+    assert records[2]["status"] == "failed"
+    assert records[2]["error"] == "media load timed out"
 
 
 def photo_message(identifier, count=1):
