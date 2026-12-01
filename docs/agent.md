@@ -236,6 +236,14 @@ reaches Telegram.
 turns can restart, so a busy chat cannot postpone an answer forever. `0`
 disables debouncing. Slash commands are never superseded.
 
+The supersede decision runs before the new message is ingested, so a brand-new
+voice note is judged on its marker alone — `[voice, 4s: transcription
+unavailable (not transcribed yet)]`, exactly as a photo is judged before it is
+downloaded. That is the one place the words are not available: the note is
+still transcribed and answered in its own turn, and the post-ingest engagement
+decision does see the transcript; only the decision to merge it into an earlier
+unanswered turn is blind to them.
+
 ## Photos
 
 Photos are user messages like any other: they are ingested, pass the same

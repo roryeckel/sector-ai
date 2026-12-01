@@ -689,7 +689,68 @@ async def test_a_long_transcript_reaches_the_decision_trimmed_not_dropped(
     assert "characters omitted" in decision_prompt
     # Only the projection is shortened; the stored record keeps every word.
     stored = context.chat_message_history[0]
-    assert stored.additional_kwargs["audio"][0]["transcript"].startswith("word0")
+    assert stored.additional_kwargs["audio"][0]["transcript"] == transcript
+
+
+def test_the_decision_keeps_the_marker_at_a_tiny_budget(make_voice):
+    """When nothing fits, the marker survives instead of a blind body."""
+    from sector_ai.engagement import latest_message
+    from sector_ai.history import prompt_history_text
+    from sector_ai.sector_context import _estimate_text_tokens
+
+    def estimate(messages):
+        return _estimate_text_tokens("\n".join(prompt_history_text(message) for message in messages))
+
+    records = [
+        {
+            "type": "voice",
+            "duration": 4,
+            "status": "transcribed",
+            "transcribed_by": "whisper-1",
+            "transcript": "the words " * 300,
+        }
+    ]
+    message = HumanMessage(
+        name="testuser",
+        content="testuser:",
+        additional_kwargs={"telegram": {"message_id": 7}, "audio": records},
+    )
+
+    rendered = latest_message(message, "", 60, estimate)
+
+    assert "transcribed by whisper-1" in rendered.content
+    assert estimate([rendered]) <= 60
+
+
+async def test_an_edit_restart_does_not_repeat_the_transcript(make_context, make_update, make_voice):
+    from sector_ai.engagement import engagement_messages
+
+    context = make_context()
+    update = make_update(text=None, voice=make_voice(), message_id=7)
+    context.save_user_message(
+        update.message,
+        audios=[
+            {
+                "type": "voice",
+                "duration": 4,
+                "status": "transcribed",
+                "transcribed_by": "whisper-1",
+                "transcript": "the secret words",
+            }
+        ],
+    )
+    # A caption edit appends an event entry carrying the same message id.
+    context.chat_message_history.append(
+        HumanMessage(
+            content='{"event": "message_edited", "message_id": 7}',
+            additional_kwargs={"telegram": {"kind": "chat_event", "message_id": 7}},
+        )
+    )
+
+    messages = await engagement_messages(update, context, "decide")
+
+    text = "\n".join(message.content for message in messages if isinstance(message.content, str))
+    assert text.count("the secret words") == 1
 
 
 # --- History correctness ---------------------------------------------------
@@ -813,6 +874,7 @@ async def test_a_stalled_download_hits_the_overall_bound(make_settings, monkeypa
 
     assert record["status"] == "failed"
     assert record["error"] == "timed out"
+    assert "size_bytes" not in record
     assert elapsed < 2
 
 

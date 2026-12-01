@@ -108,19 +108,24 @@ def latest_message(message, text: str, budget: int, estimate):
     """Reserve raw incoming text first; sender identity stays optional metadata."""
     body = without_metadata(message)
     body = body.model_copy(update={"content": LATEST_PREFIX + text})
-    if estimate([body]) > budget:
-        body = clip_message(body, budget, estimate)
     variants = metadata_variants(message.additional_kwargs.get("telegram")) or [None]
+    fallback = body
     # The media markers are rendered after the text was measured, so a long
     # transcript can make every variant overflow. Shorten it step by step
     # rather than losing the marker (and with it the words) entirely.
-    for keep in (None, 1000, 400, 160, 0):
+    keeps = (None, 1000, 400, 160, 0) if message.additional_kwargs.get("audio") else (None,)
+    for keep in keeps:
         candidate = body if keep is None else transcript_trim(body, keep)
         for metadata in variants:
-            rendered = with_metadata(candidate, metadata)
+            # ``with_metadata`` only renders the telegram envelope; a message
+            # without one still needs its media markers.
+            rendered = render_metadata(candidate) if metadata is None else with_metadata(candidate, metadata)
             if estimate([rendered]) <= budget:
                 return rendered
-    return body
+            fallback = rendered
+    # Even the marker alone overflowed: shorten the text around it rather than
+    # returning a body the decision cannot see through.
+    return clip_message(fallback, budget, estimate)
 
 
 def stored_audio_records(context, message) -> list[dict] | None:
@@ -181,22 +186,24 @@ async def engagement_messages(update, context, instructions: str):
     # The graph has already ingested the incoming message. Do not include it a
     # second time, but also support standalone should_respond calls.
     current = context.make_user_message(update.effective_message, audios=audios)
+    latest_id = current.additional_kwargs.get("telegram", {}).get("message_id")
+    # An edit event carries the edited message's id but is not the stored entry:
+    # drop it first, so the entry below — with its transcript — is the one
+    # deduplicated instead of being left in `recent` beside `latest`.
+    if history and history[-1].type == "human" and latest_id is not None:
+        trailing = history[-1].additional_kwargs.get("telegram") or {}
+        if trailing.get("kind") == "chat_event" and trailing.get("message_id") == latest_id:
+            history.pop()
     if history and history[-1].type == "human":
-        latest_id = current.additional_kwargs.get("telegram", {}).get("message_id")
         previous_meta = history[-1].additional_kwargs.get("telegram") or {}
         previous_id = previous_meta.get("message_id")
         # Matching IDs suffice: an album's ingested entry carries every photo,
         # so its content differs from the single update being decided about.
-        # An edit event carries the edited message's id too; popping it would
-        # drop the event and repeat the stored entry's transcript.
-        if previous_meta.get("kind") != "chat_event" and (
-            (latest_id is not None and latest_id == previous_id)
-            or (
-                latest_id is None
-                and previous_id is None
-                and history[-1].content == current.content
-                and current.additional_kwargs.get("telegram") == history[-1].additional_kwargs.get("telegram")
-            )
+        if (latest_id is not None and latest_id == previous_id) or (
+            latest_id is None
+            and previous_id is None
+            and history[-1].content == current.content
+            and current.additional_kwargs.get("telegram") == previous_meta
         ):
             history.pop()
     recent = []
