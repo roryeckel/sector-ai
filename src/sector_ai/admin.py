@@ -46,6 +46,9 @@ def admin_only(func):
         elif update.callback_query is not None:
             await update.callback_query.answer(text, show_alert=True)
 
+    # Lets the command-menu tests check that admin-only handlers never appear
+    # in the public scope.
+    wrapper.is_admin_only = True
     return wrapper
 
 

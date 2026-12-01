@@ -326,7 +326,7 @@ def make_update(recording_message):
             message=message,
             effective_message=message,
             effective_user=SimpleNamespace(username=username, id=99),
-            effective_chat=SimpleNamespace(id=1),
+            effective_chat=SimpleNamespace(id=1, type="private"),
             callback_query=None,
         )
         if callback_data is not None:
@@ -496,6 +496,7 @@ def make_application(settings, model=None, bot_id: int = 42, username: str = "te
             send_message=AsyncMock(return_value=SimpleNamespace(message_id=0)),
             delete_message=AsyncMock(),
             set_message_reaction=AsyncMock(return_value=True),
+            set_my_commands=AsyncMock(return_value=True),
         ),
     )
 
