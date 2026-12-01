@@ -1,4 +1,5 @@
 import logging
+from io import BytesIO
 
 from langchain_core.prompts import PromptTemplate
 from telegram import Update
@@ -8,10 +9,31 @@ from .chat_metadata import instruction_messages, strip_internal_envelope
 from .history import scoped_control
 from .message_text import message_refused, message_text
 from .sector_context import SectorContext
+from .telegram_format import MESSAGE_LIMIT, utf16_len
 from .typing_indicator import typing
 from .usage import record_usage
 
 logger = logging.getLogger(__name__)
+
+#: Telegram counts UTF-16 units and rejects a message over MESSAGE_LIMIT of
+#: them. The cutoff leaves room for the reply's framing line plus slack, in the
+#: same unit, so a prompt that would be rejected goes out as a file instead.
+CHARACTERIZATION_TEXT_LIMIT = (
+    MESSAGE_LIMIT - utf16_len("Update the system prompt to generated characterization:\n") - 40
+)
+
+
+async def _send_characterization(update: Update, characterization: str) -> None:
+    """Show the generated characterization, as a file when a message cannot hold it."""
+    if utf16_len(characterization) <= CHARACTERIZATION_TEXT_LIMIT:
+        await update.message.reply_text(f"Update the system prompt to generated characterization:\n{characterization}")
+        return
+    # The framing line is chat scaffolding; the file holds only the prompt.
+    await update.message.reply_document(
+        filename="characterization.txt",
+        caption="Generated characterization (too long for a message); the system prompt was updated. See the attached file.",
+        document=BytesIO(characterization.encode("utf-8")),
+    )
 
 
 @admin_only
@@ -53,7 +75,7 @@ async def characterize_cmd(update: Update, context: SectorContext) -> None:
                 "The model echoed an internal placeholder; the system prompt was not changed. Try again."
             )
             return
-        await update.message.reply_text(f"Update the system prompt to generated characterization:\n{characterization}")
+        await _send_characterization(update, characterization)
     logger.info(f"Characterization: {characterization}")
     context.clear_history()
     context.chat_system_prompt = characterization

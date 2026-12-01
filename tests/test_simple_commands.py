@@ -5,8 +5,9 @@ from unittest.mock import AsyncMock
 import pytest
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from sector_ai.characterize import characterize_cmd
+from sector_ai.characterize import CHARACTERIZATION_TEXT_LIMIT, characterize_cmd
 from sector_ai.summarize import summarize_cmd
+from sector_ai.telegram_format import MESSAGE_LIMIT, utf16_len
 from sector_ai.tokens import tokens_cmd
 
 
@@ -203,3 +204,81 @@ async def test_characterize_does_not_copy_the_chat_snapshot_into_the_prompt(admi
     assert "Current Telegram snapshot" not in sent
     assert "[telegram " not in sent
     assert context.chat_system_prompt == "You are a pirate."
+
+
+async def test_characterize_sends_an_oversized_characterization_as_a_file(admin_context, make_update):
+
+    # Astral characters count twice in Telegram's UTF-16 limit.
+    characterization = "🦜" * 2100
+    context = admin_context(characterization)
+    update = make_update(text="/characterize a pirate")
+
+    await characterize_cmd(update, context)
+
+    assert update.message.texts("reply_text") == []
+    assert len(update.message.calls_to("reply_document")) == 1
+    _, kwargs = update.message.calls_to("reply_document")[0]
+    assert kwargs["filename"] == "characterization.txt"
+    assert kwargs["document"].getvalue().decode("utf-8") == characterization
+    assert "attached file" in kwargs["caption"]
+    assert "the system prompt was updated" in kwargs["caption"]
+    assert context.chat_system_prompt == characterization
+
+
+async def test_characterize_sends_a_characterization_at_the_cutoff_as_a_message(admin_context, make_update):
+    context = admin_context("a" * CHARACTERIZATION_TEXT_LIMIT)
+    update = make_update(text="/characterize a pirate")
+
+    await characterize_cmd(update, context)
+
+    assert update.message.calls_to("reply_document") == []
+    assert update.message.texts("reply_text") == [
+        f"Update the system prompt to generated characterization:\n{'a' * CHARACTERIZATION_TEXT_LIMIT}"
+    ]
+    assert utf16_len(update.message.texts("reply_text")[0]) <= MESSAGE_LIMIT
+
+
+async def test_characterize_sends_a_characterization_over_the_cutoff_as_a_file(admin_context, make_update):
+
+    characterization = "a" * (CHARACTERIZATION_TEXT_LIMIT + 1)
+    context = admin_context(characterization)
+    update = make_update(text="/characterize a pirate")
+
+    await characterize_cmd(update, context)
+
+    _, kwargs = update.message.calls_to("reply_document")[0]
+    assert kwargs["document"].getvalue().decode("utf-8") == characterization
+    assert update.message.texts("reply_text") == []
+
+
+async def test_characterize_sends_an_astral_characterization_at_the_cutoff_as_a_message(admin_context, make_update):
+    # The comparison must be in UTF-16 units: 2000 parrots are exactly 4000
+    # units despite 2000 code points.
+    context = admin_context("🦜" * 2000)
+    update = make_update(text="/characterize a pirate")
+
+    await characterize_cmd(update, context)
+
+    assert update.message.calls_to("reply_document") == []
+    assert "🦜" in update.message.texts("reply_text")[0]
+
+
+async def test_characterize_sends_an_astral_characterization_over_the_cutoff_as_a_file(admin_context, make_update):
+    context = admin_context("🦜" * 2001)
+    update = make_update(text="/characterize a pirate")
+
+    await characterize_cmd(update, context)
+
+    assert len(update.message.calls_to("reply_document")) == 1
+    assert update.message.texts("reply_text") == []
+    assert context.chat_system_prompt == "🦜" * 2001
+
+
+async def test_characterize_sends_a_fitting_characterization_as_a_message(admin_context, make_update):
+    context = admin_context("You are a pirate.")
+    update = make_update(text="/characterize a pirate")
+
+    await characterize_cmd(update, context)
+
+    assert update.message.calls_to("reply_document") == []
+    assert "You are a pirate." in update.message.texts("reply_text")[0]
