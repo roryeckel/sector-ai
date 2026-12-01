@@ -16,9 +16,11 @@ from .usage import record_usage
 logger = logging.getLogger(__name__)
 
 #: Telegram counts UTF-16 units and rejects a message over MESSAGE_LIMIT of
-#: them. The cutoff sits below the limit, in the same unit, so a prompt that
-#: would be rejected goes out as a file instead.
-CHARACTERIZATION_TEXT_LIMIT = MESSAGE_LIMIT - 96
+#: them. The cutoff leaves room for the reply's framing line plus slack, in the
+#: same unit, so a prompt that would be rejected goes out as a file instead.
+CHARACTERIZATION_TEXT_LIMIT = (
+    MESSAGE_LIMIT - utf16_len("Update the system prompt to generated characterization:\n") - 40
+)
 
 
 async def _send_characterization(update: Update, characterization: str) -> None:
