@@ -5,7 +5,7 @@
 [![Docker](https://img.shields.io/github/v/release/roryeckel/sector-ai?label=ghcr.io&logo=docker&logoColor=white&color=2496ED)](https://github.com/roryeckel/sector-ai/pkgs/container/sector-ai)
 [![License](https://img.shields.io/github/license/roryeckel/sector-ai.svg)](https://github.com/roryeckel/sector-ai/blob/master/LICENSE)
 
-Sector AI is a Telegram bot that brings a chat model into your conversations. LangGraph orchestrates a single bounded agent over LangChain models. It can choose SVG, HTML, poll, reaction, and explicitly configured MCP tools, while keeping the existing slash commands.
+Sector AI is a Telegram bot that brings a chat model into your conversations. LangGraph orchestrates a single bounded agent over LangChain models. It can choose SVG, HTML, poll (including quiz mode), reaction, poll closing, and explicitly configured MCP tools, while keeping the existing slash commands.
 
 ## Backends
 
@@ -103,13 +103,13 @@ The bot POSTs the original bytes to `{base_url}/audio/transcriptions` (`/v1` is 
 
 ### Agent and tool-aware history
 
-Ask naturally for a drawing, page, poll, or reaction; a tool-capable model can choose the appropriate capability itself. `/svg`, `/html`, `/poll`, and `/topic` explicitly select the same capabilities and work even with autoreply disabled or a model that cannot call tools.
+Ask naturally for a drawing, page, poll, quiz, or reaction; a tool-capable model can choose the appropriate capability itself. `/svg`, `/html`, `/poll`, `/quiz`, and `/topic` explicitly select the generation capabilities, `/stoppoll` closes a poll directly, and all of them work even with autoreply disabled or a model that cannot call tools.
 
-Generated content and reaction receipts enter the conversation history: exact poll questions/options, SVG source, HTML source, reaction emoji and target, and delivery outcomes. Follow-up messages can refer to those outputs, including outputs requested through commands. Other content commands also record their requests and replies. History is isolated by chat and forum topic, compacted as it fills, and kept in process memory only. Long replies, including continuation chunks, stay in the originating forum topic.
+Generated content and reaction receipts enter the conversation history: exact poll questions/options (including quiz answer keys), SVG source, HTML source, reaction emoji and target, and delivery outcomes. Follow-up messages can refer to those outputs, including outputs requested through commands. Other content commands also record their requests and replies. History is isolated by chat and forum topic, compacted as it fills, and kept in process memory only. Long replies, including continuation chunks, stay in the originating forum topic.
 
 The model also receives current UTC time, observed chat/topic labels, message timestamps and sender identities, and explicit reply targets with short excerpts. Assistant messages are shown without their own internal `[telegram ...]` envelope, and any leading envelope is stripped before delivery, including during streaming. Joins/leaves, pins, chat-title changes, and forum-topic changes enter history as observed events without triggering replies on their own. The tool-free autoreply decision uses bounded recent history and the existing summary instead of judging only the latest text. It budgets the raw incoming text/caption before optional metadata, so an oversized sender label or reply excerpt cannot hide the actual question.
 
-Message edits update retained text and record a correction without rerunning commands or tools. Final totals for bot-created polls return to the chat/topic where the poll was posted. The bot can set one standard reaction on the current or a past message. In chats where it is an administrator, it also records user reaction changes — including removals, custom emoji and paid reactions — as silent context events; anonymous reaction counts are recorded as evolving aggregate totals. Telegram never reports reactions set by bots. Reaction observation can be disabled globally; Telegram still decides delivery per chat. Reaction events are kept only when the target message can be routed to the conversation that saw it; routing uses a bounded route map and retained message history, is process-local, and is dropped for messages with neither. Bot membership and permission changes are shared chat-wide context, never authorization to use additional tools. These events stay silent until a later conversation turn uses them.
+Message edits update retained text and record a correction without rerunning commands or tools. Final totals for bot-created polls return to the chat/topic where the poll was posted: the first closed snapshot for a poll is kept and later closed updates for the same poll are ignored, and a poll whose close time has passed can no longer be closed with `/stoppoll`. The bot can set one standard reaction on the current or a past message. In chats where it is an administrator, it also records user reaction changes — including removals, custom emoji and paid reactions — as silent context events; anonymous reaction counts are recorded as evolving aggregate totals. Telegram never reports reactions set by bots. Reaction observation can be disabled globally; Telegram still decides delivery per chat. Reaction events are kept only when the target message can be routed to the conversation that saw it; routing uses a bounded route map and retained message history, is process-local, and is dropped for messages with neither. Bot membership and permission changes are shared chat-wide context, never authorization to use additional tools. These events stay silent until a later conversation turn uses them.
 
 Tool calls, iterations, execution time, and output size are bounded. An uncertain side effect stops further tool execution for that turn; Telegram polls and artifacts are not blindly resent. Reactions are retried once on a network failure because re-setting one is idempotent. If a run is interrupted, delivery uncertainty is attached only to the tool call that was executing, and unstarted calls are marked not executed. Set `SECTOR_AI_AGENT_TOOLS_ENABLED=false` to retain plain chat and explicit commands.
 
@@ -142,12 +142,20 @@ Below is a summary of each command:
 - **Usage**: `/emoji [prompt]` (where `[prompt]` is a description of what kind of emoji you want; leave it out to summarize the current conversation)
 
 ### Generate a Poll Based on Question or Prompt (`/poll`)
-- **Description**: Creates a poll with multiple options based on user input, useful for gathering feedback.
+- **Description**: Creates a poll with multiple options based on user input, useful for gathering feedback. The model decides the poll shape from the prompt; use `/quiz` to force quiz mode with a marked answer key.
 - **Usage**: `/poll [question]` (where `[question]` is the description of the poll)
+
+### Create a Quiz (`/quiz`)
+- **Description**: Creates a quiz-mode poll: the model marks the correct option(s), and voters see whether they were right. It can also include an explanation, a description, shuffled options, multiple correct answers, and an open period or close date when the prompt asks for them.
+- **Usage**: `/quiz <question>` (where `<question>` describes the quiz)
 
 ### Generate a Poll with Chat Related Topics (`/topic`)
 - **Description**: Creates a poll where users can vote on topics discussed recently in the chat context.
 - **Usage**: `/topic`
+
+### Close a Poll (`/stoppoll`)
+- **Description**: Closes the newest open poll the bot posted in this chat or forum topic, or a specific poll message by ID. The final totals are recorded in the conversation.
+- **Usage**: `/stoppoll [message_id]`
 
 ### Return "True" or "False" Based on Prompt (`/decide`)
 - **Description**: Uses AI to decide between two possible outcomes based on user input.

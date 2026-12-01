@@ -11,7 +11,14 @@ from .chat_metadata import actor_metadata, chat_metadata, message_metadata, text
 from .debounce import leave, register, supersede, turn_for_message, unstored_turn_for_message
 from .history import scoped_control
 from .images import load_photos, message_photos, photo_records
-from .poll_tracking import poll_vote_labels
+from .poll_tracking import (
+    MAX_POLL_OPTIONS,
+    correct_option_ids,
+    plain_int,
+    poll_type,
+    poll_vote_correct,
+    poll_vote_labels,
+)
 from .sector_context import SectorContext
 
 logger = logging.getLogger(__name__)
@@ -378,6 +385,9 @@ async def handle_poll_answer(update, context):
             "voter": poll_voter(answer),
             "options": labels,
         }
+        correct = poll_vote_correct(origin, answer)
+        if correct is not None and labels:
+            event["correct"] = correct
         target.chat_message_history.append(
             observed_event(
                 event,
@@ -388,6 +398,95 @@ async def handle_poll_answer(update, context):
             )
         )
         target._enforce_history_cap()
+
+
+def poll_closed_event(poll, origin) -> dict:
+    """A bounded final snapshot of one closed poll, including quiz correctness."""
+    option_list = (getattr(poll, "options", None) or [])[:MAX_POLL_OPTIONS]
+    correct_ids = [identifier for identifier in correct_option_ids(poll) if 0 <= identifier < len(option_list)]
+    options = []
+    for index, option in enumerate(option_list):
+        # Keep one entry per option so correct ids keep indexing the list.
+        entry = {
+            "text": text_value(getattr(option, "text", None), 100) or "",
+            "voter_count": plain_int(getattr(option, "voter_count", None)) or 0,
+        }
+        if index in correct_ids:
+            entry["correct"] = True
+        options.append(entry)
+    poll_id = text_value(getattr(poll, "id", None), 128)
+    return {
+        "event": "poll_closed",
+        "poll_id": poll_id,
+        "message_id": origin.get("message_id"),
+        "question": text_value(getattr(poll, "question", None), 300),
+        "type": poll_type(poll),
+        "total_voter_count": plain_int(getattr(poll, "total_voter_count", None)) or 0,
+        "is_anonymous": bool(getattr(poll, "is_anonymous", False)),
+        "allows_multiple_answers": bool(getattr(poll, "allows_multiple_answers", False)),
+        "options": options,
+        **({"correct_option_ids": correct_ids} if correct_ids else {}),
+        **({"explanation": value} if (value := text_value(getattr(poll, "explanation", None), 200)) else {}),
+        **({"description": value} if (value := text_value(getattr(poll, "description", None), 1024)) else {}),
+    }
+
+
+def record_poll_closed(context, poll, origin, *, source="telegram_poll_update", defer=False) -> dict | None:
+    """Record one final poll snapshot in history; None when it was already recorded.
+
+    Used by the poll update handler and by the stop-poll tool, so a poll that
+    was closed through the tool is recorded exactly once even when Telegram
+    later delivers its own closed update.
+
+    With ``defer`` the event is staged instead of appended, so it can be
+    flushed after the calling tool's result message: a tool call, its result
+    and anything recorded in between must not split the transaction. The
+    registry entry is marked closed at once; only the dedupe signature waits
+    for the flush, so if it never runs, the later Telegram update still
+    records the event.
+    """
+    event = poll_closed_event(poll, origin)
+    if origin.get("final_signature"):
+        # The poll already has a final snapshot on record; later closed
+        # updates with slightly different totals are duplicates, not news.
+        return None
+    if defer:
+        # The caller confirmed the close; only the history entry waits.
+        origin["is_closed"] = True
+        staged = context.conversation_data.setdefault("deferred_poll_events", [])
+        staged.append({"event": event, "source": source, "origin": origin})
+        return event
+    _append_poll_closed(context, event, source, origin)
+    return event
+
+
+def _append_poll_closed(context, event, source, origin) -> None:
+    context.chat_message_history.append(observed_event(event, {"at": utc_now(), "source": source}))
+    origin["final_signature"] = sha256(json.dumps(event, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    origin["is_closed"] = True
+    context._enforce_history_cap()
+
+
+def flush_deferred_poll_events(context) -> None:
+    """Append poll-closed events staged by tools, after their tool results.
+
+    A staged event whose poll was recorded in the meantime (the Telegram
+    closed update can arrive while the tool result was still pending) is
+    dropped rather than recorded twice. Each entry is dropped after one
+    attempt; a failed append must not lose the remaining events or fail the
+    turn that already confirmed the close.
+    """
+    staged = context.conversation_data.get("deferred_poll_events")
+    while staged:
+        entry = staged.pop(0)
+        if entry["origin"].get("final_signature"):
+            continue
+        try:
+            _append_poll_closed(context, entry["event"], entry["source"], entry["origin"])
+        except Exception:
+            logger.exception("Recording the closed poll failed")
+    if not staged:
+        context.conversation_data.pop("deferred_poll_events", None)
 
 
 async def handle_poll_result(update, context):
@@ -404,30 +503,9 @@ async def handle_poll_result(update, context):
     async with target.conversation_lock:
         if registry.get(poll.id) is not origin:
             return  # /clear or bounded registry eviction while waiting.
-        event = {
-            "event": "poll_closed",
-            "poll_id": poll.id,
-            "message_id": origin["message_id"],
-            "question": poll.question,
-            "total_voter_count": poll.total_voter_count,
-            "is_anonymous": poll.is_anonymous,
-            "allows_multiple_answers": poll.allows_multiple_answers,
-            "options": [{"text": option.text, "voter_count": option.voter_count} for option in poll.options],
-        }
-        signature = sha256(json.dumps(event, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-        if origin.get("final_signature") == signature or not target.accept_update(update):
+        if not target.accept_update(update):
             return
-        target.chat_message_history.append(
-            observed_event(
-                event,
-                {
-                    "at": utc_now(),
-                    "source": "telegram_poll_update",
-                },
-            )
-        )
-        origin["final_signature"] = signature
-        target._enforce_history_cap()
+        record_poll_closed(target, poll, origin)
 
 
 def _reaction_record(reaction) -> dict | None:

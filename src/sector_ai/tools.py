@@ -33,6 +33,9 @@ class AgentTool:
     #: call ID right before its side effect, so a timeout earlier than that is
     #: known to have changed nothing.
     marks_side_effects: bool = False
+    #: False for tools whose result depends on mutable state rather than only
+    #: on their arguments: an identical second call must execute again.
+    cacheable: bool = True
 
     @property
     def schema(self) -> dict:

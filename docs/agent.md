@@ -6,16 +6,22 @@ agents, durable checkpoints, or separate long-term memory database.
 
 ## Commands and conversation history
 
-The model may select `generate_svg`, `generate_html`, `create_poll`, or
-`react_to_message` without a slash command. The generation capabilities produce
-**and deliver** their outputs; `react_to_message` sets one standard Telegram
+The model may select `generate_svg`, `generate_html`, `create_poll`, `stop_poll`,
+or `react_to_message` without a slash command. The generation capabilities produce
+**and deliver** their outputs; `stop_poll` closes an open poll this bot posted
+in the conversation (the newest open one, or a specific poll message ID) and
+reports the final totals; `react_to_message` sets one standard Telegram
 reaction and never sends text. A successful delivery receipt states that the
 content is already visible and that the question/options, image or page must not
 be repeated, quoted or re-listed by the model, so the same poll or artifact is
-not sent twice in text. Results from other tools, including MCP tools, were not
-delivered to the chat; the model is told to relay what matters from them unless
-their result says otherwise. `/svg`, `/html`, and `/poll` select the
-generators directly; `/topic` shares poll generation with a context-based
+not sent twice in text. A quiz delivery receipt additionally forbids revealing
+the correct answers in the reply. Results from other tools, including MCP
+tools, were not delivered to the chat; the model is told to relay what matters
+from them unless their result says otherwise. `/svg`, `/html`, and `/poll`
+select the generators directly; `/quiz` selects the poll generator with quiz
+mode forced;
+`/stoppoll` closes the newest open poll (or a message ID) without a model call;
+`/topic` shares poll generation with a context-based
 prompt. Reactions have no command. Commands bypass engagement and do not need
 native model tool calling.
 
@@ -140,16 +146,56 @@ are ignored. Edits never rerun tools, regenerate images, clear history, or alter
 already-delivered polls/artifacts. This is bounded context, not a complete
 revision archive.
 
+`create_poll` generates the full poll shape: a regular poll, or a quiz with
+`correct_option_ids` (0-based option indexes, sorted and validated against the
+generated options), `allows_multiple_answers`, an `explanation` (quiz-only,
+200 characters, at most two line feeds), a `description` (1024 characters),
+`shuffle_options`, and an `open_period` (5 seconds to 30 days) or a `close_date`
+(ISO 8601 UTC, same window; the two are mutually exclusive). A close time that
+drifted under Telegram's 5-second floor by send time fails precisely, without
+the doomed API call. The tool accepts
+the same fields as explicit controls, which are validated before any generation
+(a self-contradictory or unsatisfiable setting fails immediately with a precise
+error instead of burning the repair attempt), appended to the generator's task
+input, and override whatever the generator produced (a quiz with several
+correct options always allows multiple answers, since a single-choice quiz
+cannot carry an answer key of several options); when quiz mode is forced but
+the generated answer key is missing or invalid, one repair attempt shows the
+model what failed before the request fails. Delivery keeps a single
+`reply_poll` call and only passes the fields that are actually set, so a plain
+poll is sent exactly as before. A quiz can carry several correct options, which
+implies multiple answers.
+
 When a bot-created poll is delivered, its poll ID is registered with the origin
-chat, topic, message ID, question and option text. Votes on registered polls are
-recorded as context-only events naming the voter and the options they chose; a
+chat, topic, message ID, question, option text, poll type and answer key. Votes
+on registered polls are
+recorded as context-only events naming the voter and the options they chose;
+for quizzes the event also says whether the chosen options were the correct
+ones. A
 retracted vote is recorded with no options. Vote events never start a reply.
-Closed updates add the final aggregate totals. Results and votes go only to the
+Closed updates add the final aggregate totals and the quiz answer key. The
+`stop_poll` tool closes an open tracked poll through `stopPoll`, marks its
+registry entry closed, and records the same final snapshot itself, so the later
+Telegram update does not record it twice: a poll records one final snapshot,
+and later closed updates for it are dropped by the dedupe whatever their totals
+say. A poll Telegram reports as already closed is marked closed even when its
+own closed update never arrived, so selection moves on to an older open poll.
+An uncertain close is reported as uncertain and never retried, because
+re-closing a closed poll is an error. The
+event the `stop_poll` tool records is staged until after all of that batch's
+tool results — in an interrupted run too, where `_close_pending` appends the
+missing results before flushing — so tool calls, their results and the event
+stay together in
+history; the `/stoppoll` command has no tool transaction and records at once.
+If the staged event is never flushed, the later Telegram closed update still
+records the snapshot. Bookkeeping after
+Telegram confirmed a close never turns the receipt into a failure.
+Results and votes go only to the
 originating conversation and do not automatically close other polls. Repeated
-updates are deduplicated by update ID, and identical final snapshots are
-deduplicated separately. The process-local registry retains the most recent 512
+updates are deduplicated by update ID. The process-local registry retains the most recent 512
 polls; restart/eviction loses that routing. `/clear` unregisters polls for the
-cleared conversation, so later votes or results cannot repopulate its history.
+cleared conversation and discards any staged poll event, so later votes or
+results cannot repopulate its history.
 The Bot API has no method to fetch votes that were not delivered as updates,
 so the bot cannot backfill a vote it missed while offline.
 
@@ -576,7 +622,8 @@ execution timeout, or MCP transport failure blocks additional tools that turn.
 The SVG, HTML and poll tools record the moment their send starts, so a timeout
 while they are still generating is an ordinary failure ("nothing was
 delivered") that blocks nothing; only a timeout after the send started is
-uncertain. Bookkeeping after Telegram accepted a send never turns the receipt
+uncertain. The same applies to `stop_poll` from the moment its Telegram call
+starts. Bookkeeping after Telegram accepted a send never turns the receipt
 into a failure. A receipt too long for `SECTOR_AI_TOOL_RESULT_MAX_CHARS` keeps
 its status, delivery note, Telegram IDs and error and truncates only the bulky
 content.

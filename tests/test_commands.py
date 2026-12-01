@@ -1,11 +1,13 @@
 """Tests for decision, autoreply, and poll commands."""
 
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, PropertyMock, patch
 
 import pytest
 from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import AIMessage
+from telegram import Poll
 from telegram.constants import PollLimit
 
 from sector_ai.autoreply import should_respond
@@ -111,7 +113,9 @@ async def test_poll_no_prompt(mock_update, mock_context):
 
 
 async def test_poll_validates_option_count(make_context, make_update):
-    context = make_context(json.dumps({"question": "Test?", "options": []}))
+    payload = json.dumps({"question": "Test?", "options": []})
+    # The one repair attempt sees the same invalid answer and fails again.
+    context = make_context(payload, payload)
     update = make_update(text="/poll make a poll")
     await poll_cmd(update, context)
     assert update.message.calls_to("reply_poll") == []
@@ -134,9 +138,49 @@ async def test_poll_sends_parsed_poll(make_context, make_update):
     assert update.message.calls_to("reply_poll")[0][1]["is_anonymous"] is False
 
 
+async def test_poll_delivers_generated_quiz_content_and_tracks_the_answer_key(make_context, make_update):
+    # /poll has no quiz control; the generator may still produce quiz content,
+    # which must be delivered and tracked like a /quiz poll.
+    payload = json.dumps(
+        {
+            "question": "Capital of France?",
+            "options": ["Paris", "Lyon"],
+            "quiz": True,
+            "correct_option_ids": [0],
+            "explanation": "Paris is the capital.",
+        }
+    )
+    context = make_context(payload)
+    update = make_update(text="/poll a quiz about capitals")
+    update.message.poll = SimpleNamespace(
+        id="quiz-1",
+        question="Capital of France?",
+        options=[SimpleNamespace(text="Paris", voter_count=0), SimpleNamespace(text="Lyon", voter_count=0)],
+        correct_option_ids=[0],
+        is_anonymous=False,
+        allows_multiple_answers=False,
+        is_closed=False,
+        type="quiz",
+        explanation="Paris is the capital.",
+        description=None,
+        open_period=None,
+        close_date=None,
+    )
+    update.message.message_id = 5
+
+    await poll_cmd(update, context)
+
+    kwargs = update.message.calls_to("reply_poll")[0][1]
+    assert kwargs["type"] == Poll.QUIZ
+    assert kwargs["correct_option_ids"] == [0]
+    assert kwargs["explanation"] == "Paris is the capital."
+    assert context.bot_data["tracked_polls"]["quiz-1"]["correct_option_ids"] == [0]
+    assert context.bot_data["tracked_polls"]["quiz-1"]["type"] == "quiz"
+
+
 async def test_poll_rejects_overlong_option(make_context, make_update):
     payload = json.dumps({"question": "Pick one", "options": ["x" * (PollLimit.MAX_OPTION_LENGTH + 1), "beta"]})
-    context = make_context(payload)
+    context = make_context(payload, payload)
     update = make_update(text="/poll pick something")
 
     await poll_cmd(update, context)

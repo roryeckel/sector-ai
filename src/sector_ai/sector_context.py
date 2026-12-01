@@ -641,6 +641,7 @@ class SectorContext(CallbackContext):
             "ingested_messages",
             "message_edits",
             "reaction_count_state",
+            "deferred_poll_events",
         ):
             self.conversation_data.pop(key, None)
         self.conversation_data["shared_events_after"] = self.chat_data.get("chat_event_sequence", 0)

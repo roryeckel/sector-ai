@@ -32,7 +32,9 @@ USER_COMMANDS = (
     BotCommand("chat", "Chat with the model"),
     BotCommand("summarize", "Summarize this conversation"),
     BotCommand("poll", "Create a poll from a question"),
+    BotCommand("quiz", "Create a quiz with an answer key"),
     BotCommand("topic", "Create a poll from recent chat topics"),
+    BotCommand("stoppoll", "Close the newest poll here"),
     BotCommand("emoji", "Make emoji from a prompt or this conversation"),
     BotCommand("code", "Generate code from a specification"),
     BotCommand("svg", "Draw an SVG from a description"),
@@ -62,12 +64,12 @@ ADMIN_MENU_REFRESHING_KEY = "admin_menu_refreshing"
 BOT_PROFILE_TASK_KEY = "bot_profile_task"
 
 # Telegram limits: short description 120 characters, description 512.
-BOT_SHORT_DESCRIPTION = "Chat, code, draw, poll and decide with your own local or OpenAI-compatible LLM."
+BOT_SHORT_DESCRIPTION = "Chat, code, draw, poll, quiz and decide with your own local or OpenAI-compatible LLM."
 BOT_DESCRIPTION = (
     "Sector AI brings a chat model into your Telegram conversations, backed by Ollama or any "
     "OpenAI-compatible endpoint. Chat naturally or use commands to summarize a thread, generate "
-    "code, SVG, HTML and polls, and decide questions. Admins can switch models, tune prompts and "
-    "compact context."
+    "code, SVG, HTML, polls and quizzes, and decide questions. Admins can switch models, tune "
+    "prompts and compact context."
 )
 
 # Usage hints for the help text. Keeping them here means the menu and /help
@@ -75,6 +77,8 @@ BOT_DESCRIPTION = (
 _COMMAND_USAGE = {
     "chat": "<message>",
     "poll": "<question>",
+    "quiz": "<question>",
+    "stoppoll": "[message_id]",
     "emoji": "[prompt]",
     "code": "<specification>",
     "svg": "<description>",

@@ -507,6 +507,24 @@ def make_application(settings, model=None, bot_id: int = 42, username: str = "te
             delete_message=AsyncMock(),
             set_message_reaction=AsyncMock(return_value=True),
             set_my_commands=AsyncMock(return_value=True),
+            stop_poll=AsyncMock(
+                return_value=SimpleNamespace(
+                    id="stopped-poll",
+                    question="Which color?",
+                    type="regular",
+                    options=[],
+                    total_voter_count=0,
+                    is_closed=True,
+                    is_anonymous=False,
+                    allows_multiple_answers=False,
+                    correct_option_ids=None,
+                    correct_option_id=None,
+                    explanation=None,
+                    description=None,
+                    open_period=None,
+                    close_date=None,
+                )
+            ),
         ),
     )
 
