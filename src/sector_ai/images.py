@@ -29,6 +29,7 @@ import math
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
+from . import gifs
 from .gifs import frame_interval, gif_marker, is_gif, is_trimmed_sample, record_data
 from .message_text import message_text
 
@@ -109,38 +110,59 @@ def photo_records(messages, max_side: int) -> list[dict]:
 
 
 async def load_photos(messages, settings) -> list[dict]:
-    """Download the chosen rendition of every photo, recording failures in place."""
+    """Download the chosen rendition of every photo, recording failures in place.
+
+    The whole call is bounded by ``gifs.MEDIA_LOAD_TIMEOUT``, so a stalled download
+    cannot hold the conversation lock indefinitely; unfinished records are
+    marked failed, never left looking attached. One record is produced per
+    message that has a photo, even when the bound cuts the batch short, so an
+    album keeps its shape.
+    """
     mode = image_mode(settings)
-    records = []
-    total = 0
+    sizes = []
     for message in messages or []:
         size = select_photo_size(message_photos(message), settings.image_max_side)
         if size is None:
             continue
-        record = image_record(size)
-        records.append(record)
-        if mode == "off":
-            record["status"] = "unavailable"
-            continue
-        declared = _int(getattr(size, "file_size", None))
-        if declared > MAX_PHOTO_BYTES:
-            record.update(status="failed", error="larger than 10 MB")
-            continue
-        if total + declared > MAX_ALBUM_BYTES:
-            record.update(status="failed", error="album larger than 20 MB")
-            continue
-        try:
-            file = await size.get_file(read_timeout=30, connect_timeout=30)
-            data = bytes(await file.download_as_bytearray())
-        except Exception as error:
-            logger.warning("Could not download a photo: %s", error)
-            record.update(status="failed", error="download failed")
-            continue
-        if len(data) > MAX_PHOTO_BYTES or total + len(data) > MAX_ALBUM_BYTES:
-            record.update(status="failed", error="too large")
-            continue
-        total += len(data)
-        record["data"] = base64.b64encode(data).decode("ascii")
+        sizes.append(size)
+    records = [image_record(size) for size in sizes]
+    total = 0
+    try:
+        async with asyncio.timeout(gifs.MEDIA_LOAD_TIMEOUT):
+            for record, size in zip(records, sizes, strict=True):
+                if mode == "off":
+                    record["status"] = "unavailable"
+                    continue
+                declared = _int(getattr(size, "file_size", None))
+                if declared > MAX_PHOTO_BYTES:
+                    record.update(status="failed", error="larger than 10 MB")
+                    continue
+                if total + declared > MAX_ALBUM_BYTES:
+                    record.update(status="failed", error="album larger than 20 MB")
+                    continue
+                try:
+                    file = await size.get_file(read_timeout=30, connect_timeout=30)
+                    data = bytes(await file.download_as_bytearray())
+                except Exception as error:
+                    logger.warning("Could not download a photo: %s", error)
+                    record.update(status="failed", error="download failed")
+                    continue
+                if not data:
+                    record.update(status="failed", error="empty download")
+                    continue
+                if len(data) > MAX_PHOTO_BYTES or total + len(data) > MAX_ALBUM_BYTES:
+                    record.update(status="failed", error="too large")
+                    continue
+                total += len(data)
+                record["data"] = base64.b64encode(data).decode("ascii")
+    except TimeoutError:
+        logger.warning("Photo loading hit its %.0fs overall bound", gifs.MEDIA_LOAD_TIMEOUT)
+    for record in records:
+        # An unfinished record (the bound hit mid-download) must not render as
+        # an ordinary attachment.
+        if not record.get("data") and "status" not in record:
+            record["status"] = "failed"
+            record.setdefault("error", "media load timed out")
     return records
 
 
@@ -156,8 +178,10 @@ def with_images(message, images: list[dict]):
 def media_markers(images: list[dict]) -> list[str]:
     """One stable text line per photo or GIF, numbered within its own kind."""
     photos = [image for image in images if not is_gif(image)]
-    gifs = [image for image in images if is_gif(image)]
-    return photo_markers(photos) + [gif_marker(image, number, len(gifs)) for number, image in enumerate(gifs, 1)]
+    animations = [image for image in images if is_gif(image)]
+    return photo_markers(photos) + [
+        gif_marker(image, number, len(animations)) for number, image in enumerate(animations, 1)
+    ]
 
 
 def photo_markers(images: list[dict]) -> list[str]:

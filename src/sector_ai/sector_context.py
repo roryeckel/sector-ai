@@ -18,6 +18,7 @@ from telegram.constants import MessageLimit
 from telegram.error import BadRequest, NetworkError
 from telegram.ext import Application, CallbackContext
 
+from .audio import audio_record, duration_text
 from .chat_metadata import (
     actor_metadata,
     context_message,
@@ -343,11 +344,15 @@ class SectorContext(CallbackContext):
         self.chat_message_history.append(message)
         self._enforce_history_cap()
 
-    def make_user_message(self, message, *, include_command=False, album=None):
+    def make_user_message(self, message, *, include_command=False, album=None, audios=None):
         """Build the transcript entry; ``album`` lists every message whose photo belongs to it.
 
         Photos and GIFs are recorded as metadata only. Ingestion replaces the
         records with downloaded ones; other callers just need the markers.
+        Voice/audio records arrive already transcribed (or marked unavailable);
+        when none are passed, a metadata-only record with an explicit "not
+        transcribed yet" status is derived, so a marker is never silently
+        missing.
         """
         text = message.text or getattr(message, "caption", None) or ""
         if not isinstance(text, str):
@@ -356,11 +361,19 @@ class SectorContext(CallbackContext):
         animation = animation_record(message)
         if animation is not None:
             images.append(animation)
-        if not text.strip() and not images:
+        if audios is None:
+            # A voice/audio message seen without ingested records (an edit
+            # rebuild, a standalone decision): derive metadata only, with an
+            # explicit "not transcribed yet" status so the marker stays true.
+            derived = audio_record(message)
+            audio_records = [{**derived, "status": "unavailable", "error": "not transcribed yet"}] if derived else []
+        else:
+            audio_records = [record for record in audios if isinstance(record, dict)]
+        if not text.strip() and not images and not audio_records:
             return None
         if text.startswith("/") and not include_command:
             parts = text.split(maxsplit=1)
-            if len(parts) < 2 and not images:
+            if len(parts) < 2 and not images and not audio_records:
                 return None
             text = parts[1] if len(parts) > 1 else ""
         user = getattr(message, "from_user", None)
@@ -381,6 +394,8 @@ class SectorContext(CallbackContext):
             # Until a turn that owns this message delivers a reply, the media
             # must not be evicted by a newer message's image budget.
             additional_kwargs["media_pending"] = True
+        if audio_records:
+            additional_kwargs["audio"] = audio_records
         return HumanMessage(
             name=name,
             content=f"{label}: {text}" if text.strip() else f"{label}:",
@@ -1557,9 +1572,13 @@ class SectorContext(CallbackContext):
             return self.media_available(identifier)
         return False
 
-    def save_user_message(self, message: Message, *, include_command: bool = False, album=None, images=None) -> bool:
+    def save_user_message(
+        self, message: Message, *, include_command: bool = False, album=None, images=None, audios=None
+    ) -> bool:
         """Append one incoming message; ``images`` are downloaded photo records."""
-        event = SectorContext.make_user_message(self, message, include_command=include_command, album=album)
+        event = SectorContext.make_user_message(
+            self, message, include_command=include_command, album=album, audios=audios
+        )
         if event is None:
             return False
         if images:
@@ -1584,6 +1603,23 @@ class SectorContext(CallbackContext):
                 frames = len(record_data(image))
                 media.append(f"{kind} {size} ({frames} frame{'s' if frames != 1 else ''})")
             logger.info("Media in message %s from %s: %s", message_id, event.name, ", ".join(media))
+        for record in audios or []:
+            # The words are message content, logged like any other text;
+            # a failed record carries its error instead.
+            if record.get("status") == "transcribed":
+                outcome = f"transcribed by {record.get('transcribed_by') or 'a transcription model'}"
+                transcript = record.get("transcript")
+            else:
+                outcome = f"not transcribed ({record.get('error') or 'no transcript'})"
+                transcript = None
+            logger.info(
+                "Audio in message %s from %s: %s, %s%s",
+                message_id,
+                event.name,
+                duration_text(record.get("duration")),
+                outcome,
+                f": {transcript}" if isinstance(transcript, str) and transcript else "",
+            )
         # Messages arrive even when autoreply stays silent, so the cap cannot
         # wait for the reply path.
         self._enforce_history_cap()

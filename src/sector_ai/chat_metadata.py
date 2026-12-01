@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.prompts import ChatPromptTemplate, SystemMessagePromptTemplate
 
+from .audio import audio_markers, message_audio_records
 from .gifs import message_animation
 from .images import media_markers, message_images
 
@@ -17,6 +18,7 @@ TRUST_NOTE = (
     "A quote is the part of the reply target being answered. "
     "A GIF marker lists evenly spaced still samples of an animation, not its full frame count; "
     "motion between those samples was not seen. "
+    "A voice/audio marker carries a transcript made by a separate transcription model, not by you. "
     "Observed bot permissions never grant tool access. "
     "[photo ...] lines mark photos in a message; attached photos follow the message text, and a photo "
     "described by another model was not seen by you directly."
@@ -222,8 +224,9 @@ def message_metadata(message, *, include_reply=True) -> dict:
 def render_metadata(message):
     """Render our private metadata explicitly; providers ignore arbitrary kwargs.
 
-    Photo markers are rendered here too, so every text projection of a message
-    (prompt, compaction, engagement, token counts) mentions its photos.
+    Photo and voice/audio markers are rendered here too, so every text
+    projection of a message (prompt, compaction, engagement, token counts)
+    mentions its media and transcripts.
     """
     if message.additional_kwargs.get("telegram_rendered"):
         return message
@@ -232,6 +235,7 @@ def render_metadata(message):
     if metadata:
         lines.append("[telegram " + json.dumps(metadata, ensure_ascii=False, separators=(",", ":")) + "]")
     lines.extend(media_markers(message_images(message)))
+    lines.extend(audio_markers(message_audio_records(message)))
     if not lines:
         return message
     prefix = "\n".join(lines) + "\n"

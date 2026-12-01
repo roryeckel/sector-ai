@@ -20,6 +20,7 @@ from referencing import Registry
 from telegram.error import NetworkError, TelegramError
 
 from . import debounce as debounce_turns
+from .audio import load_audios
 from .autoreply import should_respond
 from .capabilities import builtin_tools
 from .chat_metadata import is_message_edit, message_metadata, utc_now
@@ -78,6 +79,7 @@ async def run_agent(
     save_ai_message=True,
     photos=None,
     animations=None,
+    audios=None,
     debounce=False,
     engage=None,
     edited=False,
@@ -87,10 +89,11 @@ async def run_agent(
     """Run one turn. ``photos`` lists the messages whose photos belong to it (an album).
 
     ``animations`` lists GIF messages; their sampled frames join the same
-    transcript as photos. ``debounce`` lets a newer relevant message cancel
-    this turn while it has not sent anything yet (see :mod:`sector_ai.debounce`).
-    ``engage`` skips the engagement decision. ``edited`` runs a turn for an
-    edit that restarted one.
+    transcript as photos. ``audios`` lists voice/audio messages; their
+    transcripts (or an "unavailable" marker) join it as text. ``debounce``
+    lets a newer relevant message cancel this turn while it has not sent
+    anything yet (see :mod:`sector_ai.debounce`). ``engage`` skips the
+    engagement decision. ``edited`` runs a turn for an edit that restarted one.
     """
     if is_message_edit(update) and not edited:
         from .chat_events import handle_message_edit
@@ -124,6 +127,7 @@ async def run_agent(
             save_ai_message=save_ai_message,
             photos=photos,
             animations=animations,
+            audios=audios,
             engage=engage,
         )
     finally:
@@ -132,7 +136,20 @@ async def run_agent(
 
 
 async def _run_turn(
-    update, context, turn, *, command, prompt, force, ingest, system_prompt, save_ai_message, photos, animations, engage
+    update,
+    context,
+    turn,
+    *,
+    command,
+    prompt,
+    force,
+    ingest,
+    system_prompt,
+    save_ai_message,
+    photos,
+    animations,
+    audios,
+    engage,
 ) -> None:
     async with context.conversation_lock:
         await context.remove_pending_placeholder()
@@ -195,7 +212,8 @@ async def _run_turn(
                         )
                 include_command = bool(command) or bool(system_prompt)
                 images = []
-                if photos or animations:
+                audios_records = []
+                if photos or animations or audios:
                     # A replaced photo is downloaded in its edited version.
                     early = turn.edits if turn is not None else {}
                     if photos:
@@ -213,6 +231,13 @@ async def _run_turn(
                                 image_mode(context.settings),
                             )
                         )
+                    if audios:
+                        audios_records.extend(
+                            await load_audios(
+                                [early.get(getattr(item, "message_id", None), item) for item in audios],
+                                context.settings,
+                            )
+                        )
                 # Read after the last await: an edit that arrived before this
                 # point is stored instead of the original.
                 edits = turn.edits if turn is not None else {}
@@ -226,6 +251,8 @@ async def _run_turn(
                     context.save_user_message(message, include_command=include_command, album=album, images=images)
                 elif animations:
                     context.save_user_message(message, include_command=include_command, images=images)
+                elif audios:
+                    context.save_user_message(message, include_command=include_command, audios=audios_records)
                 else:
                     context.save_user_message(message, include_command=include_command)
             debounce_turns.mark_stored(turn)

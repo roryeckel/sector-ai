@@ -111,6 +111,17 @@ class Settings(BaseSettings):
     gif_timeout: float = Field(default=20.0, gt=0, le=120)
     # System ffmpeg, or an absolute path. Missing ffmpeg falls back to stills.
     ffmpeg_path: str = "ffmpeg"
+    # Inbound voice/audio transcription. This endpoint is independent of the
+    # main chat LLM: it is never derived from SECTOR_AI_OPENAI_BASE_URL, its
+    # key, or the main model. An empty base URL disables transcription; the
+    # message is then recorded with a "transcription unavailable" marker only.
+    transcription_base_url: str = ""
+    transcription_api_key: SecretStr = SecretStr("")
+    transcription_model: str = ""
+    transcription_timeout: float = Field(default=60.0, gt=0, le=600)
+    # Caps on what is sent for transcription; larger files keep the marker only.
+    transcription_max_duration: float = Field(default=600.0, gt=0, le=36000)
+    transcription_max_bytes: int = Field(default=20 * 1024 * 1024, ge=1024)
     # Seconds to wait for the rest of an album before answering it as one turn.
     album_wait: float = Field(default=1.5, ge=0, le=30)
     # How many times a newer relevant message (or an edit) may restart a turn

@@ -236,6 +236,14 @@ reaches Telegram.
 turns can restart, so a busy chat cannot postpone an answer forever. `0`
 disables debouncing. Slash commands are never superseded.
 
+The supersede decision runs before the new message is ingested, so a brand-new
+voice note is judged on its marker alone — `[voice, 4s: transcription
+unavailable (not transcribed yet)]`, exactly as a photo is judged before it is
+downloaded. That is the one place the words are not available: the note is
+still transcribed and answered in its own turn, and the post-ingest engagement
+decision does see the transcript; only the decision to merge it into an earlier
+unanswered turn is blind to them.
+
 ## Photos
 
 Photos are user messages like any other: they are ingested, pass the same
@@ -261,9 +269,13 @@ prompt valid. Describe mode describes photos only in a turn that answers, and
 at most the newest four per turn; photos nobody asked about cost nothing until
 then. Older undescribed photos (a backlog from while the bot stayed silent)
 drop their pixels and keep a "not described" marker, so one turn never makes a
-long run of vision calls. A failed download, an
+long run of vision calls. A failed download, an empty download, an
 oversized photo (over 10 MB, or an album over 20 MB) or a failed description is
-recorded in the marker, so history never shows an unanswered photo.
+recorded in the marker, so history never shows an unanswered photo. Each media
+loader call (photos, GIFs) is bounded by two minutes, since it runs while the
+conversation lock is held: a stalled download records the remaining media as
+failed — one record per message, so an album keeps its shape — instead of
+stalling the chat.
 
 Album items arrive as separate updates. The first one starts a
 `SECTOR_AI_ALBUM_WAIT` timer that restarts with each new item, and the album is
@@ -336,6 +348,57 @@ There is no native video path: the supported backends accept image content, not
 a `video_url` part. Sending more frames costs prompt tokens linearly and gives
 diminishing returns; four to eight frames already distinguish a short action,
 while twelve to sixteen mostly add tokens.
+
+## Voice and audio
+
+Voice notes (`message.voice`) and audio files (`message.audio`) carry no text,
+so they are transcribed before they join the conversation. The transcription
+endpoint is configured independently of the main chat LLM:
+`SECTOR_AI_TRANSCRIPTION_BASE_URL`, `SECTOR_AI_TRANSCRIPTION_API_KEY` and
+`SECTOR_AI_TRANSCRIPTION_MODEL` select and authenticate a separate
+OpenAI-compatible server. The main `SECTOR_AI_OPENAI_*` settings and the main
+model are never reused, and an empty base URL disables transcription: the
+message is still recorded, with a marker saying so, so the bot can acknowledge
+it instead of silently dropping it.
+
+The bot POSTs the original bytes to `{base_url}/audio/transcriptions` (a
+missing `/v1` is added) with multipart `file` and `model` fields and reads the
+standard `{"text": ...}` response. The API key is optional: an unauthenticated
+endpoint (a local whisper server) works. Telegram voice notes are OGG/Opus and
+are sent as `voice.ogg`; audio files keep their own name and MIME type. If the
+endpoint answers 415 or 422 (it could not process the container) and ffmpeg is
+available (`SECTOR_AI_FFMPEG_PATH`, the same setting the GIF sampler uses), the
+audio is re-encoded as mono 16 kHz WAV once and tried again, within the size
+cap; any other 4xx, auth failures included, is final. ffmpeg is never required.
+
+The transcript becomes a provenance marker on the user's message, for example
+`[voice, 4s, transcribed by whisper-1: Can you check the schedule?]` or
+`[audio: song.mp3, 3:12, transcribed by whisper-1: ...]`; a caption stays in
+the message text itself rather than being repeated in the marker. The marker is
+part of the message text everywhere, so engagement decisions, compaction and
+follow-up turns all see it — a voice-only message takes part in the engagement
+decision like a photo does. Files longer than
+`SECTOR_AI_TRANSCRIPTION_MAX_DURATION` (10 minutes) or larger than
+`SECTOR_AI_TRANSCRIPTION_MAX_BYTES` (20 MB) are not uploaded; a failed or
+disabled transcription records
+`[voice, 4s: transcription unavailable (reason)]` and the turn still proceeds.
+One bounded retry follows a network error, a 429 (honoring a `Retry-After` of
+up to 30 seconds) or a 5xx; a 415 or a 422 may trigger the single ffmpeg
+re-encode instead. The whole sequence — the Telegram download included — is
+bounded by roughly twice `SECTOR_AI_TRANSCRIPTION_TIMEOUT` plus ten seconds, so
+a slow download or endpoint cannot hold the conversation lock indefinitely.
+A transcript is capped at 8,000 characters. The engagement decision sees the
+marker like any other text, but a very long transcript is shortened there to
+fit the autoreply budget (with the omitted length stated) rather than dropped;
+the stored message keeps every word.
+
+Privacy: the transcript is message content and is logged like any other text —
+the success line and the ingestion journal carry the words, as logged prompts
+do. The API key never appears in logs (the endpoint URL itself can appear in
+the HTTP client's request lines, as it does for the main LLM), and errors never
+name the endpoint or key. Sender-defined file names are flattened before they
+are quoted in a marker. There is no outbound speech synthesis, and video or
+generic document messages are not transcribed.
 
 ## Prompt caching and usage
 

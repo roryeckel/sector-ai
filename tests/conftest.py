@@ -16,6 +16,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, PropertyMock
 
 import httpx
+import httpx2
 import pytest
 from langchain_core.language_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
@@ -46,6 +47,16 @@ def _no_network(monkeypatch):
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", refuse)
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", refuse_async)
+
+    # The OpenAI SDK uses httpx2, a separate package, so one guard is not enough.
+    def refuse2(self, request):
+        raise httpx2.ConnectError("network disabled in tests", request=request)
+
+    async def refuse_async2(self, request):
+        refuse2(self, request)
+
+    monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", refuse2)
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", refuse_async2)
 
 
 @pytest.fixture
@@ -285,6 +296,8 @@ def make_update(recording_message):
         photos=None,
         animation=None,
         document=None,
+        voice=None,
+        audio=None,
         reply_to_message=None,
         date=None,
         callback_data=None,
@@ -303,6 +316,8 @@ def make_update(recording_message):
             date=date,
             fail_times=fail_times,
         )
+        message.voice = voice
+        message.audio = audio
         if message_id is not None:
             message.message_id = message_id
         if thread_id is not None:
@@ -410,6 +425,45 @@ def make_photo():
             width=width,
             height=height,
             file_unique_id=file_unique_id,
+            downloads=downloads,
+        )
+
+    return _make
+
+
+@pytest.fixture
+def make_voice():
+    """A Telegram Voice note (OGG/Opus) or audio file, with recorded downloads."""
+
+    def _make(
+        kind="voice",
+        file_size=1024,
+        data=b"ogg-bytes",
+        duration=4.0,
+        file_unique_id="voice-1",
+        mime_type=None,
+        file_name=None,
+        fail=False,
+    ):
+        downloads = []
+
+        async def get_file(read_timeout=None, connect_timeout=None):
+            async def download_as_bytearray():
+                downloads.append(file_unique_id)
+                if fail:
+                    raise RuntimeError("download broke")
+                return bytearray(data)
+
+            return SimpleNamespace(download_as_bytearray=download_as_bytearray)
+
+        return SimpleNamespace(
+            file_size=file_size,
+            get_file=get_file,
+            duration=duration,
+            file_unique_id=file_unique_id,
+            file_id=f"file-{file_unique_id}",
+            mime_type=mime_type,
+            file_name=file_name,
             downloads=downloads,
         )
 

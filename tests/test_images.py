@@ -265,6 +265,97 @@ async def test_oversized_photo_is_not_downloaded(photo_context, make_update, mak
     assert "could not be loaded (larger than 10 MB)" in last_user_prompt(model).content
 
 
+async def test_an_empty_photo_download_is_recorded_as_failed(photo_context, make_update, make_photo):
+    context, model = photo_context("The photo did not load.")
+    photos = [make_photo(width=1280, height=960, data=b"")]
+    update = make_update(text=None, caption="@testbot look", photos=photos)
+
+    await handle_photo(update, context)
+
+    prompt = last_user_prompt(model)
+    assert isinstance(prompt.content, str)
+    # An empty payload is a failure, not a silently attached image.
+    assert "could not be loaded (empty download)" in prompt.content
+    assert context.chat_message_history[-1].content == "The photo did not load."
+
+
+async def test_photo_loading_is_bounded_overall(make_settings, monkeypatch):
+    from types import SimpleNamespace
+
+    from sector_ai import gifs as gifs_module
+    from sector_ai import images as images_module
+
+    settings = make_settings()
+    # The bound is looked up live from gifs, so the patch targets gifs.
+    monkeypatch.setattr(gifs_module, "MEDIA_LOAD_TIMEOUT", 0.05)
+
+    async def get_file(read_timeout=None, connect_timeout=None):
+        async def download_as_bytearray():
+            await asyncio.sleep(5)
+            return bytearray(b"x")
+
+        return SimpleNamespace(download_as_bytearray=download_as_bytearray)
+
+    size = SimpleNamespace(file_size=100, width=100, height=100, file_unique_id="p1", file_id="f1", get_file=get_file)
+    message = SimpleNamespace(photo=[size])
+
+    [record] = await images_module.load_photos([message], settings)
+
+    assert record["status"] == "failed"
+    assert record["error"] == "media load timed out"
+
+
+async def test_a_bound_hit_keeps_one_record_per_photo(make_settings, monkeypatch):
+    """The album must keep its shape: every message keeps a record, failed or not."""
+    from types import SimpleNamespace
+
+    from sector_ai import gifs as gifs_module
+    from sector_ai import images as images_module
+
+    settings = make_settings()
+    monkeypatch.setattr(gifs_module, "MEDIA_LOAD_TIMEOUT", 0.15)
+
+    async def quick_get_file(read_timeout=None, connect_timeout=None):
+        async def download_as_bytearray():
+            return bytearray(b"abc")
+
+        return SimpleNamespace(download_as_bytearray=download_as_bytearray)
+
+    async def stalled_get_file(read_timeout=None, connect_timeout=None):
+        async def download_as_bytearray():
+            await asyncio.sleep(5)
+            return bytearray(b"x")
+
+        return SimpleNamespace(download_as_bytearray=download_as_bytearray)
+
+    def photo(identifier, get_file):
+        return SimpleNamespace(
+            file_size=100,
+            width=100,
+            height=100,
+            file_unique_id=identifier,
+            file_id=f"f-{identifier}",
+            get_file=get_file,
+        )
+
+    messages = [
+        SimpleNamespace(photo=[photo("p1", quick_get_file)]),
+        SimpleNamespace(photo=[photo("p2", stalled_get_file)]),
+        SimpleNamespace(photo=[photo("p3", quick_get_file)]),
+    ]
+
+    records = await images_module.load_photos(messages, settings)
+
+    assert len(records) == 3
+    assert records[0].get("data")
+    assert records[1]["status"] == "failed"
+    assert records[1]["error"] == "media load timed out"
+    # The stalled second download cut the batch short; the third still has its
+    # own (failed) record, so the album does not silently shrink.
+    assert records[2]["status"] == "failed"
+    assert records[2]["error"] == "media load timed out"
+
+
 def photo_message(identifier, count=1):
     images = [{"id": f"{identifier}-{n}", "width": 100, "height": 100, "data": "QUJD"} for n in range(count)]
     return HumanMessage(content=f"user: {identifier}", additional_kwargs={"images": images})
@@ -829,7 +920,9 @@ async def test_engagement_considers_uncaptioned_photos(make_context, make_update
     update = make_update(text=None, photos=[make_photo()])
 
     assert await should_respond(update, context) is True
-    assert seen["input"] == "[photo without a caption]"
+    # The autoreply prompt has no {input} placeholder; the marker reaches the
+    # model as the latest message. Nothing is invented for the template here.
+    assert seen["input"] == ""
 
 
 async def test_caption_edit_keeps_the_stored_photo(make_context, make_update, make_photo):

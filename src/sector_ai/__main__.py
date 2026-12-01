@@ -24,6 +24,7 @@ from telegram.ext import (
 from . import __version__
 from .admin import clear_cmd, compact_cmd, model_callback, models_cmd, system_prompt_cmd, temperature_cmd, usage_cmd
 from .agent import run_agent
+from .audio import handle_audio, transcription_enabled
 from .autoreply import autoreply_cmd
 from .characterize import characterize_cmd
 from .chat import chat_cmd
@@ -78,7 +79,7 @@ def _authored(message) -> bool:
     """A message someone wrote, not a service message such as a member join."""
     return any(
         getattr(message, attribute, None)
-        for attribute in ("text", "caption", "photo", "animation", "document", "sticker")
+        for attribute in ("text", "caption", "photo", "animation", "document", "sticker", "voice", "audio")
     )
 
 
@@ -230,6 +231,16 @@ def main(argv: list[str] | None = None) -> None:
             settings.gif_max_frames,
             settings.gif_frame_side,
         )
+    if not transcription_enabled(settings):
+        logger.info("Voice/audio: recorded as placeholders (no transcription endpoint configured)")
+    elif not settings.transcription_model.strip():
+        logger.warning(
+            "Voice/audio: SECTOR_AI_TRANSCRIPTION_MODEL is empty; messages record a transcription-unavailable marker"
+        )
+    else:
+        logger.info(
+            "Voice/audio: transcribed by %s via a separate transcription endpoint", settings.transcription_model.strip()
+        )
 
     # Add command handlers
     # The first matching handler wins within this group. Edits must be captured
@@ -267,6 +278,9 @@ def main(argv: list[str] | None = None) -> None:
     application.add_handler(MessageHandler(filters.PHOTO, handle_photo, block=False))
     application.add_handler(MessageHandler(filters.ANIMATION, handle_animation, block=False))
     application.add_handler(MessageHandler(filters.Document.MimeType("image/gif"), handle_animation, block=False))
+    # Voice notes and audio files are transcribed by a separate
+    # OpenAI-compatible endpoint and join the same agent turn as text.
+    application.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_audio, block=False))
     application.add_handler(MessageHandler(CHAT_EVENT_FILTER, handle_chat_event, block=False))
     application.add_handler(PollHandler(handle_poll_result, block=False))
     application.add_handler(PollAnswerHandler(handle_poll_answer, block=False))
