@@ -1,4 +1,5 @@
 import logging
+from io import BytesIO
 
 from langchain_core.prompts import PromptTemplate
 from telegram import Update
@@ -12,6 +13,24 @@ from .typing_indicator import typing
 from .usage import record_usage
 
 logger = logging.getLogger(__name__)
+
+#: Telegram rejects messages over 4096 UTF-16 units. The count here is code
+#: points, which undercounts astral-plane text, so the cutoff sits below the
+#: limit and anything too long goes out as a file instead.
+CHARACTERIZATION_TEXT_LIMIT = 4000
+
+
+async def _send_characterization(update: Update, characterization: str) -> None:
+    """Show the generated characterization, as a file when a message cannot hold it."""
+    text = f"Update the system prompt to generated characterization:\n{characterization}"
+    if len(text) <= CHARACTERIZATION_TEXT_LIMIT:
+        await update.message.reply_text(text)
+        return
+    await update.message.reply_document(
+        filename="characterization.txt",
+        caption="Generated characterization (too long for a message); see the attached file.",
+        document=BytesIO(text.encode("utf-8")),
+    )
 
 
 @admin_only
@@ -53,7 +72,7 @@ async def characterize_cmd(update: Update, context: SectorContext) -> None:
                 "The model echoed an internal placeholder; the system prompt was not changed. Try again."
             )
             return
-        await update.message.reply_text(f"Update the system prompt to generated characterization:\n{characterization}")
+        await _send_characterization(update, characterization)
     logger.info(f"Characterization: {characterization}")
     context.clear_history()
     context.chat_system_prompt = characterization

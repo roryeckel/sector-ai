@@ -203,3 +203,31 @@ async def test_characterize_does_not_copy_the_chat_snapshot_into_the_prompt(admi
     assert "Current Telegram snapshot" not in sent
     assert "[telegram " not in sent
     assert context.chat_system_prompt == "You are a pirate."
+
+
+async def test_characterize_sends_a_oversized_characterization_as_a_file(admin_context, make_update):
+    from io import BytesIO
+
+    characterization = "You are a pirate. " * 300  # well over 4000 characters
+    context = admin_context(characterization)
+    update = make_update(text="/characterize a pirate")
+
+    await characterize_cmd(update, context)
+
+    assert update.message.calls_to("reply_text") == []
+    _, kwargs = update.message.calls_to("reply_document")[0]
+    assert kwargs["filename"] == "characterization.txt"
+    assert isinstance(kwargs["document"], BytesIO)
+    assert kwargs["document"].getvalue().decode("utf-8").endswith(characterization)
+    assert "attached file" in kwargs["caption"]
+    assert context.chat_system_prompt == characterization
+
+
+async def test_characterize_sends_a_fitting_characterization_as_a_message(admin_context, make_update):
+    context = admin_context("You are a pirate.")
+    update = make_update(text="/characterize a pirate")
+
+    await characterize_cmd(update, context)
+
+    assert update.message.calls_to("reply_document") == []
+    assert "You are a pirate." in update.message.texts("reply_text")[0]
