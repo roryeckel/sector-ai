@@ -215,7 +215,7 @@ async def load_animations(messages, settings, mode: str) -> list[dict]:
     ffmpeg = find_ffmpeg(settings) if mode != "off" else None
     try:
         async with asyncio.timeout(MEDIA_LOAD_TIMEOUT):
-            for record, message in zip(records, targets):
+            for record, message in zip(records, targets, strict=True):
                 if mode == "off":
                     record["status"] = "unavailable"
                     continue

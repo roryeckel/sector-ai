@@ -119,17 +119,17 @@ async def load_photos(messages, settings) -> list[dict]:
     album keeps its shape.
     """
     mode = image_mode(settings)
-    targets = []
+    sizes = []
     for message in messages or []:
         size = select_photo_size(message_photos(message), settings.image_max_side)
         if size is None:
             continue
-        targets.append((message, size))
-    records = [image_record(size) for _, size in targets]
+        sizes.append(size)
+    records = [image_record(size) for size in sizes]
     total = 0
     try:
         async with asyncio.timeout(gifs.MEDIA_LOAD_TIMEOUT):
-            for record, (_, size) in zip(records, targets):
+            for record, size in zip(records, sizes, strict=True):
                 if mode == "off":
                     record["status"] = "unavailable"
                     continue
@@ -178,8 +178,10 @@ def with_images(message, images: list[dict]):
 def media_markers(images: list[dict]) -> list[str]:
     """One stable text line per photo or GIF, numbered within its own kind."""
     photos = [image for image in images if not is_gif(image)]
-    gifs = [image for image in images if is_gif(image)]
-    return photo_markers(photos) + [gif_marker(image, number, len(gifs)) for number, image in enumerate(gifs, 1)]
+    animations = [image for image in images if is_gif(image)]
+    return photo_markers(photos) + [
+        gif_marker(image, number, len(animations)) for number, image in enumerate(animations, 1)
+    ]
 
 
 def photo_markers(images: list[dict]) -> list[str]:
