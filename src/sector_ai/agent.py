@@ -23,6 +23,7 @@ from . import debounce as debounce_turns
 from .audio import load_audios
 from .autoreply import should_respond
 from .capabilities import builtin_tools
+from .chat_events import flush_deferred_poll_events
 from .chat_metadata import is_message_edit, message_metadata, utc_now
 from .errors import UserFacingError
 from .gifs import load_animations, message_animation
@@ -161,6 +162,9 @@ async def _run_turn(
             "marked_tool_call_ids",
         ):
             context.conversation_data.pop(key, None)
+        # A previous turn may have staged a poll-closed event it never
+        # flushed; it is recorded here rather than lost.
+        flush_deferred_poll_events(context)
         model = context.bot_llm
         context._request_model_name = context.get_model()
         context._request_model = model
@@ -322,12 +326,24 @@ async def _run_turn(
             )
             if command:
                 await context.maybe_compact()
-                name = {"svg": "generate_svg", "html": "generate_html", "poll": "create_poll", "topic": "create_poll"}[
-                    command
-                ]
+                name = {
+                    "svg": "generate_svg",
+                    "html": "generate_html",
+                    "poll": "create_poll",
+                    "topic": "create_poll",
+                    "quiz": "create_poll",
+                }[command]
+                if command == "topic":
+                    prompt_text = prompt or "Create a poll about the recent conversation."
+                else:
+                    # artifact_command requires a prompt, so it is always set here.
+                    prompt_text = prompt
+                args = {"prompt": prompt_text}
+                if command == "quiz":
+                    args["quiz"] = True
                 call = {
                     "name": name,
-                    "args": {"prompt": prompt or "Create a poll about the recent conversation."},
+                    "args": args,
                     "id": uuid4().hex,
                     "type": "tool_call",
                 }
@@ -475,7 +491,12 @@ async def _run_turn(
             blocked = state.get("tools_blocked", False)
             for call in state.get("pending", []):
                 signature = json.dumps([call["name"], call["args"]], sort_keys=True, ensure_ascii=False)
-                if signature in executions:
+                tool = tools.get(call["name"])
+                # A tool that reads mutable state (stop_poll targets "the
+                # newest open poll") must not be served from, or feed, the
+                # per-turn result cache.
+                cacheable = tool is None or tool.cacheable
+                if cacheable and signature in executions:
                     result = executions[signature]
                 elif blocked:
                     result = {"status": "error", "error": "Further tools are blocked after an uncertain side effect."}
@@ -483,7 +504,6 @@ async def _run_turn(
                     result = {"status": "error", "error": "Tool call limit reached; do not request more tools."}
                 else:
                     calls += 1
-                    tool = tools.get(call["name"])
                     try:
                         if tool is None:
                             raise UserFacingError("This tool is not permitted in this conversation.")
@@ -526,7 +546,8 @@ async def _run_turn(
                             }
                     except Exception as error:
                         result = {"status": "error", "error": user_error_text(error, context.settings)}
-                    executions[signature] = result
+                    if cacheable:
+                        executions[signature] = result
                 delivered = delivered or result.get("status") == "delivered"
                 delivered_any = delivered_any or delivered
                 blocked = blocked or result.get("status") in {"execution_uncertain", "delivery_uncertain"}
@@ -539,6 +560,9 @@ async def _run_turn(
                         additional_kwargs={"telegram": {"kind": "tool_result", "at": utc_now()}},
                     )
                 )
+            # A tool may have staged a poll-closed event; it belongs after the
+            # whole batch's tool results, never between a call and its result.
+            flush_deferred_poll_events(context)
             pending_message = None
             if command:
                 last = result
@@ -551,6 +575,9 @@ async def _run_turn(
         async def finish_node(state):
             context.conversation_data.pop("started_tool_call_ids", None)
             context.conversation_data.pop("marked_tool_call_ids", None)
+            # A tool that staged a poll event before failing leaves it here;
+            # after the turn's tool results, appending is safe again.
+            flush_deferred_poll_events(context)
             context._enforce_history_cap()
             return {}
 
@@ -712,6 +739,10 @@ def _discard_pending(context, message) -> None:
         "marked_tool_call_ids",
     ):
         context.conversation_data.pop(key, None)
+    # The superseded turn never reached a tool transaction; its staged poll
+    # event has no safe history position, so it is dropped. The later
+    # Telegram closed update records the snapshot instead.
+    context.conversation_data.pop("deferred_poll_events", None)
 
 
 def _tool_termination_error(message) -> str | None:
@@ -782,6 +813,9 @@ def _close_pending(context, message):
             "marked_tool_call_ids",
         ):
             context.conversation_data.pop(key, None)
+        # No transaction to protect in history: record the staged snapshot
+        # rather than lose it (a later update would only duplicate it).
+        flush_deferred_poll_events(context)
         logger.error("Could not find the interrupted tool transaction in history")
         return
     completed = set()
@@ -826,3 +860,6 @@ def _close_pending(context, message):
                     additional_kwargs={"telegram": {"kind": "tool_result", "at": utc_now()}},
                 )
             )
+    # An interrupted batch may have staged a poll-closed event before the
+    # run was cut off; only after every call has its result may it follow.
+    flush_deferred_poll_events(context)

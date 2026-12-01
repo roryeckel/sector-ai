@@ -62,7 +62,7 @@ from .gifs import find_ffmpeg, handle_animation
 from .images import handle_photo, image_mode
 from .logging_utils import configure_logging, user_error_text
 from .mcp_tools import MCPRegistry
-from .poll import poll_cmd
+from .poll import poll_cmd, quiz_cmd, stop_poll_cmd
 from .rate_limit import OutboundRateLimiter
 from .sector_context import SectorContext
 from .settings import LLM_PROVIDERS, LOG_LEVELS, Settings
@@ -347,7 +347,9 @@ def main(argv: list[str] | None = None) -> None:
     application.add_handler(CommandHandler("chat", chat_cmd, block=False))
     application.add_handler(CommandHandler("summarize", summarize_cmd, block=False))
     application.add_handler(CommandHandler("poll", poll_cmd, block=False))
+    application.add_handler(CommandHandler("quiz", quiz_cmd, block=False))
     application.add_handler(CommandHandler("topic", topic_poll_cmd, block=False))
+    application.add_handler(CommandHandler("stoppoll", stop_poll_cmd, block=False))
     application.add_handler(CommandHandler("emoji", emoji_cmd, block=False))
     application.add_handler(CommandHandler("code", code_cmd, block=False))
     application.add_handler(CommandHandler("svg", svg_cmd, block=False))

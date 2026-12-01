@@ -1,19 +1,24 @@
 """Generation, validation and delivery shared by commands and autonomous tools."""
 
 import asyncio
+import json
 import logging
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from io import BytesIO
 from xml.etree import ElementTree
 
+from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.output_parsers import PydanticOutputParser
 from langchain_core.prompts import PromptTemplate
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+from telegram import Poll
 from telegram.constants import PollLimit
 from telegram.error import BadRequest, NetworkError
 
+from .chat_events import record_poll_closed
 from .chat_metadata import (
     instruction_messages,
     message_metadata,
@@ -25,7 +30,7 @@ from .errors import UserFacingError
 from .history import plain_history
 from .logging_utils import redact_for_user
 from .message_text import message_refused, message_text
-from .poll_tracking import track_delivered_poll
+from .poll_tracking import find_open_poll, track_delivered_poll
 from .reactions import reaction_tool
 from .tools import AgentTool
 from .usage import record_usage
@@ -34,13 +39,92 @@ logger = logging.getLogger(__name__)
 
 
 class PollContent(BaseModel):
+    """One Telegram poll or quiz: the content plus the settings it is sent with."""
+
     question: str = Field(min_length=1, max_length=PollLimit.MAX_QUESTION_LENGTH)
     options: list[str] = Field(min_length=PollLimit.MIN_OPTION_NUMBER, max_length=PollLimit.MAX_OPTION_NUMBER)
+    quiz: bool = Field(default=False, description="True for a quiz poll with correct options")
+    correct_option_ids: list[int] = Field(
+        default_factory=list,
+        max_length=PollLimit.MAX_OPTION_NUMBER,
+        description="0-based indexes of the correct options; required for quiz mode",
+    )
+    allows_multiple_answers: bool = False
+    explanation: str | None = Field(default=None, max_length=PollLimit.MAX_EXPLANATION_LENGTH)
+    description: str | None = Field(default=None, max_length=PollLimit.MAX_DESCRIPTION_CHARACTERS)
+    shuffle_options: bool = False
+    open_period: int | None = Field(default=None, ge=PollLimit.MIN_OPEN_PERIOD, le=PollLimit.MAX_OPEN_PERIOD)
+    close_date: datetime | None = None
+
+    @field_validator("explanation")
+    @classmethod
+    def _limit_explanation_line_feeds(cls, value):
+        if value and value.count("\n") > PollLimit.MAX_EXPLANATION_LINE_FEEDS:
+            raise ValueError(f"Poll explanations allow at most {PollLimit.MAX_EXPLANATION_LINE_FEEDS} line feeds.")
+        return value
+
+    @field_validator("close_date")
+    @classmethod
+    def _normalize_close_date(cls, value, info):
+        if value is None:
+            return None
+        value = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+        remaining = (value - datetime.now(UTC)).total_seconds()
+        if bool(info.context and info.context.get("relaxed_time")):
+            # Revalidation of already-validated content: the close time may
+            # legitimately have drifted under the 5-second floor while the
+            # poll was generated; only a past close is impossible.
+            if remaining <= 0:
+                raise ValueError("A poll close_date must still be in the future.")
+        elif not PollLimit.MIN_OPEN_PERIOD <= remaining <= PollLimit.MAX_OPEN_PERIOD:
+            raise ValueError("A poll close_date must be 5 seconds to 30 days in the future.")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_quiz_fields(self):
+        ids = sorted(set(self.correct_option_ids))
+        if ids != self.correct_option_ids:
+            self.correct_option_ids = ids
+        if any(not 0 <= identifier < len(self.options) for identifier in self.correct_option_ids):
+            raise ValueError("Poll correct_option_ids must be indexes of the poll options.")
+        if self.correct_option_ids and not self.quiz:
+            self.quiz = True
+        if self.quiz and not self.correct_option_ids:
+            raise ValueError("A quiz poll needs at least one correct_option_id.")
+        if self.explanation and not self.quiz:
+            raise ValueError("A poll explanation requires quiz mode (correct_option_ids).")
+        if len(self.correct_option_ids) > 1:
+            # Several correct options are only votable when the poll allows
+            # multiple answers (Bot API: allowed for quizzes).
+            self.allows_multiple_answers = True
+        if self.open_period is not None and self.close_date is not None:
+            raise ValueError("A poll cannot have both open_period and close_date.")
+        return self
 
     def validate_options(self):
         if any(not option.strip() or len(option) > PollLimit.MAX_OPTION_LENGTH for option in self.options):
             raise ValueError("Poll options must be nonempty and within Telegram's length limit.")
         return self
+
+    def telegram_kwargs(self) -> dict:
+        """The reply_poll keyword arguments this content implies; unset fields stay out."""
+        kwargs = {}
+        if self.quiz:
+            kwargs["type"] = Poll.QUIZ
+            kwargs["correct_option_ids"] = list(self.correct_option_ids)
+        if self.allows_multiple_answers:
+            kwargs["allows_multiple_answers"] = True
+        if self.shuffle_options:
+            kwargs["shuffle_options"] = True
+        if self.description:
+            kwargs["description"] = self.description
+        if self.quiz and self.explanation:
+            kwargs["explanation"] = self.explanation
+        if self.open_period is not None:
+            kwargs["open_period"] = self.open_period
+        elif self.close_date is not None:
+            kwargs["close_date"] = self.close_date
+        return kwargs
 
 
 class TopicContent(BaseModel):
@@ -84,6 +168,17 @@ DELIVERY_NOTES = {
     "poll": "Delivered as a Telegram poll in this chat; its question and options are already visible. Do not repeat them.",
 }
 
+#: A quiz additionally carries an answer key the reply must not spoil. The
+#: explanation clause applies only when one was actually sent.
+QUIZ_DELIVERY_NOTE = (
+    "Delivered as a Telegram quiz in this chat; its question and options are already visible. "
+    "Do not repeat them and do not reveal the correct answers in your reply."
+)
+QUIZ_EXPLANATION_DELIVERY_NOTE = (
+    "Delivered as a Telegram quiz in this chat; its question, options and explanation are already visible. "
+    "Do not repeat them and do not reveal the correct answers in your reply."
+)
+
 
 def strip_fence(text: str) -> str:
     """Remove one Markdown code fence around the whole output, any language tag."""
@@ -115,16 +210,170 @@ def validate_svg(source: str) -> None:
             raise ValueError("External SVG URLs are not allowed.")
 
 
-async def generate_output(kind: str, prompt: str, context, model, *, topic=False) -> GeneratedOutput:
+#: Optional create_poll controls. ``False`` is a meaningful override ("force
+#: off"); only ``None`` and "" let the generator decide.
+POLL_CONTROL_KEYS = (
+    "quiz",
+    "allows_multiple_answers",
+    "shuffle_options",
+    "open_period",
+    "close_date",
+    "description",
+    "explanation",
+)
+
+
+def strip_controlled_poll_fields(source: str, controls: dict) -> str:
+    """Drop generated fields an explicit control overrides, before strict parsing.
+
+    The control's decision is final: a generated field that would be replaced
+    (a conflicting schedule, an unforced quiz flag) must not fail validation
+    before the merge has applied the override. Scheduling fields are stripped
+    as a pair, because either control clears the other. The parser accepts a
+    fenced payload on its own, wrapped in prose, or with the closing fence
+    missing, so any fenced block is unwrapped, not just one covering the
+    whole output.
+    """
+    candidates = [source.strip(), strip_fence(source)]
+    # The parser also tolerates a fence with a missing closing marker.
+    candidates.append(re.sub(r"^\s*```[\w+-]*[^\S\n]*\n?", "", source).strip(" \n\r\t`"))
+    candidates.extend(
+        match.group(1).strip() for match in re.finditer(r"```[\w+-]*[^\S\n]*\n?(.*?)\n?```", source, re.DOTALL)
+    )
+    for candidate in candidates:
+        try:
+            data = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            keys = set(controls)
+            if "open_period" in keys or "close_date" in keys:
+                keys.update({"open_period", "close_date"})
+            if controls.get("quiz") is False:
+                # A forced regular poll must not inherit a generated answer key
+                # or explanation, which would flip it back into quiz mode.
+                keys.update({"correct_option_ids", "explanation"})
+            for key in keys:
+                data.pop(key, None)
+            return json.dumps(data, ensure_ascii=False)
+    return source
+
+
+def parse_close_datetime(value) -> datetime:
+    """Parse a close date from an aware/naive datetime, an ISO 8601 string
+    (any case ``z``, optional whitespace, date-only) or Unix time; raises
+    ``ValueError``, ``OverflowError``, ``OSError`` or ``TypeError``.
+
+    Naive inputs mean UTC, matching the poll model's normalization.
+    """
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    if type(value) in (int, float):
+        return datetime.fromtimestamp(value, tz=UTC)
+    text = str(value).strip()
+    if text[-1:] in ("z", "Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        # A Unix timestamp in string form.
+        parsed = datetime.fromtimestamp(float(text), tz=UTC)
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def normalize_poll_controls(controls) -> dict | None:
+    """Validate explicit poll settings before generation; failures are the caller's.
+
+    A bad control would fail every repair attempt identically, so it is
+    rejected up front with a precise message instead of costing model calls.
+    An explicit ``false`` is kept: it overrides whatever the generator
+    produced, just like ``true`` does.
+    """
+    if not isinstance(controls, dict):
+        raise UserFacingError("Poll settings must be an object.")
+    limits = {
+        "description": PollLimit.MAX_DESCRIPTION_CHARACTERS,
+        "explanation": PollLimit.MAX_EXPLANATION_LENGTH,
+    }
+    normalized = {}
+    for key, value in controls.items():
+        if key not in POLL_CONTROL_KEYS:
+            # Silent drops would hide the caller's mistake; unknown names are
+            # rejected even when the value is empty.
+            raise UserFacingError(f"Unknown poll setting: {key}.")
+        if value is None or value == "":
+            continue
+        if key == "open_period":
+            if type(value) is not int or not PollLimit.MIN_OPEN_PERIOD <= value <= PollLimit.MAX_OPEN_PERIOD:
+                raise UserFacingError(
+                    "open_period must be a whole number of seconds between "
+                    f"{PollLimit.MIN_OPEN_PERIOD} and {PollLimit.MAX_OPEN_PERIOD}."
+                )
+            normalized[key] = value
+        elif key == "close_date":
+            try:
+                parsed = parse_close_datetime(value)
+            except (TypeError, ValueError, OverflowError, OSError) as error:
+                raise UserFacingError("close_date must be an ISO 8601 timestamp or Unix time.") from error
+            # parse_close_datetime already returned an aware UTC datetime.
+            remaining = (parsed - datetime.now(UTC)).total_seconds()
+            if not PollLimit.MIN_OPEN_PERIOD <= remaining <= PollLimit.MAX_OPEN_PERIOD:
+                raise UserFacingError("close_date must be 5 seconds to 30 days in the future.")
+            # Keep it JSON-safe: the controls also appear in the generator's task input.
+            normalized[key] = parsed.isoformat()
+        elif key in ("quiz", "allows_multiple_answers", "shuffle_options"):
+            if type(value) is not bool:
+                raise UserFacingError(f"{key} must be true or false.")
+            normalized[key] = value
+        elif key in ("description", "explanation"):
+            if not isinstance(value, str):
+                raise UserFacingError(f"{key} must be text.")
+            limit = limits[key]
+            if len(value) > limit:
+                raise UserFacingError(f"{key} must be at most {limit} characters.")
+            if key == "explanation" and value.count("\n") > PollLimit.MAX_EXPLANATION_LINE_FEEDS:
+                raise UserFacingError(
+                    f"A poll explanation allows at most {PollLimit.MAX_EXPLANATION_LINE_FEEDS} line feeds."
+                )
+            normalized[key] = value
+    if "open_period" in normalized and "close_date" in normalized:
+        raise UserFacingError("A poll cannot have both open_period and close_date; pick one.")
+    if "explanation" in normalized and normalized.get("quiz") is False:
+        raise UserFacingError("An explanation cannot be combined with quiz: false.")
+    if "explanation" in normalized and "quiz" not in normalized:
+        # An explanation only exists in quiz mode; the generator still owes
+        # the answer key, which the repair attempt can request.
+        normalized["quiz"] = True
+    return normalized or None
+
+
+async def generate_output(
+    kind: str, prompt: str, context, model, *, topic=False, poll_controls=None
+) -> GeneratedOutput:
+    if kind == "poll" and poll_controls:
+        if topic:
+            # Topic polls have no controls; refusing is clearer than silently
+            # ignoring them (unreachable from the built-in commands).
+            raise UserFacingError("Poll settings are not supported for topic-based polls.")
+        # A control that cannot be satisfied is the caller's mistake, not the
+        # generator's; it must not consume the repair attempt.
+        poll_controls = normalize_poll_controls(poll_controls)
     variables = await context.get_system_template_dict()
     # Generation is a text-only subrequest; never expose a tool-result role
     # without its call, or recursively bind tools to the generator itself.
     history = [render_prompt_message(message) for message in plain_history(context.chat_message_history)]
     shared = [render_prompt_message(message) for message in context.shared_chat_events()]
+    # Explicit tool settings are part of the task input, so the generator sees
+    # them whether or not its template interpolates the query.
+    input_text = prompt
+    if kind == "poll" and poll_controls:
+        input_text = f"{prompt}\n\nRequired poll settings (honor them exactly): " + json.dumps(
+            poll_controls, ensure_ascii=False
+        )
     if kind == "poll":
         parser = PydanticOutputParser(pydantic_object=TopicContent if topic else PollContent)
         template = context.settings.system_prompts.topic_poll if topic else context.settings.system_prompts.basic_poll
-        variables.update(query=prompt, format_instructions=parser.get_format_instructions())
+        variables.update(query=input_text, format_instructions=parser.get_format_instructions())
     else:
         parser = None
         template = getattr(context.settings.system_prompts, kind)
@@ -134,11 +383,11 @@ async def generate_output(kind: str, prompt: str, context, model, *, topic=False
         PromptTemplate.from_template(template),
         variables,
         input_key=parser_input,
-        input_text=prompt,
+        input_text=input_text,
     )
     if not any(isinstance(message, HumanMessage) for message in task_messages):
         # Custom or topic prompts may not interpolate the input placeholder.
-        task_messages.append(HumanMessage(content=f"Generate the requested {kind}: {prompt}"))
+        task_messages.append(HumanMessage(content=f"Generate the requested {kind}: {input_text}"))
     prefix = []
     remainder = task_messages
     if task_messages and isinstance(task_messages[0], SystemMessage):
@@ -163,7 +412,19 @@ async def generate_output(kind: str, prompt: str, context, model, *, topic=False
     workload = f"generate_{kind}" + ("_topic" if topic else "")
     generator = model.bind(response_format={"type": "json_object"}) if topic else model
     generator = context.bind_cache(generator, workload)
-    for attempt in range(3 if kind == "svg" else 1):
+    # A poll's answer key can miss the options it just generated; one repair
+    # attempt shows the model what failed. Topic generation keeps one attempt.
+    attempts = 3 if kind == "svg" else 2 if kind == "poll" and not topic else 1
+    for attempt in range(attempts):
+        # An expired control close date is the caller's problem, not the
+        # generator's: it cannot be fixed by a repair attempt. Checked outside
+        # the parse try, because UserFacingError is a ValueError subclass.
+        if kind == "poll" and poll_controls and "close_date" in poll_controls:
+            when = datetime.fromisoformat(poll_controls["close_date"])
+            if (when.astimezone(UTC) - datetime.now(UTC)).total_seconds() <= 0:
+                raise UserFacingError(
+                    "The requested close time has already passed while generating; ask for a later close_date."
+                )
         response = await generator.ainvoke(messages)
         record_usage(context, workload, response)
         if message_refused(response):
@@ -176,11 +437,52 @@ async def generate_output(kind: str, prompt: str, context, model, *, topic=False
         if len(source) > context.settings.tool_result_max_chars // 2:
             raise UserFacingError("Generated output exceeds the configured tool result size limit.")
         if kind == "poll":
-            parsed = parser.parse(source)
-            if topic:
-                parsed = parsed.as_poll()
-            parsed.validate_options()
-            return GeneratedOutput(kind, parsed.model_dump(), prompt)
+            try:
+                if poll_controls and not topic:
+                    source = strip_controlled_poll_fields(source, poll_controls)
+                parsed = parser.parse(source)
+                if topic:
+                    parsed = parsed.as_poll()
+                elif poll_controls:
+                    merged = parsed.model_dump()
+                    # The two scheduling fields are mutually exclusive; an
+                    # explicit control wins over whatever was generated.
+                    if "open_period" in poll_controls:
+                        merged["close_date"] = None
+                    if "close_date" in poll_controls:
+                        merged["open_period"] = None
+                    if poll_controls.get("quiz") is False:
+                        if merged["correct_option_ids"]:
+                            # A generated quiz's multi-answer flag is derived
+                            # from its answer key; it must not survive either.
+                            merged["allows_multiple_answers"] = False
+                        merged["correct_option_ids"] = []
+                        merged["explanation"] = None
+                    # The controls' own checks already ran in
+                    # normalize_poll_controls; the close time must not fail
+                    # here only because generation took a few seconds.
+                    parsed = PollContent.model_validate({**merged, **poll_controls}, context={"relaxed_time": True})
+                parsed.validate_options()
+            except (OutputParserException, ValidationError, ValueError) as error:
+                if attempt == attempts - 1:
+                    raise UserFacingError(
+                        "The generated poll is invalid. Rephrase the request and try again."
+                    ) from error
+                messages.append(AIMessage(content=source[:8000]))
+                messages.append(
+                    HumanMessage(
+                        content=(
+                            f"That poll is invalid: {error}. Return the corrected JSON only, "
+                            "following the required format."
+                        )
+                    )
+                )
+                if context._estimate_token_count(messages) > budget * 0.8:
+                    # The repair history grew past the window; fail cleanly
+                    # instead of with a backend error on the next call.
+                    raise UserFacingError("The poll repair no longer fits the model's context window.") from error
+                continue
+            return GeneratedOutput(kind, parsed.model_dump(mode="json"), prompt)
         if kind == "html":
             return GeneratedOutput(kind, {"html": source}, HTML_CAPTION)
         try:
@@ -220,9 +522,21 @@ def telegram_references(message) -> dict:
     return references
 
 
+def delivery_note(kind: str, content: dict) -> str:
+    """The receipt note for delivered output: quizzes must not spoil answers."""
+    if kind == "poll":
+        if content.get("quiz"):
+            return QUIZ_EXPLANATION_DELIVERY_NOTE if content.get("explanation") else QUIZ_DELIVERY_NOTE
+        return DELIVERY_NOTES["poll"]
+    return DELIVERY_NOTES[kind]
+
+
 async def deliver_output(output: GeneratedOutput, update, context) -> dict:
     """One send attempt. A network error can mean Telegram accepted the send."""
     result = {"kind": output.kind, **output.content, "status": "delivery_pending"}
+    # The poll content that actually reached Telegram, for the receipt: the
+    # validated model, not the caller's raw dict.
+    validated_poll = None
     # From here a timeout may mean Telegram got it; before, nothing was sent.
     # The call ID is stored explicitly: the active one can be cleared first.
     context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
@@ -237,10 +551,38 @@ async def deliver_output(output: GeneratedOutput, update, context) -> dict:
                 document=BytesIO(output.content["html"].encode("utf-8")),
             )
         else:
+            close_raw = output.content.get("close_date")
+            if close_raw is not None:
+                # Check before validation, so a close time that is already
+                # past fails with the precise message, not a pydantic dump.
+                try:
+                    when = parse_close_datetime(close_raw)
+                except (TypeError, ValueError, OverflowError, OSError):
+                    when = None  # let the validator report the format problem
+                if when is not None and (when - datetime.now(UTC)).total_seconds() <= 0:
+                    raise UserFacingError(
+                        "The requested close time has already passed. Ask for a later close_date or an open_period."
+                    )
+            poll = PollContent.model_validate(output.content, context={"relaxed_time": True})
+            poll.validate_options()
+            if poll.close_date is not None:
+                remaining = (poll.close_date - datetime.now(UTC)).total_seconds()
+                if remaining < PollLimit.MIN_OPEN_PERIOD:
+                    # Telegram rejects a close time under its own 5-second
+                    # floor; fail precisely instead of burning the send.
+                    raise UserFacingError(
+                        "The requested close time is too soon to send. Ask for a later close_date or an open_period."
+                    )
+                if remaining > PollLimit.MAX_OPEN_PERIOD:
+                    raise UserFacingError(
+                        "The requested close time is more than 30 days ahead. Use a close_date within 30 days or an open_period."
+                    )
+            validated_poll = poll
             sent = await message.reply_poll(
-                output.content["question"],
-                output.content["options"],
+                poll.question,
+                poll.options,
                 is_anonymous=False,
+                **poll.telegram_kwargs(),
             )
     except asyncio.CancelledError:
         # Persist this before propagating a run-level timeout/cancellation.
@@ -261,6 +603,11 @@ async def deliver_output(output: GeneratedOutput, update, context) -> dict:
             redact_for_user(str(error), context.settings),
         )
         result.update(status="delivery_uncertain", error="Telegram delivery is uncertain; do not automatically resend.")
+    except ValidationError as error:
+        # A validation failure is ours, not Telegram's; the raw pydantic dump
+        # says nothing the model or user can act on.
+        logger.warning("Telegram %s failed validation: %s", output.kind, error)
+        result.update(status="delivery_failed", error="The generated content is invalid and could not be delivered.")
     except Exception as error:
         message = redact_for_user(str(error), context.settings)
         logger.warning("Telegram %s delivery failed: %s", output.kind, message)
@@ -268,7 +615,19 @@ async def deliver_output(output: GeneratedOutput, update, context) -> dict:
     else:
         # Telegram accepted it. Bookkeeping must never turn that into a
         # reported failure, which could make the model send it again.
-        result.update(status="delivered", note=DELIVERY_NOTES[output.kind])
+        if validated_poll is not None:
+            # Replace the seeded raw content entirely: values the validator
+            # changed (an inferred quiz, a forced flag) must not survive.
+            result = {
+                "kind": output.kind,
+                **validated_poll.model_dump(mode="json", exclude_defaults=True),
+                "status": "delivered",
+            }
+            content = {"quiz": validated_poll.quiz, "explanation": validated_poll.explanation}
+        else:
+            content = output.content
+        note = delivery_note(output.kind, content)
+        result.update(status="delivered", note=note)
         try:
             if output.kind == "poll":
                 track_delivered_poll(sent, update, context)
@@ -281,32 +640,210 @@ async def deliver_output(output: GeneratedOutput, update, context) -> dict:
     return result
 
 
+async def stop_tracked_poll(context, message_id=None, *, defer=False) -> dict:
+    """Close one open poll this bot delivered in this conversation.
+
+    Telegram offers no poll lookup, so the target is the registered origin of
+    a poll this process actually sent (chat, topic and message ID); the newest
+    open one is used unless a message ID is given. With ``defer`` the final
+    snapshot is staged for the tool runner to flush after the tool result;
+    callers outside a tool transaction record it immediately.
+    """
+    origin = find_open_poll(context, message_id)
+    if origin is None:
+        detail = (
+            "No open poll with that message ID was found in this conversation."
+            if message_id is not None
+            else "No open poll was found in this conversation."
+        )
+        return {"status": "error", "error": detail}
+    result = {
+        "status": "delivery_pending",
+        "message_id": origin.get("message_id"),
+        "question": origin.get("question"),
+    }
+    # From here a timeout may mean Telegram already closed the poll; before,
+    # nothing was changed.
+    context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
+    try:
+        poll = await context.bot.stop_poll(chat_id=origin["chat_id"], message_id=origin["message_id"])
+    except asyncio.CancelledError:
+        # Persist this before propagating a run-level timeout/cancellation.
+        result.update(
+            status="delivery_uncertain", error="Closing the poll was interrupted; do not automatically retry."
+        )
+        context.conversation_data["interrupted_delivery"] = {
+            "tool_call_id": context.conversation_data.get("active_tool_call_id"),
+            "result": result,
+        }
+        raise
+    except BadRequest as error:
+        message = redact_for_user(str(error), context.settings)
+        logger.warning("Telegram stopPoll failed: %s", message)
+        known_closings = ("already been closed", "already closed")
+        if any(phrase in message.lower() for phrase in known_closings):
+            # Telegram says this poll can no longer be closed; keep selecting
+            # later polls instead of re-targeting this one. No final_signature
+            # is set, so Telegram's own closed update can still record it.
+            origin["is_closed"] = True
+        result.update(status="delivery_failed", error=message)
+    except NetworkError as error:
+        logger.warning("Telegram stopPoll was uncertain: %s", redact_for_user(str(error), context.settings))
+        result.update(status="delivery_uncertain", error="Closing the poll is uncertain; do not automatically retry.")
+    except Exception as error:
+        message = redact_for_user(str(error), context.settings)
+        logger.warning("Telegram stopPoll failed: %s", message)
+        result.update(status="delivery_failed", error=message)
+    else:
+        if not getattr(poll, "is_closed", False):
+            result.update(status="delivery_failed", error="Telegram did not confirm that the poll was closed.")
+        else:
+            # Inside a tool transaction the event must not land between this
+            # tool's call and its result, so it is staged and flushed by the
+            # tool runner; direct callers (a slash command) record at once.
+            event = {}
+            try:
+                event = record_poll_closed(context, poll, origin, source="telegram_stop_poll", defer=defer) or {}
+            except Exception:
+                # Telegram confirmed the close; bookkeeping must not turn the
+                # receipt into a failure or leave the side-effect marker set.
+                logger.exception("Recording the closed poll failed")
+            # In the deferred (tool) path the snapshot is only staged; the
+            # slash command path records it right away.
+            extras = {"snapshot_staged": bool(event)} if defer else {"snapshot_recorded": bool(event)}
+            result.update(
+                status="delivered",
+                **extras,
+                poll_id=event.get("poll_id") or getattr(poll, "id", None),
+                type=event.get("type") or getattr(poll, "type", None),
+                total_voter_count=event.get("total_voter_count", getattr(poll, "total_voter_count", 0)),
+                options=event.get("options", []),
+                note=(
+                    "Poll closed; its final totals are now visible. Do not repeat the question or options. "
+                    "You may finish without another message."
+                ),
+            )
+    # The outcome is known now (a cancellation skips this on purpose).
+    context.conversation_data.pop("side_effect_started", None)
+    return result
+
+
+def stop_poll_tool(update, context) -> AgentTool:
+    """The stop-poll tool: close an open poll this bot posted here."""
+
+    async def invoke(arguments):
+        message_id = arguments.get("message_id")
+        if message_id is not None and (type(message_id) is not int or message_id < 1):
+            return {"status": "error", "error": "message_id must be a positive integer."}
+        return await stop_tracked_poll(context, message_id, defer=True)
+
+    return AgentTool(
+        "stop_poll",
+        (
+            "Close an open poll this bot posted in this conversation: the newest open one, or a specific poll "
+            "message ID. The receipt carries the final totals; do not repeat the question or options."
+        ),
+        {
+            "type": "object",
+            "properties": {
+                "message_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The poll message to close. Omit for the newest open poll.",
+                },
+            },
+            "additionalProperties": False,
+        },
+        invoke,
+        context.settings.tool_timeout,
+        marks_side_effects=True,
+        # A no-message_id call means "the newest open poll", which changes
+        # after each close: the per-turn result cache must not serve it.
+        cacheable=False,
+    )
+
+
+PROMPT_ONLY_PARAMETERS = {
+    "type": "object",
+    "properties": {"prompt": {"type": "string", "minLength": 1, "maxLength": 16000}},
+    "required": ["prompt"],
+    "additionalProperties": False,
+}
+
+POLL_TOOL_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "prompt": {"type": "string", "minLength": 1, "maxLength": 16000},
+        "quiz": {"type": "boolean", "description": "True makes the poll a quiz with correct_option_ids."},
+        "allows_multiple_answers": {"type": "boolean", "description": "True allows several answers per voter."},
+        "shuffle_options": {"type": "boolean", "description": "True shows the options in random order."},
+        "open_period": {
+            "type": "integer",
+            "minimum": PollLimit.MIN_OPEN_PERIOD,
+            "maximum": PollLimit.MAX_OPEN_PERIOD,
+            "description": "Seconds the poll stays open. Not with close_date.",
+        },
+        "close_date": {
+            # A plain string: unions in tool schemas can trip strict
+            # OpenAI-compatible providers; numeric strings are accepted too.
+            "type": "string",
+            "description": "ISO 8601 close time (or Unix seconds as a string). Not with open_period.",
+        },
+        "description": {"type": "string", "maxLength": 1024},
+        "explanation": {"type": "string", "maxLength": 200, "description": "Quiz only."},
+    },
+    "required": ["prompt"],
+    "additionalProperties": False,
+}
+
+
 def builtin_tools(update, context, model, *, topic=False) -> list[AgentTool]:
     tools = []
-    for name, kind, description in [
+    for name, kind, description, parameters in [
         (
             "generate_svg",
             "svg",
             "Generate an SVG illustration and send its rendered PNG to this chat. The image is delivered, so do not "
             "repeat or restate it in your reply. Include relevant prior SVG source in the prompt when revising.",
+            PROMPT_ONLY_PARAMETERS,
         ),
         (
             "generate_html",
             "html",
             "Generate an HTML page and send it as a document to this chat. The page is delivered, so do not repeat "
             "or restate its contents in your reply. Include relevant prior HTML when revising.",
+            PROMPT_ONLY_PARAMETERS,
         ),
         (
             "create_poll",
             "poll",
-            "Generate a poll question and options from a prompt, and post a non-anonymous Telegram poll to this chat. "
-            "The poll is delivered, so do not repeat its question or options in your reply.",
+            "Generate a poll or quiz question and options from a prompt, and post it as a non-anonymous Telegram "
+            "poll to this chat. Set quiz to true when the request asks for a quiz. The poll is delivered, so do not "
+            "repeat its question or options in your reply.",
+            POLL_TOOL_PARAMETERS,
         ),
     ]:
 
         async def invoke(arguments, output_kind=kind):
+            controls = None
+            if output_kind == "poll":
+                controls = {}
+                for key in POLL_CONTROL_KEYS:
+                    value = arguments.get(key)
+                    # Only None and "" let the generator decide; an explicit
+                    # False is a meaningful override and is validated (like
+                    # everything else) by normalize_poll_controls.
+                    if value is None or value == "":
+                        continue
+                    controls[key] = value
+                controls = controls or None
             output = await generate_output(
-                output_kind, arguments["prompt"], context, model, topic=topic and output_kind == "poll"
+                output_kind,
+                arguments["prompt"],
+                context,
+                model,
+                topic=topic and output_kind == "poll",
+                poll_controls=controls,
             )
             return await deliver_output(output, update, context)
 
@@ -314,16 +851,12 @@ def builtin_tools(update, context, model, *, topic=False) -> list[AgentTool]:
             AgentTool(
                 name,
                 description,
-                {
-                    "type": "object",
-                    "properties": {"prompt": {"type": "string", "minLength": 1, "maxLength": 16000}},
-                    "required": ["prompt"],
-                    "additionalProperties": False,
-                },
+                parameters,
                 invoke,
                 context.settings.tool_timeout,
                 marks_side_effects=True,
             )
         )
+    tools.append(stop_poll_tool(update, context))
     tools.append(reaction_tool(update, context))
     return tools
