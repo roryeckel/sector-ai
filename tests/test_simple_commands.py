@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from sector_ai.characterize import characterize_cmd
+from sector_ai.characterize import CHARACTERIZATION_TEXT_LIMIT, characterize_cmd
 from sector_ai.summarize import summarize_cmd
 from sector_ai.tokens import tokens_cmd
 
@@ -205,22 +205,48 @@ async def test_characterize_does_not_copy_the_chat_snapshot_into_the_prompt(admi
     assert context.chat_system_prompt == "You are a pirate."
 
 
-async def test_characterize_sends_a_oversized_characterization_as_a_file(admin_context, make_update):
-    from io import BytesIO
+async def test_characterize_sends_an_oversized_characterization_as_a_file(admin_context, make_update):
 
-    characterization = "You are a pirate. " * 300  # well over 4000 characters
+    # Astral characters count twice in Telegram's UTF-16 limit.
+    characterization = "🦜" * 2100
     context = admin_context(characterization)
     update = make_update(text="/characterize a pirate")
 
     await characterize_cmd(update, context)
 
-    assert update.message.calls_to("reply_text") == []
+    assert update.message.texts("reply_text") == []
+    assert len(update.message.calls_to("reply_document")) == 1
     _, kwargs = update.message.calls_to("reply_document")[0]
     assert kwargs["filename"] == "characterization.txt"
-    assert isinstance(kwargs["document"], BytesIO)
-    assert kwargs["document"].getvalue().decode("utf-8").endswith(characterization)
+    assert kwargs["document"].getvalue().decode("utf-8") == characterization
     assert "attached file" in kwargs["caption"]
+    assert "updated" in kwargs["caption"]
     assert context.chat_system_prompt == characterization
+
+
+async def test_characterize_sends_a_characterization_at_the_cutoff_as_a_message(admin_context, make_update):
+    context = admin_context("a" * CHARACTERIZATION_TEXT_LIMIT)
+    update = make_update(text="/characterize a pirate")
+
+    await characterize_cmd(update, context)
+
+    assert update.message.calls_to("reply_document") == []
+    assert update.message.texts("reply_text") == [
+        f"Update the system prompt to generated characterization:\n{'a' * CHARACTERIZATION_TEXT_LIMIT}"
+    ]
+
+
+async def test_characterize_sends_a_characterization_over_the_cutoff_as_a_file(admin_context, make_update):
+
+    characterization = "a" * (CHARACTERIZATION_TEXT_LIMIT + 1)
+    context = admin_context(characterization)
+    update = make_update(text="/characterize a pirate")
+
+    await characterize_cmd(update, context)
+
+    _, kwargs = update.message.calls_to("reply_document")[0]
+    assert kwargs["document"].getvalue().decode("utf-8") == characterization
+    assert update.message.texts("reply_text") == []
 
 
 async def test_characterize_sends_a_fitting_characterization_as_a_message(admin_context, make_update):

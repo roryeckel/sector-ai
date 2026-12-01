@@ -9,27 +9,28 @@ from .chat_metadata import instruction_messages, strip_internal_envelope
 from .history import scoped_control
 from .message_text import message_refused, message_text
 from .sector_context import SectorContext
+from .telegram_format import MESSAGE_LIMIT, utf16_len
 from .typing_indicator import typing
 from .usage import record_usage
 
 logger = logging.getLogger(__name__)
 
-#: Telegram rejects messages over 4096 UTF-16 units. The count here is code
-#: points, which undercounts astral-plane text, so the cutoff sits below the
-#: limit and anything too long goes out as a file instead.
-CHARACTERIZATION_TEXT_LIMIT = 4000
+#: Telegram counts UTF-16 units and rejects a message over MESSAGE_LIMIT of
+#: them. The cutoff sits below the limit, in the same unit, so a prompt that
+#: would be rejected goes out as a file instead.
+CHARACTERIZATION_TEXT_LIMIT = MESSAGE_LIMIT - 96
 
 
 async def _send_characterization(update: Update, characterization: str) -> None:
     """Show the generated characterization, as a file when a message cannot hold it."""
-    text = f"Update the system prompt to generated characterization:\n{characterization}"
-    if len(text) <= CHARACTERIZATION_TEXT_LIMIT:
-        await update.message.reply_text(text)
+    if utf16_len(characterization) <= CHARACTERIZATION_TEXT_LIMIT:
+        await update.message.reply_text(f"Update the system prompt to generated characterization:\n{characterization}")
         return
+    # The framing line is chat scaffolding; the file holds only the prompt.
     await update.message.reply_document(
         filename="characterization.txt",
-        caption="Generated characterization (too long for a message); see the attached file.",
-        document=BytesIO(text.encode("utf-8")),
+        caption="Generated characterization (too long for a message); the system prompt was updated. See the attached file.",
+        document=BytesIO(characterization.encode("utf-8")),
     )
 
 
