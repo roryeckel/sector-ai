@@ -35,6 +35,10 @@ GIF_MIME_TYPE = "image/gif"
 MAX_STILL_BYTES = 2 * 1024 * 1024
 #: Upper bound even when a caller passes a silly setting.
 MAX_FRAMES = 32
+#: Overall bound for one loader call (photos, GIFs), which runs while the
+#: conversation lock is held: a stalled download cannot stall the whole chat.
+#: Each download is separately bounded; this covers the whole batch.
+MEDIA_LOAD_TIMEOUT = 120.0
 
 
 def is_gif(record: dict) -> bool:
@@ -190,64 +194,82 @@ async def _still(animation, record: dict, reason: str | None) -> dict:
 
 
 async def load_animations(messages, settings, mode: str) -> list[dict]:
-    """Download and sample every GIF in ``messages``, recording failures in place."""
+    """Download and sample every GIF in ``messages``, recording failures in place.
+
+    The whole call is bounded by ``MEDIA_LOAD_TIMEOUT``, so a stalled download
+    cannot hold the conversation lock indefinitely; unfinished records are
+    marked failed, never left looking attached.
+    """
     records = []
     ffmpeg = find_ffmpeg(settings) if mode != "off" else None
-    for message in messages or []:
-        record = animation_record(message)
-        if record is None:
-            continue
-        records.append(record)
-        if mode == "off":
-            record["status"] = "unavailable"
-            continue
-        animation = message_animation(message)
-        limit = int(settings.gif_max_bytes)
-        declared = _positive_int(getattr(animation, "file_size", None))
-        if declared and declared > limit:
-            await _still(animation, record, f"larger than {max(1, limit // (1024 * 1024))} MB")
-            continue
-        if int(settings.gif_max_frames) <= 0:
-            await _still(animation, record, "frame sampling is disabled")
-            continue
-        if ffmpeg is None:
-            await _still(animation, record, "ffmpeg not available")
-            continue
-        try:
-            data = await _download(animation)
-        except Exception as error:
-            logger.warning("Could not download a GIF: %s", error)
-            await _still(animation, record, "download failed")
-            continue
-        if not data or len(data) > limit:
-            await _still(animation, record, "too large")
-            continue
-        try:
-            requested = min(int(settings.gif_max_frames), MAX_FRAMES)
-            frames = await asyncio.to_thread(
-                extract_frames,
-                data,
-                record.get("duration"),
-                max_frames=requested,
-                side=int(settings.gif_frame_side),
-                timeout=float(settings.gif_timeout),
-                ffmpeg=ffmpeg,
-            )
-        except Exception as error:
-            logger.warning("Could not sample GIF frames: %s", error)
-            await _still(animation, record, "could not decode motion")
-            continue
-        width, height = frame_size(record, int(settings.gif_frame_side))
-        duration = record.get("duration")
-        interval = float(duration) / requested if duration and requested else 0.5
-        record.update(
-            frames=frames,
-            frame_width=width,
-            frame_height=height,
-            sampled=True,
-            sampled_frames=len(frames),
-            sample_interval=interval,
-        )
+    try:
+        async with asyncio.timeout(MEDIA_LOAD_TIMEOUT):
+            for message in messages or []:
+                record = animation_record(message)
+                if record is None:
+                    continue
+                records.append(record)
+                if mode == "off":
+                    record["status"] = "unavailable"
+                    continue
+                animation = message_animation(message)
+                limit = int(settings.gif_max_bytes)
+                declared = _positive_int(getattr(animation, "file_size", None))
+                if declared and declared > limit:
+                    await _still(animation, record, f"larger than {max(1, limit // (1024 * 1024))} MB")
+                    continue
+                if int(settings.gif_max_frames) <= 0:
+                    await _still(animation, record, "frame sampling is disabled")
+                    continue
+                if ffmpeg is None:
+                    await _still(animation, record, "ffmpeg not available")
+                    continue
+                try:
+                    data = await _download(animation)
+                except Exception as error:
+                    logger.warning("Could not download a GIF: %s", error)
+                    await _still(animation, record, "download failed")
+                    continue
+                if not data:
+                    await _still(animation, record, "empty download")
+                    continue
+                if len(data) > limit:
+                    await _still(animation, record, "too large")
+                    continue
+                try:
+                    requested = min(int(settings.gif_max_frames), MAX_FRAMES)
+                    frames = await asyncio.to_thread(
+                        extract_frames,
+                        data,
+                        record.get("duration"),
+                        max_frames=requested,
+                        side=int(settings.gif_frame_side),
+                        timeout=float(settings.gif_timeout),
+                        ffmpeg=ffmpeg,
+                    )
+                except Exception as error:
+                    logger.warning("Could not sample GIF frames: %s", error)
+                    await _still(animation, record, "could not decode motion")
+                    continue
+                width, height = frame_size(record, int(settings.gif_frame_side))
+                duration = record.get("duration")
+                interval = float(duration) / requested if duration and requested else 0.5
+                record.update(
+                    frames=frames,
+                    frame_width=width,
+                    frame_height=height,
+                    sampled=True,
+                    sampled_frames=len(frames),
+                    sample_interval=interval,
+                )
+    except TimeoutError:
+        logger.warning("GIF loading hit its %.0fs overall bound", MEDIA_LOAD_TIMEOUT)
+    for record in records:
+        # An unfinished record (the bound hit mid-download) must not render as
+        # an ordinary attachment.
+        if not record.get("frames") and "status" not in record:
+            record["status"] = "failed"
+            record.setdefault("error", "media load timed out")
     return records
 
 

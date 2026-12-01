@@ -261,9 +261,12 @@ prompt valid. Describe mode describes photos only in a turn that answers, and
 at most the newest four per turn; photos nobody asked about cost nothing until
 then. Older undescribed photos (a backlog from while the bot stayed silent)
 drop their pixels and keep a "not described" marker, so one turn never makes a
-long run of vision calls. A failed download, an
+long run of vision calls. A failed download, an empty download, an
 oversized photo (over 10 MB, or an album over 20 MB) or a failed description is
-recorded in the marker, so history never shows an unanswered photo.
+recorded in the marker, so history never shows an unanswered photo. The whole
+media load for a turn (photos and GIFs alike) is bounded by two minutes, since
+it runs while the conversation lock is held: a stalled download records the
+unfinished media as failed instead of stalling the chat.
 
 Album items arrive as separate updates. The first one starts a
 `SECTOR_AI_ALBUM_WAIT` timer that restarts with each new item, and the album is

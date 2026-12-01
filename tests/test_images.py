@@ -265,6 +265,44 @@ async def test_oversized_photo_is_not_downloaded(photo_context, make_update, mak
     assert "could not be loaded (larger than 10 MB)" in last_user_prompt(model).content
 
 
+async def test_an_empty_photo_download_is_recorded_as_failed(photo_context, make_update, make_photo):
+    context, model = photo_context("The photo did not load.")
+    photos = [make_photo(width=1280, height=960, data=b"")]
+    update = make_update(text=None, caption="@testbot look", photos=photos)
+
+    await handle_photo(update, context)
+
+    prompt = last_user_prompt(model)
+    assert isinstance(prompt.content, str)
+    # An empty payload is a failure, not a silently attached image.
+    assert "could not be loaded (empty download)" in prompt.content
+    assert context.chat_message_history[-1].content == "The photo did not load."
+
+
+async def test_photo_loading_is_bounded_overall(make_settings, monkeypatch):
+    from types import SimpleNamespace
+
+    from sector_ai import images as images_module
+
+    settings = make_settings()
+    monkeypatch.setattr(images_module, "MEDIA_LOAD_TIMEOUT", 0.05)
+
+    async def get_file(read_timeout=None, connect_timeout=None):
+        async def download_as_bytearray():
+            await asyncio.sleep(5)
+            return bytearray(b"x")
+
+        return SimpleNamespace(download_as_bytearray=download_as_bytearray)
+
+    size = SimpleNamespace(file_size=100, width=100, height=100, file_unique_id="p1", file_id="f1", get_file=get_file)
+    message = SimpleNamespace(photo=[size])
+
+    [record] = await images_module.load_photos([message], settings)
+
+    assert record["status"] == "failed"
+    assert record["error"] == "media load timed out"
+
+
 def photo_message(identifier, count=1):
     images = [{"id": f"{identifier}-{n}", "width": 100, "height": 100, "data": "QUJD"} for n in range(count)]
     return HumanMessage(content=f"user: {identifier}", additional_kwargs={"images": images})

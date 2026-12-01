@@ -765,6 +765,18 @@ async def test_a_downloaded_file_over_the_limit_uses_the_thumbnail(
     assert "still preview only; too large" in prompt_text(last_user_prompt(model))
 
 
+async def test_an_empty_gif_download_still_uses_the_thumbnail(gif_context, make_update, make_animation, monkeypatch):
+    context, model = gif_context("A still cat.")
+    animation = make_animation(data=b"")
+    update = make_update(text=None, caption="look", animation=animation)
+    monkeypatch.setattr("sector_ai.gifs.find_ffmpeg", lambda settings: "ffmpeg")
+
+    await run_agent(update, context, animations=[update.message], force=True)
+
+    # An empty payload is its own failure reason, not "too large".
+    assert "still preview only; empty download" in prompt_text(last_user_prompt(model))
+
+
 async def test_a_still_falls_back_to_the_animation_dimensions(gif_context, make_update, make_animation, monkeypatch):
     context, model = gif_context("A still cat.")
     animation = make_animation()
