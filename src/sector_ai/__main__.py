@@ -16,6 +16,7 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    MessageReactionHandler,
     PollAnswerHandler,
     PollHandler,
     filters,
@@ -50,6 +51,7 @@ from .chat_events import (
     handle_bot_membership,
     handle_chat_event,
     handle_edited_message,
+    handle_message_reaction,
     handle_poll_answer,
     handle_poll_result,
 )
@@ -79,7 +81,22 @@ ALLOWED_UPDATES = [
     "poll",
     "poll_answer",
     "my_chat_member",
+    "message_reaction",
+    "message_reaction_count",
 ]
+
+#: Reaction delivery depends on the bot being an administrator in the chat.
+REACTION_UPDATES = ("message_reaction", "message_reaction_count")
+
+
+def allowed_updates(settings: Settings) -> list[str]:
+    """Subscribe only to reaction kinds whose observation is enabled."""
+    updates = [update for update in ALLOWED_UPDATES if update not in REACTION_UPDATES]
+    if settings.observe_reactions:
+        updates.append("message_reaction")
+    if settings.observe_reaction_counts:
+        updates.append("message_reaction_count")
+    return updates
 
 
 # Onboarding commands: /start and /help
@@ -300,6 +317,21 @@ def main(argv: list[str] | None = None) -> None:
         logger.info(
             "Voice/audio: transcribed by %s via a separate transcription endpoint", settings.transcription_model.strip()
         )
+    if settings.observe_reactions or settings.observe_reaction_counts:
+        kinds = []
+        if settings.observe_reactions:
+            kinds.append("user changes")
+        if settings.observe_reaction_counts:
+            kinds.append("anonymous counts")
+        logger.info(
+            "Reactions: observing %s; Telegram delivers these only where the bot is an administrator and never for "
+            "reactions set by bots",
+            " and ".join(kinds),
+        )
+    else:
+        logger.info(
+            "Reactions: not observed (SECTOR_AI_OBSERVE_REACTIONS and SECTOR_AI_OBSERVE_REACTION_COUNTS are false)"
+        )
 
     # Add command handlers
     # The first matching handler wins within this group. Edits must be captured
@@ -345,13 +377,15 @@ def main(argv: list[str] | None = None) -> None:
     application.add_handler(PollHandler(handle_poll_result, block=False))
     application.add_handler(PollAnswerHandler(handle_poll_answer, block=False))
     application.add_handler(ChatMemberHandler(handle_bot_membership, ChatMemberHandler.MY_CHAT_MEMBER, block=False))
+    if settings.observe_reactions or settings.observe_reaction_counts:
+        application.add_handler(MessageReactionHandler(handle_message_reaction, block=False))
 
     application.add_error_handler(error_handler)
 
     # Start the bot
     # Retry bootstrapping forever: a network blip during get_me() must not
     # kill the process before polling even starts.
-    application.run_polling(bootstrap_retries=-1, allowed_updates=ALLOWED_UPDATES)
+    application.run_polling(bootstrap_retries=-1, allowed_updates=allowed_updates(settings))
 
 
 if __name__ == "__main__":

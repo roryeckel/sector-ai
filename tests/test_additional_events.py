@@ -1,10 +1,11 @@
-"""Passive edits, known-poll finals, and chat-wide bot permission observations."""
+"""Passive edits, known-poll finals, reaction observations, and chat-wide bot permissions."""
 
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from langchain_core.messages import HumanMessage
 from telegram import Update
 
 from sector_ai.agent import run_agent
@@ -13,6 +14,7 @@ from sector_ai.chat_events import (
     MESSAGE_EDIT_FILTER,
     handle_bot_membership,
     handle_message_edit,
+    handle_message_reaction,
     handle_poll_answer,
     handle_poll_result,
 )
@@ -25,11 +27,20 @@ USER = {"id": 99, "first_name": "Alice", "username": "alice", "is_bot": False}
 BOT = {"id": 42, "first_name": "Sector", "username": "testbot", "is_bot": True}
 
 
-def text_update(text="original", *, edited=False, update_id=501, message_id=10, thread=0, edit_at=1795348900):
+def text_update(
+    text="original",
+    *,
+    edited=False,
+    update_id=501,
+    message_id=10,
+    thread=0,
+    edit_at=1795348900,
+    chat=CHAT,
+):
     message = {
         "message_id": message_id,
         "date": 1795348800,
-        "chat": CHAT,
+        "chat": chat,
         "from": USER,
         "text": text,
     }
@@ -76,6 +87,42 @@ def poll_answer_update(*, update_id=801, poll_id="our-poll", option_ids=(1,), pe
                 "user": user,
                 "option_ids": list(option_ids),
                 "option_persistent_ids": list(persistent_ids),
+            },
+        },
+        None,
+    )
+
+
+def reaction_emoji(value):
+    return {"type": "emoji", "emoji": value}
+
+
+def reaction_update(*, update_id=901, message_id=10, user=USER, actor_chat=None, old=(), new=(), date=1795348900):
+    payload = {
+        "chat": CHAT,
+        "message_id": message_id,
+        "date": date,
+        "old_reaction": list(old),
+        "new_reaction": list(new),
+    }
+    if user is not None:
+        payload["user"] = user
+    if actor_chat is not None:
+        payload["actor_chat"] = actor_chat
+    return Update.de_json({"update_id": update_id, "message_reaction": payload}, None)
+
+
+def reaction_count_update(*, update_id=950, message_id=10, reactions=(), date=1795348900):
+    return Update.de_json(
+        {
+            "update_id": update_id,
+            "message_reaction_count": {
+                "chat": CHAT,
+                "message_id": message_id,
+                "date": date,
+                "reactions": [
+                    {"type": {"type": "emoji", "emoji": emoji}, "total_count": count} for emoji, count in reactions
+                ],
             },
         },
         None,
@@ -333,6 +380,713 @@ def test_poll_registry_is_bounded(make_context, make_update):
         track_delivered_poll(sent, update, context)
     assert len(context.bot_data["tracked_polls"]) == MAX_TRACKED_POLLS
     assert "0" not in context.bot_data["tracked_polls"]
+
+
+def stored_context(make_context, *, text="hello", message_id=10, thread=0, settings=None):
+    context = make_context(settings=settings) if settings is not None else make_context()
+    update = text_update(text, message_id=message_id, thread=thread)
+    context.bind_update(update)
+    context.save_user_message(update.message)
+    return context
+
+
+async def test_reaction_change_is_recorded_as_context_without_a_model_call(make_context):
+    context = stored_context(make_context)
+    calls = context.bot_llm.call_count
+
+    await handle_message_reaction(reaction_update(new=[reaction_emoji("👍")]), context)
+
+    assert len(context.chat_message_history) == 2
+    event = event_payload(context.chat_message_history[-1])
+    assert event["event"] == "message_reaction"
+    assert event["change"] == "added"
+    assert event["actor"]["id"] == 99
+    assert event["actor"]["username"] == "alice"
+    assert event["old_reaction"] == []
+    assert event["new_reaction"] == [reaction_emoji("👍")]
+    assert event["added"] == [reaction_emoji("👍")]
+    assert event["removed"] == []
+    assert event["target"]["excerpt"] == "alice: hello"
+    assert event["target"]["in_recent_history"] is True
+    assert context.bot_llm.call_count == calls
+    context.application.bot.send_message.assert_not_awaited()
+
+
+async def test_reaction_removal_and_switch_record_what_changed(make_context):
+    context = stored_context(make_context)
+
+    await handle_message_reaction(
+        reaction_update(update_id=902, old=[reaction_emoji("👍")], new=[]),
+        context,
+    )
+    removed = event_payload(context.chat_message_history[-1])
+    assert removed["change"] == "removed"
+    assert removed["new_reaction"] == []
+    assert removed["removed"] == [reaction_emoji("👍")]
+
+    await handle_message_reaction(
+        reaction_update(update_id=903, old=[reaction_emoji("👍")], new=[reaction_emoji("❤")]),
+        context,
+    )
+    changed = event_payload(context.chat_message_history[-1])
+    assert changed["change"] == "changed"
+    assert changed["added"] == [reaction_emoji("❤")]
+    assert changed["removed"] == [reaction_emoji("👍")]
+
+
+async def test_reactions_are_deduplicated_by_update_id(make_context):
+    context = stored_context(make_context)
+    update = reaction_update(new=[reaction_emoji("👍")])
+
+    await handle_message_reaction(update, context)
+    await handle_message_reaction(update, context)
+
+    assert len(context.chat_message_history) == 2
+
+
+async def test_a_reaction_no_op_is_not_recorded(make_context):
+    context = stored_context(make_context)
+
+    await handle_message_reaction(
+        reaction_update(old=[reaction_emoji("👍")], new=[reaction_emoji("👍")]),
+        context,
+    )
+
+    assert len(context.chat_message_history) == 1
+
+
+async def test_reordered_reaction_sets_are_still_a_no_op(make_context):
+    context = stored_context(make_context)
+
+    await handle_message_reaction(
+        reaction_update(
+            old=[reaction_emoji("👍"), reaction_emoji("❤")],
+            new=[reaction_emoji("❤"), reaction_emoji("👍")],
+        ),
+        context,
+    )
+
+    assert len(context.chat_message_history) == 1
+
+
+async def test_reaction_to_an_unseen_message_is_dropped(make_context):
+    context = make_context()
+
+    await handle_message_reaction(reaction_update(message_id=999, new=[reaction_emoji("👍")]), context)
+
+    assert context.chat_message_history == []
+
+
+async def test_reaction_routes_to_the_topic_that_saw_the_message(make_context):
+    context = make_context()
+    update = text_update("topic text", thread=22, message_id=10)
+    context.bind_update(update)
+    context.save_user_message(update.message)
+
+    await handle_message_reaction(reaction_update(new=[reaction_emoji("👍")]), context)
+
+    root = SectorContext(context.application, chat_id=1)
+    topic = SectorContext(context.application, chat_id=1)
+    topic.bind_topic(22)
+    assert root.chat_message_history == []
+    assert len(topic.chat_message_history) == 2
+    assert event_payload(topic.chat_message_history[-1])["target"]["excerpt"] == "alice: topic text"
+
+
+async def test_the_same_message_id_in_two_chats_routes_to_the_updating_chat(make_context):
+    first = make_context(chat_id=1)
+    first_update = text_update("chat one", message_id=10)
+    first.bind_update(first_update)
+    first.save_user_message(first_update.message)
+    second = make_context(chat_id=2)
+    second_update = text_update(
+        "chat two",
+        message_id=10,
+        chat={"id": 2, "type": "supergroup", "title": "Other"},
+    )
+    second.bind_update(second_update)
+    second.save_user_message(second_update.message)
+
+    await handle_message_reaction(reaction_update(new=[reaction_emoji("👍")]), first)
+
+    assert len(first.chat_message_history) == 2
+    assert len(second.chat_message_history) == 1
+
+
+async def test_reaction_to_an_album_sibling_reaches_the_album_entry(make_context):
+    context = make_context()
+    first = text_update("first", message_id=10).message
+    second = text_update("second", message_id=11).message
+    context.bind_update(text_update("first", message_id=10))
+    context.save_user_message(first, album=[first, second])
+
+    await handle_message_reaction(reaction_update(message_id=11, new=[reaction_emoji("👍")]), context)
+
+    event = event_payload(context.chat_message_history[-1])
+    assert event["target"]["in_recent_history"] is True
+    assert event["target"]["album_message_id"] == 10
+    assert event["target"]["excerpt"] == "alice: first"
+
+
+async def test_reaction_to_a_bot_message_uses_the_sent_route(make_context):
+    context = make_context()
+    context.remember_sent(SimpleNamespace(message_id=500, chat_id=1))
+
+    await handle_message_reaction(reaction_update(message_id=500, new=[reaction_emoji("👍")]), context)
+
+    event = event_payload(context.chat_message_history[-1])
+    assert event["target"]["message_id"] == 500
+    assert event["target"]["in_recent_history"] is False
+    assert event["target"]["own_message"] is True
+
+
+async def test_reaction_to_a_retained_assistant_message_names_it(make_context):
+    context = make_context()
+    sent = SimpleNamespace(message_id=500)
+    context.save_assistant_message("hello there", sent)
+    context.remember_sent(sent)
+
+    await handle_message_reaction(reaction_update(message_id=500, new=[reaction_emoji("👍")]), context)
+
+    event = event_payload(context.chat_message_history[-1])
+    assert event["target"]["in_recent_history"] is True
+    assert event["target"]["own_message"] is True
+    assert "hello there" in event["target"]["excerpt"]
+
+
+async def test_a_bot_message_route_stays_in_its_topic(make_context):
+    context = make_context()
+    topic = SectorContext(context.application, chat_id=1)
+    topic.bind_topic(22)
+    topic.remember_sent(SimpleNamespace(message_id=500, chat_id=1))
+
+    await handle_message_reaction(reaction_update(message_id=500, new=[reaction_emoji("👍")]), context)
+
+    root = SectorContext(context.application, chat_id=1)
+    routed = SectorContext(context.application, chat_id=1)
+    routed.bind_topic(22)
+    assert root.chat_message_history == []
+    assert len(routed.chat_message_history) == 1
+    assert event_payload(routed.chat_message_history[-1])["target"]["message_id"] == 500
+
+
+async def test_anonymous_reaction_uses_the_actor_chat(make_context):
+    context = stored_context(make_context)
+
+    await handle_message_reaction(
+        reaction_update(
+            user=None,
+            actor_chat={"id": 55, "type": "channel", "title": "News"},
+            new=[reaction_emoji("👍")],
+        ),
+        context,
+    )
+
+    event = event_payload(context.chat_message_history[-1])
+    assert event["anonymous"] is True
+    assert event["actor"]["id"] == 55
+    assert event["actor"]["display_name"] == "News"
+
+
+async def test_custom_and_paid_reactions_are_named(make_context):
+    context = stored_context(make_context)
+
+    await handle_message_reaction(
+        reaction_update(
+            new=[
+                reaction_emoji("👍"),
+                {"type": "custom_emoji", "custom_emoji_id": "5368324170671202286"},
+                {"type": "paid"},
+            ]
+        ),
+        context,
+    )
+
+    event = event_payload(context.chat_message_history[-1])
+    assert event["new_reaction"] == [
+        reaction_emoji("👍"),
+        {"type": "custom_emoji", "custom_emoji_id": "5368324170671202286"},
+        {"type": "paid"},
+    ]
+
+
+async def test_anonymous_counts_are_ignored_when_disabled(make_context, make_settings):
+    context = stored_context(make_context, settings=make_settings(observe_reaction_counts=False))
+
+    await handle_message_reaction(reaction_count_update(reactions=[("👍", 3)]), context)
+
+    assert len(context.chat_message_history) == 1
+
+
+async def test_anonymous_counts_replace_the_previous_snapshot(make_context):
+    context = stored_context(make_context)
+    calls = context.bot_llm.call_count
+
+    await handle_message_reaction(reaction_count_update(reactions=[("👍", 3)]), context)
+    assert len(context.chat_message_history) == 2
+    first = event_payload(context.chat_message_history[-1])
+    assert first["event"] == "message_reaction_counts"
+    assert first["total_count"] == 3
+    assert first["reactions"] == [{"type": "emoji", "emoji": "👍", "count": 3}]
+    assert context.bot_llm.call_count == calls
+    context.application.bot.send_message.assert_not_awaited()
+
+    await handle_message_reaction(reaction_count_update(update_id=951, reactions=[("👍", 3)]), context)
+    assert len(context.chat_message_history) == 2
+
+    await handle_message_reaction(reaction_count_update(update_id=952, reactions=[("👍", 4), ("❤", 1)]), context)
+    assert len(context.chat_message_history) == 2
+    latest = event_payload(context.chat_message_history[-1])
+    assert latest["total_count"] == 5
+    assert latest["reactions"] == [
+        {"type": "emoji", "emoji": "👍", "count": 4},
+        {"type": "emoji", "emoji": "❤", "count": 1},
+    ]
+
+
+async def test_counts_route_to_the_topic_that_saw_the_message(make_context):
+    context = make_context()
+    update = text_update("topic text", thread=22, message_id=10)
+    context.bind_update(update)
+    context.save_user_message(update.message)
+
+    await handle_message_reaction(reaction_count_update(reactions=[("👍", 3)]), context)
+
+    root = SectorContext(context.application, chat_id=1)
+    topic = SectorContext(context.application, chat_id=1)
+    topic.bind_topic(22)
+    assert root.chat_message_history == []
+    assert len(topic.chat_message_history) == 2
+    assert event_payload(topic.chat_message_history[-1])["total_count"] == 3
+
+
+async def test_anonymous_counts_can_fall_to_zero(make_context):
+    context = stored_context(make_context)
+
+    await handle_message_reaction(reaction_count_update(reactions=[("👍", 3)]), context)
+    await handle_message_reaction(reaction_count_update(update_id=953, reactions=[]), context)
+
+    assert len(context.chat_message_history) == 2
+    latest = event_payload(context.chat_message_history[-1])
+    assert latest["reactions"] == []
+    assert latest["total_count"] == 0
+
+
+async def test_an_identical_count_snapshot_restores_a_trimmed_totals_event(make_context):
+    context = stored_context(make_context)
+    await handle_message_reaction(reaction_count_update(reactions=[("👍", 3)]), context)
+    context.chat_message_history = [
+        item for item in context.chat_message_history if not item.additional_kwargs.get("reaction_key")
+    ]
+
+    await handle_message_reaction(reaction_count_update(update_id=960, reactions=[("👍", 3)]), context)
+
+    assert len(context.chat_message_history) == 2
+    latest = event_payload(context.chat_message_history[-1])
+    assert latest["total_count"] == 3
+
+
+async def test_an_older_count_snapshot_does_not_replace_a_newer_one(make_context):
+    context = stored_context(make_context)
+
+    await handle_message_reaction(reaction_count_update(update_id=970, date=2000, reactions=[("👍", 5)]), context)
+    await handle_message_reaction(reaction_count_update(update_id=969, date=1000, reactions=[("👍", 2)]), context)
+
+    assert len(context.chat_message_history) == 2
+    latest = event_payload(context.chat_message_history[-1])
+    assert latest["total_count"] == 5
+
+
+async def test_a_newer_identical_count_snapshot_advances_the_watermark(make_context):
+    context = stored_context(make_context)
+
+    await handle_message_reaction(reaction_count_update(update_id=20, date=1000, reactions=[("👍", 3)]), context)
+    await handle_message_reaction(reaction_count_update(update_id=30, date=1100, reactions=[("👍", 3)]), context)
+    await handle_message_reaction(reaction_count_update(update_id=25, date=1050, reactions=[("👍", 2)]), context)
+
+    assert len(context.chat_message_history) == 2
+    latest = event_payload(context.chat_message_history[-1])
+    assert latest["total_count"] == 3
+
+
+async def test_count_ordering_survives_state_eviction(make_context):
+    context = stored_context(make_context)
+
+    await handle_message_reaction(reaction_count_update(update_id=40, date=2000, reactions=[("👍", 5)]), context)
+    context.conversation_data["reaction_count_state"].clear()
+    await handle_message_reaction(reaction_count_update(update_id=39, date=1000, reactions=[("👍", 2)]), context)
+
+    assert len(context.chat_message_history) == 2
+    latest = event_payload(context.chat_message_history[-1])
+    assert latest["total_count"] == 5
+
+    await handle_message_reaction(reaction_count_update(update_id=41, date=2100, reactions=[("👍", 5)]), context)
+    assert len(context.chat_message_history) == 2
+
+
+async def test_a_suppressed_identical_snapshot_keeps_its_watermark_on_the_event(make_context):
+    context = stored_context(make_context)
+
+    await handle_message_reaction(reaction_count_update(update_id=50, date=500, reactions=[("👍", 5)]), context)
+    await handle_message_reaction(reaction_count_update(update_id=60, date=1000, reactions=[("👍", 5)]), context)
+    context.conversation_data["reaction_count_state"].clear()
+    await handle_message_reaction(reaction_count_update(update_id=55, date=700, reactions=[("👍", 3)]), context)
+
+    assert len(context.chat_message_history) == 2
+    latest = event_payload(context.chat_message_history[-1])
+    assert latest["total_count"] == 5
+
+
+async def test_a_changed_count_snapshot_moves_to_the_current_end(make_context):
+    context = stored_context(make_context)
+    await handle_message_reaction(reaction_count_update(reactions=[("👍", 1)]), context)
+    context.chat_message_history.append(HumanMessage(content="alice: later"))
+
+    await handle_message_reaction(reaction_count_update(update_id=980, reactions=[("👍", 2)]), context)
+
+    assert len(context.chat_message_history) == 3
+    assert context.chat_message_history[-1].additional_kwargs.get("reaction_key") == "counts:10"
+
+
+async def test_clear_forgets_routes_so_old_reactions_cannot_repopulate(make_context):
+    context = make_context()
+    update = text_update("topic text", thread=22, message_id=10)
+    context.bind_update(update)
+    context.save_user_message(update.message)
+    topic = SectorContext(context.application, chat_id=1)
+    topic.bind_topic(22)
+    topic.clear_history()
+
+    await handle_message_reaction(reaction_update(new=[reaction_emoji("👍")]), context)
+
+    assert topic.chat_message_history == []
+
+
+async def test_clear_does_not_route_old_sent_messages(make_context):
+    context = make_context()
+    context.remember_sent(SimpleNamespace(message_id=500, chat_id=1))
+    context.clear_history()
+
+    await handle_message_reaction(reaction_update(message_id=500, new=[reaction_emoji("👍")]), context)
+
+    assert context.chat_message_history == []
+
+
+async def test_a_clear_that_wins_the_lock_before_recording_drops_the_reaction(make_context, monkeypatch):
+    context = stored_context(make_context)
+    lock_property = SectorContext.conversation_lock
+    cleared = False
+
+    def lock_after_clear(self):
+        nonlocal cleared
+        if not cleared:
+            cleared = True
+            context.clear_history()
+        return lock_property.fget(self)
+
+    monkeypatch.setattr(SectorContext, "conversation_lock", property(lock_after_clear))
+
+    await handle_message_reaction(reaction_update(new=[reaction_emoji("👍")]), context)
+
+    assert context.chat_message_history == []
+
+
+async def test_a_textless_edit_after_clear_does_not_restore_a_route(make_context):
+    context = stored_context(make_context)
+    context.clear_history()
+
+    context.bind_update(text_update(None, edited=True, message_id=10))
+
+    assert context.message_route(10) is None
+    await handle_message_reaction(reaction_update(new=[reaction_emoji("👍")]), context)
+    assert context.chat_message_history == []
+
+
+async def test_a_cleared_root_does_not_drop_topic_reactions(make_context):
+    context = make_context()
+    update = text_update("topic text", thread=22, message_id=10)
+    context.bind_update(update)
+    context.save_user_message(update.message)
+    root = SectorContext(context.application, chat_id=1)
+    root.clear_history()
+
+    await handle_message_reaction(reaction_update(new=[reaction_emoji("👍")]), context)
+
+    topic = SectorContext(context.application, chat_id=1)
+    topic.bind_topic(22)
+    assert root.chat_message_history == []
+    assert len(topic.chat_message_history) == 2
+
+
+async def test_a_cleared_topic_does_not_drop_root_reactions(make_context):
+    context = make_context()
+    update = text_update("root text", message_id=10)
+    context.bind_update(update)
+    context.save_user_message(update.message)
+    topic = SectorContext(context.application, chat_id=1)
+    topic.bind_topic(22)
+    topic.clear_history()
+
+    await handle_message_reaction(reaction_update(new=[reaction_emoji("👍")]), context)
+
+    root = SectorContext(context.application, chat_id=1)
+    assert len(root.chat_message_history) == 2
+    assert topic.chat_message_history == []
+
+
+async def test_trimming_while_waiting_does_not_drop_an_accepted_reaction(make_context, monkeypatch):
+    context = stored_context(make_context)
+    original = SectorContext.message_route
+    trimmed = False
+
+    def route_then_trim(self, message_id):
+        nonlocal trimmed
+        found = original(self, message_id)
+        if not trimmed:
+            trimmed = True
+            context.chat_data["message_routes"].clear()
+            context.chat_message_history.clear()
+        return found
+
+    monkeypatch.setattr(SectorContext, "message_route", route_then_trim)
+
+    await handle_message_reaction(reaction_update(new=[reaction_emoji("👍")]), context)
+
+    assert len(context.chat_message_history) == 1
+    event = event_payload(context.chat_message_history[-1])
+    assert event["target"]["in_recent_history"] is False
+
+
+def test_clear_removes_only_the_current_conversations_routes(make_context):
+    context = make_context()
+    root = SectorContext(context.application, chat_id=1)
+    root.remember_message_route(10)
+    topic = SectorContext(context.application, chat_id=1)
+    topic.bind_topic(22)
+    topic.remember_message_route(11)
+
+    topic.clear_history()
+
+    assert root.message_route(10) == 0
+    assert topic.message_route(11) is None
+
+
+async def test_reaction_routes_from_history_after_route_eviction(make_context):
+    from sector_ai.sector_context import MAX_MESSAGE_ROUTES
+
+    context = make_context()
+    update = text_update("topic text", thread=22, message_id=10)
+    context.bind_update(update)
+    context.save_user_message(update.message)
+    for message_id in range(MAX_MESSAGE_ROUTES + 1):
+        context.remember_message_route(100000 + message_id)
+
+    assert 10 not in context.chat_data["message_routes"]
+
+    await handle_message_reaction(reaction_update(new=[reaction_emoji("👍")]), context)
+
+    root = SectorContext(context.application, chat_id=1)
+    topic = SectorContext(context.application, chat_id=1)
+    topic.bind_topic(22)
+    assert root.chat_message_history == []
+    assert len(topic.chat_message_history) == 2
+
+
+async def test_album_route_recovers_from_history_after_eviction(make_context):
+    context = make_context()
+    first = text_update("first", message_id=10).message
+    second = text_update("second", message_id=11).message
+    context.bind_update(text_update("first", message_id=10))
+    context.save_user_message(first, album=[first, second])
+    context.chat_data["message_routes"].clear()
+
+    await handle_message_reaction(reaction_update(message_id=11, new=[reaction_emoji("👍")]), context)
+
+    event = event_payload(context.chat_message_history[-1])
+    assert event["target"]["album_message_id"] == 10
+
+
+def test_message_routes_are_bounded(make_context):
+    from sector_ai.sector_context import MAX_MESSAGE_ROUTES
+
+    context = make_context()
+    for message_id in range(MAX_MESSAGE_ROUTES + 10):
+        context.remember_message_route(message_id)
+
+    assert len(context.chat_data["message_routes"]) == MAX_MESSAGE_ROUTES
+    assert context.message_route(0) is None
+
+
+def test_message_route_refreshes_eviction_order(make_context):
+    context = make_context()
+    context.remember_message_route(1)
+    context.remember_message_route(2)
+
+    assert context.message_route(1) == 0
+    assert list(context.chat_data["message_routes"]) == [2, 1]
+
+
+def test_routes_are_not_recorded_when_reactions_are_off(make_context, make_settings):
+    context = make_context(settings=make_settings(observe_reactions=False, observe_reaction_counts=False))
+    context.remember_message_route(1)
+
+    assert "message_routes" not in context.chat_data
+
+
+def test_unknown_reaction_types_are_named_generically():
+    from sector_ai.chat_events import _reaction_records
+
+    assert _reaction_records([SimpleNamespace(type="mystery")]) == [{"type": "mystery"}]
+    assert _reaction_records([SimpleNamespace(type="m" * 100)]) == [{"type": "m" * 32}]
+
+
+def test_reactions_without_a_type_are_ignored():
+    from sector_ai.chat_events import _reaction_records
+
+    assert _reaction_records([SimpleNamespace(type=None)]) == []
+
+
+def test_bad_reaction_count_entries_are_ignored():
+    from sector_ai.chat_events import _reaction_count_records
+
+    emoji = SimpleNamespace(type="emoji", emoji="👍")
+    assert (
+        _reaction_count_records(
+            [
+                SimpleNamespace(type=emoji, total_count=-1),
+                SimpleNamespace(type=emoji, total_count=None),
+            ]
+        )
+        == []
+    )
+    assert _reaction_count_records([SimpleNamespace(type=SimpleNamespace(type="mystery"), total_count=2)]) == [
+        {"type": "mystery", "count": 2}
+    ]
+
+
+def test_reactions_without_a_usable_actor_are_ignored():
+    from sector_ai.chat_events import _direct_reaction_event
+
+    assert (
+        _direct_reaction_event(
+            SimpleNamespace(user=None, actor_chat=None, old_reaction=(), new_reaction=()),
+            10,
+        )
+        is None
+    )
+    assert (
+        _direct_reaction_event(
+            SimpleNamespace(user=SimpleNamespace(), actor_chat=None, old_reaction=(), new_reaction=()),
+            10,
+        )
+        is None
+    )
+
+
+def test_oversized_reaction_lists_are_bounded():
+    from sector_ai.chat_events import MAX_REACTIONS_IN_EVENT, _direct_reaction_event
+
+    reaction = SimpleNamespace(
+        user=SimpleNamespace(id=99, username="alice", full_name="Alice", is_bot=False),
+        actor_chat=None,
+        old_reaction=(),
+        new_reaction=[SimpleNamespace(type="emoji", emoji=str(index)) for index in range(MAX_REACTIONS_IN_EVENT + 1)],
+    )
+
+    event = _direct_reaction_event(reaction, 10)
+
+    assert event["message_id"] == 10
+    assert len(event["new_reaction"]) == MAX_REACTIONS_IN_EVENT
+    assert event["omitted_reactions"] == 1
+    assert event["added"] == event["new_reaction"]
+    assert event["removed"] == []
+
+
+async def test_reaction_target_does_not_borrow_another_message(make_context):
+    context = stored_context(make_context)
+    context.remember_message_route(11)
+
+    await handle_message_reaction(reaction_update(message_id=11, new=[reaction_emoji("👍")]), context)
+
+    event = event_payload(context.chat_message_history[-1])
+    assert event["target"]["message_id"] == 11
+    assert event["target"]["in_recent_history"] is False
+    assert "excerpt" not in event["target"]
+
+
+async def test_oversized_count_snapshots_are_bounded(make_context):
+    from sector_ai.chat_events import MAX_REACTIONS_IN_EVENT
+
+    context = stored_context(make_context)
+    reactions = [(str(index), index + 1) for index in range(MAX_REACTIONS_IN_EVENT + 1)]
+
+    await handle_message_reaction(reaction_count_update(reactions=reactions), context)
+
+    event = event_payload(context.chat_message_history[-1])
+    assert len(event["reactions"]) == MAX_REACTIONS_IN_EVENT
+    assert event["omitted_reactions"] == 1
+    assert event["total_count"] == sum(count for _, count in reactions)
+    assert event["other_count"] == reactions[-1][1]
+
+
+def test_count_totals_explain_unlisted_reactions(make_context):
+    from sector_ai.chat_events import _record_reaction_counts
+
+    context = make_context()
+    counts = SimpleNamespace(reactions=[SimpleNamespace(type=SimpleNamespace(type="emoji", emoji=None), total_count=2)])
+
+    assert _record_reaction_counts(context, counts, 10, "2026-01-01T00:00:00Z", "test", 1)
+
+    event = event_payload(context.chat_message_history[-1])
+    assert event["reactions"] == []
+    assert event["total_count"] == 2
+    assert event["other_count"] == 2
+
+
+def test_reaction_count_states_are_bounded(make_context):
+    from sector_ai.chat_events import MAX_REACTION_COUNT_STATES, _record_reaction_counts
+
+    context = make_context()
+    counts = SimpleNamespace(reactions=[])
+    for message_id in range(MAX_REACTION_COUNT_STATES + 1):
+        assert _record_reaction_counts(context, counts, message_id, "2026-01-01T00:00:00Z", "test", message_id)
+
+    assert len(context.conversation_data["reaction_count_state"]) == MAX_REACTION_COUNT_STATES
+
+
+async def test_reaction_handler_ignores_other_updates(make_context):
+    await handle_message_reaction(
+        SimpleNamespace(message_reaction=None, message_reaction_count=None),
+        make_context(),
+    )
+
+
+async def test_reaction_without_a_chat_is_ignored(make_context):
+    update = SimpleNamespace(
+        message_reaction=SimpleNamespace(message_id=10, date=None, user=USER, old_reaction=(), new_reaction=()),
+        message_reaction_count=None,
+        effective_chat=None,
+    )
+
+    await handle_message_reaction(update, make_context())
+
+
+async def test_direct_reactions_can_be_disabled(make_context, make_settings):
+    context = stored_context(make_context, settings=make_settings(observe_reactions=False))
+
+    await handle_message_reaction(reaction_update(new=[reaction_emoji("👍")]), context)
+
+    assert len(context.chat_message_history) == 1
+
+
+async def test_reaction_without_a_message_id_is_ignored(make_context):
+    update = SimpleNamespace(
+        message_reaction=SimpleNamespace(message_id=None, date=None, user=USER, old_reaction=(), new_reaction=()),
+        message_reaction_count=None,
+        effective_chat=SimpleNamespace(id=1),
+    )
+
+    await handle_message_reaction(update, make_context())
 
 
 async def test_bot_permission_changes_are_chat_wide_observations_not_authorization(make_context, make_update):

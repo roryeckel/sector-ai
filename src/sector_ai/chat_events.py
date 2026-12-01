@@ -7,7 +7,7 @@ from hashlib import sha256
 from langchain_core.messages import HumanMessage
 from telegram.ext import filters
 
-from .chat_metadata import actor_metadata, message_metadata, text_value, utc_now, utc_timestamp
+from .chat_metadata import actor_metadata, chat_metadata, message_metadata, text_value, utc_now, utc_timestamp
 from .debounce import leave, register, supersede, turn_for_message, unstored_turn_for_message
 from .history import scoped_control
 from .images import load_photos, message_photos, photo_records
@@ -31,6 +31,17 @@ CHAT_EVENT_FILTER = (
     | filters.StatusUpdate.FORUM_TOPIC_CLOSED
     | filters.StatusUpdate.FORUM_TOPIC_REOPENED
 )
+
+#: Users may set multiple reactions; bound malformed or future payloads rather
+#: than copying an unbounded list into history.
+MAX_REACTIONS_IN_EVENT = 8
+
+#: Count updates are absolute snapshots; one state per message is enough.
+MAX_REACTION_COUNT_STATES = 512
+
+#: A reaction event repeats the target briefly; the message itself is normally
+#: still in the same transcript.
+MAX_REACTION_TARGET_EXCERPT = 200
 
 
 @scoped_control
@@ -89,11 +100,14 @@ async def handle_chat_event(update, context):
     context._enforce_history_cap()
 
 
-def observed_event(event: dict, metadata: dict):
+def observed_event(event: dict, metadata: dict, extra: dict | None = None):
+    additional_kwargs = {"telegram": {"kind": "chat_event", **metadata}}
+    if extra:
+        additional_kwargs.update(extra)
     return HumanMessage(
         name="telegram_event",
         content="Telegram event (observed data): " + json.dumps(event, ensure_ascii=False),
-        additional_kwargs={"telegram": {"kind": "chat_event", **metadata}},
+        additional_kwargs=additional_kwargs,
     )
 
 
@@ -413,6 +427,285 @@ async def handle_poll_result(update, context):
             )
         )
         origin["final_signature"] = signature
+        target._enforce_history_cap()
+
+
+def _reaction_record(reaction) -> dict | None:
+    """Normalize one Telegram reaction type to bounded, JSON-safe fields."""
+    kind = getattr(reaction, "type", None)
+    if kind == "emoji":
+        emoji = text_value(getattr(reaction, "emoji", None), 32)
+        return {"type": "emoji", "emoji": emoji} if emoji else None
+    if kind == "custom_emoji":
+        identifier = text_value(getattr(reaction, "custom_emoji_id", None), 128)
+        return {"type": "custom_emoji", "custom_emoji_id": identifier} if identifier else None
+    if kind == "paid":
+        return {"type": "paid"}
+    label = text_value(kind, 32)
+    if label:
+        # A newer Telegram reaction type is still identified rather than
+        # silently misreported as a removal.
+        return {"type": label}
+    return None
+
+
+def _reaction_records(reactions) -> list[dict]:
+    records = []
+    for reaction in reactions or ():
+        record = _reaction_record(reaction)
+        if record is not None:
+            records.append(record)
+    return records
+
+
+def _reaction_count_records(reactions) -> list[dict]:
+    records = []
+    for item in reactions or ():
+        record = _reaction_record(getattr(item, "type", None))
+        count = getattr(item, "total_count", None)
+        if record is None or type(count) is not int or count < 0:
+            continue
+        records.append({**record, "count": count})
+    return records
+
+
+def _reaction_identity(record: dict) -> tuple:
+    """Compare reaction sets without depending on Telegram's list order."""
+    return (record.get("type", ""), record.get("emoji") or record.get("custom_emoji_id") or "")
+
+
+def reaction_target(context, message_id: int) -> dict:
+    """The retained message a reaction names, or its ID when it scrolled away."""
+    target = {"message_id": message_id, "in_recent_history": False}
+    for item in reversed(context.chat_message_history):
+        metadata = item.additional_kwargs.get("telegram") or {}
+        if metadata.get("kind") == "chat_event":
+            continue
+        album_ids = item.additional_kwargs.get("album_message_ids") or []
+        if metadata.get("message_id") != message_id and message_id not in album_ids:
+            continue
+        sender = metadata.get("sender")
+        if isinstance(sender, dict) and sender:
+            target["sender"] = sender
+        sent_at = metadata.get("sent_at")
+        if sent_at:
+            target["sent_at"] = sent_at
+        content = item.content if isinstance(item.content, str) else ""
+        excerpt = text_value(content, MAX_REACTION_TARGET_EXCERPT)
+        if excerpt:
+            target["excerpt"] = excerpt
+        if metadata.get("message_id") != message_id:
+            target["album_message_id"] = metadata.get("message_id")
+        target["in_recent_history"] = True
+        break
+    if context.sent_by_bot(message_id):
+        target["own_message"] = True
+        target.setdefault("sender", {"is_bot": True})
+    return target
+
+
+def _direct_reaction_event(reaction, message_id: int) -> dict | None:
+    user = getattr(reaction, "user", None)
+    actor_chat = getattr(reaction, "actor_chat", None)
+    if user is not None:
+        actor = actor_metadata(user)
+        anonymous = False
+    elif actor_chat is not None:
+        actor = chat_metadata(actor_chat)
+        anonymous = True
+    else:
+        return None
+    if not actor:
+        return None
+    old_all = _reaction_records(getattr(reaction, "old_reaction", None))
+    new_all = _reaction_records(getattr(reaction, "new_reaction", None))
+    if sorted(map(_reaction_identity, old_all)) == sorted(map(_reaction_identity, new_all)):
+        return None
+    if not old_all:
+        change = "added"
+    elif not new_all:
+        change = "removed"
+    else:
+        change = "changed"
+    old = old_all[:MAX_REACTIONS_IN_EVENT]
+    new = new_all[:MAX_REACTIONS_IN_EVENT]
+    event = {
+        "event": "message_reaction",
+        "message_id": message_id,
+        "change": change,
+        "actor": actor,
+        "anonymous": anonymous,
+        "old_reaction": old,
+        "new_reaction": new,
+        "added": [record for record in new if record not in old],
+        "removed": [record for record in old if record not in new],
+    }
+    omitted = max(len(old_all), len(new_all)) - MAX_REACTIONS_IN_EVENT
+    if omitted > 0:
+        event["omitted_reactions"] = omitted
+    return event
+
+
+def _reaction_event_index(context, key: str) -> int | None:
+    for index in range(len(context.chat_message_history) - 1, -1, -1):
+        if context.chat_message_history[index].additional_kwargs.get("reaction_key") == key:
+            return index
+    return None
+
+
+def _record_reaction_counts(context, counts, message_id: int, at: str, source: str, sequence: int) -> bool:
+    raw = list(getattr(counts, "reactions", None) or ())
+    total = 0
+    for item in raw:
+        count = getattr(item, "total_count", None)
+        if type(count) is int and count >= 0:
+            total += count
+    records = _reaction_count_records(raw)
+    key = f"counts:{message_id}"
+    state = context.conversation_data.setdefault("reaction_count_state", {})
+    previous = state.get(message_id)
+    index = None
+    scanned = False
+    if not isinstance(previous, dict):
+        # State can be evicted while its event remains in history; use that
+        # event's own timestamp so a delayed older snapshot still cannot win.
+        index = _reaction_event_index(context, key)
+        scanned = True
+        if index is not None:
+            additional = context.chat_message_history[index].additional_kwargs
+            metadata = additional.get("telegram") or {}
+            previous = {
+                "at": metadata.get("at", ""),
+                "sequence": additional.get("reaction_sequence", -1),
+                "signature": additional.get("reaction_signature"),
+            }
+    if isinstance(previous, dict) and (at, sequence) < (previous.get("at", ""), previous.get("sequence", -1)):
+        return False
+    signature = sha256(
+        json.dumps(
+            {
+                "reactions": sorted(records[:MAX_REACTIONS_IN_EVENT], key=_reaction_identity),
+                "total_count": total,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        ).encode()
+    ).hexdigest()
+    if not scanned:
+        index = _reaction_event_index(context, key)
+    if isinstance(previous, dict) and previous.get("signature") == signature and index is not None:
+        # A newer identical snapshot still advances the ordering watermark, so
+        # a delayed older change cannot regress the totals afterwards.
+        state.pop(message_id, None)
+        state[message_id] = {"signature": signature, "at": at, "sequence": sequence}
+        # Keep the event's own watermark current too: state can be evicted
+        # while the event remains, and the event is then the fallback source.
+        item = context.chat_message_history[index]
+        metadata = dict(item.additional_kwargs.get("telegram") or {})
+        metadata["at"] = at
+        context.chat_message_history[index] = item.model_copy(
+            update={
+                "additional_kwargs": {
+                    **item.additional_kwargs,
+                    "telegram": metadata,
+                    "reaction_sequence": sequence,
+                }
+            }
+        )
+        return False
+    event = {
+        "event": "message_reaction_counts",
+        "message_id": message_id,
+        "reactions": records[:MAX_REACTIONS_IN_EVENT],
+        "total_count": total,
+        "target": reaction_target(context, message_id),
+    }
+    listed_total = sum(record["count"] for record in event["reactions"])
+    if total > listed_total:
+        # Counts of malformed or capped-out reaction records still matter to
+        # the aggregate, so keep them explicit rather than letting the listed
+        # reactions disagree with total_count.
+        event["other_count"] = total - listed_total
+    omitted = len(records) - MAX_REACTIONS_IN_EVENT
+    if omitted > 0:
+        event["omitted_reactions"] = omitted
+    message = observed_event(
+        event,
+        {"at": at, "source": source},
+        extra={"reaction_key": key, "reaction_sequence": sequence, "reaction_signature": signature},
+    )
+    # Counts are absolute snapshots; move the one evolving line for this
+    # message to the current end rather than appending every grouped update.
+    if index is not None:
+        context.chat_message_history.pop(index)
+    context.chat_message_history.append(message)
+    state.pop(message_id, None)
+    state[message_id] = {"signature": signature, "at": at, "sequence": sequence}
+    while len(state) > MAX_REACTION_COUNT_STATES:
+        state.pop(next(iter(state)))
+    return True
+
+
+async def handle_message_reaction(update, context):
+    """Record reaction updates as context, never as a turn.
+
+    Telegram sends reaction updates only in chats where the bot is an
+    administrator, and never for reactions set by bots. The update names the
+    chat and message but not a forum topic, so the target message's retained
+    route decides which conversation receives the event.
+    """
+    reaction = getattr(update, "message_reaction", None)
+    counts = getattr(update, "message_reaction_count", None)
+    if reaction is None and counts is None:
+        return
+    chat = getattr(update, "effective_chat", None)
+    chat_id = getattr(chat, "id", None)
+    if type(chat_id) is not int:
+        return
+    if reaction is not None:
+        if not context.settings.observe_reactions:
+            return
+        message_id = getattr(reaction, "message_id", None)
+        at = utc_timestamp(getattr(reaction, "date", None)) or utc_now()
+        source = "telegram_reaction_update"
+    else:
+        if not context.settings.observe_reaction_counts:
+            return
+        message_id = getattr(counts, "message_id", None)
+        at = utc_timestamp(getattr(counts, "date", None)) or utc_now()
+        source = "telegram_reaction_count_update"
+    if type(message_id) is not int:
+        return
+    target = SectorContext(context.application, chat_id=chat_id)
+    target.bind_chat(chat)
+    route = target.message_route(message_id)
+    if route is None:
+        # Guessing would put a forum reaction in the root conversation.
+        logger.debug("Ignoring reaction for message %s with no retained route", message_id)
+        return
+    target.bind_topic(route)
+    # The route lookup and topic binding above are synchronous, so the epoch
+    # must be read from the routed conversation before the only await.
+    epoch = target.conversation_data.get("clear_epoch", 0)
+    sequence = getattr(update, "update_id", None)
+    sequence = sequence if type(sequence) is int else -1
+    async with target.conversation_lock:
+        # /clear takes this lock and bumps the epoch. A reaction that looked
+        # routable before the wait must not repopulate a conversation cleared
+        # in the meantime. Ordinary trimming or route eviction does not bump it.
+        if target.conversation_data.get("clear_epoch", 0) != epoch:
+            logger.debug("Ignoring reaction for message %s cleared before it was recorded", message_id)
+            return
+        if not target.accept_update(update):
+            return
+        if reaction is not None:
+            event = _direct_reaction_event(reaction, message_id)
+            if event is None:
+                return
+            event["target"] = reaction_target(target, message_id)
+            target.chat_message_history.append(observed_event(event, {"at": at, "source": source}))
+        elif not _record_reaction_counts(target, counts, message_id, at, source, sequence):
+            return
         target._enforce_history_cap()
 
 

@@ -56,16 +56,17 @@ receipt on one of them is marked `own_message` and says "your own message".
 Ownership is decided by message and sender ID, never by "sent by a bot", so a
 reaction on another bot's message is attributed to that bot.
 That keeps a deliberate self-reaction possible without letting the model later
-deny or misattribute it. Bots may set one reaction per message; custom and
-paid reactions are not supported. The tool does not send text: if the model also
+deny or misattribute it. Bots may set one reaction per message; the outbound
+tool does not support custom or paid reactions. The tool does not send text: if the model also
 wants to speak, that text is part of the same assistant response and is delivered
 before the reaction runs. A reaction receipt records the emoji, target message ID,
 the target's sender and text excerpt, and whether Telegram confirmed it, so the
 model can describe the action instead of guessing which bubble it landed on. A
 network failure is retried once because re-setting the same reaction is
-idempotent; an unresolved reaction is never reported as successful. Reactions
-made by users are not observed, because polling still does not subscribe to
-`message_reaction`.
+idempotent; an unresolved reaction is never reported as successful. Reaction
+changes made by users are recorded as context events only where Telegram
+delivers them: in groups and channels where the bot is an administrator, and
+never for reactions set by bots.
 
 `/code`, `/emoji`, `/decide`, and `/summarize` also record content requests and
 responses, but are not autonomous tools. Administrative controls are not tools.
@@ -152,6 +153,30 @@ cleared conversation, so later votes or results cannot repopulate its history.
 The Bot API has no method to fetch votes that were not delivered as updates,
 so the bot cannot backfill a vote it missed while offline.
 
+Reaction changes are recorded as context-only events naming the actor, the
+target message's retained sender and a short excerpt, and the old and new
+reaction types, including emoji, custom emoji and paid reactions. A removal is
+recorded as a change with no new reaction. Anonymous reaction-count updates are
+recorded as aggregate totals; a changed snapshot replaces the previous totals
+event for that message, moves it to the current end, and identical snapshots are
+ignored while their event remains retained. An identical snapshot restores a
+trimmed event, and older snapshots are rejected. When a snapshot's total
+includes counts that are not itemized in its reaction list (capped or malformed
+entries), the event carries `other_count` for the remainder. These events never
+start a reply. The observation switches are process-wide, but Telegram still
+decides per chat whether to deliver: reactions arrive only in groups and
+channels where the bot is an administrator, and never for reactions set by
+bots, so observation is inherently per-chat and incomplete. Reaction updates
+carry no forum-topic ID, so the bot routes them by the conversation that saw the
+target message, keeps at most 2048 such routes per chat, and drops a reaction whose
+target is neither routed nor retained in message history rather than guessing a
+topic. Routes and retained history are process-local, so reactions to messages
+seen before a restart are dropped; most short command replies are sent outside
+the retained transcript and are likewise unroutable. `/clear` forgets that
+conversation's routes so later reactions cannot repopulate it. There is no
+backfill for reactions made while the bot was offline or before it became an
+administrator.
+
 `my_chat_member` updates record changes to the bot's own status, explicit
 permission flags and restriction expiry. Current observations are available
 across every topic in that chat. A bounded chat-wide event list retains 16
@@ -167,12 +192,13 @@ Telegram knows their private chat; a username-only admin, or an admin who has
 not started the bot, gets it after their first private `/start` or `/help`.
 
 All these events are context-only. Polling explicitly subscribes to message
-edits, poll votes, closed-poll updates and bot membership changes, without
-subscribing to reaction updates or other users' detailed membership changes.
-Setting a reaction is an outbound tool action; reaction changes made by users
-are not delivered to the bot.
+edits, poll votes, closed-poll updates, bot membership changes and, by default,
+user reaction changes and anonymous reaction counts; it still does not subscribe
+to other users' detailed membership changes. Setting a reaction is an outbound
+tool action; the bot does not observe the reactions it sets because Telegram does
+not deliver reaction updates for bots.
 Telegram permissions/privacy mode still determine what reaches the bot. There
-is no history backfill, reaction/deletion tracking, migration handling or
+is no history backfill, deletion tracking, migration handling or
 scheduled follow-up. `/clear` drops the current conversation's event history and
 hides previous shared events there; current observed chat/topic labels and bot
 permissions remain available.

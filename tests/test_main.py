@@ -12,6 +12,7 @@ from telegram.ext import (
     ChatMemberHandler,
     CommandHandler,
     MessageHandler,
+    MessageReactionHandler,
     PollAnswerHandler,
     PollHandler,
 )
@@ -342,10 +343,20 @@ def test_main_registers_every_command(tmp_path, monkeypatch):
         for handler in application.handlers
     )
     assert any(isinstance(handler, ChatMemberHandler) for handler in application.handlers)
-    assert {"edited_message", "edited_channel_post", "my_chat_member", "poll", "poll_answer"} <= set(
-        application.allowed_updates
+    assert {
+        "edited_message",
+        "edited_channel_post",
+        "my_chat_member",
+        "poll",
+        "poll_answer",
+        "message_reaction",
+        "message_reaction_count",
+    } <= set(application.allowed_updates)
+    assert "chat_member" not in application.allowed_updates
+    assert any(
+        isinstance(handler, MessageReactionHandler) and handler.callback is entrypoint.handle_message_reaction
+        for handler in application.handlers
     )
-    assert not {"chat_member", "message_reaction"} & set(application.allowed_updates)
     assert application.error_handler is error_handler
     assert application.post_init_callback is entrypoint.schedule_bot_profile
     # Concurrent handlers and streaming edits share one throttled Bot API.
@@ -353,6 +364,71 @@ def test_main_registers_every_command(tmp_path, monkeypatch):
     assert application.polling is True
     settings = application.bot_data["settings"]
     assert settings.telegram_bot_token.get_secret_value() == "123:abc"
+
+
+def _run_main(tmp_path, monkeypatch):
+    application = FakeApplication()
+    monkeypatch.setattr(entrypoint, "Application", SimpleNamespace(builder=lambda: FakeBuilder(application)))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    entrypoint.main([])
+    return application
+
+
+def test_reaction_observation_uses_only_enabled_updates(tmp_path, monkeypatch):
+    monkeypatch.setenv("SECTOR_AI_OBSERVE_REACTIONS", "false")
+    monkeypatch.setenv("SECTOR_AI_OBSERVE_REACTION_COUNTS", "false")
+    application = _run_main(tmp_path, monkeypatch)
+    assert not {"message_reaction", "message_reaction_count"} & set(application.allowed_updates)
+    assert not any(isinstance(handler, MessageReactionHandler) for handler in application.handlers)
+
+
+def test_anonymous_counts_can_be_observed_without_direct_changes(tmp_path, monkeypatch):
+    monkeypatch.setenv("SECTOR_AI_OBSERVE_REACTIONS", "false")
+    monkeypatch.setenv("SECTOR_AI_OBSERVE_REACTION_COUNTS", "true")
+    application = _run_main(tmp_path, monkeypatch)
+    assert "message_reaction_count" in application.allowed_updates
+    assert "message_reaction" not in application.allowed_updates
+    assert any(
+        isinstance(handler, MessageReactionHandler) and handler.callback is entrypoint.handle_message_reaction
+        for handler in application.handlers
+    )
+
+
+def test_registered_reaction_handler_accepts_both_update_kinds(tmp_path, monkeypatch):
+    from telegram import Update
+
+    application = _run_main(tmp_path, monkeypatch)
+    handler = next(handler for handler in application.handlers if isinstance(handler, MessageReactionHandler))
+    chat = {"id": 1, "type": "supergroup"}
+    reaction = Update.de_json(
+        {
+            "update_id": 1,
+            "message_reaction": {
+                "chat": chat,
+                "message_id": 2,
+                "date": 100,
+                "old_reaction": [],
+                "new_reaction": [{"type": "emoji", "emoji": "👍"}],
+            },
+        },
+        None,
+    )
+    counts = Update.de_json(
+        {
+            "update_id": 2,
+            "message_reaction_count": {
+                "chat": chat,
+                "message_id": 2,
+                "date": 100,
+                "reactions": [{"type": {"type": "emoji", "emoji": "👍"}, "total_count": 3}],
+            },
+        },
+        None,
+    )
+
+    assert handler.check_update(reaction)
+    assert handler.check_update(counts)
 
 
 async def test_edited_admin_command_is_intercepted_before_command_dispatch(tmp_path, monkeypatch, make_context):
