@@ -351,29 +351,38 @@ it instead of silently dropping it.
 
 The bot POSTs the original bytes to `{base_url}/audio/transcriptions` (a
 missing `/v1` is added) with multipart `file` and `model` fields and reads the
-standard `{"text": ...}` response. Telegram voice notes are OGG/Opus and are
-sent as `voice.ogg`; audio files keep their own name and MIME type. If the
-endpoint rejects the original format and ffmpeg is available
-(`SECTOR_AI_FFMPEG_PATH`, the same setting the GIF sampler uses), the audio is
-re-encoded as mono 16 kHz WAV once and tried again; ffmpeg is never required.
+standard `{"text": ...}` response. The API key is optional: an unauthenticated
+endpoint (a local whisper server) works. Telegram voice notes are OGG/Opus and
+are sent as `voice.ogg`; audio files keep their own name and MIME type. If the
+endpoint answers 415 or 422 (it could not process the container) and ffmpeg is
+available (`SECTOR_AI_FFMPEG_PATH`, the same setting the GIF sampler uses), the
+audio is re-encoded as mono 16 kHz WAV once and tried again, within the size
+cap; any other 4xx, auth failures included, is final. ffmpeg is never required.
 
 The transcript becomes a provenance marker on the user's message, for example
 `[voice, 4s, transcribed by whisper-1: Can you check the schedule?]` or
-`[audio: song.mp3, 3:12, transcribed by whisper-1: ...]`; a caption is kept in
-the marker. The marker is part of the message text everywhere, so engagement
-decisions, compaction and follow-up turns all see it. Files longer than
+`[audio: song.mp3, 3:12, transcribed by whisper-1: ...]`; a caption stays in
+the message text itself rather than being repeated in the marker. The marker is
+part of the message text everywhere, so engagement decisions, compaction and
+follow-up turns all see it — a voice-only message takes part in the engagement
+decision like a photo does. Files longer than
 `SECTOR_AI_TRANSCRIPTION_MAX_DURATION` (10 minutes) or larger than
 `SECTOR_AI_TRANSCRIPTION_MAX_BYTES` (20 MB) are not uploaded; a failed or
 disabled transcription records
 `[voice, 4s: transcription unavailable (reason)]` and the turn still proceeds.
-One bounded retry follows a network error, a 429 or a 5xx, within
-`SECTOR_AI_TRANSCRIPTION_TIMEOUT` seconds; 4xx answers, auth failures included,
-are final.
+One bounded retry follows a network error, a 429 (honoring a `Retry-After` of
+up to 30 seconds) or a 5xx; a 415 or a 422 may trigger the single ffmpeg
+re-encode instead. The whole sequence is bounded by roughly twice
+`SECTOR_AI_TRANSCRIPTION_TIMEOUT`, so a slow endpoint cannot hold the
+conversation lock indefinitely.
 
 Privacy: transcript text lives in conversation history only. Logs record the
-kind, duration, size and status; they never contain the words, the endpoint or
-the key. There is no outbound speech synthesis, and video or generic document
-messages are not transcribed.
+kind, duration, size and status; they never contain the words or the key (the
+endpoint URL itself can appear in standard `httpx` request lines, as it does
+for the main LLM), and errors never name the endpoint or key. Sender-defined
+file names are flattened before they are quoted in a marker. There is no
+outbound speech synthesis, and video or generic document messages are not
+transcribed.
 
 ## Prompt caching and usage
 

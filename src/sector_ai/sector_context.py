@@ -18,7 +18,7 @@ from telegram.constants import MessageLimit
 from telegram.error import BadRequest, NetworkError
 from telegram.ext import Application, CallbackContext
 
-from .audio import duration_text
+from .audio import audio_record, duration_text
 from .chat_metadata import (
     actor_metadata,
     context_message,
@@ -349,7 +349,10 @@ class SectorContext(CallbackContext):
 
         Photos and GIFs are recorded as metadata only. Ingestion replaces the
         records with downloaded ones; other callers just need the markers.
-        Voice/audio records arrive already transcribed (or marked unavailable).
+        Voice/audio records arrive already transcribed (or marked unavailable);
+        when none are passed, a metadata-only record with an explicit "not
+        transcribed yet" status is derived, so a marker is never silently
+        missing.
         """
         text = message.text or getattr(message, "caption", None) or ""
         if not isinstance(text, str):
@@ -358,7 +361,14 @@ class SectorContext(CallbackContext):
         animation = animation_record(message)
         if animation is not None:
             images.append(animation)
-        audio_records = [record for record in audios or [] if isinstance(record, dict)]
+        if audios is None:
+            # A voice/audio message seen without ingested records (an edit
+            # rebuild, a standalone decision): derive metadata only, with an
+            # explicit "not transcribed yet" status so the marker stays true.
+            derived = audio_record(message)
+            audio_records = [{**derived, "status": "unavailable", "error": "not transcribed yet"}] if derived else []
+        else:
+            audio_records = [record for record in audios if isinstance(record, dict)]
         if not text.strip() and not images and not audio_records:
             return None
         if text.startswith("/") and not include_command:

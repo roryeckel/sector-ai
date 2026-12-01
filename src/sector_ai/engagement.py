@@ -93,6 +93,28 @@ def latest_message(message, text: str, budget: int, estimate):
     return body
 
 
+def stored_audio_records(context, message) -> list[dict] | None:
+    """The voice/audio records already stored for this message, transcript included.
+
+    Ingestion runs before the engagement decision, so the just-stored entry
+    carries the transcript; building the decision's latest message from it
+    keeps the model from deciding about words it cannot see. ``None`` means no
+    stored entry was found (a standalone call), and a metadata-only record is
+    derived instead.
+    """
+    identifier = getattr(message, "message_id", None)
+    if type(identifier) is not int:
+        return None
+    for item in reversed(context.chat_message_history):
+        metadata = getattr(item, "additional_kwargs", {}).get("telegram") or {}
+        if metadata.get("message_id") == identifier:
+            records = getattr(item, "additional_kwargs", {}).get("audio")
+            if isinstance(records, list) and records:
+                return [record for record in records if isinstance(record, dict)]
+            return None
+    return None
+
+
 async def engagement_messages(update, context, instructions: str):
     estimate = context._estimate_token_count
     budget = min(context.settings.autoreply_context_tokens, int(await context.get_context_budget() * 0.75))
@@ -104,7 +126,8 @@ async def engagement_messages(update, context, instructions: str):
     remaining = budget - estimate([*messages, *tail])
     if remaining < 64:
         raise ValueError("The engagement instructions and metadata do not fit the context budget.")
-    latest = context.make_user_message(update.effective_message)
+    audios = stored_audio_records(context, update.effective_message)
+    latest = context.make_user_message(update.effective_message, audios=audios)
     if latest is None:
         raise ValueError("There is no incoming message to decide about.")
     incoming = update.effective_message.text or getattr(update.effective_message, "caption", None) or ""
@@ -123,7 +146,7 @@ async def engagement_messages(update, context, instructions: str):
     history = list(context.chat_message_history)
     # The graph has already ingested the incoming message. Do not include it a
     # second time, but also support standalone should_respond calls.
-    current = context.make_user_message(update.effective_message)
+    current = context.make_user_message(update.effective_message, audios=audios)
     if history and history[-1].type == "human":
         latest_id = current.additional_kwargs.get("telegram", {}).get("message_id")
         previous_id = history[-1].additional_kwargs.get("telegram", {}).get("message_id")

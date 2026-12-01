@@ -48,6 +48,7 @@ def settings_secrets(settings: Settings | None) -> set[str]:
     secrets = {
         settings.telegram_bot_token.get_secret_value(),
         settings.openai_api_key.get_secret_value(),
+        settings.transcription_api_key.get_secret_value(),
     }
     for name, value in settings.llm_headers.items():
         if any(word in name.lower() for word in CREDENTIAL_HEADER_WORDS):

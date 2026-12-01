@@ -241,7 +241,18 @@ async def handle_message_edit(update, context) -> bool:
         "edited_at": edited_at,
         "prior_actions_reexecuted": False,
     }
-    replacement = context.make_user_message(message, include_command=True)
+    # A caption edit must not erase the voice/audio transcript: the stored
+    # records are carried into the rebuilt entry, like the photos are.
+    stored_audio = None
+    for item in context.chat_message_history:
+        item_metadata = getattr(item, "additional_kwargs", {}).get("telegram") or {}
+        if item_metadata.get("message_id") != message_id:
+            continue
+        records = getattr(item, "additional_kwargs", {}).get("audio")
+        if isinstance(records, list) and records:
+            stored_audio = [record for record in records if isinstance(record, dict)]
+        break
+    replacement = context.make_user_message(message, include_command=True, audios=stored_audio)
     if replacement is None:
         sender = actor_metadata(getattr(message, "from_user", None))
         replacement = HumanMessage(

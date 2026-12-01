@@ -19,6 +19,7 @@ duration, size and status are logged. Errors never name the endpoint or key.
 
 import asyncio
 import logging
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -38,10 +39,15 @@ WAV_MIME_TYPE = "audio/wav"
 WAV_FILENAME = "audio.wav"
 #: One bounded retry after a network error, 429 or a 5xx; never after a 4xx.
 RETRY_DELAY_SECONDS = 1.0
+#: A 429 ``Retry-After`` is honored up to this many seconds; longer waits fail.
+RETRY_AFTER_MAX_SECONDS = 30.0
 #: A very long transcript is truncated; the marker is a summary, not a book.
 TRANSCRIPT_MAX_CHARS = 8000
-#: Statuses that mean "the endpoint refused this container"; ffmpeg may help.
-FORMAT_REJECTION_STATUSES = {400, 415, 422}
+#: Statuses that mean "the endpoint could not process this container"; ffmpeg
+#: may help. A plain 400 can also mean a bad parameter or auth, so it is final.
+FORMAT_REJECTION_STATUSES = {415, 422}
+#: Multipart part headers cannot carry CRLF; a sender-defined MIME type must look like one.
+MIME_TYPE_PATTERN = re.compile(r"^[\w.+-]+/[\w.+-]+$")
 
 # Test hook: an ``httpx.MockTransport`` (or any async transport) used instead
 # of a real connection.
@@ -51,10 +57,18 @@ _transport = None
 class TranscriptionError(RuntimeError):
     """A failed transcription request; the message never names endpoint or key."""
 
-    def __init__(self, detail: str, *, retryable: bool = False, status: int | None = None):
+    def __init__(
+        self,
+        detail: str,
+        *,
+        retryable: bool = False,
+        status: int | None = None,
+        retry_after: float | None = None,
+    ):
         super().__init__(detail)
         self.retryable = retryable
         self.status = status
+        self.retry_after = retry_after
 
 
 def _identifiable(media) -> bool:
@@ -71,6 +85,18 @@ def message_voice(message):
     if audio is not None and _identifiable(audio):
         return audio, "audio"
     return None, None
+
+
+def _safe_filename(name: str) -> str:
+    """A file name safe to quote in a transcript marker.
+
+    Telegram audio file names are chosen by the sender. Line breaks, control
+    characters and brackets would let one message forge extra marker lines or
+    a fake ``[voice ...]`` marker, so they are flattened; the name is also
+    capped, since it is metadata, not content.
+    """
+    cleaned = "".join(" " if (ord(char) < 32 or char in "[]") else char for char in name)
+    return " ".join(cleaned.split())[:120]
 
 
 def audio_record(message) -> dict | None:
@@ -93,8 +119,8 @@ def audio_record(message) -> dict | None:
     if isinstance(mime, str) and mime:
         record["mime_type"] = mime
     name = getattr(media, "file_name", None)
-    if isinstance(name, str) and name:
-        record["file_name"] = name
+    if isinstance(name, str) and name.strip():
+        record["file_name"] = _safe_filename(name)
     return record
 
 
@@ -125,12 +151,9 @@ def audio_marker(record: dict) -> str:
         label = f"{kind}, {duration_text(record.get('duration'))}"
     transcript = record.get("transcript")
     if record.get("status") == "transcribed" and isinstance(transcript, str) and transcript:
-        parts = []
-        caption = record.get("caption")
-        if isinstance(caption, str) and caption.strip():
-            parts.append(f"caption: {caption.strip()}")
-        parts.append(f"transcribed by {record.get('transcribed_by') or 'a transcription model'}")
-        return f"[{label}, {', '.join(parts)}: {transcript}]"
+        # The caption is already the message's own text; repeating it in the
+        # marker would put it in the prompt twice.
+        return f"[{label}, transcribed by {record.get('transcribed_by') or 'a transcription model'}: {transcript}]"
     return f"[{label}: transcription unavailable ({record.get('error') or 'unknown error'})]"
 
 
@@ -140,7 +163,11 @@ def audio_markers(records) -> list[str]:
 
 
 def transcription_url(base_url: str) -> str:
-    """``{base}/audio/transcriptions``, tolerating a missing or trailing ``/v1``."""
+    """``{base}/audio/transcriptions``, tolerating a missing or trailing ``/v1``.
+
+    Only the OpenAI layout (base URL ending in ``/v1``, or a bare host that
+    gets ``/v1`` appended) is supported; other path layouts are not mangled.
+    """
     base = (base_url or "").strip().rstrip("/")
     if not base:
         return ""
@@ -167,6 +194,17 @@ def _sanitize(error: Exception) -> str:
     return "request failed"
 
 
+def _retry_after_seconds(response) -> float | None:
+    """A numeric ``Retry-After``; the date form is ignored (default delay applies)."""
+    value = response.headers.get("Retry-After")
+    if not value:
+        return None
+    try:
+        return float(value)
+    except ValueError:
+        return None
+
+
 async def _request_transcription(client, url, headers, data, *, filename: str, mime_type: str, model: str) -> str:
     """One POST to ``/audio/transcriptions``; parses ``{"text": "..."}``."""
     response = await client.post(
@@ -175,9 +213,13 @@ async def _request_transcription(client, url, headers, data, *, filename: str, m
         data={"model": model},
         files={"file": (filename, data, mime_type)},
     )
-    if response.status_code >= 400:
-        retryable = response.status_code == 429 or response.status_code >= 500
-        raise TranscriptionError(f"HTTP {response.status_code}", retryable=retryable, status=response.status_code)
+    status = response.status_code
+    if not 200 <= status < 300:
+        # Only a 3xx without a redirect target reaches here; like a 4xx other
+        # than 429 it is final.
+        retryable = status == 429 or status >= 500
+        retry_after = _retry_after_seconds(response) if status == 429 else None
+        raise TranscriptionError(f"HTTP {status}", retryable=retryable, status=status, retry_after=retry_after)
     try:
         payload = response.json()
     except ValueError:
@@ -186,6 +228,25 @@ async def _request_transcription(client, url, headers, data, *, filename: str, m
     if not isinstance(text, str):
         raise TranscriptionError("response without text", status=response.status_code)
     return text
+
+
+def transcription_key(settings) -> str:
+    """The configured key, or ``""`` when none is set.
+
+    ``getattr`` keeps the module usable with test doubles that stand in for
+    settings; an empty ``SecretStr`` is falsy in pydantic, so the value is
+    unwrapped without an ``or`` fallback that would return a plain string.
+    """
+    secret = getattr(settings, "transcription_api_key", "")
+    raw = secret.get_secret_value() if hasattr(secret, "get_secret_value") else str(secret or "")
+    return raw.strip()
+
+
+def _retry_delay(error: TranscriptionError) -> float:
+    """The wait before the one retry: the server's ``Retry-After`` if given."""
+    if error.retry_after is None:
+        return RETRY_DELAY_SECONDS
+    return min(max(error.retry_after, 0.0), RETRY_AFTER_MAX_SECONDS)
 
 
 async def transcribe_bytes(data: bytes, *, filename: str, mime_type: str, settings) -> str:
@@ -198,7 +259,7 @@ async def transcribe_bytes(data: bytes, *, filename: str, mime_type: str, settin
     """
     url = transcription_url(settings.transcription_base_url)
     model = (getattr(settings, "transcription_model", "") or "").strip()
-    key = (getattr(settings, "transcription_api_key", "") or "").get_secret_value().strip()
+    key = transcription_key(settings)
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     timeout = float(settings.transcription_timeout)
     for attempt in range(2):
@@ -216,7 +277,7 @@ async def transcribe_bytes(data: bytes, *, filename: str, mime_type: str, settin
             if attempt == 1:
                 raise failure from None
         # One bounded retry, then the failure is recorded on the message.
-        await asyncio.sleep(RETRY_DELAY_SECONDS)
+        await asyncio.sleep(_retry_delay(failure))
     raise failure
 
 
@@ -250,12 +311,19 @@ def convert_to_wav(data: bytes, *, timeout: float, ffmpeg: str) -> bytes:
 
 
 def _upload_name(record: dict) -> tuple[str, str]:
-    """Filename and MIME for the upload: the original bytes, correctly labelled."""
+    """Filename and MIME for the upload: the original bytes, correctly labelled.
+
+    The MIME type is sender-defined; a value that does not look like a plain
+    type/subtype is dropped in favor of the default, so it cannot inject part
+    headers into the multipart request.
+    """
+    mime = record.get("mime_type")
+    safe_mime = mime if isinstance(mime, str) and MIME_TYPE_PATTERN.match(mime) else None
     if record.get("type") == "voice":
-        return VOICE_FILENAME, record.get("mime_type") or VOICE_MIME_TYPE
+        return VOICE_FILENAME, safe_mime or VOICE_MIME_TYPE
     return (
         record.get("file_name") or AUDIO_FALLBACK_FILENAME,
-        record.get("mime_type") or AUDIO_FALLBACK_MIME_TYPE,
+        safe_mime or AUDIO_FALLBACK_MIME_TYPE,
     )
 
 
@@ -279,9 +347,6 @@ async def load_audios(messages, settings) -> list[dict]:
         record = audio_record(message)
         if record is None:
             continue
-        caption = getattr(message, "caption", None)
-        if isinstance(caption, str) and caption.strip():
-            record["caption"] = caption.strip()
         records.append(record)
         await _transcribe_record(record, message, settings)
         if record.get("status") == "transcribed":
@@ -310,7 +375,13 @@ def _size_text(size) -> str:
 
 
 async def _transcribe_record(record: dict, message, settings) -> None:
-    """Fill ``record`` in place: transcript plus model, or a failure reason."""
+    """Fill ``record`` in place: transcript plus model, or a failure reason.
+
+    This never raises: like the photo and GIF loaders, any unexpected failure
+    is recorded on the message, so the turn still stores it. The whole request
+    sequence is bounded by an overall timeout, because it runs while the
+    conversation lock is held.
+    """
     media, _ = message_voice(message)
     if not transcription_enabled(settings):
         record.update(status="unavailable", error="transcription is not configured")
@@ -336,19 +407,31 @@ async def _transcribe_record(record: dict, message, settings) -> None:
     if data is None:
         record.update(status="failed", error="download failed")
         return
-    if not data or (limit_bytes and len(data) > limit_bytes):
+    if not data:
+        record.update(status="failed", error="empty download")
+        return
+    if limit_bytes and len(data) > limit_bytes:
         record.update(status="failed", error="too large")
         return
     record["size_bytes"] = len(data)
-    filename, mime_type = _upload_name(record)
+    # Two request attempts plus a possible conversion: the overall bound keeps
+    # a slow or hanging endpoint from holding the conversation indefinitely.
+    overall = float(settings.transcription_timeout) * 2 + 10.0
     try:
-        text = await transcribe_bytes(data, filename=filename, mime_type=mime_type, settings=settings)
+        async with asyncio.timeout(overall):
+            text = await _transcribe_with_fallback(record, data, settings, limit_bytes)
     except TranscriptionError as error:
-        converted = await _retry_converted(record, error, data, settings, model)
-        if converted is None:
-            record.update(status="failed", error=str(error))
-            return
-        filename, mime_type, text = converted
+        record.update(status="failed", error=str(error))
+        return
+    except TimeoutError:
+        record.update(status="failed", error="timed out")
+        return
+    except Exception as error:
+        # A malformed URL or any other unexpected failure must not drop the
+        # message; the detail could name the endpoint, so only the kind is kept.
+        logger.warning("Transcription request failed unexpectedly: %s", type(error).__name__)
+        record.update(status="failed", error="request failed")
+        return
     if not text.strip():
         record.update(status="failed", error="empty transcript")
         return
@@ -357,9 +440,21 @@ async def _transcribe_record(record: dict, message, settings) -> None:
     record.update(transcript=text, transcribed_by=model, status="transcribed")
 
 
-async def _retry_converted(record, error, data, settings, model):
+async def _transcribe_with_fallback(record, data, settings, limit_bytes) -> str:
+    """One request; a 415/422 may trigger the single ffmpeg re-encode attempt."""
+    filename, mime_type = _upload_name(record)
+    try:
+        return await transcribe_bytes(data, filename=filename, mime_type=mime_type, settings=settings)
+    except TranscriptionError as error:
+        text = await _retry_converted(record.get("mime_type"), data, error, settings, limit_bytes)
+        if text is None:
+            raise
+        return text
+
+
+async def _retry_converted(original_mime, data, error, settings, limit_bytes):
     """Re-encode with ffmpeg once, when the endpoint rejected the container."""
-    if error.status not in FORMAT_REJECTION_STATUSES or record.get("mime_type") == WAV_MIME_TYPE:
+    if error.status not in FORMAT_REJECTION_STATUSES or original_mime == WAV_MIME_TYPE:
         return None
     ffmpeg = find_ffmpeg(settings)
     if ffmpeg is None:
@@ -368,25 +463,27 @@ async def _retry_converted(record, error, data, settings, model):
         wav = await asyncio.to_thread(
             convert_to_wav, data, timeout=float(settings.transcription_timeout), ffmpeg=ffmpeg
         )
-        text = await transcribe_bytes(wav, filename=WAV_FILENAME, mime_type=WAV_MIME_TYPE, settings=settings)
     except Exception as conversion_error:
         # Redacted detail only: ffmpeg's stderr can name paths, never chat text.
         logger.warning("Audio conversion fallback failed: %s", conversion_error)
         return None
-    return WAV_FILENAME, WAV_MIME_TYPE, text
+    if limit_bytes and len(wav) > limit_bytes:
+        return None
+    try:
+        return await transcribe_bytes(wav, filename=WAV_FILENAME, mime_type=WAV_MIME_TYPE, settings=settings)
+    except Exception as retry_error:
+        logger.warning("Converted audio transcription failed: %s", type(retry_error).__name__)
+        return None
 
 
 async def handle_audio(update, context) -> None:
     """Route a voice note or audio file into the agent with its transcript.
 
-    The debounce turn is registered synchronously, before any download or
-    transcription await, so a text sent right after a voice note cannot
-    overtake it in history.
+    ``run_agent`` binds the update and registers the debounce turn
+    synchronously, before any download or transcription await — the same
+    pattern as GIFs — so a text sent right after a voice note cannot overtake
+    it in history, and the turn is registered in the right forum topic.
     """
-    from . import debounce
     from .agent import run_agent
 
-    turn = None
-    if context.settings.debounce_max_restarts > 0:
-        turn = debounce.register(update, context)
-    await run_agent(update, context, audios=[update.effective_message], debounce=True, turn=turn)
+    await run_agent(update, context, audios=[update.effective_message], debounce=True)

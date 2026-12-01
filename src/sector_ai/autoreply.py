@@ -2,6 +2,7 @@ import logging
 
 from telegram import Update
 
+from .audio import message_voice
 from .decision import make_decision
 from .gifs import message_animation
 from .history import scoped_control
@@ -20,8 +21,15 @@ async def should_respond(update: Update, context: SectorContext) -> bool | str:
     photos = getattr(message, "photo", None)
     has_photo = isinstance(photos, (list, tuple)) and bool(photos)
     has_animation = message_animation(message) is not None
-    if context.chat_autoreply_mode and (text or has_photo or has_animation) and not text.startswith("/"):
-        incoming = text or ("[gif without a caption]" if has_animation else "[photo without a caption]")
+    has_voice = message_voice(message)[0] is not None
+    if context.chat_autoreply_mode and (text or has_photo or has_animation or has_voice) and not text.startswith("/"):
+        incoming = text or (
+            "[gif without a caption]"
+            if has_animation
+            else "[voice message without a caption]"
+            if has_voice
+            else "[photo without a caption]"
+        )
         try:
             context.bind_update(update)
             should_respond = await retry_on_network_error(

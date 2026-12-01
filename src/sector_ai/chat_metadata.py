@@ -224,8 +224,9 @@ def message_metadata(message, *, include_reply=True) -> dict:
 def render_metadata(message):
     """Render our private metadata explicitly; providers ignore arbitrary kwargs.
 
-    Photo markers are rendered here too, so every text projection of a message
-    (prompt, compaction, engagement, token counts) mentions its photos.
+    Photo and voice/audio markers are rendered here too, so every text
+    projection of a message (prompt, compaction, engagement, token counts)
+    mentions its media and transcripts.
     """
     if message.additional_kwargs.get("telegram_rendered"):
         return message
