@@ -229,7 +229,7 @@ def test_a_replied_sticker_is_marked_and_its_file_id_is_recoverable(make_update,
     assert target["sticker"] is True
     assert target["sticker_emoji"] == "😹"
     assert target["sticker_set"] == "CatPack"
-    assert target["sticker_file_id"] == "file-sticker-1"
+    assert "sticker_file_id" not in target
 
 
 def test_an_external_replied_sticker_is_marked_but_names_its_source_chat(make_sticker):
@@ -351,7 +351,8 @@ async def test_send_sticker_replays_the_observed_file_id_and_records_a_receipt(m
 
     assert result["status"] == "delivered"
     assert result["kind"] == "sticker"
-    assert result["message_id"] == 5
+    assert result["source_message_id"] == 5
+    assert type(result["message_id"]) is int
     assert result["file_id"] == "file-sticker-1"
     assert result["emoji"] == "😹"
     assert result["set_name"] == "CatPack"

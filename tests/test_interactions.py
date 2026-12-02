@@ -679,6 +679,20 @@ def offer_tool(context, update):
     return next(tool for tool in builtin_tools(update, context, context.bot_llm) if tool.name == "offer_actions")
 
 
+def test_offer_actions_tool_schema_is_strict(make_context, make_update):
+    context = make_context()
+    tool = offer_tool(context, make_update(text="hello"))
+
+    assert tool.parameters["required"] == ["buttons"]
+    assert tool.parameters["additionalProperties"] is False
+    buttons = tool.parameters["properties"]["buttons"]
+    assert buttons["minItems"] == 1
+    assert buttons["maxItems"] == 4
+    assert buttons["items"]["required"] == ["label", "action"]
+    assert buttons["items"]["additionalProperties"] is False
+    assert buttons["items"]["properties"]["action"]["enum"] == ["more", "explain", "again", "delete"]
+
+
 async def test_offer_actions_stages_valid_buttons_without_sending(make_context, make_update):
     context = make_context()
     update = make_update(text="hello")

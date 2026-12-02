@@ -1223,7 +1223,7 @@ async def deliver_sticker(
     """One sticker send attempt; uncertainty rules match the other artifacts."""
     result = {"kind": "sticker", "status": "delivery_pending"}
     if source_message_id is not None:
-        result["message_id"] = source_message_id
+        result["source_message_id"] = source_message_id
     if isinstance(sticker, str) and sticker:
         result["file_id"] = sticker
     if emoji:
@@ -1278,7 +1278,10 @@ async def deliver_sticker(
                     if sent_record.get(key):
                         result[key] = sent_record[key]
             context.remember_sent(sent)
-            result["telegram"] = telegram_references(sent)
+            references = telegram_references(sent)
+            result["telegram"] = references
+            if type(references.get("message_id")) is int:
+                result["message_id"] = references["message_id"]
         except Exception:
             logger.exception("Recording a delivered sticker failed")
     # The outcome is known now (a cancellation skips this on purpose).
@@ -1413,12 +1416,22 @@ def offer_actions_tool(update, context) -> AgentTool:
             "properties": {
                 "buttons": {
                     "type": "array",
+                    "minItems": 1,
+                    "maxItems": 4,
                     "items": {
                         "type": "object",
-                        "properties": {"label": {}, "action": {}, "prompt": {}},
+                        "properties": {
+                            "label": {"type": "string", "minLength": 1, "maxLength": 30},
+                            "action": {"type": "string", "enum": ["more", "explain", "again", "delete"]},
+                            "prompt": {"type": "string", "maxLength": 500},
+                        },
+                        "required": ["label", "action"],
+                        "additionalProperties": False,
                     },
                 }
             },
+            "required": ["buttons"],
+            "additionalProperties": False,
         },
         invoke,
         context.settings.tool_timeout,

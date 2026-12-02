@@ -14,8 +14,6 @@ from .typing_indicator import typing
 
 logger = logging.getLogger(__name__)
 
-logger = logging.getLogger(__name__)
-
 
 async def stream_chat(
     update: Update, context: SectorContext, system_prompt: str = None, save_ai_message=True, *, response_message=None

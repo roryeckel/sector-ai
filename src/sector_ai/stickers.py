@@ -148,7 +148,7 @@ def sticker_reply_metadata(message) -> dict:
     if record is None:
         return {}
     target = {"sticker": True}
-    for source, key in (("emoji", "sticker_emoji"), ("set_name", "sticker_set"), ("file_id", "sticker_file_id")):
+    for source, key in (("emoji", "sticker_emoji"), ("set_name", "sticker_set")):
         value = record.get(source)
         if isinstance(value, str) and value:
             target[key] = value
