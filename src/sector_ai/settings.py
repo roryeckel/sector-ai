@@ -111,6 +111,15 @@ class Settings(BaseSettings):
     gif_timeout: float = Field(default=20.0, gt=0, le=120)
     # System ffmpeg, or an absolute path. Missing ffmpeg falls back to stills.
     ffmpeg_path: str = "ffmpeg"
+    # Inbound documents (PDF, DOCX and text-like files) join the transcript as
+    # extracted text. Oversized files keep a marker without their text. The
+    # upper bound is the Bot API getFile limit anyway, and the DOCX body cap
+    # derives from this number.
+    document_max_bytes: int = Field(default=20 * 1024 * 1024, ge=1024, le=20 * 1024 * 1024)
+    # PDF pages read per document; the marker says when a file was cut short.
+    document_max_pages: int = Field(default=50, ge=1, le=10000)
+    # Extracted characters kept per document, before truncation is recorded.
+    document_max_chars: int = Field(default=20000, ge=1000, le=1000000)
     # Inbound voice/audio transcription. This endpoint is independent of the
     # main chat LLM: it is never derived from SECTOR_AI_OPENAI_BASE_URL, its
     # key, or the main model. An empty base URL disables transcription; the
@@ -196,6 +205,9 @@ class Settings(BaseSettings):
     agent_timeout: float = Field(default=240.0, gt=0)
     tool_timeout: float = Field(default=90.0, gt=0)
     tool_result_max_chars: int = Field(default=16000, ge=1024, le=100000)
+    # The send_file tool delivers generated CSV/TSV/JSON/Markdown/text; this
+    # caps the content one call may carry, in characters.
+    send_file_max_chars: int = Field(default=50000, ge=1024, le=1000000)
     mcp_config: str = ""
     autoreply_history_messages: int = Field(default=8, ge=0, le=50)
     autoreply_context_tokens: int = Field(default=1536, ge=256, le=8192)

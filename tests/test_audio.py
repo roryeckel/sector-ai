@@ -992,7 +992,7 @@ async def test_a_topic_voice_turn_is_registered_in_its_own_topic(
 def test_stored_audio_lookup_skips_edit_events(make_context, make_update, make_voice):
     from langchain_core.messages import HumanMessage
 
-    from sector_ai.engagement import stored_audio_records
+    from sector_ai.engagement import stored_records
 
     context = make_context()
     update = make_update(text=None, voice=make_voice(), message_id=7)
@@ -1006,4 +1006,4 @@ def test_stored_audio_lookup_skips_edit_events(make_context, make_update, make_v
         )
     )
 
-    assert stored_audio_records(context, update.message) == records
+    assert stored_records(context, update.message) == (records, None)

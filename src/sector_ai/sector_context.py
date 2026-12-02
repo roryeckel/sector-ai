@@ -30,6 +30,7 @@ from .chat_metadata import (
     text_value,
     utc_now,
 )
+from .documents import document_record, document_summary
 from .gifs import animation_record, is_gif, record_data
 from .history import history_groups, history_text, plain_history, prompt_history_text, safe_cut
 from .images import (
@@ -412,7 +413,7 @@ class SectorContext(CallbackContext):
         self.chat_message_history.append(message)
         self._enforce_history_cap()
 
-    def make_user_message(self, message, *, include_command=False, album=None, audios=None):
+    def make_user_message(self, message, *, include_command=False, album=None, audios=None, documents=None):
         """Build the transcript entry; ``album`` lists every message whose photo belongs to it.
 
         Photos and GIFs are recorded as metadata only. Ingestion replaces the
@@ -420,7 +421,11 @@ class SectorContext(CallbackContext):
         Voice/audio records arrive already transcribed (or marked unavailable);
         when none are passed, a metadata-only record with an explicit "not
         transcribed yet" status is derived, so a marker is never silently
-        missing.
+        missing. Documents work the same way: without passed records, a
+        metadata-only record with an explicit "not extracted yet" status is
+        derived (or "file type not supported", which is final). A command
+        turn never ingests, so its derived records are marked failed with
+        that reason instead of staying pending forever.
         """
         text = message.text or getattr(message, "caption", None) or ""
         if not isinstance(text, str):
@@ -429,6 +434,19 @@ class SectorContext(CallbackContext):
         animation = animation_record(message)
         if animation is not None:
             images.append(animation)
+        if documents is None:
+            derived = document_record(message)
+            # Only a pending record would sit forever; "file type not
+            # supported" is already final and stays what it is.
+            if derived is not None and include_command and derived.get("status") == "pending":
+                # A command turn never ingests documents (the later save is
+                # deduped away), so the record must not sit "pending" forever.
+                # The reason stays neutral: this branch also rebuilds edited
+                # entries, where "sent with a command" would be wrong.
+                derived = {**derived, "status": "failed", "error": "not extracted"}
+            document_records = [derived] if derived else []
+        else:
+            document_records = [record for record in documents if isinstance(record, dict)]
         if audios is None:
             # A voice/audio message seen without ingested records (an edit
             # rebuild, a standalone decision): derive metadata only, with an
@@ -437,11 +455,11 @@ class SectorContext(CallbackContext):
             audio_records = [{**derived, "status": "unavailable", "error": "not transcribed yet"}] if derived else []
         else:
             audio_records = [record for record in audios if isinstance(record, dict)]
-        if not text.strip() and not images and not audio_records:
+        if not text.strip() and not images and not audio_records and not document_records:
             return None
         if text.startswith("/") and not include_command:
             parts = text.split(maxsplit=1)
-            if len(parts) < 2 and not images and not audio_records:
+            if len(parts) < 2 and not images and not audio_records and not document_records:
                 return None
             text = parts[1] if len(parts) > 1 else ""
         user = getattr(message, "from_user", None)
@@ -464,6 +482,8 @@ class SectorContext(CallbackContext):
             additional_kwargs["media_pending"] = True
         if audio_records:
             additional_kwargs["audio"] = audio_records
+        if document_records:
+            additional_kwargs["documents"] = document_records
         return HumanMessage(
             name=name,
             content=f"{label}: {text}" if text.strip() else f"{label}:",
@@ -1655,11 +1675,11 @@ class SectorContext(CallbackContext):
         return False
 
     def save_user_message(
-        self, message: Message, *, include_command: bool = False, album=None, images=None, audios=None
+        self, message: Message, *, include_command: bool = False, album=None, images=None, audios=None, documents=None
     ) -> bool:
         """Append one incoming message; ``images`` are downloaded photo records."""
         event = SectorContext.make_user_message(
-            self, message, include_command=include_command, album=album, audios=audios
+            self, message, include_command=include_command, album=album, audios=audios, documents=documents
         )
         if event is None:
             return False
@@ -1704,6 +1724,11 @@ class SectorContext(CallbackContext):
                 outcome,
                 f": {transcript}" if isinstance(transcript, str) and transcript else "",
             )
+        for record in event.additional_kwargs.get("documents") or []:
+            # The records actually attached to the event, including derived
+            # ones. The file's content is message text and is logged like any
+            # other prompt, but the full extracted text is not; the summary is.
+            logger.info("Document in message %s from %s: %s", message_id, event.name, document_summary(record))
         # Messages arrive even when autoreply stays silent, so the cap cannot
         # wait for the reply path.
         self._enforce_history_cap()

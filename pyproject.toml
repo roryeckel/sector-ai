@@ -58,6 +58,8 @@ dev = [
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
     "pytest-cov==7.1.0",
+    # Pinned directly: ``[tool.coverage.run] patch`` needs coverage >= 7.10.
+    "coverage==7.17.4",
     "packaging==26.3"
 ]
 
@@ -90,6 +92,8 @@ faulthandler_exit_on_timeout = true
 
 [tool.coverage.run]
 source = ["sector_ai"]
+# Uploaded PDFs are parsed in a child process; measure it too.
+patch = ["subprocess"]
 
 [tool.coverage.report]
 show_missing = true

@@ -329,10 +329,12 @@ def test_main_registers_every_command(tmp_path, monkeypatch):
     assert admin_commands == {command.command for command in ADMIN_COMMANDS}
     assert public_commands == {command.command for command in USER_COMMANDS}
     assert any(isinstance(handler, CallbackQueryHandler) for handler in application.handlers)
-    # Edits, text, photos, animations, GIF documents, chat events, voice/audio.
+    # Edits, text, photos, animations, documents (GIF documents route through
+    # the document handler), chat events, voice/audio.
     assert len([handler for handler in application.handlers if isinstance(handler, MessageHandler)]) == 7
     assert any(handler.callback is entrypoint.handle_chat_event for handler in application.handlers)
     assert any(handler.callback is entrypoint.handle_animation for handler in application.handlers)
+    assert any(handler.callback is entrypoint.handle_document for handler in application.handlers)
     assert any(handler.callback is entrypoint.handle_audio for handler in application.handlers)
     assert application.handlers[0].callback is entrypoint.handle_edited_message
     # Every handler runs concurrently: a newer message can supersede an

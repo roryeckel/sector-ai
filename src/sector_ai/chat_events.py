@@ -9,6 +9,7 @@ from telegram.ext import filters
 
 from .chat_metadata import actor_metadata, chat_metadata, message_metadata, text_value, utc_now, utc_timestamp
 from .debounce import leave, register, supersede, turn_for_message, unstored_turn_for_message
+from .documents import document_record, load_documents
 from .history import scoped_control
 from .images import load_photos, message_photos, photo_records
 from .poll_tracking import (
@@ -171,6 +172,17 @@ async def _replace_changed_photo(context, message, images: list, album_ids: list
     return images
 
 
+async def _replace_changed_document(context, message) -> list:
+    """Re-extract a document an edit replaced.
+
+    Called only when the stored record's ``id`` no longer matches the
+    message's document: the stored text belongs to the old file and must not
+    survive under the new file's name, so the replacement is downloaded and
+    extracted (the same bounded path a fresh upload takes).
+    """
+    return await load_documents([message], context.settings)
+
+
 def _in_history(context, message_id: int) -> bool:
     """Whether the transcript still holds this message (or an album holding it)."""
     for item in context.chat_message_history:
@@ -262,18 +274,51 @@ async def handle_message_edit(update, context) -> bool:
         "edited_at": edited_at,
         "prior_actions_reexecuted": False,
     }
-    # A caption edit must not erase the voice/audio transcript: the stored
-    # records are carried into the rebuilt entry, like the photos are.
+    # A caption edit must not erase the voice/audio transcript or the document
+    # extraction: the stored records are carried into the rebuilt entry, like
+    # the photos are.
     stored_audio = None
+    stored_documents = None
+    retained = False
     for item in context.chat_message_history:
         item_metadata = getattr(item, "additional_kwargs", {}).get("telegram") or {}
-        if item_metadata.get("message_id") != message_id:
+        if item_metadata.get("message_id") != message_id or item_metadata.get("kind") == "chat_event":
+            # An earlier edit event carries the same id but is not the entry.
             continue
+        retained = True
         records = getattr(item, "additional_kwargs", {}).get("audio")
         if isinstance(records, list) and records:
             stored_audio = [record for record in records if isinstance(record, dict)]
+        document_records = getattr(item, "additional_kwargs", {}).get("documents")
+        if isinstance(document_records, list) and document_records:
+            stored_documents = [record for record in document_records if isinstance(record, dict)]
         break
-    replacement = context.make_user_message(message, include_command=True, audios=stored_audio)
+    if stored_documents:
+        fresh = document_record(message)
+        if fresh is not None:
+            if fresh.get("id") != stored_documents[0].get("id"):
+                # The edit replaced the file itself: the stored text belongs
+                # to the old one and must not survive under the new name.
+                stored_documents = await _replace_changed_document(context, message)
+                event["document_replaced"] = True
+        else:
+            # The document is gone from the edit because the media itself
+            # became something else (a photo, GIF, video or audio file): the
+            # stored text must not survive under it. An edit always carries
+            # its media, so a missing document means a replaced one.
+            stored_documents = []
+            event["document_replaced"] = True
+    elif retained and document_record(message) is not None:
+        # The edit introduced a document the entry never had (a photo or
+        # other media edited into a file, or a document edited away and then
+        # back). The restarted turn does not ingest, so this is the only
+        # chance to extract it; without it the file's text never reaches
+        # the model.
+        stored_documents = await load_documents([message], context.settings)
+        event["document_replaced"] = True
+    replacement = context.make_user_message(
+        message, include_command=True, audios=stored_audio, documents=stored_documents
+    )
     if replacement is None:
         sender = actor_metadata(getattr(message, "from_user", None))
         replacement = HumanMessage(

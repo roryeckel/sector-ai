@@ -479,6 +479,42 @@ def make_voice():
     return _make
 
 
+@pytest.fixture
+def make_document():
+    """A Telegram Document with a recorded download."""
+
+    def _make(
+        file_size=1024,
+        data=b"text-bytes",
+        file_name="notes.txt",
+        mime_type="text/plain",
+        file_unique_id="doc-1",
+        fail=False,
+    ):
+        downloads = []
+
+        async def get_file(read_timeout=None, connect_timeout=None):
+            async def download_as_bytearray():
+                downloads.append(file_unique_id)
+                if fail:
+                    raise RuntimeError("download broke")
+                return bytearray(data)
+
+            return SimpleNamespace(download_as_bytearray=download_as_bytearray)
+
+        return SimpleNamespace(
+            file_size=file_size,
+            get_file=get_file,
+            file_unique_id=file_unique_id,
+            file_id=f"file-{file_unique_id}",
+            file_name=file_name,
+            mime_type=mime_type,
+            downloads=downloads,
+        )
+
+    return _make
+
+
 # --- Real context over fake application -----------------------------------
 
 

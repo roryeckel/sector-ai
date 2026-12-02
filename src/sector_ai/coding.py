@@ -10,6 +10,7 @@ from telegram import Update
 from telegram.error import BadRequest
 
 from .chat_metadata import instruction_messages, strip_internal_envelope, with_context
+from .documents import PDFIUM_LOCK
 from .history import record_content_command
 from .message_text import message_refused, message_text
 from .sector_context import SectorContext
@@ -39,11 +40,14 @@ def render_svg_png(svg: str, size: int) -> BytesIO:
     pdf_buffer.seek(0)
 
     png_buffer = BytesIO()
-    pdf = pdfium.PdfDocument(pdf_buffer)
-    try:
-        pdf[0].render(scale=2).to_pil().save(png_buffer, format="PNG")
-    finally:
-        pdf.close()
+    # PDFium is not thread-safe; document extraction may run in another
+    # thread right now, so rasterising takes the shared lock.
+    with PDFIUM_LOCK:
+        pdf = pdfium.PdfDocument(pdf_buffer)
+        try:
+            pdf[0].render(scale=2).to_pil().save(png_buffer, format="PNG")
+        finally:
+            pdf.close()
 
     png_buffer.seek(0)
     return png_buffer

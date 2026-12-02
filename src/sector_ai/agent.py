@@ -25,6 +25,7 @@ from .autoreply import should_respond
 from .capabilities import builtin_tools
 from .chat_events import flush_deferred_poll_events
 from .chat_metadata import is_message_edit, message_metadata, utc_now
+from .documents import document_record, load_documents
 from .errors import UserFacingError
 from .gifs import load_animations, message_animation
 from .images import describe_pending_images, image_mode, load_photos
@@ -81,6 +82,7 @@ async def run_agent(
     photos=None,
     animations=None,
     audios=None,
+    documents=None,
     debounce=False,
     engage=None,
     edited=False,
@@ -91,10 +93,12 @@ async def run_agent(
 
     ``animations`` lists GIF messages; their sampled frames join the same
     transcript as photos. ``audios`` lists voice/audio messages; their
-    transcripts (or an "unavailable" marker) join it as text. ``debounce``
-    lets a newer relevant message cancel this turn while it has not sent
-    anything yet (see :mod:`sector_ai.debounce`). ``engage`` skips the
-    engagement decision. ``edited`` runs a turn for an edit that restarted one.
+    transcripts (or an "unavailable" marker) join it as text. ``documents``
+    lists document messages; their extracted text (or a failure marker) joins
+    it as text. ``debounce`` lets a newer relevant message cancel this turn
+    while it has not sent anything yet (see :mod:`sector_ai.debounce`).
+    ``engage`` skips the engagement decision. ``edited`` runs a turn for an
+    edit that restarted one.
     """
     if is_message_edit(update) and not edited:
         from .chat_events import handle_message_edit
@@ -129,6 +133,7 @@ async def run_agent(
             photos=photos,
             animations=animations,
             audios=audios,
+            documents=documents,
             engage=engage,
         )
     finally:
@@ -150,6 +155,7 @@ async def _run_turn(
     photos,
     animations,
     audios,
+    documents,
     engage,
 ) -> None:
     async with context.conversation_lock:
@@ -217,7 +223,8 @@ async def _run_turn(
                 include_command = bool(command) or bool(system_prompt)
                 images = []
                 audios_records = []
-                if photos or animations or audios:
+                documents_records = []
+                if photos or animations or audios or documents:
                     # A replaced photo is downloaded in its edited version.
                     early = turn.edits if turn is not None else {}
                     if photos:
@@ -242,23 +249,57 @@ async def _run_turn(
                                 context.settings,
                             )
                         )
+                    if documents:
+                        documents_records.extend(
+                            await load_documents(
+                                [early.get(getattr(item, "message_id", None), item) for item in documents],
+                                context.settings,
+                            )
+                        )
                 # Read after the last await: an edit that arrived before this
-                # point is stored instead of the original.
+                # point is stored instead of the original. A re-extraction
+                # below is itself an await, so the read repeats until no edit
+                # changed the document meanwhile.
                 edits = turn.edits if turn is not None else {}
                 latest = edits.get(getattr(message, "message_id", None), message)
-                if latest is not message:
+                while latest is not message:
                     # Decide and answer on the edited text, too.
                     message = latest
                     update = _WithMessage(update, latest)
-                if photos:
-                    album = [edits.get(getattr(item, "message_id", None), item) for item in photos]
-                    context.save_user_message(message, include_command=include_command, album=album, images=images)
-                elif animations:
-                    context.save_user_message(message, include_command=include_command, images=images)
-                elif audios:
-                    context.save_user_message(message, include_command=include_command, audios=audios_records)
-                else:
-                    context.save_user_message(message, include_command=include_command)
+                    if documents:
+                        # The loads above can take a while; an edit that
+                        # replaced the file during extraction must not leave
+                        # the old text under the new file's name. Positions
+                        # match by message id: an edit is not equal to the
+                        # message it replaced.
+                        message_id = getattr(latest, "message_id", None)
+                        position = next(
+                            (
+                                index
+                                for index, item in enumerate(documents)
+                                if getattr(item, "message_id", None) == message_id
+                            ),
+                            None,
+                        )
+                        if position is not None and position < len(documents_records):
+                            fresh = document_record(latest) or {}
+                            if fresh.get("id") != (documents_records[position] or {}).get("id"):
+                                loaded = await load_documents([latest], context.settings)
+                                # A dropped record keeps its slot (None) so
+                                # positions stay aligned for a later edit.
+                                documents_records[position] = loaded[0] if loaded else None
+                    edits = turn.edits if turn is not None else {}
+                    latest = edits.get(getattr(message, "message_id", None), message)
+                context.save_user_message(
+                    message,
+                    include_command=include_command,
+                    album=[edits.get(getattr(item, "message_id", None), item) for item in photos] if photos else None,
+                    images=images,
+                    # Only kinds this turn ingested pass records; for the
+                    # rest, None keeps the derived metadata-only marker.
+                    audios=audios_records if audios else None,
+                    documents=[record for record in documents_records if record is not None] if documents else None,
+                )
             debounce_turns.mark_stored(turn)
             return {"accepted": accepted}
 
