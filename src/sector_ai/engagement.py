@@ -5,6 +5,7 @@ from copy import deepcopy
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from .chat_metadata import metadata_pair, render_metadata, render_prompt_message
+from .documents import FENCE_OPENER, fence_closer
 from .history import plain_history
 from .message_text import message_text
 
@@ -24,7 +25,9 @@ def clip_message(message, budget: int, estimate):
             low = middle
         else:
             high = middle - 1
-    return message.model_copy(update={"content": text[:low] + suffix})
+    # Every clip (the latest message, recent history, the summary) recloses
+    # the document fences it cut.
+    return _reclose_document_fences(message.model_copy(update={"content": text[:low] + suffix}))
 
 
 def without_metadata(message):
@@ -128,18 +131,45 @@ def latest_message(message, text: str, budget: int, estimate):
     return clip_message(fallback, budget, estimate)
 
 
-def stored_audio_records(context, message) -> list[dict] | None:
-    """The voice/audio records already stored for this message, transcript included.
+def _reclose_document_fences(message):
+    """Re-append closing fence lines a clip cut off.
+
+    A clipped extracted-text block must not look unterminated: the closing
+    line is what tells the model that the text after it is no longer the
+    file's content. A closer is appended only for an opener that survived
+    the clip, and is about that opener's length, so a message overshoots its
+    clip budget by at most one opener line per block; the final whole-prompt
+    check in ``engagement_messages`` drops history entries if the total
+    still runs over.
+    """
+    content = message.content
+    if not isinstance(content, str) or "[extracted text from" not in content:
+        return message
+    missing = []
+    for opener in FENCE_OPENER.finditer(content):
+        closer = fence_closer(opener.group(1), opener.group(2))
+        # Only a whole closing line after its opener counts; the tag makes
+        # it unforgeable, so text in the file cannot pretend it is closed.
+        lines = content[opener.end() :].split("\n")
+        if closer not in lines:
+            missing.append(closer)
+    if not missing:
+        return message
+    return message.model_copy(update={"content": content + "\n" + "\n".join(missing)})
+
+
+def stored_records(context, message) -> tuple[list[dict] | None, list[dict] | None]:
+    """The voice/audio and document records already stored for this message.
 
     Ingestion runs before the engagement decision, so the just-stored entry
-    carries the transcript; building the decision's latest message from it
-    keeps the model from deciding about words it cannot see. ``None`` means no
-    stored entry was found (a standalone call), and a metadata-only record is
-    derived instead.
+    carries the transcript and the extracted document text; building the
+    decision's latest message from them keeps the model from deciding about
+    words it cannot see. ``None`` means no stored entry was found (a
+    standalone call), and a metadata-only record is derived instead.
     """
     identifier = getattr(message, "message_id", None)
     if type(identifier) is not int:
-        return None
+        return None, None
     for item in reversed(context.chat_message_history):
         metadata = getattr(item, "additional_kwargs", {}).get("telegram") or {}
         # An edit event carries the edited message's id; the real entry with
@@ -147,11 +177,18 @@ def stored_audio_records(context, message) -> list[dict] | None:
         if metadata.get("kind") == "chat_event":
             continue
         if metadata.get("message_id") == identifier:
-            records = getattr(item, "additional_kwargs", {}).get("audio")
-            if isinstance(records, list) and records:
-                return [record for record in records if isinstance(record, dict)]
-            return None
-    return None
+            audio = getattr(item, "additional_kwargs", {}).get("audio")
+            audio_records = (
+                [record for record in audio if isinstance(record, dict)] if isinstance(audio, list) and audio else None
+            )
+            documents = getattr(item, "additional_kwargs", {}).get("documents")
+            document_records = (
+                [record for record in documents if isinstance(record, dict)]
+                if isinstance(documents, list) and documents
+                else None
+            )
+            return audio_records, document_records
+    return None, None
 
 
 async def engagement_messages(update, context, instructions: str):
@@ -165,8 +202,8 @@ async def engagement_messages(update, context, instructions: str):
     remaining = budget - estimate([*messages, *tail])
     if remaining < 64:
         raise ValueError("The engagement instructions and metadata do not fit the context budget.")
-    audios = stored_audio_records(context, update.effective_message)
-    latest = context.make_user_message(update.effective_message, audios=audios)
+    audios, documents = stored_records(context, update.effective_message)
+    latest = context.make_user_message(update.effective_message, audios=audios, documents=documents)
     if latest is None:
         raise ValueError("There is no incoming message to decide about.")
     incoming = update.effective_message.text or getattr(update.effective_message, "caption", None) or ""
@@ -185,7 +222,7 @@ async def engagement_messages(update, context, instructions: str):
     history = list(context.chat_message_history)
     # The graph has already ingested the incoming message. Do not include it a
     # second time, but also support standalone should_respond calls.
-    current = context.make_user_message(update.effective_message, audios=audios)
+    current = context.make_user_message(update.effective_message, audios=audios, documents=documents)
     latest_id = current.additional_kwargs.get("telegram", {}).get("message_id")
     # An edit event carries the edited message's id but is not the stored entry:
     # drop it first, so the entry below — with its transcript — is the one

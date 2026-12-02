@@ -26,6 +26,7 @@ from .chat_metadata import (
     render_prompt_message,
     strip_internal_envelope,
 )
+from .documents import flatten_name_text
 from .errors import UserFacingError
 from .history import plain_history
 from .logging_utils import redact_for_user
@@ -640,6 +641,188 @@ async def deliver_output(output: GeneratedOutput, update, context) -> dict:
     return result
 
 
+#: Extensions the send_file tool may deliver, with the MIME type each implies.
+#: The model's text output is delivered as UTF-8 bytes; PDF and other binary
+#: formats need a layout engine and are deliberately out of scope.
+SEND_FILE_TYPES = {
+    ".csv": "text/csv",
+    ".tsv": "text/tab-separated-values",
+    ".json": "application/json",
+    ".md": "text/markdown",
+    ".txt": "text/plain",
+}
+
+
+def outbound_filename(name) -> str | None:
+    """Flatten a generated file name to one safe path component, or None.
+
+    Path separators, control characters and brackets cannot survive into the
+    upload: the model's arguments are untrusted, and a crafted name must not
+    forge captions or escape the multipart boundary. Truncating keeps the
+    extension, so a long name stays deliverable as its claimed type.
+    """
+    if not isinstance(name, str):
+        return None
+    # NFKC before splitting: fullwidth slashes normalize to real separators
+    # and must not survive as path components.
+    cleaned = flatten_name_text(name)
+    cleaned = cleaned.replace("\\", "/").replace("\u2215", "/").replace("\u2044", "/").split("/")[-1]
+    cleaned = " ".join(cleaned.split()).strip(" .")
+    if not cleaned or cleaned in {".", ".."}:
+        return None
+    if len(cleaned) > 128:
+        stem, dot, suffix = cleaned.rpartition(".")
+        if dot and suffix and len(suffix) < 127:
+            cleaned = (stem[: 127 - len(suffix)].rstrip(" .") + "." + suffix)[:128]
+        else:
+            cleaned = cleaned[:128]
+    return cleaned or None
+
+
+def send_file_type(filename: str) -> str | None:
+    """The MIME type implied by the file name's extension, if it is allowed."""
+    lowered = filename.lower()
+    for extension, mime_type in SEND_FILE_TYPES.items():
+        if lowered.endswith(extension) and len(filename) > len(extension):
+            return mime_type
+    return None
+
+
+def _reject_json_constant(name: str) -> None:
+    """Reject NaN/Infinity, which ``json.loads`` accepts but JSON forbids."""
+    raise ValueError(f"{name} is not standard JSON")
+
+
+async def deliver_file(filename: str, mime_type: str, content: str, update, context) -> dict:
+    """One send attempt for a generated text file.
+
+    The delivery/uncertainty handling mirrors ``deliver_output``: from the
+    moment the send starts, a timeout may mean Telegram accepted it, so the
+    side-effect marker is set first and every outcome is recorded without
+    letting bookkeeping turn a success into a reported failure.
+    """
+    result = {
+        "kind": "file",
+        "filename": filename,
+        "mime_type": mime_type,
+        "characters": len(content),
+        "status": "delivery_pending",
+    }
+    context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
+    try:
+        sent = await update.effective_message.reply_document(
+            filename=filename,
+            document=BytesIO(content.encode("utf-8")),
+        )
+    except asyncio.CancelledError:
+        # Persist this before propagating a run-level timeout/cancellation.
+        result.update(status="delivery_uncertain", error="Delivery was interrupted; do not automatically resend.")
+        context.conversation_data["interrupted_delivery"] = {
+            "tool_call_id": context.conversation_data.get("active_tool_call_id"),
+            "result": result,
+        }
+        raise
+    except BadRequest as error:
+        message = redact_for_user(str(error), context.settings)
+        logger.warning("Telegram file delivery failed: %s", message)
+        result.update(status="delivery_failed", error=message)
+    except NetworkError as error:
+        logger.warning(
+            "Telegram file delivery was uncertain: %s",
+            redact_for_user(str(error), context.settings),
+        )
+        result.update(status="delivery_uncertain", error="Telegram delivery is uncertain; do not automatically resend.")
+    except Exception as error:
+        message = redact_for_user(str(error), context.settings)
+        logger.warning("Telegram file delivery failed: %s", message)
+        result.update(status="delivery_failed", error=message)
+    else:
+        # Telegram accepted it. Bookkeeping must never turn that into a
+        # reported failure, which could make the model send it again.
+        result["status"] = "delivered"
+        result["note"] = f"Delivered as {filename} in this chat. Do not repeat or restate its contents."
+        try:
+            context.remember_sent(sent)
+            result["telegram"] = telegram_references(sent)
+        except Exception:
+            logger.exception("Recording a delivered file failed")
+    # The outcome is known now (a cancellation skips this on purpose).
+    context.conversation_data.pop("side_effect_started", None)
+    return result
+
+
+def send_file_tool(update, context) -> AgentTool:
+    """The send-file tool: deliver a generated text file to this chat."""
+
+    async def invoke(arguments):
+        filename = outbound_filename(arguments.get("filename"))
+        if filename is None:
+            return {"status": "error", "error": "filename must be a nonempty file name."}
+        mime_type = send_file_type(filename)
+        if mime_type is None:
+            allowed = " ".join(sorted(SEND_FILE_TYPES))
+            return {"status": "error", "error": f"filename must end with one of: {allowed}."}
+        content = arguments.get("content")
+        if not isinstance(content, str) or not content.strip():
+            return {"status": "error", "error": "content must be nonempty text."}
+        if len(content) > context.settings.send_file_max_chars:
+            return {
+                "status": "error",
+                "error": f"content is longer than {context.settings.send_file_max_chars:,} characters.",
+            }
+        if "\x00" in content:
+            return {"status": "error", "error": "content must not contain NUL characters."}
+        try:
+            content.encode("utf-8")
+        except UnicodeEncodeError:
+            # A lone surrogate passes length/NUL checks and would only fail
+            # at send time, after the side-effect marker is set.
+            return {"status": "error", "error": "content is not valid UTF-8 text."}
+        if mime_type == "application/json":
+            try:
+                # Validation only: integers are not converted, so a valid
+                # number longer than CPython's int/str digit limit passes.
+                json.loads(content, parse_constant=_reject_json_constant, parse_int=lambda _digits: 0)
+            except RecursionError:
+                # Deeply nested JSON fits the character cap but cannot be
+                # parsed; hand back a readable error, not a stack trace.
+                return {"status": "error", "error": "content is not valid JSON: nested too deeply."}
+            except ValueError as error:
+                return {"status": "error", "error": f"content is not valid JSON: {error}."}
+        return await deliver_file(filename, mime_type, content, update, context)
+
+    return AgentTool(
+        "send_file",
+        (
+            "Deliver a generated text file to this chat: CSV, TSV, JSON, Markdown or plain text. Provide the complete "
+            "file content as UTF-8 text; JSON must be valid. The file is delivered, so do not repeat or restate its "
+            "contents in your reply."
+        ),
+        {
+            "type": "object",
+            "properties": {
+                "filename": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "File name including one of the extensions: .csv .tsv .json .md .txt",
+                },
+                "content": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": context.settings.send_file_max_chars,
+                    "description": "The complete file content as UTF-8 text.",
+                },
+            },
+            "required": ["filename", "content"],
+            "additionalProperties": False,
+        },
+        invoke,
+        context.settings.tool_timeout,
+        marks_side_effects=True,
+    )
+
+
 async def stop_tracked_poll(context, message_id=None, *, defer=False) -> dict:
     """Close one open poll this bot delivered in this conversation.
 
@@ -859,4 +1042,5 @@ def builtin_tools(update, context, model, *, topic=False) -> list[AgentTool]:
         )
     tools.append(stop_poll_tool(update, context))
     tools.append(reaction_tool(update, context))
+    tools.append(send_file_tool(update, context))
     return tools

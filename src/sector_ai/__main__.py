@@ -57,6 +57,7 @@ from .chat_events import (
 )
 from .coding import code_cmd, html_cmd, svg_cmd
 from .decision import decide_cmd
+from .documents import handle_document
 from .emoji import emoji_cmd
 from .gifs import find_ffmpeg, handle_animation
 from .images import handle_photo, image_mode
@@ -371,7 +372,10 @@ def main(argv: list[str] | None = None) -> None:
     # Photos join the same agent turn as text; albums become one turn.
     application.add_handler(MessageHandler(filters.PHOTO, handle_photo, block=False))
     application.add_handler(MessageHandler(filters.ANIMATION, handle_animation, block=False))
-    application.add_handler(MessageHandler(filters.Document.MimeType("image/gif"), handle_animation, block=False))
+    # Documents (PDF, DOCX and text-like files) join the same agent turn as
+    # text; a GIF document is routed to the animation handler inside
+    # handle_document. Unsupported file types are recorded with a marker.
+    application.add_handler(MessageHandler(filters.Document.ALL, handle_document, block=False))
     # Voice notes and audio files are transcribed by a separate
     # OpenAI-compatible endpoint and join the same agent turn as text.
     application.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_audio, block=False))

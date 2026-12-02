@@ -2313,17 +2313,19 @@ wheels = [
 
 [[package]]
 name = "sector-ai"
-version = "1.5.0"
+version = "2.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiolimiter" },
     { name = "httpx" },
+    { name = "httpx2" },
     { name = "jsonschema" },
     { name = "langchain-core" },
     { name = "langchain-mcp-adapters" },
     { name = "langchain-ollama" },
     { name = "langchain-openai" },
     { name = "langgraph" },
+    { name = "openai" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
     { name = "pypdfium2" },
@@ -2337,6 +2339,7 @@ dependencies = [
 
 [package.optional-dependencies]
 dev = [
+    { name = "coverage" },
     { name = "packaging" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -2347,13 +2350,16 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiolimiter", specifier = "==1.2.1" },
+    { name = "coverage", marker = "extra == 'dev'", specifier = "==7.17.4" },
     { name = "httpx", specifier = "==0.28.1" },
+    { name = "httpx2", specifier = ">=2.12.0,<3" },
     { name = "jsonschema", specifier = "==4.26.0" },
     { name = "langchain-core", specifier = "==1.8.4" },
     { name = "langchain-mcp-adapters", specifier = "==0.3.2" },
     { name = "langchain-ollama", specifier = "==1.1.0" },
     { name = "langchain-openai", specifier = "==1.8.5" },
     { name = "langgraph", specifier = "==1.2.24" },
+    { name = "openai", specifier = "==3.57.0" },
     { name = "packaging", marker = "extra == 'dev'", specifier = "==26.3" },
     { name = "pydantic", specifier = "==2.14.4" },
     { name = "pydantic-settings", specifier = "==2.16.3" },
@@ -2620,8 +2626,8 @@ name = "uvicorn"
 version = "0.54.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "click" },
-    { name = "h11" },
+    { name = "click", marker = "python_full_version < '3.12' or python_full_version >= '3.14' or sys_platform != 'emscripten'" },
+    { name = "h11", marker = "python_full_version < '3.12' or python_full_version >= '3.14' or sys_platform != 'emscripten'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/da/34/30e9280707135d2cfc589dfff3cb796bd07a3aeb1a3e415ba09dd89d7bb4/uvicorn-0.54.0.tar.gz", hash = "sha256:a2e33cbfaa0306f8e6b0c13e0cb89d7d7a2da3e62b90c66e18c33d9807b28620", size = 112283, upload-time = "2026-09-25T06:52:37.601Z" }
 wheels = [

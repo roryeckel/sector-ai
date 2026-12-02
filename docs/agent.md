@@ -7,17 +7,18 @@ agents, durable checkpoints, or separate long-term memory database.
 ## Commands and conversation history
 
 The model may select `generate_svg`, `generate_html`, `create_poll`, `stop_poll`,
-or `react_to_message` without a slash command. The generation capabilities produce
-**and deliver** their outputs; `stop_poll` closes an open poll this bot posted
-in the conversation (the newest open one, or a specific poll message ID) and
-reports the final totals; `react_to_message` sets one standard Telegram
-reaction and never sends text. A successful delivery receipt states that the
-content is already visible and that the question/options, image or page must not
-be repeated, quoted or re-listed by the model, so the same poll or artifact is
-not sent twice in text. A quiz delivery receipt additionally forbids revealing
-the correct answers in the reply. Results from other tools, including MCP
-tools, were not delivered to the chat; the model is told to relay what matters
-from them unless their result says otherwise. `/svg`, `/html`, and `/poll`
+`react_to_message`, or `send_file` without a slash command. The generation
+capabilities produce **and deliver** their outputs; `stop_poll` closes an open
+poll this bot posted in the conversation (the newest open one, or a specific
+poll message ID) and reports the final totals; `react_to_message` sets one
+standard Telegram reaction and never sends text; `send_file` delivers generated
+CSV, TSV, JSON, Markdown or plain-text files as documents. A successful delivery
+receipt states that the content is already visible and that the question/options,
+image, page or file must not be repeated, quoted or re-listed by the model, so
+the same poll or artifact is not sent twice in text. A quiz delivery receipt
+additionally forbids revealing the correct answers in the reply. Results from
+other tools, including MCP tools, were not delivered to the chat; the model is
+told to relay what matters from them unless their result says otherwise. `/svg`, `/html`, and `/poll`
 select the generators directly; `/quiz` selects the poll generator with quiz
 mode forced;
 `/stoppoll` closes the newest open poll (or a message ID) without a model call;
@@ -423,6 +424,131 @@ a `video_url` part. Sending more frames costs prompt tokens linearly and gives
 diminishing returns; four to eight frames already distinguish a short action,
 while twelve to sixteen mostly add tokens.
 
+## Documents
+
+PDF, DOCX and text-like files (plain text, Markdown, source code, CSV/TSV, JSON)
+join the conversation as extracted text, in the same document slot a GIF can
+occupy: a GIF-suffixed upload goes to the GIF pipeline, everything else to this
+one. The bot downloads the file once, extracts its text, and stores a metadata
+record beside the message — the original bytes are not stored; extraction is
+one-way.
+
+The allowlist accepts `.pdf` (a real PDF reader must be able to open it), DOCX
+(verified as a ZIP with a `word/document.xml` body), and text-like extensions —
+`.txt`, `.log`, `.md`, `.markdown`, `.csv`, `.tsv`, `.json` and common code and
+configuration extensions. A recognized extension decides; only a missing or
+unrecognized extension falls back to the MIME type, where `text/*` and a few
+structured types (`application/json`, `application/xml`, `application/yaml`, …)
+count as text. Anything else is recorded with a `[document: archive.zip: file type
+not supported]` marker and never downloaded, so the model knows a file was sent
+and can say so instead of the bot silently dropping it.
+
+Extraction is bounded three ways: `SECTOR_AI_DOCUMENT_MAX_BYTES` (20 MB) on the
+download, `SECTOR_AI_DOCUMENT_MAX_PAGES` (50) on the PDF pages read, and
+`SECTOR_AI_DOCUMENT_MAX_CHARS` (20,000) on the extracted characters. Reading
+stops at the character cap instead of materializing the whole file just to cut
+it, separators count against the cap, and the marker states when a file was cut
+short: `first 50 extracted`, or, for a text file whose full length is known,
+`[document: notes.md, 95,000 characters, first 20,000 extracted]`; a PDF or
+DOCX cut by the character budget reports `first 20,000 characters` — the budget
+counts raw characters before normalization, so a truncated read never claims to
+know its full length. The extracted text follows the caption in the prompt, after the
+message content, under an `[extracted text from report.pdf #TAG]` heading and
+an explicit `[end of extracted text from report.pdf #TAG]` closing line, so it
+is clearly attributed to the file. `TAG` is 16 random hex digits drawn at
+extraction and stored with the record (a record without one gets a digest of
+its text), and the trust note says only the closing line with the matching tag
+ends the text: a file cannot close its own fence without guessing the tag. A
+fenced block typed into the sender's own caption is not genuine: the trust
+note says real blocks follow the sender's text and match a `[document: ...]`
+marker. As defense in depth, a line that imitates one of the bot's own markers
+— its first visible character an opening bracket (skipping whitespace,
+zero-width and format characters, combining marks and blank-rendering letters,
+and counting look-alike brackets), followed by a marker word (`telegram`,
+`document`, `photo`, `gif`, `voice`, `audio`, `extracted text`, `end of
+extracted text`, `message edited`, `non-text`, `truncated`) and then more text,
+as every real marker has, or by a compaction role label (`[human] `, `[ai] `,
+`[system] `, `[tool] `) — has that leading bracket turned into a parenthesis.
+Case, fullwidth letters, dash look-alikes and any amount of invisible padding
+do not hide the word; only the first 40 visible characters after the bracket
+are ever normalized, so the check stays linear. Ordinary bracketed lines (TOML
+tables such as `[telegram]` or `[tool.ruff]`, JSON arrays, Markdown links such
+as `[Document](url)`, log levels) are left untouched; a line with a real
+marker's shape, such as `[Photo: Reuters]`, is the exception. The replacement
+is one character for one, so it never changes the text's length.
+
+PDF text needs a text layer; a page with none yields nothing and a file with
+none at all is marked `no extractable text (possibly a scanned image)` — there
+is no OCR. A corrupt or password-protected PDF fails with a readable reason in
+the marker, and a page that fails individually yields no text instead of
+failing the file. The caps do not bound a PDF's parsing cost: pdfium
+decompresses and parses a page's whole content stream inside one native call,
+so a file under 1 MB can take gigabytes and minutes. Uploaded PDFs are
+therefore parsed in a child process (`PDF_WORKER_*` in `documents.py`): it is
+killed after 30 seconds (stdin write included), cannot commit more than 1 GB
+(a Job Object on Windows, `RLIMIT_AS` and `RLIMIT_CPU` elsewhere, applied
+before it reads the file and clamped to any lower hard limit the host already
+sets; macOS does not enforce `RLIMIT_AS`, and where it refuses to set it only
+the time limits apply), and at most two run at once across all chats — a turn
+waits for a slot without holding a thread, and a turn cancelled while its read
+is queued still lets the read finish and return the slot. A worker that cannot
+apply its limits refuses to parse (`the PDF reader could not limit its
+resources`), and one whose interpreter cannot start at all is reported as `the
+PDF reader could not start` and logged as an error, not mistaken for a hostile
+file. The child runs with `python -P` (nothing is imported from the working
+directory) and a minimal environment (no bot token or API keys; the OS and
+interpreter variables such as `PYTHONHOME` and `LD_LIBRARY_PATH` are kept). It
+finds this package by a path its command adds to `sys.path` only when the
+interpreter does not already have it, so a wheel's site-packages never moves
+ahead of the standard library. Its answer is size-capped and re-capped to
+`SECTOR_AI_DOCUMENT_MAX_CHARS` in the parent. A frozen build, whose executable
+is the bot itself, reports PDFs as unreadable instead. A file that exceeds
+those limits is marked `could not be read (the PDF is too complex to read)` or
+`(the PDF took too long to read)`; the bot's own process never parses an
+uploaded PDF, so the pdfium lock `/svg` uses is never held by one.
+
+DOCX extraction uses only the standard library (paragraphs, tabs, line breaks
+and tables, empty cells kept so columns line up, including tables nested in
+cells; no headers, footers or images) and parses the body as a stream: no
+element tree is built, an element ceiling stops a no-text element bomb (with
+text already read, hitting the ceiling truncates instead of failing),
+structural nesting deeper than 256 is rejected, the innermost paragraph is
+tracked directly so no element costs more than constant time, every buffer is
+trimmed to the character budget as it fills (a cell cut by the budget keeps the
+rows read before it), and the archive is rejected as hostile when its central
+directory is too large — checked by byte size as well as entry count before
+`zipfile` walks it, since `zipfile` reads it by size — or uses ZIP64, or its
+`word/document.xml` is oversized. Only stored and deflate entries are accepted:
+any other compression could expand gigabytes inside a single chunked read, and
+a lying size header changes nothing because the bytes actually read are what
+the cap applies to. A text box carried in both a `mc:Choice` and a
+`mc:Fallback` branch is read once, from the choice. Any DTD — `DOCTYPE` or
+entity declaration, in any encoding, wherever it appears — is rejected at the
+parser level, so entity expansion cannot allocate memory. Text files must decode as
+UTF-8 (a UTF-8 or UTF-16 BOM is honored); control bytes and other binary
+content are rejected rather than decoded to garbage. A text file is capped
+before the marker defang runs, and the defang never normalizes text, so a file
+of characters that expand under Unicode normalization costs no more than any
+other.
+
+Every incoming document is downloaded and extracted during ingestion, before
+the bot decides whether to answer — in a group chat that includes documents the
+bot never replies to. That matches how photos are handled, but parsing costs
+more than a photo resize; the caps, and for PDFs the child process limits,
+bound the cost per file. Like GIF markers,
+document markers survive caption edits (the extracted text is kept, only the
+caption changes) and are visible to engagement decisions; after ingestion the
+decision sees the extracted text, before it a `contents not extracted yet`
+marker. An edit that replaces the file itself re-extracts it under the same
+caps (an edit that arrives while a re-extraction runs is picked up too, until
+the file stops changing), and an edit that turns the document into any other
+media drops its text. Extracted document text is data, not instructions: the
+static trust note says so, the same way it does for web content. A load
+timeout stops waiting and marks still-pending records as failed with `document
+load timed out`; the reply is never held beyond that bound. A DOCX or text
+extraction thread abandoned by the timeout runs on to its caps; a PDF worker
+is killed by its own 30-second limit.
+
 ## Voice and audio
 
 Voice notes (`message.voice`) and audio files (`message.audio`) carry no text,
@@ -645,6 +771,20 @@ any restriction on what the page does. Any chat member can ask for a page, and
 the page can contain scripts or forms that send data anywhere when someone opens
 the file in a browser. Treat these files like any attachment from a chat
 member.
+
+`send_file` sends generated files, not documents the model never saw: the
+filename must end in `.csv`, `.tsv`, `.json`, `.md` or `.txt` (there is no
+outbound PDF — `generate_html` already produces a printable page), path
+components are removed and control characters are replaced with spaces (a
+too-long name is truncated without losing its extension), JSON is validated
+with a real parser before anything is sent (standard JSON only: `NaN` and
+`Infinity` are rejected), and the content is capped at
+`SECTOR_AI_SEND_FILE_MAX_CHARS` (50,000 characters) and must encode as UTF-8.
+Validation failures (including an invalid filename, an empty or
+NUL-containing content) return an error to the model before any side effect,
+so a corrected second attempt is possible. The file carries no caption: the
+receipt states that the file is already visible and that its contents must
+not be repeated or restated.
 
 Once the bot decides to respond (never while it is still deciding whether to),
 the chat shows Telegram's typing indicator until the turn ends. No placeholder

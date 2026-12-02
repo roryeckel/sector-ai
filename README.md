@@ -5,7 +5,7 @@
 [![Docker](https://img.shields.io/github/v/release/roryeckel/sector-ai?label=ghcr.io&logo=docker&logoColor=white&color=2496ED)](https://github.com/roryeckel/sector-ai/pkgs/container/sector-ai)
 [![License](https://img.shields.io/github/license/roryeckel/sector-ai.svg)](https://github.com/roryeckel/sector-ai/blob/master/LICENSE)
 
-Sector AI is a Telegram bot that brings a chat model into your conversations. LangGraph orchestrates a single bounded agent over LangChain models. It can choose SVG, HTML, poll (including quiz mode), reaction, poll closing, and explicitly configured MCP tools, while keeping the existing slash commands.
+Sector AI is a Telegram bot that brings a chat model into your conversations. LangGraph orchestrates a single bounded agent over LangChain models. It can choose SVG, HTML, generated files, poll (including quiz mode), reaction, poll closing, and explicitly configured MCP tools, while keeping the existing slash commands. Uploaded documents (PDF, DOCX and text-like files) join the conversation as extracted text.
 
 ## Backends
 
@@ -95,6 +95,25 @@ Telegram delivers a GIF as a short MP4 (plus a still thumbnail); the model reads
 
 Sampling requires ffmpeg (`SECTOR_AI_FFMPEG_PATH`, or `ffmpeg` on `PATH`). Without it, or for a file over `SECTOR_AI_GIF_MAX_BYTES`, a failed download, an empty download or a decode timeout, the thumbnail is kept as one still and the marker says `still preview only`; `SECTOR_AI_GIF_MAX_FRAMES=0` selects still-only deliberately. Frames count individually toward the image history and request caps. A GIF document (`image/gif`) is handled the same way. Video messages are not sampled. Media downloads (photos and GIFs alike) are bounded per loader call — two minutes each — so a stalled download records the remaining media as failed (one record per message) instead of holding the conversation lock.
 
+### Documents
+
+PDF, DOCX and text-like files (plain text, Markdown, source code, CSV/TSV, JSON) join the conversation as extracted text. The bot downloads the file, extracts its text, and stores a record beside the message; the marker describes the file and the extracted text follows the caption in the prompt:
+
+```
+[telegram {...}]
+[document: report.pdf, 12 pages]
+testuser: Summarize section 2.
+[extracted text from report.pdf #3f9c2a7b1d4e6f80]
+...extracted text...
+[end of extracted text from report.pdf #3f9c2a7b1d4e6f80]
+```
+
+The fence lines carry a random tag drawn when the file is extracted, and only the closing line with the matching tag ends the text, so a file cannot close its own fence: it would have to guess the tag. As defense in depth, a line in the text that imitates one of the bot's own markers — its first visible character an opening bracket (look-alikes and invisible prefixes included) followed by a marker word such as `telegram`, `document`, `photo`, `gif`, `voice` or `end of extracted text` and then more text, as every real marker has (case, fullwidth letters, invisible padding and dash look-alikes included) — has that leading bracket turned into a parenthesis, so the text cannot pose as the `[telegram ...]` envelope or a media marker either. Ordinary bracketed lines (TOML tables such as `[telegram]` or `[tool.ruff]`, JSON arrays, Markdown links such as `[Document](url)`, log levels) are left exactly as they are; a line like `[Photo: Reuters]` that has a real marker's shape is the exception.
+
+The allowlist covers `.pdf` (a real PDF reader must be able to open it), DOCX (verified as a ZIP with a `word/document.xml` body), and text-like extensions — `.txt`, `.log`, `.md`, `.csv`, `.tsv`, `.json`, code and configuration files; a recognized extension decides, and only a missing or unrecognized one falls back to the MIME type (`text/*` and a few structured types). Anything else is recorded with a `[document: archive.zip: file type not supported]` marker, so the model knows a file was sent and can say so; no download is attempted for it.
+
+Caps: `SECTOR_AI_DOCUMENT_MAX_BYTES` (20 MB) on the download, `SECTOR_AI_DOCUMENT_MAX_PAGES` (50) on PDF pages, and `SECTOR_AI_DOCUMENT_MAX_CHARS` (20,000) on extracted characters; extraction stops at the character cap instead of materializing the whole file just to cut it, separators count against the cap, and the marker states when a file was cut short (`first 50 extracted`, or for a text file whose full length is known `[document: notes.md, 95,000 characters, first 20,000 extracted]`; a PDF or DOCX cut by the budget reports `first 20,000 characters`, since the budget counts raw characters before normalization). A PDF with no text layer is marked `no extractable text (possibly a scanned image)` — there is no OCR. A PDF's cost is not bounded by its size (a file under 1 MB can make the parser use gigabytes), so PDFs are parsed in a separate process that is killed after 30 seconds and capped at 1 GB of memory (a Job Object on Windows, `RLIMIT_AS` elsewhere, never above a lower limit the host already sets; macOS does not enforce `RLIMIT_AS`, so there only the time limits apply). The process gets a minimal environment (no bot token or API keys; interpreter variables such as `PYTHONHOME` and `LD_LIBRARY_PATH` are kept) and does not import from the working directory; a worker that cannot start is reported as `the PDF reader could not start` and logged as an error. Its answer is size-capped, at most two run at once, and a file that exceeds the limits is marked `could not be read (the PDF is too complex to read)`. A frozen/packaged build cannot launch the worker and reports PDFs as unreadable. DOCX extraction uses the standard library and parses the body as a stream — no element tree, an element ceiling against no-text element bombs (truncation, not failure, once text was read), a nesting-depth limit, every buffer trimmed to the character budget — and rejects hostile archives (an oversized or ZIP64 central directory, checked by byte size as well as entry count before `zipfile` walks it; oversized bodies; any compression other than stored or deflate, which could expand unboundedly inside one read) plus DTDs — any `DOCTYPE` or entity declaration, in any encoding — at the parser level, so entity expansion cannot allocate memory. Text files must decode as UTF-8 (a BOM may select UTF-8 or UTF-16); control bytes and other binary content are rejected rather than decoded to garbage. Every incoming document is downloaded and extracted during ingestion, even in group chats the bot stays silent in; the caps and the PDF process limits bound the per-file cost. The original bytes are not stored: extraction is one-way. Extracted text is treated as data, not instructions, in every prompt.
+
 ### Voice and audio
 
 Voice notes (`message.voice`) and audio files (`message.audio`) are transcribed to text so they join the conversation like any other message. Transcription uses a **separate OpenAI-compatible endpoint, configured independently of the main chat LLM**: `SECTOR_AI_TRANSCRIPTION_BASE_URL`, `SECTOR_AI_TRANSCRIPTION_API_KEY` and `SECTOR_AI_TRANSCRIPTION_MODEL`. The main `SECTOR_AI_OPENAI_*` settings and model are never reused, and an empty base URL disables transcription entirely — the message is then recorded with a `[voice, 4s: transcription unavailable (…)]` marker so the bot still knows something was sent and can acknowledge it.
@@ -103,7 +122,7 @@ The bot POSTs the original bytes to `{base_url}/audio/transcriptions` (`/v1` is 
 
 ### Agent and tool-aware history
 
-Ask naturally for a drawing, page, poll, quiz, or reaction; a tool-capable model can choose the appropriate capability itself. `/svg`, `/html`, `/poll`, `/quiz`, and `/topic` explicitly select the generation capabilities, `/stoppoll` closes a poll directly, and all of them work even with autoreply disabled or a model that cannot call tools.
+Ask naturally for a drawing, page, poll, quiz, reaction, or a generated file; a tool-capable model can choose the appropriate capability itself. `send_file` delivers generated CSV, TSV, JSON, Markdown or plain-text files as documents: the model provides the complete file content, the filename must use an allowed extension, JSON is validated before sending, and the delivery receipt tells the model the file is already visible so it does not repeat the contents. There is no outbound PDF: PDFs need a layout engine, and `generate_html` already produces a printable page. `/svg`, `/html`, `/poll`, `/quiz`, and `/topic` explicitly select the generation capabilities, `/stoppoll` closes a poll directly, and all of them work even with autoreply disabled or a model that cannot call tools.
 
 Generated content and reaction receipts enter the conversation history: exact poll questions/options (including quiz answer keys), SVG source, HTML source, reaction emoji and target, and delivery outcomes. Follow-up messages can refer to those outputs, including outputs requested through commands. Other content commands also record their requests and replies. History is isolated by chat and forum topic, compacted as it fills, and kept in process memory only. Long replies, including continuation chunks, stay in the originating forum topic.
 
@@ -294,6 +313,10 @@ Bot settings come from environment variables, an optional `.env` file in the wor
 | `SECTOR_AI_GIF_MAX_FRAMES` | `8` | Frames sampled from a GIF (`0` keeps only the still thumbnail; max 32). |
 | `SECTOR_AI_GIF_FRAME_SIDE` | `480` | Longest side of a sampled GIF frame in pixels. |
 | `SECTOR_AI_GIF_MAX_BYTES` | `15728640` | Largest GIF clip downloaded for sampling; larger files use the thumbnail. |
+| `SECTOR_AI_DOCUMENT_MAX_BYTES` | `20971520` | Largest inbound document downloaded (PDF, DOCX, text-like files). |
+| `SECTOR_AI_DOCUMENT_MAX_PAGES` | `50` | PDF pages extracted per document; the marker says when it was cut short. |
+| `SECTOR_AI_DOCUMENT_MAX_CHARS` | `20000` | Extracted characters kept per document. |
+| `SECTOR_AI_SEND_FILE_MAX_CHARS` | `50000` | Largest file content the `send_file` tool accepts, in characters. |
 | `SECTOR_AI_GIF_TIMEOUT` | `20.0` | Seconds allowed for ffmpeg to sample one GIF. |
 | `SECTOR_AI_FFMPEG_PATH` | `ffmpeg` | ffmpeg executable or absolute path. Missing ffmpeg means still previews. |
 | `SECTOR_AI_TRANSCRIPTION_BASE_URL` | *empty* | OpenAI-compatible endpoint for voice/audio transcription, independent of the main LLM (`/v1` optional). Empty disables transcription. |
