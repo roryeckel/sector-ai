@@ -1,0 +1,40 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "timezone": "America/Chicago",
+  "schedule": ["* 6-11 * * 1"],
+  "extends": [":dependencyDashboard", ":semanticCommits"],
+  "rangeStrategy": "bump",
+  "minimumReleaseAge": "3 days",
+  "packageRules": [
+    {
+      "description": "One PR for routine updates",
+      "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
+      "groupName": "dependencies (non-major)"
+    },
+    {
+      "description": "The LangChain stack and its OpenAI SDK floor move together",
+      "matchManagers": ["pep621"],
+      "matchPackageNames": [
+        "langchain-core",
+        "langchain-ollama",
+        "langchain-openai",
+        "langgraph",
+        "langchain-mcp-adapters",
+        "openai"
+      ],
+      "groupName": "langchain stack"
+    },
+    {
+      "description": "Majors need a decision, not an opened PR",
+      "matchUpdateTypes": ["major"],
+      "dependencyDashboardApproval": true,
+      "groupName": null
+    },
+    {
+      "description": "The base image tracks the 3.11-3.13 CI matrix",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["python"],
+      "allowedVersions": "<3.14"
+    }
+  ]
+}
