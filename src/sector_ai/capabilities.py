@@ -29,6 +29,8 @@ from .chat_metadata import (
 from .documents import flatten_name_text
 from .errors import UserFacingError
 from .history import plain_history
+from .interactions import reply_delivered
+from .interactions import set_pending_actions as stage_pending_actions
 from .logging_utils import redact_for_user
 from .message_text import message_refused, message_text
 from .poll_tracking import find_open_poll, track_delivered_poll
@@ -980,6 +982,50 @@ POLL_TOOL_PARAMETERS = {
 }
 
 
+def offer_actions_tool(update, context) -> AgentTool:
+    """Stage an inline keyboard for the reply the model is about to write."""
+
+    async def invoke(arguments):
+        if reply_delivered(context):
+            return {
+                "status": "error",
+                "error": (
+                    "Text was already delivered for this response, so buttons cannot be attached to it. "
+                    "Use offer_actions before writing the reply."
+                ),
+            }
+        raw_buttons = arguments.get("buttons")
+        try:
+            actions = stage_pending_actions(context, raw_buttons)
+        except ValueError as error:
+            return {"status": "error", "error": str(error)}
+        return {
+            "status": "success",
+            "buttons": [action.label for action in actions],
+            "note": "These buttons will be attached to the reply you write next. Do not send another message just to show them.",
+        }
+
+    return AgentTool(
+        "offer_actions",
+        "Stage reply buttons before writing. label 1-30, action more|explain|again|delete, optional prompt <=500.",
+        {
+            "type": "object",
+            "properties": {
+                "buttons": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {"label": {}, "action": {}, "prompt": {}},
+                    },
+                }
+            },
+        },
+        invoke,
+        context.settings.tool_timeout,
+        cacheable=False,
+    )
+
+
 def builtin_tools(update, context, model, *, topic=False) -> list[AgentTool]:
     tools = []
     for name, kind, description, parameters in [
@@ -1043,4 +1089,5 @@ def builtin_tools(update, context, model, *, topic=False) -> list[AgentTool]:
     tools.append(stop_poll_tool(update, context))
     tools.append(reaction_tool(update, context))
     tools.append(send_file_tool(update, context))
+    tools.append(offer_actions_tool(update, context))
     return tools

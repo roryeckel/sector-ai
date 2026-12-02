@@ -77,7 +77,12 @@ def chat(make_context, make_settings, decide):
         first = make_context(
             model=model,
             settings=make_settings(
-                context_length=8192, streaming_interval_sec=999, streaming_chunk_size=999999, **settings
+                **{
+                    "context_length": 8192,
+                    "streaming_interval_sec": 999,
+                    "streaming_chunk_size": 999999,
+                    **settings,
+                }
             ),
         )
         contexts = [first, *(SectorContext(first.application, chat_id=1, user_id=2) for _ in range(3))]
@@ -141,7 +146,10 @@ async def test_a_turn_that_already_acted_is_not_restarted(chat, make_update):
         tool_calls=[{"name": "react_to_message", "args": {"emoji": "👍"}, "id": "call-r", "type": "tool_call"}],
     )
     model, (first, second, *_) = chat(
-        (react, None), (AIMessage(content="first done"), gate), (AIMessage(content="second"), None)
+        (react, None),
+        (AIMessage(content="first done"), gate),
+        (AIMessage(content="second"), None),
+        context_length=9000,
     )
     one = make_update(text="one", message_id=10)
     two = make_update(text="two", message_id=11)

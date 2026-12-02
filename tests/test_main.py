@@ -329,6 +329,11 @@ def test_main_registers_every_command(tmp_path, monkeypatch):
     assert admin_commands == {command.command for command in ADMIN_COMMANDS}
     assert public_commands == {command.command for command in USER_COMMANDS}
     assert any(isinstance(handler, CallbackQueryHandler) for handler in application.handlers)
+    callback_handlers = [handler for handler in application.handlers if isinstance(handler, CallbackQueryHandler)]
+    # Interaction callbacks are claimed by their prefix; the /models picker must
+    # remain the fallback for every other callback.
+    assert callback_handlers[0].callback is entrypoint.handle_interaction_callback
+    assert callback_handlers[1].callback is entrypoint.model_callback
     # Edits, text, photos, animations, documents (GIF documents route through
     # the document handler), chat events, voice/audio.
     assert len([handler for handler in application.handlers if isinstance(handler, MessageHandler)]) == 7
@@ -377,6 +382,40 @@ def _run_main(tmp_path, monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
     entrypoint.main([])
     return application
+
+
+def test_interaction_callbacks_are_claimed_before_the_models_picker(tmp_path, monkeypatch):
+    from telegram import Update
+
+    application = FakeApplication()
+    monkeypatch.setattr(entrypoint, "Application", SimpleNamespace(builder=lambda: FakeBuilder(application)))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    entrypoint.main([])
+
+    def callback(data, message_id):
+        return Update.de_json(
+            {
+                "update_id": message_id,
+                "callback_query": {
+                    "id": f"cb-{message_id}",
+                    "from": {"id": 99, "is_bot": False, "first_name": "Alice"},
+                    "chat_instance": "1",
+                    "data": data,
+                    "message": {
+                        "message_id": message_id,
+                        "date": 1795348800,
+                        "chat": {"id": 1, "type": "private"},
+                    },
+                },
+            },
+            None,
+        )
+
+    first = next(handler for handler in application.handlers if handler.check_update(callback("sector:abcdefgh:0", 10)))
+    assert first.callback is entrypoint.handle_interaction_callback
+    first_models = next(handler for handler in application.handlers if handler.check_update(callback("page:1", 11)))
+    assert first_models.callback is entrypoint.model_callback
 
 
 def test_reaction_observation_uses_only_enabled_updates(tmp_path, monkeypatch):

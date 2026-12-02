@@ -158,7 +158,7 @@ async def test_later_turns_resend_the_same_bytes(photo_context, make_update, mak
 
 
 async def test_album_becomes_one_turn(photo_context, make_update, make_photo, monkeypatch):
-    context, model = photo_context("Two photos.", album_wait=0)
+    context, model = photo_context("Two photos.", album_wait=0, context_length=17000)
     tasks = []
     context.application.create_task = lambda coroutine, update=None: tasks.append(coroutine)
     first = make_update(
@@ -1015,7 +1015,7 @@ async def test_a_slow_album_photo_restarts_the_wait_instead_of_splitting_the_alb
 
 
 async def test_a_photo_after_its_album_was_answered_is_stored_as_context(photo_context, make_update, make_photo):
-    context, model = photo_context("Two photos.", album_wait=0)
+    context, model = photo_context("Two photos.", album_wait=0, context_length=17000)
     tasks = capture_tasks(context)
     await handle_photo(album_item(make_update, make_photo, 10, b"one", caption="@testbot compare"), context)
     await handle_photo(album_item(make_update, make_photo, 11, b"two"), context)

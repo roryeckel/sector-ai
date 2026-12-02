@@ -498,6 +498,50 @@ class SectorContext(CallbackContext):
             self.remember_message_route(getattr(message, "message_id", None))
         self.chat_message_history.append(AIMessage(content=content, additional_kwargs={"telegram": metadata}))
 
+    def save_interaction_event(
+        self,
+        action: str,
+        label: str,
+        prompt: str | None = None,
+        reply_text: str | None = None,
+        message_id: int | None = None,
+    ) -> None:
+        """Record a button press as a synthetic system event, never a user message.
+
+        The event is clearly marked and carries only what the action needs. It
+        is not attributed to a Telegram sender and is not a substitute for the
+        user's own message, which remains in history unchanged.
+        """
+        if action in {"more", "again"}:
+            instruction = (
+                "Continue the previous reply with a fresh angle. Do not repeat, quote or paraphrase the previous reply."
+            )
+        elif action == "explain":
+            instruction = "Explain the previous reply briefly and in simpler terms. Do not repeat it verbatim."
+        else:
+            instruction = "Respond to the button action."
+        parts = [f"[interaction] The user pressed the {label!r} button on your previous reply. {instruction}"]
+        if prompt:
+            parts.append(f"Additional guidance from the button: {prompt}")
+        excerpt = (reply_text or "").strip()
+        if excerpt:
+            if len(excerpt) > 1200:
+                excerpt = excerpt[:1200] + "…"
+            parts.append(f"Previous reply (do not repeat it):\n{excerpt}")
+        event = SystemMessage(
+            content="\n".join(parts),
+            additional_kwargs={
+                "interaction": {
+                    "action": action,
+                    "label": label,
+                    "message_id": message_id,
+                    "at": utc_now(),
+                }
+            },
+        )
+        self.chat_message_history.append(event)
+        self._enforce_history_cap()
+
     def mark_media_answered(self, message_ids) -> None:
         """Release pending media once a turn that owns those messages replied.
 

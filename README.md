@@ -122,7 +122,7 @@ The bot POSTs the original bytes to `{base_url}/audio/transcriptions` (`/v1` is 
 
 ### Agent and tool-aware history
 
-Ask naturally for a drawing, page, poll, quiz, reaction, or a generated file; a tool-capable model can choose the appropriate capability itself. `send_file` delivers generated CSV, TSV, JSON, Markdown or plain-text files as documents: the model provides the complete file content, the filename must use an allowed extension, JSON is validated before sending, and the delivery receipt tells the model the file is already visible so it does not repeat the contents. There is no outbound PDF: PDFs need a layout engine, and `generate_html` already produces a printable page. `/svg`, `/html`, `/poll`, `/quiz`, and `/topic` explicitly select the generation capabilities, `/stoppoll` closes a poll directly, and all of them work even with autoreply disabled or a model that cannot call tools.
+Ask naturally for a drawing, page, poll, quiz, reaction, or a generated file; a tool-capable model can choose the appropriate capability itself. `send_file` delivers generated CSV, TSV, JSON, Markdown or plain-text files as documents: the model provides the complete file content, the filename must use an allowed extension, JSON is validated before sending, and the delivery receipt tells the model the file is already visible so it does not repeat the contents. `offer_actions` chooses the reply buttons described below. There is no outbound PDF: PDFs need a layout engine, and `generate_html` already produces a printable page. `/svg`, `/html`, `/poll`, `/quiz`, and `/topic` explicitly select the generation capabilities, `/stoppoll` closes a poll directly, and all of them work even with autoreply disabled or a model that cannot call tools.
 
 Generated content and reaction receipts enter the conversation history: exact poll questions/options (including quiz answer keys), SVG source, HTML source, reaction emoji and target, and delivery outcomes. Follow-up messages can refer to those outputs, including outputs requested through commands. Other content commands also record their requests and replies. History is isolated by chat and forum topic, compacted as it fills, and kept in process memory only. Long replies, including continuation chunks, stay in the originating forum topic.
 
@@ -137,6 +137,12 @@ Prompt assembly keeps static instructions and retained history before the changi
 MCP is opt-in through a separate JSON file, with explicit tool allowlists and optional chat restrictions. See [agent configuration and behavior](docs/agent.md) and [`mcp.example.json`](mcp.example.json).
 
 This project uses the `python-telegram-bot` library, with various command handlers and message handlers to manage different interactions. At startup the bot also registers its command menu with Telegram: everyone sees the public commands, and each numeric ID in `SECTOR_AI_ADMIN_USER_IDS` sees the admin commands in their private chat once Telegram knows that chat. The same pass sets the bot's description and short description, and resets the menu button to the command list. A username-only admin, or an admin who has not started the bot yet, gets the admin menu after their first private `/start` or `/help`, because the bot learns their numeric ID from that update. A failed profile update is logged without stopping polling; the next restart retries it, and a failed admin menu is repaired on that admin's next private `/start` or `/help`.
+
+### Reply buttons
+
+Agent text replies carry a default **More** and **Explain** row unless `SECTOR_AI_REPLY_BUTTONS=false`. A tool-capable model can replace that row per reply with `offer_actions`, choosing one to four buttons labelled with `more`, `explain`, `again` or `delete`; it calls the tool before writing the reply, and the tool never sends a message itself. Buttons the model requests still work when the automatic row is disabled. Button labels are capped at 30 characters and prompts at 500; URL buttons are not supported.
+
+Callback data is a random token plus an action index, never a chat or prompt. The process-local registry expires entries after `SECTOR_AI_INTERACTION_TTL_SEC` (default one day) and evicts the oldest at `SECTOR_AI_INTERACTION_MAX` (default 512). A click is answered before any slow work, checked against the stored chat and forum topic, and deduplicated while it runs. **More** and **Again** run a real follow-up agent turn with tools and streaming, asking for a fresh angle rather than a repeat; **Explain** asks for a brief explanation. Each records a marked synthetic interaction event in the conversation, not a fake user message, and replies to the button message. **Delete** removes only the bot message carrying the buttons. The row is attached to the first delivered part of a long reply and to the final edit; a turn that sends no text attaches nothing. If the first send fails, its callback state is discarded.
 
 Below is a summary of each command:
 
@@ -340,6 +346,9 @@ Bot settings come from environment variables, an optional `.env` file in the wor
 | `SECTOR_AI_STREAMING_GROUP_MIN_INTERVAL_SEC` | `4.0` | Safety floor between group and channel preview edits (15 per minute). |
 | `SECTOR_AI_STREAMING_DRAFT_INTERVAL_SEC` | `2.0` | Minimum seconds between live-draft updates. |
 | `SECTOR_AI_MARKDOWN` | `true` | Render model markdown as Telegram formatting. `false` sends raw text. |
+| `SECTOR_AI_REPLY_BUTTONS` | `true` | Attach the default More/Explain row to agent text replies. `false` removes only that automatic row; buttons requested with `offer_actions` still work. |
+| `SECTOR_AI_INTERACTION_TTL_SEC` | `86400` | Seconds a reply-button callback stays valid (`60`–`604800`). |
+| `SECTOR_AI_INTERACTION_MAX` | `512` | Maximum stored reply-button keyboards; the oldest is evicted first (`1`–`10000`). |
 | `SECTOR_AI_LLM_TIMEOUT` | `200.0` | Request timeout in seconds. `SECTOR_AI_OLLAMA_TIMEOUT` is also accepted. |
 | `SECTOR_AI_LLM_DISALLOWED_MODELS` | *empty* | Comma separated models hidden from `/models`. `SECTOR_AI_OLLAMA_DISALLOWED_MODELS` is also accepted. |
 | `SECTOR_AI_LLM_HEADERS` | `{}` | JSON object of extra HTTP headers. `SECTOR_AI_OLLAMA_HEADERS` is also accepted. |

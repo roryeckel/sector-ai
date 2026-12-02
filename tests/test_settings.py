@@ -55,6 +55,9 @@ def test_streaming_defaults_match_the_shipped_configuration():
     assert settings.streaming_private_min_interval_sec == 1.0
     assert settings.streaming_group_min_interval_sec == 4.0
     assert settings.streaming_draft_interval_sec == 2.0
+    assert settings.reply_buttons is True
+    assert settings.interaction_ttl_sec == 86400
+    assert settings.interaction_max == 512
 
 
 def test_streaming_transport_can_be_configured(monkeypatch):
@@ -286,6 +289,10 @@ def test_invalid_log_level_is_rejected(monkeypatch):
         {"llm_timeout": 0},
         {"default_svg_size": 1},
         {"default_svg_size": 4096},
+        {"interaction_ttl_sec": 59},
+        {"interaction_ttl_sec": 604801},
+        {"interaction_max": 0},
+        {"interaction_max": 10001},
     ],
 )
 def test_out_of_range_values_are_rejected(make_settings, overrides):
