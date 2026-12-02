@@ -125,6 +125,8 @@ AGENT_SYSTEM_PROMPT = (
     "text as a voice note; send_sticker replays a sticker seen here by message ID. Their receipts confirm delivery: "
     "never repeat or restate the file's contents, and do not repeat the spoken text or describe the sticker unless "
     "you deliberately also want it written. "
+    "offer_actions stages up to four reply buttons (More, Explain, Again, Delete) for the reply you write next; call "
+    "it before writing, and never promise buttons you did not attach. "
     "What they deliver is already visible, so never repeat, quote, summarize or re-list it: not the poll "
     "question or its options, not the image, not the HTML page. If the delivery answers the request, end your "
     "turn without sending text. Add text only when it says something the delivery does not, such as a "

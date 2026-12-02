@@ -7,19 +7,20 @@ agents, durable checkpoints, or separate long-term memory database.
 ## Commands and conversation history
 
 The model may select `generate_svg`, `generate_html`, `create_poll`, `stop_poll`,
-`react_to_message`, `send_file`, `send_sticker`, `generate_sticker`, or `send_voice` without a slash command. The
-generation capabilities produce **and deliver** their outputs; `stop_poll` closes an open poll this bot posted in the
-conversation (the newest open one, or a specific poll message ID) and reports the final totals;
+`react_to_message`, `send_file`, `send_sticker`, `generate_sticker`, `send_voice`, or `offer_actions` without a slash
+command. The generation capabilities produce **and deliver** their outputs; `stop_poll` closes an open poll this bot
+posted in the conversation (the newest open one, or a specific poll message ID) and reports the final totals;
 `react_to_message` sets one standard Telegram reaction and never sends text; `send_file` delivers generated
-CSV, TSV, JSON, Markdown or plain-text files as documents. `send_sticker` re-sends a sticker already observed in
-the conversation by its message ID; `generate_sticker` creates and delivers a static sticker image; `send_voice`
-speaks its text through the separate speech endpoint and delivers it as a voice note (or an audio file when
-conversion is unavailable). A successful delivery receipt states that the content is already visible and that the
-question/options, image, page, file, sticker or voice note must not be repeated, quoted or re-listed by the model,
-so the same poll, artifact, sticker or spoken reply is not sent twice in text. The voice receipt says the audio is
-delivered and that the spoken text need not be repeated. A quiz delivery receipt additionally forbids revealing the
-correct answers in the reply. Results from other tools, including MCP tools, were not delivered to the chat; the
-model is told to relay what matters from them unless their result says otherwise. `/svg`, `/html`, and `/poll`
+CSV, TSV, JSON, Markdown or plain-text files as documents. `send_sticker` re-sends a sticker already observed in the
+conversation by its message ID; `generate_sticker` creates and delivers a static sticker image; `send_voice` speaks
+its text through the separate speech endpoint and delivers it as a voice note (or an audio file when conversion is
+unavailable); `offer_actions` chooses the inline buttons for the reply the model is about to write and never sends
+text itself. A successful delivery receipt states that the content is already visible and that the question/options,
+image, page, file, sticker or voice note must not be repeated, quoted or re-listed by the model, so the same poll,
+artifact, sticker or spoken reply is not sent twice in text. The voice receipt says the audio is delivered and that
+the spoken text need not be repeated. A quiz delivery receipt additionally forbids revealing the correct answers in
+the reply. Results from other tools, including MCP tools, were not delivered to the chat; the model is told to relay
+what matters from them unless their result says otherwise. `/svg`, `/html`, and `/poll`
 select the generators directly; `/quiz` selects the poll generator with quiz
 mode forced;
 `/stoppoll` closes the newest open poll (or a message ID) without a model call;
@@ -95,6 +96,64 @@ exits, as before this uplift.
 `/usage` lists each model and workload separately. Its cache hit rate counts
 only requests whose backend reported cache use, and says "no cache data" when
 none did.
+
+## Reply buttons and interactions
+
+Agent text replies can carry one inline-keyboard row. With
+`SECTOR_AI_REPLY_BUTTONS=true` (the default) the row is **More** and
+**Explain**; setting it to `false` removes only that automatic row. A
+tool-capable model can replace the row for one reply with `offer_actions`,
+which stages one to four buttons with a label (1–30 characters), an action
+(`more`, `explain`, `again` or `delete`) and an optional prompt (at most 500
+characters). The tool sends nothing itself; its receipt says the buttons will
+be attached to the reply written next. It refuses once text from the current
+model response has already been delivered, because silently editing an
+already-sent message is not allowed. Model-requested buttons still attach when
+the automatic row is disabled. There are no URL buttons.
+
+The callback data is `sector:<random token>:<index>`. The token is generated
+with `secrets`, never derived from a chat, user, message or prompt, and the
+whole value stays under Telegram's 64-byte limit. The token maps, in a
+process-local registry in `bot_data`, to the stored chat, forum topic, message
+and action list. `SECTOR_AI_INTERACTION_TTL_SEC` (default 86400) expires an
+entry and `SECTOR_AI_INTERACTION_MAX` (default 512) evicts the oldest entry at
+the cap. The registry is not persisted: after a restart, old buttons expire
+with the "These buttons expired. Ask again." alert. A callback cannot choose
+a different action index or prompt; it is rejected if its message's chat or
+forum topic differs from the stored state. The message ID is recorded after a
+successful send for deletion and follow-up context, but is not the security
+boundary. The interaction handler is registered before the `/models` callback,
+so the picker keeps every non-`sector:` callback.
+
+The callback is answered before any model work. Repeated deliveries of the
+same `(token, index)` while it is in flight are ignored, so a double click
+does not run a follow-up twice. `delete` removes only the bot message carrying
+the buttons (the stored message ID, not whatever message the callback names),
+then discards the state; its toast reports success or failure. A failed delete
+leaves the state for a later attempt.
+
+`more` and `again` run a real follow-up agent turn through the normal graph,
+with the conversation lock, retained chat/topic history, tools, streaming and
+timeouts. `explain` runs the same path with a brief-explanation instruction.
+The prompt asks for a fresh angle and forbids repeating the prior reply; an
+optional button prompt is included as additional guidance. The reply is sent
+as a reply to the button message, so it stays in the same chat and topic. Each
+click appends a clearly marked `SystemMessage` interaction event with
+`additional_kwargs["interaction"]` (action, label, prior message ID and time)
+and an excerpt of the delivered reply. It is not a fake user message and is
+not attributed to a Telegram sender; the original user message remains
+unchanged. The follow-up's own reply can carry another default or model-chosen
+keyboard.
+
+Markup is threaded through `LazyReply` and `handle_streaming_response`. The
+keyboard is created, and its state stored, immediately before the first real
+send; the first text message or final edit carries it, a draft preview does
+not (the final draft delivery does), and a long reply puts it only on its
+first part. A turn that delivers no text attaches nothing. If formatting is
+rejected and the text is retried plainly, model-requested buttons are restored
+and retried with it. If the first real send fails, the callback state is
+discarded so no unreachable buttons remain; a status or error notice is never
+given a keyboard.
 
 ## Time, metadata, events, and engagement
 

@@ -61,6 +61,7 @@ from .documents import handle_document
 from .emoji import emoji_cmd
 from .gifs import find_ffmpeg, handle_animation
 from .images import handle_photo, image_mode
+from .interactions import handle_interaction_callback
 from .logging_utils import configure_logging, user_error_text
 from .mcp_tools import MCPRegistry
 from .poll import poll_cmd, quiz_cmd, stop_poll_cmd
@@ -373,6 +374,9 @@ def main(argv: list[str] | None = None) -> None:
     application.add_handler(CommandHandler("characterize", characterize_cmd, block=False))
     application.add_handler(CommandHandler("temperature", temperature_cmd, block=False))
     application.add_handler(CommandHandler("models", models_cmd, block=False))
+    # Interaction callbacks are claimed by their own prefix; the /models picker
+    # keeps every other callback. Order matters: PTB stops at the first match.
+    application.add_handler(CallbackQueryHandler(handle_interaction_callback, pattern=r"^sector:", block=False))
     application.add_handler(CallbackQueryHandler(model_callback, block=False))
     application.add_handler(CommandHandler("tokens", tokens_cmd, block=False))
     application.add_handler(CommandHandler("usage", usage_cmd, block=False))

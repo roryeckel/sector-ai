@@ -195,7 +195,9 @@ async def test_rejected_formatting_falls_back_to_plain(make_context, quiet_setti
     assert response == "**bold**"
     assert message.calls[0][0] == "bold"
     assert message.calls[0][1]["entities"]
-    assert message.calls[-1] == ("bold", {"entities": None})
+    assert message.calls[-1][0] == "bold"
+    assert message.calls[-1][1]["entities"] is None
+    assert message.calls[-1][1]["reply_markup"] is not None
 
 
 async def test_a_long_reply_is_split_across_messages(make_context, recording_message, quiet_settings):

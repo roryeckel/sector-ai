@@ -9,6 +9,13 @@ from telegram.error import BadRequest, Forbidden, InvalidToken, NetworkError, Re
 
 from .chat_metadata import strip_internal_envelope
 from .debounce import commit_or_stop
+from .interactions import (
+    DEFAULT_ACTIONS,
+    PENDING_ACTIONS_KEY,
+    mark_reply_delivered,
+    prepare_markup,
+    take_pending_actions,
+)
 from .logging_utils import user_error_text
 from .message_text import message_text
 from .retry import MAX_FINAL_RETRY_AFTER, MAX_RETRY_AFTER, retry_after_seconds, retry_on_network_error
@@ -68,10 +75,16 @@ class LazyReply:
     message for the rest of the turn.
     """
 
-    def __init__(self, context: SectorContext, source=None, *, message=None):
+    def __init__(self, context: SectorContext, source=None, *, message=None, reply_markup=None, markup_factory=None):
         self.context = context
         self.source = source
         self.message = message
+        #: Inline keyboard sent with the first real message and its final edit.
+        self.reply_markup = reply_markup
+        #: Called once, immediately before the first real send, to build the
+        #: keyboard and store its callback state. A failed send discards it.
+        self.markup_factory = markup_factory
+        self.prepared_markup = None
         #: A visible answer reached the chat, as opposed to a status notice.
         self.delivered = message is not None and bool(getattr(message, "text", None))
         #: The last streamed response was not fully delivered. Its text must not
@@ -147,31 +160,70 @@ class LazyReply:
             return self._draft_unavailable(error)
         return True
 
-    async def _reply(self, text: str, entities: list[MessageEntity] | None = None):
+    async def _reply(self, text: str, entities: list[MessageEntity] | None = None, reply_markup=None):
+        kwargs = {"entities": entities}
+        if reply_markup is not None:
+            kwargs["reply_markup"] = reply_markup
         try:
-            return await self.source.reply_text(text, entities=entities)
+            return await self.source.reply_text(text, **kwargs)
         except BadRequest as error:
             if "replied not found" not in str(error).lower() and "reply message not found" not in str(error).lower():
                 raise
             logger.warning("Reply target was deleted; sending the answer without a reply")
             # PTB's shortcut carries direct-message and business routing fields
             # that a raw bot.send_message would drop.
-            return await self.source.reply_text(text, entities=entities, do_quote=False)
+            kwargs["do_quote"] = False
+            return await self.source.reply_text(text, **kwargs)
+
+    def _discard_markup(self) -> None:
+        """Drop keyboard state whose first real send never reached Telegram."""
+        if self.prepared_markup is not None:
+            self.prepared_markup.discard()
+            self.prepared_markup = None
+        self.reply_markup = None
+
+    def _prepare_markup(self, *, delivered: bool) -> None:
+        if not delivered or self.reply_markup is not None or self.markup_factory is None:
+            return
+        prepared = self.markup_factory()
+        if prepared is not None:
+            self.prepared_markup = prepared
+            self.reply_markup = prepared.markup
+
+    def record_markup_reply_text(self, text: str) -> None:
+        """Remember the delivered text for a More/Explain follow-up."""
+        if self.prepared_markup is not None:
+            self.prepared_markup.record_reply_text(text)
 
     async def _write_real(self, text: str, entities: list[MessageEntity] | None, *, delivered: bool = True):
+        first_send = self.message is None
+        self._prepare_markup(delivered=delivered)
         if self.message is not None:
-            result = await self.message.edit_text(text, entities=entities)
+            kwargs = {"entities": entities}
+            if self.reply_markup is not None:
+                kwargs["reply_markup"] = self.reply_markup
+            result = await self.message.edit_text(text, **kwargs)
             if delivered:
                 self.delivered = True
             return result
-        sent = await self._reply(text, entities)
-        if sent is not None:
-            self.message = sent
-            if delivered:
-                self.delivered = True
-            self.context.remember_sent(sent)
-            # Tracked so a cursor left behind by a failed edit can be removed.
-            self.context.remember_placeholder(sent)
+        try:
+            sent = await self._reply(text, entities, self.reply_markup)
+        except Exception:
+            if first_send:
+                self._discard_markup()
+            raise
+        if sent is None:
+            if first_send:
+                self._discard_markup()
+            return sent
+        self.message = sent
+        if self.prepared_markup is not None:
+            self.prepared_markup.record_message(sent)
+        if delivered:
+            self.delivered = True
+        self.context.remember_sent(sent)
+        # Tracked so a cursor left behind by a failed edit can be removed.
+        self.context.remember_placeholder(sent)
         return sent
 
     async def write(
@@ -241,8 +293,34 @@ async def handle_streaming_response(
     log_prefix: str,
     *,
     allow_empty: bool = False,
+    reply_markup=None,
 ) -> str:
     reply = LazyReply.wrap(context, response_message)
+    if reply_markup is not None:
+        reply.reply_markup = reply_markup
+    elif reply.markup_factory is None:
+
+        def markup_factory():
+            custom = take_pending_actions(context)
+            actions = custom
+            if actions is None:
+                if not context.settings.reply_buttons:
+                    return None
+                actions = DEFAULT_ACTIONS
+            source_user = getattr(reply.source, "from_user", None)
+            prepared = prepare_markup(
+                context,
+                chat_id=reply.chat_id,
+                message_thread_id=reply.message_thread_id,
+                actions=actions,
+                source_user_id=getattr(source_user, "id", None),
+                restore_pending=custom is not None,
+            )
+            if prepared is None and custom is not None:
+                context.conversation_data[PENDING_ACTIONS_KEY] = custom
+            return prepared
+
+        reply.markup_factory = markup_factory
     reply.draft = reply.can_use_drafts()
     response = ""
     buffer = ""
@@ -391,6 +469,8 @@ async def handle_streaming_response(
         # not put it back.
         final_edit_ok = True
         delivered_parts.append(text)
+        reply.record_markup_reply_text(text)
+        mark_reply_delivered(context)
 
         for text, entities in chunks[1:]:
             if not await send_part(text, telegram_entities(entities) if entities_ok else None):

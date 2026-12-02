@@ -29,6 +29,7 @@ from .documents import document_record, load_documents
 from .errors import UserFacingError
 from .gifs import load_animations, message_animation
 from .images import describe_pending_images, image_mode, load_photos
+from .interactions import clear_pending_actions, reset_reply_delivery
 from .logging_utils import user_error_text
 from .mcp_tools import MCPRegistry
 from .prompts import AGENT_SYSTEM_PROMPT
@@ -90,6 +91,7 @@ async def run_agent(
     edited=False,
     restarts=0,
     turn=None,
+    interaction=None,
 ) -> None:
     """Run one turn. ``photos`` lists the messages whose photos belong to it (an album).
 
@@ -139,6 +141,7 @@ async def run_agent(
             documents=documents,
             stickers=stickers,
             engage=engage,
+            interaction=interaction,
         )
     finally:
         if turn is not None:
@@ -162,9 +165,12 @@ async def _run_turn(
     documents,
     stickers,
     engage,
+    interaction,
 ) -> None:
     async with context.conversation_lock:
         await context.remove_pending_placeholder()
+        clear_pending_actions(context)
+        reset_reply_delivery(context)
         for key in (
             "active_tool_call_id",
             "started_tool_call_ids",
@@ -215,6 +221,14 @@ async def _run_turn(
             if turn is not None and reply_target is not None:
                 turn.reply_target = reply_target
             accepted = context.accept_update(update) if ingest else True
+            if accepted and interaction is not None:
+                context.save_interaction_event(
+                    action=interaction.action,
+                    label=interaction.label,
+                    prompt=interaction.prompt,
+                    reply_text=interaction.reply_text,
+                    message_id=interaction.message_id,
+                )
             if accepted and ingest:
                 if reply and getattr(getattr(reply, "from_user", None), "id", None) == context.bot.id:
                     text = getattr(reply, "text", None)
@@ -417,6 +431,7 @@ async def _run_turn(
 
         async def model_node(state):
             nonlocal bound_model, placeholder, pending_message, delivered_any
+            reset_reply_delivery(context)
             if state.get("iterations", 0) >= context.settings.agent_max_iterations:
                 text = "Stopped after reaching the configured agent iteration limit."
                 await placeholder.notify(text)
@@ -634,6 +649,7 @@ async def _run_turn(
         async def finish_node(state):
             context.conversation_data.pop("started_tool_call_ids", None)
             context.conversation_data.pop("marked_tool_call_ids", None)
+            clear_pending_actions(context)
             # A tool that staged a poll event before failing leaves it here;
             # after the turn's tool results, appending is safe again.
             flush_deferred_poll_events(context)
@@ -733,6 +749,8 @@ async def _run_turn(
             if delivered_any:
                 context.mark_media_answered(_answered_message_ids(turn, update, photos, animations, answered_extra))
             context.conversation_data.pop("reply_target", None)
+            clear_pending_actions(context)
+            reset_reply_delivery(context)
             # Forget every delivered reply, on every exit path; only a message
             # whose final edit failed stays tracked for cleanup.
             context.finish_placeholder()
