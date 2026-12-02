@@ -436,7 +436,9 @@ class SectorContext(CallbackContext):
             images.append(animation)
         if documents is None:
             derived = document_record(message)
-            if derived is not None and include_command:
+            # Only a pending record would sit forever; "file type not
+            # supported" is already final and stays what it is.
+            if derived is not None and include_command and derived.get("status") == "pending":
                 # A command turn never ingests documents (the later save is
                 # deduped away), so the record must not sit "pending" forever.
                 # The reason stays neutral: this branch also rebuilds edited

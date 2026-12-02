@@ -541,8 +541,9 @@ caption changes) and are visible to engagement decisions; after ingestion the
 decision sees the extracted text, before it a `contents not extracted yet`
 marker. An edit that replaces the file itself re-extracts it under the same
 caps (an edit that arrives while a re-extraction runs is picked up too, until
-the file stops changing), and an edit that turns the document into any other
-media drops its text. Extracted document text is data, not instructions: the
+the file stops changing), an edit that turns the document into any other
+media drops its text, and an edit that turns a retained photo or other media
+into a document (or a document back into one) extracts the new file. Extracted document text is data, not instructions: the
 static trust note says so, the same way it does for web content. A load
 timeout stops waiting and marks still-pending records as failed with `document
 load timed out`; the reply is never held beyond that bound. A DOCX or text

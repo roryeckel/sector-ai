@@ -1849,3 +1849,89 @@ def test_macos_skips_an_unsettable_memory_limit_but_linux_fails_closed(monkeypat
     monkeypatch.setattr(sys, "platform", "linux")
     with pytest.raises(ValueError, match="maximum limit"):
         documents._limit_worker_resources(1024, 31)
+
+
+# --- PR review regressions --------------------------------------------------
+
+
+def edit_of(make_update, seconds=1, **fields):
+    from datetime import timedelta
+
+    edited = make_update(text=None, message_id=7, **fields)
+    edited.edited_message = edited.message
+    # Each edit is a new update, newer than the last, as Telegram's would be.
+    edited.update_id = 1000 + seconds
+    edited.message.edit_date = edited.message.date + timedelta(seconds=seconds)
+    return edited
+
+
+async def test_a_photo_edited_into_a_document_is_extracted(doc_context, make_update, make_document, make_photo):
+    """The restarted turn does not ingest: the edit handler must extract the new file."""
+    context, _ = doc_context("Read it.")
+    original = make_update(text=None, caption="look", photos=[make_photo()], message_id=7)
+    context.save_user_message(original.message)
+    assert not context.chat_message_history[0].additional_kwargs.get("documents")
+
+    edited = edit_of(
+        make_update,
+        caption="now a file",
+        document=make_document(data=b"the new file", file_name="notes.txt", file_unique_id="doc-5"),
+    )
+    assert await handle_message_edit(edited, context) is True
+
+    stored = context.chat_message_history[0]
+    [record] = stored.additional_kwargs["documents"]
+    assert record["status"] == "extracted"
+    assert record["text"] == "the new file"
+    assert f"[extracted text from notes.txt #{record['fence']}]" in render_metadata(stored).content
+
+
+async def test_a_document_edited_away_and_back_is_extracted_again(doc_context, make_update, make_document):
+    context, _ = doc_context("Read it.")
+    first = make_update(
+        text=None,
+        caption="v1",
+        document=make_document(data=b"first file", file_name="notes.txt", file_unique_id="doc-1"),
+        message_id=7,
+    )
+    [record] = await load_documents([first.message], context.settings)
+    context.save_user_message(first.message, documents=[record])
+
+    # Edited into other media: the text goes.
+    assert await handle_message_edit(edit_of(make_update, caption="v2 video"), context) is True
+    assert not context.chat_message_history[0].additional_kwargs.get("documents")
+
+    # And back into a document: it must be read, not left "not extracted".
+    back = edit_of(
+        make_update,
+        seconds=2,
+        caption="v3",
+        document=make_document(data=b"third file", file_name="notes.txt", file_unique_id="doc-3"),
+    )
+    assert await handle_message_edit(back, context) is True
+
+    [record] = context.chat_message_history[0].additional_kwargs["documents"]
+    assert record["status"] == "extracted"
+    assert record["text"] == "third file"
+
+
+async def test_an_edit_of_an_unretained_message_downloads_nothing(doc_context, make_update, make_document):
+    context, _ = doc_context("Read it.")
+    document = make_document(data=b"x", file_name="notes.txt")
+
+    await handle_message_edit(edit_of(make_update, caption="late", document=document), context)
+
+    assert document.downloads == []
+
+
+def test_an_unsupported_file_on_a_command_rebuild_stays_unsupported(doc_context, make_update, make_document):
+    context, _ = doc_context("Ok.")
+    update = make_update(
+        text=None, caption="/svg x", document=make_document(file_name="archive.zip", mime_type="application/zip")
+    )
+
+    message = context.make_user_message(update.message, include_command=True)
+
+    [record] = message.additional_kwargs["documents"]
+    assert record["status"] == "unsupported"
+    assert "[document: archive.zip: file type not supported]" in render_metadata(message).content
