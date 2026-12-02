@@ -37,6 +37,9 @@ from .prompts import (
 
 LOG_LEVELS = ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG")
 LLM_PROVIDERS = ("ollama", "openai")
+#: Response formats accepted by OpenAI's ``/audio/speech`` endpoint. Telegram
+#: can take ``opus`` and ``mp3`` directly; other formats need ffmpeg.
+SPEECH_FORMATS = ("opus", "mp3", "aac", "flac", "wav", "pcm")
 PROMPT_CACHE_MODES = ("auto", "off", "openai", "openrouter")
 PROMPT_CACHE_RETENTION = ("", "in_memory", "24h")
 # The bot uses Chat Completions, where OpenAI accepts only "30m" (12h is
@@ -131,6 +134,26 @@ class Settings(BaseSettings):
     # Caps on what is sent for transcription; larger files keep the marker only.
     transcription_max_duration: float = Field(default=600.0, gt=0, le=36000)
     transcription_max_bytes: int = Field(default=20 * 1024 * 1024, ge=1024)
+    # Outbound speech (text-to-speech). Like transcription, this endpoint is
+    # independent of the main chat LLM and of transcription: it is never derived
+    # from SECTOR_AI_OPENAI_BASE_URL, its key, the main model, or
+    # SECTOR_AI_TRANSCRIPTION_*. An empty base URL disables speech: the
+    # send_voice tool is not exposed and /speak explains how to configure it.
+    speech_base_url: str = ""
+    speech_api_key: SecretStr = SecretStr("")
+    # Required once a base URL is set; e.g. tts-1, gpt-4o-mini-tts or kokoro.
+    speech_model: str = ""
+    # Provider-specific voice name, e.g. alloy, nova or af_heart.
+    speech_voice: str = "alloy"
+    # One of SPEECH_FORMATS. Telegram sends opus and mp3 directly; the others
+    # are converted to OGG/Opus with ffmpeg when it is available.
+    speech_format: str = "opus"
+    speech_timeout: float = Field(default=60.0, gt=0, le=600)
+    # Longest text one request may speak, in characters.
+    speech_max_chars: int = Field(default=2000, ge=1, le=4096)
+    # Optional style instructions for models that support them. Empty keeps the
+    # field out entirely, so servers that reject unknown fields still work.
+    speech_instructions: str = ""
     # Seconds to wait for the rest of an album before answering it as one turn.
     album_wait: float = Field(default=1.5, ge=0, le=30)
     # How many times a newer relevant message (or an edit) may restart a turn
@@ -291,6 +314,30 @@ class Settings(BaseSettings):
         if ttl not in PROMPT_CACHE_TTL:
             raise ValueError(f"must be empty or one of {', '.join(PROMPT_CACHE_TTL[1:])}")
         return ttl
+
+    @field_validator("speech_format")
+    @classmethod
+    def _speech_format(cls, value: str) -> str:
+        audio_format = value.strip().lower()
+        if not audio_format:
+            return "opus"
+        if audio_format not in SPEECH_FORMATS:
+            raise ValueError(f"must be one of {', '.join(SPEECH_FORMATS)}")
+        return audio_format
+
+    @field_validator("speech_voice")
+    @classmethod
+    def _speech_voice(cls, value: str) -> str:
+        return value.strip() or "alloy"
+
+    @model_validator(mode="after")
+    def _require_speech_model(self) -> "Settings":
+        # A configured endpoint without a model would fail on every request;
+        # refuse to start instead, unlike an empty endpoint, which disables
+        # speech deliberately.
+        if self.speech_base_url.strip() and not self.speech_model.strip():
+            raise ValueError("SECTOR_AI_SPEECH_MODEL must be set when SECTOR_AI_SPEECH_BASE_URL is configured")
+        return self
 
     @model_validator(mode="after")
     def _bounded_photo_memory(self) -> "Settings":

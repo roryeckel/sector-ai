@@ -43,6 +43,14 @@ def test_defaults_match_the_shipped_configuration(make_settings):
     assert settings.llm_headers == {}
     assert settings.llm_disallowed_models == []
     assert settings.log_level == "INFO"
+    assert settings.speech_base_url == ""
+    assert settings.speech_api_key.get_secret_value() == ""
+    assert settings.speech_model == ""
+    assert settings.speech_voice == "alloy"
+    assert settings.speech_format == "opus"
+    assert settings.speech_timeout == 60.0
+    assert settings.speech_max_chars == 2000
+    assert settings.speech_instructions == ""
     assert settings.system_prompts.default == DEFAULT_SYSTEM_PROMPT
     assert settings.system_prompts.svg == SVG_SYSTEM_PROMPT
     assert settings.system_prompts.vision == VISION_SYSTEM_PROMPT
@@ -349,3 +357,46 @@ def test_invalid_cache_settings_are_rejected_before_startup(make_settings):
         make_settings(prompt_cache_mode="sometimes")
     with pytest.raises(ValidationError):
         make_settings(prompt_cache_retention="1h")
+
+
+def test_speech_format_is_case_insensitive_and_validated(make_settings):
+    import pytest
+    from pydantic import ValidationError
+
+    assert make_settings(speech_format="MP3").speech_format == "mp3"
+    assert make_settings(speech_format="  ").speech_format == "opus"
+    for audio_format in ("opus", "mp3", "aac", "flac", "wav", "pcm"):
+        assert make_settings(speech_format=audio_format).speech_format == audio_format
+    with pytest.raises(ValidationError, match="must be one of"):
+        make_settings(speech_format="ogg")
+
+
+def test_speech_voice_defaults_when_blank(make_settings):
+    assert make_settings(speech_voice="  ").speech_voice == "alloy"
+    assert make_settings(speech_voice="af_heart").speech_voice == "af_heart"
+
+
+def test_speech_bounds_are_enforced(make_settings):
+    import pytest
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        make_settings(speech_timeout=0)
+    with pytest.raises(ValidationError):
+        make_settings(speech_timeout=601)
+    with pytest.raises(ValidationError):
+        make_settings(speech_max_chars=0)
+    with pytest.raises(ValidationError):
+        make_settings(speech_max_chars=4097)
+
+
+def test_speech_model_is_required_once_the_endpoint_is_configured(make_settings):
+    import pytest
+    from pydantic import ValidationError
+
+    settings = make_settings(speech_base_url="https://speak.example/v1", speech_model="kokoro")
+    assert settings.speech_model == "kokoro"
+    with pytest.raises(ValidationError, match="SECTOR_AI_SPEECH_MODEL"):
+        make_settings(speech_base_url="https://speak.example/v1")
+    # An empty endpoint still disables speech without a model.
+    assert make_settings(speech_base_url="", speech_model="").speech_model == ""

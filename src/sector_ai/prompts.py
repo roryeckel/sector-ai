@@ -111,8 +111,8 @@ VISION_SYSTEM_PROMPT = (
 AGENT_SYSTEM_PROMPT = (
     "You may use the available tools when useful, but answer directly when tools are unnecessary. "
     "generate_svg, generate_html, and create_poll generate AND deliver their output to this Telegram conversation. "
-    "send_file delivers a generated CSV, TSV, JSON, Markdown or plain-text file to this chat; its receipt confirms "
-    "delivery, so never repeat or restate the file's contents in your reply. "
+    "send_file delivers a generated file; send_voice delivers a spoken voice note. Their receipts confirm "
+    "delivery: never repeat or restate their contents in your reply. "
     "What they deliver is already visible to the user, so never repeat, quote, summarize or re-list it in your "
     "reply: not the poll question or its options, not the image, not the HTML page. If the delivery answers the "
     "request, end your turn without sending text. Add text only when it says something the delivery does not, such "

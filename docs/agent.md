@@ -7,15 +7,18 @@ agents, durable checkpoints, or separate long-term memory database.
 ## Commands and conversation history
 
 The model may select `generate_svg`, `generate_html`, `create_poll`, `stop_poll`,
-`react_to_message`, or `send_file` without a slash command. The generation
+`react_to_message`, `send_file`, or `send_voice` without a slash command. The generation
 capabilities produce **and deliver** their outputs; `stop_poll` closes an open
 poll this bot posted in the conversation (the newest open one, or a specific
 poll message ID) and reports the final totals; `react_to_message` sets one
 standard Telegram reaction and never sends text; `send_file` delivers generated
-CSV, TSV, JSON, Markdown or plain-text files as documents. A successful delivery
+CSV, TSV, JSON, Markdown or plain-text files as documents; `send_voice` speaks
+its text through the separate speech endpoint and delivers it as a voice note
+(or an audio file when conversion is unavailable). A successful delivery
 receipt states that the content is already visible and that the question/options,
 image, page or file must not be repeated, quoted or re-listed by the model, so
-the same poll or artifact is not sent twice in text. A quiz delivery receipt
+the same poll or artifact is not sent twice in text. The voice receipt says the
+audio is delivered and that the spoken text need not be repeated. A quiz delivery receipt
 additionally forbids revealing the correct answers in the reply. Results from
 other tools, including MCP tools, were not delivered to the chat; the model is
 told to relay what matters from them unless their result says otherwise. `/svg`, `/html`, and `/poll`
@@ -75,8 +78,9 @@ changes made by users are recorded as context events only where Telegram
 delivers them: in groups and channels where the bot is an administrator, and
 never for reactions set by bots.
 
-`/code`, `/emoji`, `/decide`, and `/summarize` also record content requests and
-responses, but are not autonomous tools. Administrative controls are not tools.
+`/code`, `/emoji`, `/decide`, `/summarize`, and `/speak` also record content
+requests and responses, but are not autonomous tools. `/speak` delivers a voice
+note directly and needs no model. Administrative controls are not tools.
 History is shared within a chat/forum topic, not across topics or chats.
 Long replies and their continuation messages stay in the originating forum
 topic. Replies in ordinary supergroups also carry a thread ID, but it names a
@@ -598,8 +602,56 @@ the success line and the ingestion journal carry the words, as logged prompts
 do. The API key never appears in logs (the endpoint URL itself can appear in
 the HTTP client's request lines, as it does for the main LLM), and errors never
 name the endpoint or key. Sender-defined file names are flattened before they
-are quoted in a marker. There is no outbound speech synthesis, and video or
-generic document messages are not transcribed.
+are quoted in a marker. Outbound speech is a separate endpoint and is described
+below; video or generic document messages are not transcribed.
+
+## Outbound speech
+
+`send_voice` and `/speak` turn text into a Telegram voice note through a
+separate OpenAI-compatible text-to-speech endpoint. The settings are
+`SECTOR_AI_SPEECH_BASE_URL`, `SECTOR_AI_SPEECH_API_KEY`,
+`SECTOR_AI_SPEECH_MODEL`, `SECTOR_AI_SPEECH_VOICE`,
+`SECTOR_AI_SPEECH_FORMAT`, `SECTOR_AI_SPEECH_TIMEOUT`,
+`SECTOR_AI_SPEECH_MAX_CHARS` and `SECTOR_AI_SPEECH_INSTRUCTIONS`. This endpoint
+is independent of the main chat LLM and of transcription: the
+`SECTOR_AI_OPENAI_*` and `SECTOR_AI_TRANSCRIPTION_*` settings and models are
+never reused. An empty base URL disables speech; a configured base URL requires
+a model, and startup refuses a configuration with one but not the other. When
+speech is disabled the `send_voice` tool is not exposed to the model, and
+`/speak` replies with the two settings needed to enable it.
+
+The bot POSTs JSON to `{base_url}/audio/speech` (a missing `/v1` is added) with
+`model`, `input`, `voice` and `response_format`. `instructions` is included only
+when `SECTOR_AI_SPEECH_INSTRUCTIONS` is nonempty, so a compatible server that
+does not understand the field never receives it. The API key is optional: with
+no key, no `Authorization` header is sent at all. A response must be nonempty,
+must not exceed 20 MB, and must have an audio (or generic binary) content type;
+an empty or non-audio body is rejected before any Telegram send. The
+`Content-Type` decides the real format when the server ignores
+`response_format`. `opus` (OGG/Opus, Telegram's native voice-note format) and
+`mp3` are sent directly with `sendVoice`; `audio/mp4`/`m4a` is also treated as
+voice-compatible. Other formats are converted to mono OGG/Opus through ffmpeg
+(`SECTOR_AI_FFMPEG_PATH`, shared with the GIF sampler) when it is available; if
+ffmpeg is missing or conversion fails, the original bytes are sent with
+`sendAudio` and an extension-derived filename, so the reply is not lost.
+Conversion happens before the side-effect marker is set; only the Telegram send
+can make delivery uncertain.
+
+One bounded retry follows a network error, a 429 (honoring a `Retry-After` of up
+to 30 seconds) and a 5xx; every other 4xx (an auth failure, an unknown model or
+voice, a rejected format) is final. The whole call — including the retry wait —
+is bounded by `SECTOR_AI_SPEECH_TIMEOUT`. Text is capped at
+`SECTOR_AI_SPEECH_MAX_CHARS` (2,000 characters by default, 4,096 at most) and
+the tool schema advertises the same bound; a tool call over it is rejected
+before synthesis. `send_voice` has no ffmpeg requirement for `opus` or `mp3`.
+A successful receipt names the message ID (with the usual Telegram references),
+model, voice, format, duration when Telegram reports one, and the spoken text,
+and says the audio is already delivered, so the model does not repeat the words
+as a normal message. `/speak <text>` does the same without a model call and
+works with agent tools disabled or autoreply off; it records the user's request
+and the `[voice note: ...]` reply in history like other content commands. Empty
+`/speak` text gets a usage reply, and a disabled endpoint gets a configuration
+reply before any request is made.
 
 ## Prompt caching and usage
 
@@ -786,6 +838,19 @@ NUL-containing content) return an error to the model before any side effect,
 so a corrected second attempt is possible. The file carries no caption: the
 receipt states that the file is already visible and that its contents must
 not be repeated or restated.
+
+`send_voice` has the same generation-before-delivery split: the speech request,
+response validation and any ffmpeg conversion finish before the side-effect
+marker is set, so a synthesis or conversion failure is an ordinary error that
+changes nothing in Telegram and may be retried with corrected text. Only the
+`sendVoice`/`sendAudio` call can make delivery uncertain. An uncertain voice
+send is never retried automatically; the receipt says so. A voice note whose
+format Telegram cannot take directly falls back to `sendAudio` with the raw
+bytes when ffmpeg is unavailable or fails, so ffmpeg is never required to send
+a reply. Empty, non-audio or oversized speech responses are rejected before
+delivery. `/speak` records the request and a `[voice note: ...]` reply in
+history; the tool path records its self-describing result as the tool result.
+Neither the endpoint nor the key appears in an error, receipt or log.
 
 Once the bot decides to respond (never while it is still deciding whether to),
 the chat shows Telegram's typing indicator until the turn ends. No placeholder

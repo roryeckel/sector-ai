@@ -120,9 +120,30 @@ Voice notes (`message.voice`) and audio files (`message.audio`) are transcribed 
 
 The bot POSTs the original bytes to `{base_url}/audio/transcriptions` (`/v1` is added when the base URL omits it) with multipart `file` and `model` fields through the OpenAI SDK, and reads the standard `{"text": …}` response. The API key is optional: an unauthenticated endpoint (a local whisper server) works, and no `Authorization` header is sent at all. Telegram voice notes are OGG/Opus and are sent as `voice.ogg`; audio files keep their own filename and MIME type. Clips longer than `SECTOR_AI_TRANSCRIPTION_MAX_DURATION` (10 minutes) or larger than `SECTOR_AI_TRANSCRIPTION_MAX_BYTES` (20 MB) are recorded without a transcript. If the endpoint answers 415 or 422 (the container was not understood) and ffmpeg is available (`SECTOR_AI_FFMPEG_PATH`, shared with the GIF sampler), the audio is re-encoded as WAV once and tried again — any other 4xx, auth failures included, is final; ffmpeg is never required. The SDK's own retries are disabled (`max_retries=0`) and replaced by ours: one retry on network errors, 429 (honoring a `Retry-After` of up to 30 seconds) and 5xx. The whole transcription is bounded by roughly twice `SECTOR_AI_TRANSCRIPTION_TIMEOUT`, so a slow endpoint cannot stall the conversation. Transcript text is logged like any other message content (the success line and the ingestion journal carry the words, as logged prompts do); the API key never appears in logs (the endpoint URL itself can appear in the HTTP client's request lines, as it does for the main LLM), and errors never name the endpoint or key. The transcription happens inside the message's turn, which is registered on arrival, so a text sent right after a voice note cannot overtake it. Voice notes also take part in the engagement decision: a voice-only message is answered when autoreply decides it should be, and the decision sees the transcript (the one exception is the pre-ingest debounce relevance check, which sees only the marker, as it does for an undownloaded photo).
 
+### Voice replies
+
+Outbound speech is the reverse direction and uses its **own** OpenAI-compatible text-to-speech endpoint, configured with `SECTOR_AI_SPEECH_*`. It is independent of the main chat LLM and of transcription: `SECTOR_AI_OPENAI_*` and `SECTOR_AI_TRANSCRIPTION_*` are never reused. An empty `SECTOR_AI_SPEECH_BASE_URL` disables speech: the `send_voice` tool is not offered to the model, and `/speak` answers with a configuration hint.
+
+The bot POSTs JSON to `{base_url}/audio/speech` (`/v1` is added when missing) with `model`, `input`, `voice` and `response_format`. `instructions` is included only when `SECTOR_AI_SPEECH_INSTRUCTIONS` is set, so other compatible servers do not receive an unknown field they may reject. The API key is optional: with no key, no `Authorization` header is sent, so an unauthenticated local server (for example Kokoro or another OpenAI-compatible TTS server) works. Responses are capped at 20 MB and must look like audio; an empty or non-audio body is rejected.
+
+`opus` (OGG/Opus, Telegram's native voice-note format) and `mp3` are sent directly with `sendVoice`. Other response formats are converted to OGG/Opus with ffmpeg when it is available (`SECTOR_AI_FFMPEG_PATH`, shared with the GIF sampler); if ffmpeg is missing or conversion fails, the original bytes are delivered as an audio file with an extension-derived filename rather than losing the reply. The model can call `send_voice` when speech is enabled, and `/speak <text>` does the same without a model call, even when agent tools are disabled or autoreply is off. A delivery receipt records the message ID, model, voice, format, duration when Telegram reports one, and the spoken text; it says the audio was delivered, so the model must not duplicate it as text. The tool is only exposed when the endpoint is configured.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `SECTOR_AI_SPEECH_BASE_URL` | *empty* | OpenAI-compatible text-to-speech endpoint, independent of the main LLM and transcription (`/v1` optional). Empty disables speech. |
+| `SECTOR_AI_SPEECH_API_KEY` | *empty* | Key for the speech endpoint. Empty sends no `Authorization` header, for an unauthenticated local server. |
+| `SECTOR_AI_SPEECH_MODEL` | *empty* | TTS model sent with each request, e.g. `tts-1`, `gpt-4o-mini-tts` or `kokoro`. Required when the base URL is set. |
+| `SECTOR_AI_SPEECH_VOICE` | `alloy` | Provider-specific voice name, e.g. `alloy`, `nova` or `af_heart`. |
+| `SECTOR_AI_SPEECH_FORMAT` | `opus` | Requested response format: `opus`, `mp3`, `aac`, `flac`, `wav` or `pcm`. |
+| `SECTOR_AI_SPEECH_TIMEOUT` | `60.0` | Whole-request budget in seconds, retries included. |
+| `SECTOR_AI_SPEECH_MAX_CHARS` | `2000` | Longest text one request may speak (max 4096). |
+| `SECTOR_AI_SPEECH_INSTRUCTIONS` | *empty* | Optional style instructions for models that support them; omitted entirely when empty. |
+
+One bounded retry follows a network error, a 429 (honoring a `Retry-After` of up to 30 seconds) and a 5xx; other 4xx answers are final. The whole request, including the retry wait, is bounded by `SECTOR_AI_SPEECH_TIMEOUT`. Errors and logs never name the endpoint or key.
+
 ### Agent and tool-aware history
 
-Ask naturally for a drawing, page, poll, quiz, reaction, or a generated file; a tool-capable model can choose the appropriate capability itself. `send_file` delivers generated CSV, TSV, JSON, Markdown or plain-text files as documents: the model provides the complete file content, the filename must use an allowed extension, JSON is validated before sending, and the delivery receipt tells the model the file is already visible so it does not repeat the contents. There is no outbound PDF: PDFs need a layout engine, and `generate_html` already produces a printable page. `/svg`, `/html`, `/poll`, `/quiz`, and `/topic` explicitly select the generation capabilities, `/stoppoll` closes a poll directly, and all of them work even with autoreply disabled or a model that cannot call tools.
+Ask naturally for a drawing, page, poll, quiz, reaction, a generated file, or a spoken reply; a tool-capable model can choose the appropriate capability itself. `send_file` delivers generated CSV, TSV, JSON, Markdown or plain-text files as documents: the model provides the complete file content, the filename must use an allowed extension, JSON is validated before sending, and the delivery receipt tells the model the file is already visible so it does not repeat the contents. `send_voice` speaks text through the separate speech endpoint and delivers it as a voice note (or an audio file when conversion is unavailable); the receipt says the audio is delivered, so the model does not repeat the words. There is no outbound PDF: PDFs need a layout engine, and `generate_html` already produces a printable page. `/svg`, `/html`, `/poll`, `/quiz`, `/topic`, and `/speak` explicitly select the generation capabilities or speak directly, `/stoppoll` closes a poll directly, and all of them work even with autoreply disabled or a model that cannot call tools.
 
 Generated content and reaction receipts enter the conversation history: exact poll questions/options (including quiz answer keys), SVG source, HTML source, reaction emoji and target, and delivery outcomes. Follow-up messages can refer to those outputs, including outputs requested through commands. Other content commands also record their requests and replies. History is isolated by chat and forum topic, compacted as it fills, and kept in process memory only. Long replies, including continuation chunks, stay in the originating forum topic.
 
@@ -192,6 +213,10 @@ Below is a summary of each command:
 ### Generate Horrible SVG Image Based on Description (`/svg`)
 - **Description**: Creates an SVG graphic according to detailed descriptions provided by users, often with humorous or nonsensical results.
 - **Usage**: `/svg [description]` (where `[description]` can be anything from a simple shape to a complex scene)
+
+### Speak a Reply as a Voice Note (`/speak`)
+- **Description**: Synthesizes the given text through the separate speech endpoint and sends it as a Telegram voice note. Works without a model call, even when agent tools are disabled or autoreply is off. If ffmpeg is unavailable for a non-native format, the audio is sent as an audio file instead. Requires `SECTOR_AI_SPEECH_BASE_URL` and `SECTOR_AI_SPEECH_MODEL`.
+- **Usage**: `/speak <text>` (where `<text>` is what the voice note should say)
 
 ### Get the Current Context Size (`/tokens`) (Admin Only)
 - **Description**: Counts the system prompt and current chat history with the model server's tokenizer when available, so messages that have not been processed yet are included. On an OpenAI-compatible server it first uses OpenAI's free `/responses/input_tokens` endpoint, which counts the Responses API input and can differ slightly from a Chat Completions request. If that endpoint is missing, it falls back to a one-token probe for the exact chat count; on a paid endpoint that probe sends the whole prompt as a normal request. The result is cached until the context or model changes. If the server reports no count, the reply is marked as an estimate. When the server also reports its context window, the reply shows the count as a percentage of it. Ollama can truncate a prompt that exceeds the server's context window, so the reported number is then a lower bound.
@@ -325,6 +350,14 @@ Bot settings come from environment variables, an optional `.env` file in the wor
 | `SECTOR_AI_TRANSCRIPTION_TIMEOUT` | `60.0` | Seconds allowed for one transcription request. |
 | `SECTOR_AI_TRANSCRIPTION_MAX_DURATION` | `600.0` | Longest voice/audio clip transcribed, in seconds. |
 | `SECTOR_AI_TRANSCRIPTION_MAX_BYTES` | `20971520` | Largest file uploaded for transcription, in bytes. |
+| `SECTOR_AI_SPEECH_BASE_URL` | *empty* | OpenAI-compatible text-to-speech endpoint for voice replies, independent of the main LLM and transcription (`/v1` optional). Empty disables speech. |
+| `SECTOR_AI_SPEECH_API_KEY` | *empty* | Key for the speech endpoint. Empty sends no `Authorization` header, for an unauthenticated local server. |
+| `SECTOR_AI_SPEECH_MODEL` | *empty* | TTS model, e.g. `tts-1`, `gpt-4o-mini-tts` or `kokoro`. Required when the base URL is set. |
+| `SECTOR_AI_SPEECH_VOICE` | `alloy` | Provider-specific voice name. |
+| `SECTOR_AI_SPEECH_FORMAT` | `opus` | Requested format: `opus`, `mp3`, `aac`, `flac`, `wav` or `pcm`. |
+| `SECTOR_AI_SPEECH_TIMEOUT` | `60.0` | Whole speech request budget in seconds, retries included. |
+| `SECTOR_AI_SPEECH_MAX_CHARS` | `2000` | Longest text one speech request may carry (max 4096). |
+| `SECTOR_AI_SPEECH_INSTRUCTIONS` | *empty* | Optional style instructions for models that support them; omitted when empty. |
 | `SECTOR_AI_ALBUM_WAIT` | `1.5` | Seconds to collect an album before answering it as one turn. |
 | `SECTOR_AI_DEBOUNCE_MAX_RESTARTS` | `3` | How many times a newer relevant message, or an edit, may restart a turn that has not replied yet (`0` disables debouncing). |
 | `SECTOR_AI_OBSERVE_REACTIONS` | `true` | Record user reaction changes as silent context events. Telegram delivers them only in chats where the bot is an administrator, and never for reactions set by bots. |
