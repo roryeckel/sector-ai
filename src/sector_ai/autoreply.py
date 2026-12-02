@@ -8,6 +8,7 @@ from .gifs import message_animation
 from .history import scoped_control
 from .retry import retry_on_network_error
 from .sector_context import SectorContext
+from .stickers import message_sticker
 
 logger = logging.getLogger(__name__)
 
@@ -21,13 +22,18 @@ async def should_respond(update: Update, context: SectorContext) -> bool | str:
     photos = getattr(message, "photo", None)
     has_photo = isinstance(photos, (list, tuple)) and bool(photos)
     has_animation = message_animation(message) is not None
+    has_sticker = message_sticker(message) is not None
     has_voice = message_voice(message)[0] is not None
-    if context.chat_autoreply_mode and (text or has_photo or has_animation or has_voice) and not text.startswith("/"):
+    if (
+        context.chat_autoreply_mode
+        and (text or has_photo or has_animation or has_sticker or has_voice)
+        and not text.startswith("/")
+    ):
         # The autoreply prompt has no {input} placeholder: the incoming text
         # only satisfies the template's input list, and the message itself
-        # (with its photo/GIF/voice markers) reaches the model as the latest
-        # entry instead. Do not invent a placeholder here that would never be
-        # shown and, for a voice note, would contradict its transcript.
+        # (with its photo/GIF/sticker/voice markers) reaches the model as the
+        # latest entry instead. Do not invent a placeholder here that would
+        # never be shown and, for a voice note, would contradict its transcript.
         incoming = text
         try:
             context.bind_update(update)

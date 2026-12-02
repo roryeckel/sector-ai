@@ -4,12 +4,15 @@ import logging
 from telegram import Update
 from telegram.error import NetworkError
 
+from .agent import run_agent
 from .errors import UserFacingError
 from .images import describe_pending_images
 from .logging_utils import user_error_text
 from .sector_context import SectorContext
 from .streaming_handler import LazyReply, handle_streaming_response
 from .typing_indicator import typing
+
+logger = logging.getLogger(__name__)
 
 logger = logging.getLogger(__name__)
 
@@ -81,14 +84,11 @@ async def stream_chat(
 async def chat_cmd(update: Update, context: SectorContext) -> None:
     if len((update.effective_message.text or "").split(maxsplit=1)) <= 1:
         return await update.message.reply_text("Please enter your message to me.")
-    from .agent import run_agent
 
     await run_agent(update, context, force=True)
 
 
 async def handle_chat(update: Update, context: SectorContext, system_prompt: str = None, save_ai_message=True) -> None:
-    from .agent import run_agent
-
     await run_agent(
         update, context, force=True, ingest=False, system_prompt=system_prompt, save_ai_message=save_ai_message
     )

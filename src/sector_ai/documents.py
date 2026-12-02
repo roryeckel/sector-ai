@@ -369,7 +369,7 @@ _MARKER_BRACKET = re.compile("[" + "".join(re.escape(char) for char in sorted(MA
 #: section) or ``[Document](url)`` (a link) are not markers. The compaction
 #: transcript's role labels are the exception: ``[human] text``.
 MARKER_WORDS = re.compile(
-    r"(?:telegram|document|photo|gif|voice|audio|extracted text|end of extracted text|"
+    r"(?:telegram|document|photo|gif|voice|audio|sticker|extracted text|end of extracted text|"
     r"message edited|non-text|truncated)(?![a-z\]])"
     r"|(?:human|ai|system|tool)\] "
 )

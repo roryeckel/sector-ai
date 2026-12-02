@@ -691,13 +691,13 @@ async def test_real_openai_adapter_accepts_normalized_tool_call_completion(agent
 async def test_post_tool_plain_fallback_does_not_send_oversized_context(
     status, max_calls, make_context, make_settings, make_update, monkeypatch
 ):
-    # 3300 tokens leaves room for the fixed tool-schema overhead (six native
+    # 4000 tokens leaves room for the fixed tool-schema overhead (eight native
     # tools plus MCP) while still forcing compaction of the oversized result.
     model = ToolModel(responses=[tool_call("mcp_demo__read"), AIMessage(content="Short summary.")])
     context = make_context(
         model=model,
         settings=make_settings(
-            context_length=3300,
+            context_length=4000,
             agent_max_tool_calls=max_calls,
             mcp_config="unused",
             streaming_interval_sec=999,
