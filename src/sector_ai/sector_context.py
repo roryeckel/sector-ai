@@ -50,6 +50,7 @@ from .logging_utils import register_secrets
 from .message_text import message_refused, message_text
 from .prompts import AGENT_SYSTEM_PROMPT
 from .settings import Settings
+from .stickers import message_sticker_records, sticker_marker, sticker_record
 from .usage import record_usage
 
 logger = logging.getLogger(__name__)
@@ -413,7 +414,9 @@ class SectorContext(CallbackContext):
         self.chat_message_history.append(message)
         self._enforce_history_cap()
 
-    def make_user_message(self, message, *, include_command=False, album=None, audios=None, documents=None):
+    def make_user_message(
+        self, message, *, include_command=False, album=None, audios=None, documents=None, stickers=None
+    ):
         """Build the transcript entry; ``album`` lists every message whose photo belongs to it.
 
         Photos and GIFs are recorded as metadata only. Ingestion replaces the
@@ -423,7 +426,9 @@ class SectorContext(CallbackContext):
         transcribed yet" status is derived, so a marker is never silently
         missing. Documents work the same way: without passed records, a
         metadata-only record with an explicit "not extracted yet" status is
-        derived (or "file type not supported", which is final). A command
+        derived (or "file type not supported", which is final). Stickers are
+        always metadata only: nothing downloads their artwork. A sticker-only
+        message is still a user message and must not be dropped. A command
         turn never ingests, so its derived records are marked failed with
         that reason instead of staying pending forever.
         """
@@ -434,6 +439,11 @@ class SectorContext(CallbackContext):
         animation = animation_record(message)
         if animation is not None:
             images.append(animation)
+        if stickers is None:
+            derived_sticker = sticker_record(message)
+            sticker_records = [derived_sticker] if derived_sticker else []
+        else:
+            sticker_records = [record for record in stickers if isinstance(record, dict)]
         if documents is None:
             derived = document_record(message)
             # Only a pending record would sit forever; "file type not
@@ -455,11 +465,11 @@ class SectorContext(CallbackContext):
             audio_records = [{**derived, "status": "unavailable", "error": "not transcribed yet"}] if derived else []
         else:
             audio_records = [record for record in audios if isinstance(record, dict)]
-        if not text.strip() and not images and not audio_records and not document_records:
+        if not text.strip() and not images and not audio_records and not document_records and not sticker_records:
             return None
         if text.startswith("/") and not include_command:
             parts = text.split(maxsplit=1)
-            if len(parts) < 2 and not images and not audio_records and not document_records:
+            if len(parts) < 2 and not images and not audio_records and not document_records and not sticker_records:
                 return None
             text = parts[1] if len(parts) > 1 else ""
         user = getattr(message, "from_user", None)
@@ -484,6 +494,8 @@ class SectorContext(CallbackContext):
             additional_kwargs["audio"] = audio_records
         if document_records:
             additional_kwargs["documents"] = document_records
+        if sticker_records:
+            additional_kwargs["stickers"] = sticker_records
         return HumanMessage(
             name=name,
             content=f"{label}: {text}" if text.strip() else f"{label}:",
@@ -1343,10 +1355,15 @@ class SectorContext(CallbackContext):
             budget = await self.get_context_budget()
             threshold = self.settings.compaction_threshold
             message_pressure = self._message_pressure()
-            estimate = self._estimate_token_count(await self._current_context_messages(), include_tools=True)
-            # A cheap preflight that scales with the configured threshold. The
-            # real window and the exact count are resolved past this point.
-            if not message_pressure and estimate < budget * threshold * 0.5:
+            messages = await self._current_context_messages()
+            estimate = self._estimate_token_count(messages, include_tools=True)
+            # A cheap preflight that scales with the configured threshold. Fixed
+            # tool-schema overhead alone must not buy a counting probe: no
+            # conversation turn can be compacted into a smaller tool list, and a
+            # small transcript with large tool schemas is still far from the
+            # window. The real window and the exact count are resolved past this
+            # point.
+            if not message_pressure and self._estimate_token_count(messages) < budget * threshold * 0.5:
                 return False
 
             # A one-token counting probe is itself an inference request. Do
@@ -1675,11 +1692,25 @@ class SectorContext(CallbackContext):
         return False
 
     def save_user_message(
-        self, message: Message, *, include_command: bool = False, album=None, images=None, audios=None, documents=None
+        self,
+        message: Message,
+        *,
+        include_command: bool = False,
+        album=None,
+        images=None,
+        audios=None,
+        documents=None,
+        stickers=None,
     ) -> bool:
         """Append one incoming message; ``images`` are downloaded photo records."""
         event = SectorContext.make_user_message(
-            self, message, include_command=include_command, album=album, audios=audios, documents=documents
+            self,
+            message,
+            include_command=include_command,
+            album=album,
+            audios=audios,
+            documents=documents,
+            stickers=stickers,
         )
         if event is None:
             return False
@@ -1729,6 +1760,10 @@ class SectorContext(CallbackContext):
             # ones. The file's content is message text and is logged like any
             # other prompt, but the full extracted text is not; the summary is.
             logger.info("Document in message %s from %s: %s", message_id, event.name, document_summary(record))
+        for record in message_sticker_records(event):
+            # Markers only: sticker artwork is never downloaded, so there are no
+            # pixels or extracted words to log here.
+            logger.info("Sticker in message %s from %s: %s", message_id, event.name, sticker_marker(record))
         # Messages arrive even when autoreply stays silent, so the cap cannot
         # wait for the reply path.
         self._enforce_history_cap()

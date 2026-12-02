@@ -200,6 +200,7 @@ class RecordingMessage:
         photos=None,
         animation=None,
         document=None,
+        sticker=None,
         reply_to_message=None,
         fail_times=0,
     ):
@@ -209,6 +210,7 @@ class RecordingMessage:
         self.photo = photos or []
         self.animation = animation
         self.document = document
+        self.sticker = sticker
         self.reply_to_message = reply_to_message
         self.from_user = SimpleNamespace(username=username, id=user_id)
         self.chat = SimpleNamespace(id=1)
@@ -254,6 +256,10 @@ class RecordingMessage:
 
     async def reply_poll(self, question, options, **kwargs):
         self._record("reply_poll", (question, options), kwargs)
+        return self
+
+    async def reply_sticker(self, sticker=None, **kwargs):
+        self._record("reply_sticker", (), {"sticker": sticker, **kwargs})
         return self
 
     async def edit_text(self, text, **kwargs):
@@ -307,6 +313,7 @@ def make_update(recording_message):
         document=None,
         voice=None,
         audio=None,
+        sticker=None,
         reply_to_message=None,
         date=None,
         callback_data=None,
@@ -321,6 +328,7 @@ def make_update(recording_message):
             photos=photos,
             animation=animation,
             document=document,
+            sticker=sticker,
             reply_to_message=reply_to_message,
             date=date,
             fail_times=fail_times,
@@ -435,6 +443,34 @@ def make_photo():
             height=height,
             file_unique_id=file_unique_id,
             downloads=downloads,
+        )
+
+    return _make
+
+
+@pytest.fixture
+def make_sticker():
+    """A Telegram Sticker object; no download is ever expected."""
+
+    def _make(
+        file_unique_id="sticker-1",
+        file_id="file-sticker-1",
+        emoji="😹",
+        set_name="CatPack",
+        width=512,
+        height=512,
+        is_animated=False,
+        is_video=False,
+    ):
+        return SimpleNamespace(
+            file_unique_id=file_unique_id,
+            file_id=file_id,
+            emoji=emoji,
+            set_name=set_name,
+            width=width,
+            height=height,
+            is_animated=is_animated,
+            is_video=is_video,
         )
 
     return _make

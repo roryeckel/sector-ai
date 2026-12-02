@@ -5,7 +5,7 @@
 [![Docker](https://img.shields.io/github/v/release/roryeckel/sector-ai?label=ghcr.io&logo=docker&logoColor=white&color=2496ED)](https://github.com/roryeckel/sector-ai/pkgs/container/sector-ai)
 [![License](https://img.shields.io/github/license/roryeckel/sector-ai.svg)](https://github.com/roryeckel/sector-ai/blob/master/LICENSE)
 
-Sector AI is a Telegram bot that brings a chat model into your conversations. LangGraph orchestrates a single bounded agent over LangChain models. It can choose SVG, HTML, generated files, poll (including quiz mode), reaction, poll closing, and explicitly configured MCP tools, while keeping the existing slash commands. Uploaded documents (PDF, DOCX and text-like files) join the conversation as extracted text.
+Sector AI is a Telegram bot that brings a chat model into your conversations. LangGraph orchestrates a single bounded agent over LangChain models. It can choose SVG, HTML, generated files, stickers, poll (including quiz mode), reaction, poll closing, and explicitly configured MCP tools, while keeping the existing slash commands. Uploaded documents (PDF, DOCX and text-like files) join the conversation as extracted text. Stickers are metadata-only markers, never downloaded artwork.
 
 ## Backends
 
@@ -95,6 +95,12 @@ Telegram delivers a GIF as a short MP4 (plus a still thumbnail); the model reads
 
 Sampling requires ffmpeg (`SECTOR_AI_FFMPEG_PATH`, or `ffmpeg` on `PATH`). Without it, or for a file over `SECTOR_AI_GIF_MAX_BYTES`, a failed download, an empty download or a decode timeout, the thumbnail is kept as one still and the marker says `still preview only`; `SECTOR_AI_GIF_MAX_FRAMES=0` selects still-only deliberately. Frames count individually toward the image history and request caps. A GIF document (`image/gif`) is handled the same way. Video messages are not sampled. Media downloads (photos and GIFs alike) are bounded per loader call — two minutes each — so a stalled download records the remaining media as failed (one record per message) instead of holding the conversation lock.
 
+### Stickers
+
+Stickers join the conversation as cheap metadata, never as downloaded artwork. A sticker-only message goes through the same autoreply decision and agent turn as text, and its marker stays in history and compaction, for example `[sticker: 😹, set "CatPack", static, 512x512]`. Static, animated and video stickers are named, along with whatever emoji, set and dimensions Telegram reported; missing fields are omitted rather than invented. A replied sticker is marked in the reply metadata with its emoji, set and file ID, so a follow-up can send that exact sticker without fetching the image again.
+
+`send_sticker` re-sends a sticker this conversation already saw, selected by its Telegram message ID. It takes no file ID from the model, refuses a sticker from another chat, and records a receipt with the source message, file ID, emoji, set and format. `generate_sticker` asks the existing SVG generator for one centered subject with thick outlines, flat colors, a transparent background and no text, then encodes the result as a 512 px static sticker under 512 KB and sends it. Rendering or encoding failures happen before any Telegram send, so nothing is delivered. A delivered sticker receipt says it is already visible and must not be repeated; an uncertain send is never retried automatically.
+
 ### Documents
 
 PDF, DOCX and text-like files (plain text, Markdown, source code, CSV/TSV, JSON) join the conversation as extracted text. The bot downloads the file, extracts its text, and stores a record beside the message; the marker describes the file and the extracted text follows the caption in the prompt:
@@ -108,7 +114,7 @@ testuser: Summarize section 2.
 [end of extracted text from report.pdf #3f9c2a7b1d4e6f80]
 ```
 
-The fence lines carry a random tag drawn when the file is extracted, and only the closing line with the matching tag ends the text, so a file cannot close its own fence: it would have to guess the tag. As defense in depth, a line in the text that imitates one of the bot's own markers — its first visible character an opening bracket (look-alikes and invisible prefixes included) followed by a marker word such as `telegram`, `document`, `photo`, `gif`, `voice` or `end of extracted text` and then more text, as every real marker has (case, fullwidth letters, invisible padding and dash look-alikes included) — has that leading bracket turned into a parenthesis, so the text cannot pose as the `[telegram ...]` envelope or a media marker either. Ordinary bracketed lines (TOML tables such as `[telegram]` or `[tool.ruff]`, JSON arrays, Markdown links such as `[Document](url)`, log levels) are left exactly as they are; a line like `[Photo: Reuters]` that has a real marker's shape is the exception.
+The fence lines carry a random tag drawn when the file is extracted, and only the closing line with the matching tag ends the text, so a file cannot close its own fence: it would have to guess the tag. As defense in depth, a line in the text that imitates one of the bot's own markers — its first visible character an opening bracket (look-alikes and invisible prefixes included) followed by a marker word such as `telegram`, `document`, `photo`, `gif`, `sticker`, `voice` or `end of extracted text` and then more text, as every real marker has (case, fullwidth letters, invisible padding and dash look-alikes included) — has that leading bracket turned into a parenthesis, so the text cannot pose as the `[telegram ...]` envelope or a media marker either. Ordinary bracketed lines (TOML tables such as `[telegram]` or `[tool.ruff]`, JSON arrays, Markdown links such as `[Document](url)`, log levels) are left exactly as they are; a line like `[Photo: Reuters]` that has a real marker's shape is the exception.
 
 The allowlist covers `.pdf` (a real PDF reader must be able to open it), DOCX (verified as a ZIP with a `word/document.xml` body), and text-like extensions — `.txt`, `.log`, `.md`, `.csv`, `.tsv`, `.json`, code and configuration files; a recognized extension decides, and only a missing or unrecognized one falls back to the MIME type (`text/*` and a few structured types). Anything else is recorded with a `[document: archive.zip: file type not supported]` marker, so the model knows a file was sent and can say so; no download is attempted for it.
 
@@ -122,7 +128,7 @@ The bot POSTs the original bytes to `{base_url}/audio/transcriptions` (`/v1` is 
 
 ### Agent and tool-aware history
 
-Ask naturally for a drawing, page, poll, quiz, reaction, or a generated file; a tool-capable model can choose the appropriate capability itself. `send_file` delivers generated CSV, TSV, JSON, Markdown or plain-text files as documents: the model provides the complete file content, the filename must use an allowed extension, JSON is validated before sending, and the delivery receipt tells the model the file is already visible so it does not repeat the contents. There is no outbound PDF: PDFs need a layout engine, and `generate_html` already produces a printable page. `/svg`, `/html`, `/poll`, `/quiz`, and `/topic` explicitly select the generation capabilities, `/stoppoll` closes a poll directly, and all of them work even with autoreply disabled or a model that cannot call tools.
+Ask naturally for a drawing, page, poll, quiz, reaction, sticker or a generated file; a tool-capable model can choose the appropriate capability itself. `send_file` delivers generated CSV, TSV, JSON, Markdown or plain-text files as documents: the model provides the complete file content, the filename must use an allowed extension, JSON is validated before sending, and the delivery receipt tells the model the file is already visible so it does not repeat the contents. `send_sticker` re-sends a sticker already seen in the conversation, and `generate_sticker` creates a static sticker through the SVG pipeline. There is no outbound PDF: PDFs need a layout engine, and `generate_html` already produces a printable page. `/svg`, `/html`, `/poll`, `/quiz`, and `/topic` explicitly select the generation capabilities, `/stoppoll` closes a poll directly, and all of them work even with autoreply disabled or a model that cannot call tools.
 
 Generated content and reaction receipts enter the conversation history: exact poll questions/options (including quiz answer keys), SVG source, HTML source, reaction emoji and target, and delivery outcomes. Follow-up messages can refer to those outputs, including outputs requested through commands. Other content commands also record their requests and replies. History is isolated by chat and forum topic, compacted as it fills, and kept in process memory only. Long replies, including continuation chunks, stay in the originating forum topic.
 
@@ -206,7 +212,7 @@ Below is a summary of each command:
 - **Usage**: `/compact`
 
 ### Toggle Automatic Replies (`/autoreply`)
-- **Description**: Enables or disables automatic replies triggered by the LLM decision. When enabled, the bot decides whether to respond to each message, photos included.
+- **Description**: Enables or disables automatic replies triggered by the LLM decision. When enabled, the bot decides whether to respond to each message, photos and stickers included.
 - **Usage**: `/autoreply` to toggle the feature
 
 ### Reset Chat Context (`/clear`)

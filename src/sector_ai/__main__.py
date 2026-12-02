@@ -67,6 +67,7 @@ from .poll import poll_cmd, quiz_cmd, stop_poll_cmd
 from .rate_limit import OutboundRateLimiter
 from .sector_context import SectorContext
 from .settings import LLM_PROVIDERS, LOG_LEVELS, Settings
+from .stickers import handle_sticker
 from .summarize import summarize_cmd
 from .tokens import tokens_cmd
 from .topic import topic_poll_cmd
@@ -379,6 +380,9 @@ def main(argv: list[str] | None = None) -> None:
     # Voice notes and audio files are transcribed by a separate
     # OpenAI-compatible endpoint and join the same agent turn as text.
     application.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_audio, block=False))
+    # Stickers join the same agent turn as metadata-only markers; their
+    # artwork is never downloaded.
+    application.add_handler(MessageHandler(filters.Sticker.ALL, handle_sticker, block=False))
     application.add_handler(MessageHandler(CHAT_EVENT_FILTER, handle_chat_event, block=False))
     application.add_handler(PollHandler(handle_poll_result, block=False))
     application.add_handler(PollAnswerHandler(handle_poll_answer, block=False))

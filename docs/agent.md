@@ -7,23 +7,22 @@ agents, durable checkpoints, or separate long-term memory database.
 ## Commands and conversation history
 
 The model may select `generate_svg`, `generate_html`, `create_poll`, `stop_poll`,
-`react_to_message`, or `send_file` without a slash command. The generation
-capabilities produce **and deliver** their outputs; `stop_poll` closes an open
-poll this bot posted in the conversation (the newest open one, or a specific
-poll message ID) and reports the final totals; `react_to_message` sets one
-standard Telegram reaction and never sends text; `send_file` delivers generated
-CSV, TSV, JSON, Markdown or plain-text files as documents. A successful delivery
-receipt states that the content is already visible and that the question/options,
-image, page or file must not be repeated, quoted or re-listed by the model, so
-the same poll or artifact is not sent twice in text. A quiz delivery receipt
-additionally forbids revealing the correct answers in the reply. Results from
-other tools, including MCP tools, were not delivered to the chat; the model is
-told to relay what matters from them unless their result says otherwise. `/svg`, `/html`, and `/poll`
+`react_to_message`, `send_file`, `send_sticker`, or `generate_sticker` without a slash command. The generation
+capabilities produce **and deliver** their outputs; `stop_poll` closes an open poll this bot posted in the
+conversation (the newest open one, or a specific poll message ID) and reports the final totals;
+`react_to_message` sets one standard Telegram reaction and never sends text; `send_file` delivers generated
+CSV, TSV, JSON, Markdown or plain-text files as documents. `send_sticker` re-sends a sticker already observed in
+the conversation by its message ID; `generate_sticker` creates and delivers a static sticker image. A successful
+delivery receipt states that the content is already visible and that the question/options, image, page, file or
+sticker must not be repeated, quoted or re-listed by the model, so the same poll, artifact or sticker is not sent
+twice in text. A quiz delivery receipt additionally forbids revealing the correct answers in the reply. Results
+from other tools, including MCP tools, were not delivered to the chat; the model is told to relay what matters
+from them unless their result says otherwise. `/svg`, `/html`, and `/poll`
 select the generators directly; `/quiz` selects the poll generator with quiz
 mode forced;
 `/stoppoll` closes the newest open poll (or a message ID) without a model call;
 `/topic` shares poll generation with a context-based
-prompt. Reactions have no command. Commands bypass engagement and do not need
+prompt. Reactions and stickers have no command. Commands bypass engagement and do not need
 native model tool calling.
 
 Requests, assistant tool calls, and matching tool results share one conversation
@@ -114,9 +113,9 @@ username exists to recover. Reply targets include their sender, timestamp and up
 600 characters of text/caption, even for replies to other people, other chats, other
 topics or messages outside retained history. Cross-chat targets carry the source
 chat and sender, but Telegram sends no text for them; a quoted reply records the
-quoted text, and a replied photo is marked but not downloaded. The bot does not
-fetch the entire reply chain. Assistant replies and tool events also carry
-timestamps. Compaction is instructed to preserve important dates and reply
+quoted text, a replied photo is marked but not downloaded, and a replied sticker
+is marked with its emoji, set and file ID. The bot does not fetch the entire
+reply chain. Assistant replies and tool events also carry timestamps. Compaction is instructed to preserve important dates and reply
 relationships, but cannot guarantee verbatim retention of every metadata field.
 
 Assistant messages are shown to the model without their own `[telegram ...]`
@@ -424,6 +423,39 @@ a `video_url` part. Sending more frames costs prompt tokens linearly and gives
 diminishing returns; four to eight frames already distinguish a short action,
 while twelve to sixteen mostly add tokens.
 
+## Stickers
+
+A sticker is a user message with no text and no pixels the model reads. Inbound
+stickers are recorded as metadata only and rendered as one bounded marker, for
+example `[sticker: 😹, set "CatPack", static, 512x512]`. Static, animated and
+video stickers are named; missing emoji, set names and dimensions are omitted or
+shown as `unknown size` rather than invented. The marker reaches engagement,
+history, compaction, token estimates and later turns like a photo marker, so a
+sticker-only message still triggers the normal decision and agent turn. No
+sticker image is downloaded, which keeps history and compaction cheap. Reply
+metadata marks a replied sticker with its emoji, set and file ID, and the
+replied-to message is also checked directly when an outbound tool resolves it.
+An edit that replaces or removes a sticker rebuilds the marker from the edited
+message and appends a correction event with `sticker_replaced`.
+
+`send_sticker` takes a Telegram message ID, never an arbitrary file ID. It
+resolves the sticker from the current reply target or from retained history in
+the same chat/topic, refuses a sticker that belongs to another chat, and sends it
+with `reply_sticker`. A delivered receipt records the source message ID, file
+ID, emoji, set name and animated/video/static format, and says the sticker is
+already visible so the model must not repeat or describe it. A timeout, network
+failure or interruption after the send starts is uncertain and blocks further
+tools for that turn; there is no automatic replay.
+
+`generate_sticker` reuses the SVG generator, repair loop and validation, asking
+the model for one centered subject, thick outlines, flat colors, a transparent
+background and no text. The rendered image is fitted to a 512 px long side (the
+other side at most 512), encoded as WebP under 512 KB, and only then sent with
+`reply_sticker`. A render or encode failure returns an error and sends nothing.
+A successful receipt carries a bounded SVG source, the delivered message
+reference and an "already visible" note. Generated stickers are always static.
+There is no `/sticker` command; the tools are autonomous only.
+
 ## Documents
 
 PDF, DOCX and text-like files (plain text, Markdown, source code, CSV/TSV, JSON)
@@ -465,7 +497,7 @@ marker. As defense in depth, a line that imitates one of the bot's own markers
 — its first visible character an opening bracket (skipping whitespace,
 zero-width and format characters, combining marks and blank-rendering letters,
 and counting look-alike brackets), followed by a marker word (`telegram`,
-`document`, `photo`, `gif`, `voice`, `audio`, `extracted text`, `end of
+`document`, `photo`, `gif`, `voice`, `audio`, `sticker`, `extracted text`, `end of
 extracted text`, `message edited`, `non-text`, `truncated`) and then more text,
 as every real marker has, or by a compaction role label (`[human] `, `[ai] `,
 `[system] `, `[tool] `) — has that leading bracket turned into a parenthesis.
@@ -786,6 +818,15 @@ NUL-containing content) return an error to the model before any side effect,
 so a corrected second attempt is possible. The file carries no caption: the
 receipt states that the file is already visible and that its contents must
 not be repeated or restated.
+
+Sticker sends follow the same side-effect rules. `send_sticker` resolves only a
+sticker retained in this conversation (or the current reply target) and never a
+file ID supplied by the model; a sticker from another chat is refused.
+`generate_sticker` validates and encodes the 512 px/512 KB image before its send
+starts, so a render failure is an ordinary error with nothing delivered. A
+network failure or timeout after either send starts is uncertain and is not
+retried automatically. `send_sticker` reads metadata records only and never
+downloads the sticker artwork.
 
 Once the bot decides to respond (never while it is still deciding whether to),
 the chat shows Telegram's typing indicator until the turn ends. No placeholder

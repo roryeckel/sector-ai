@@ -32,7 +32,9 @@ from .history import plain_history
 from .logging_utils import redact_for_user
 from .message_text import message_refused, message_text
 from .poll_tracking import find_open_poll, track_delivered_poll
+from .prompts import STICKER_ART_DIRECTION
 from .reactions import reaction_tool
+from .stickers import MAX_STICKER_SIDE, resolve_sticker, sticker_image, sticker_media_record
 from .tools import AgentTool
 from .usage import record_usage
 
@@ -349,7 +351,7 @@ def normalize_poll_controls(controls) -> dict | None:
 
 
 async def generate_output(
-    kind: str, prompt: str, context, model, *, topic=False, poll_controls=None
+    kind: str, prompt: str, context, model, *, topic=False, poll_controls=None, svg_size=None
 ) -> GeneratedOutput:
     if kind == "poll" and poll_controls:
         if topic:
@@ -490,7 +492,7 @@ async def generate_output(
             validate_svg(source)
             from .coding import render_svg_png
 
-            png = await asyncio.to_thread(render_svg_png, source, context.chat_svg_size)
+            png = await asyncio.to_thread(render_svg_png, source, svg_size or context.chat_svg_size)
             return GeneratedOutput(kind, {"svg": source}, prompt, png)
         except Exception as error:
             if attempt == 2:
@@ -520,6 +522,10 @@ def telegram_references(message) -> dict:
         file_id = getattr(photos[-1], "file_id", None)
         if isinstance(file_id, str):
             references["file_id"] = file_id
+    sticker = getattr(message, "sticker", None)
+    sticker_id = getattr(sticker, "file_id", None)
+    if isinstance(sticker_id, str):
+        references["file_id"] = sticker_id
     return references
 
 
@@ -979,6 +985,220 @@ POLL_TOOL_PARAMETERS = {
     "additionalProperties": False,
 }
 
+SEND_STICKER_TOOL_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "message_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Telegram message ID of a sticker already seen in this conversation.",
+        },
+    },
+    "required": ["message_id"],
+    "additionalProperties": False,
+}
+
+GENERATE_STICKER_TOOL_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "prompt": {"type": "string", "minLength": 1, "maxLength": 16000},
+        "emoji": {
+            "type": "string",
+            "maxLength": 16,
+            "description": "Optional emoji for the delivered sticker.",
+        },
+    },
+    "required": ["prompt"],
+    "additionalProperties": False,
+}
+
+
+def sticker_emoji(value) -> tuple[str | None, str | None]:
+    """Validate the optional emoji a generated sticker is sent with."""
+    if value is None or value == "":
+        return None, None
+    if not isinstance(value, str):
+        return None, "emoji must be one emoji character."
+    cleaned = value.strip()
+    if not cleaned:
+        return None, None
+    if len(cleaned) > 16 or any(ord(character) < 32 for character in cleaned):
+        return None, "emoji must be one short emoji without control characters."
+    return cleaned, None
+
+
+async def deliver_sticker(
+    context,
+    update,
+    sticker,
+    *,
+    emoji=None,
+    set_name=None,
+    sticker_type=None,
+    source_message_id=None,
+    source=None,
+) -> dict:
+    """One sticker send attempt; uncertainty rules match the other artifacts."""
+    result = {"kind": "sticker", "status": "delivery_pending"}
+    if source_message_id is not None:
+        result["message_id"] = source_message_id
+    if isinstance(sticker, str) and sticker:
+        result["file_id"] = sticker
+    if emoji:
+        result["emoji"] = emoji
+    if set_name:
+        result["set_name"] = set_name
+    if sticker_type:
+        result["sticker_type"] = sticker_type
+    if source:
+        result["source"] = source
+    # From here a timeout may mean Telegram got it; before, nothing was sent.
+    context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
+    try:
+        sent = await update.effective_message.reply_sticker(sticker=sticker, emoji=emoji or None)
+    except asyncio.CancelledError:
+        # Persist this before propagating a run-level timeout/cancellation.
+        result.update(status="delivery_uncertain", error="Delivery was interrupted; do not automatically resend.")
+        context.conversation_data["interrupted_delivery"] = {
+            "tool_call_id": context.conversation_data.get("active_tool_call_id"),
+            "result": result,
+        }
+        raise
+    except BadRequest as error:
+        message = redact_for_user(str(error), context.settings)
+        logger.warning("Telegram sticker delivery failed: %s", message)
+        result.update(status="delivery_failed", error=message)
+    except NetworkError as error:
+        logger.warning(
+            "Telegram sticker delivery was uncertain: %s",
+            redact_for_user(str(error), context.settings),
+        )
+        result.update(status="delivery_uncertain", error="Sticker delivery is uncertain; do not automatically resend.")
+    except Exception as error:
+        message = redact_for_user(str(error), context.settings)
+        logger.warning("Telegram sticker delivery failed: %s", message)
+        result.update(status="delivery_failed", error=message)
+    else:
+        # Telegram accepted it. Bookkeeping must never turn that into a
+        # reported failure, which could make the model send it again.
+        result.update(
+            status="delivered",
+            note=(
+                "Delivered as a sticker in this chat; the sticker is already visible. "
+                "Do not repeat, describe or re-render it in your reply."
+            ),
+        )
+        try:
+            sent_sticker = getattr(sent, "sticker", None)
+            sent_record = sticker_media_record(sent_sticker) if sent_sticker is not None else None
+            if sent_record:
+                for key in ("file_id", "emoji", "set_name", "sticker_type"):
+                    if sent_record.get(key):
+                        result[key] = sent_record[key]
+            context.remember_sent(sent)
+            result["telegram"] = telegram_references(sent)
+        except Exception:
+            logger.exception("Recording a delivered sticker failed")
+    # The outcome is known now (a cancellation skips this on purpose).
+    context.conversation_data.pop("side_effect_started", None)
+    return result
+
+
+def send_sticker_tool(update, context) -> AgentTool:
+    """The send-sticker tool: replay one sticker observed in this conversation."""
+
+    async def invoke(arguments):
+        message_id = arguments.get("message_id")
+        if type(message_id) is not int or message_id < 1:
+            return {"status": "error", "error": "message_id must be a positive integer."}
+        record, error = resolve_sticker(context, update, message_id)
+        if error:
+            return {"status": "error", "error": error}
+        file_id = record.get("file_id")
+        if not isinstance(file_id, str) or not file_id:
+            return {"status": "error", "error": "That sticker cannot be re-sent; Telegram did not retain a file ID."}
+        return await deliver_sticker(
+            context,
+            update,
+            file_id,
+            emoji=record.get("emoji"),
+            set_name=record.get("set_name"),
+            sticker_type=record.get("sticker_type") or "static",
+            source_message_id=message_id,
+        )
+
+    return AgentTool(
+        "send_sticker",
+        (
+            "Re-send a sticker already seen in this conversation by its Telegram message ID. Arbitrary "
+            "file IDs and stickers from another chat are refused. It is delivered and already visible; do "
+            "not repeat or describe it."
+        ),
+        SEND_STICKER_TOOL_PARAMETERS,
+        invoke,
+        context.settings.tool_timeout,
+        marks_side_effects=True,
+    )
+
+
+def generate_sticker_tool(update, context, model) -> AgentTool:
+    """The generate-sticker tool: SVG generation delivered as a static sticker."""
+
+    async def invoke(arguments):
+        prompt = arguments.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return {"status": "error", "error": "prompt must be nonempty text."}
+        emoji, emoji_error = sticker_emoji(arguments.get("emoji"))
+        if emoji_error:
+            return {"status": "error", "error": emoji_error}
+        try:
+            output = await generate_output(
+                "svg",
+                STICKER_ART_DIRECTION + prompt.strip(),
+                context,
+                model,
+                svg_size=MAX_STICKER_SIDE,
+            )
+        except UserFacingError as error:
+            return {"status": "error", "error": str(error)}
+        except Exception as error:
+            logger.warning("Sticker generation failed: %s", redact_for_user(str(error), context.settings))
+            return {"status": "error", "error": "Sticker generation failed; nothing was sent."}
+        try:
+            rendered = await asyncio.to_thread(sticker_image, output.png)
+        except Exception as error:
+            # Validation happened before any send: a bad render or encoding is
+            # an ordinary error, not an uncertain delivery.
+            logger.warning("Could not render a sticker: %s", redact_for_user(str(error), context.settings))
+            return {
+                "status": "error",
+                "error": "The sticker could not be rendered as a 512 px image under 512 KB; nothing was sent.",
+            }
+        source = output.content.get("svg")
+        if isinstance(source, str):
+            source = source[: context.settings.tool_result_max_chars // 2]
+        return await deliver_sticker(
+            context,
+            update,
+            rendered,
+            emoji=emoji,
+            sticker_type="static",
+            source=source,
+        )
+
+    return AgentTool(
+        "generate_sticker",
+        (
+            "Generate and send a static sticker: one centered subject, thick outlines, flat colors, "
+            "transparent background, no text. It is delivered and already visible; do not repeat or "
+            "regenerate it."
+        ),
+        GENERATE_STICKER_TOOL_PARAMETERS,
+        invoke,
+        context.settings.tool_timeout,
+        marks_side_effects=True,
+    )
+
 
 def builtin_tools(update, context, model, *, topic=False) -> list[AgentTool]:
     tools = []
@@ -1043,4 +1263,6 @@ def builtin_tools(update, context, model, *, topic=False) -> list[AgentTool]:
     tools.append(stop_poll_tool(update, context))
     tools.append(reaction_tool(update, context))
     tools.append(send_file_tool(update, context))
+    tools.append(send_sticker_tool(update, context))
+    tools.append(generate_sticker_tool(update, context, model))
     return tools

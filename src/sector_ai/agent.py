@@ -32,6 +32,7 @@ from .images import describe_pending_images, image_mode, load_photos
 from .logging_utils import user_error_text
 from .mcp_tools import MCPRegistry
 from .prompts import AGENT_SYSTEM_PROMPT
+from .stickers import sticker_record
 from .streaming_handler import LazyReply, handle_streaming_response
 from .tools import result_content
 from .typing_indicator import typing
@@ -83,6 +84,7 @@ async def run_agent(
     animations=None,
     audios=None,
     documents=None,
+    stickers=None,
     debounce=False,
     engage=None,
     edited=False,
@@ -95,10 +97,11 @@ async def run_agent(
     transcript as photos. ``audios`` lists voice/audio messages; their
     transcripts (or an "unavailable" marker) join it as text. ``documents``
     lists document messages; their extracted text (or a failure marker) joins
-    it as text. ``debounce`` lets a newer relevant message cancel this turn
-    while it has not sent anything yet (see :mod:`sector_ai.debounce`).
-    ``engage`` skips the engagement decision. ``edited`` runs a turn for an
-    edit that restarted one.
+    it as text. ``stickers`` lists sticker messages; their metadata markers join
+    it as text, and no artwork is downloaded. ``debounce`` lets a newer relevant
+    message cancel this turn while it has not sent anything yet (see
+    :mod:`sector_ai.debounce`). ``engage`` skips the engagement decision.
+    ``edited`` runs a turn for an edit that restarted one.
     """
     if is_message_edit(update) and not edited:
         from .chat_events import handle_message_edit
@@ -134,6 +137,7 @@ async def run_agent(
             animations=animations,
             audios=audios,
             documents=documents,
+            stickers=stickers,
             engage=engage,
         )
     finally:
@@ -156,6 +160,7 @@ async def _run_turn(
     animations,
     audios,
     documents,
+    stickers,
     engage,
 ) -> None:
     async with context.conversation_lock:
@@ -290,6 +295,18 @@ async def _run_turn(
                                 documents_records[position] = loaded[0] if loaded else None
                     edits = turn.edits if turn is not None else {}
                     latest = edits.get(getattr(message, "message_id", None), message)
+                sticker_records = []
+                if stickers:
+                    # No download: a sticker's marker is built from the message
+                    # that ingestion is about to store, including its edited
+                    # version when an edit arrived while the turn waited.
+                    for item in stickers:
+                        candidate = edits.get(getattr(item, "message_id", None), item)
+                        if getattr(candidate, "message_id", None) == getattr(message, "message_id", None):
+                            candidate = message
+                        record = sticker_record(candidate)
+                        if record:
+                            sticker_records.append(record)
                 context.save_user_message(
                     message,
                     include_command=include_command,
@@ -299,6 +316,7 @@ async def _run_turn(
                     # rest, None keeps the derived metadata-only marker.
                     audios=audios_records if audios else None,
                     documents=[record for record in documents_records if record is not None] if documents else None,
+                    stickers=sticker_records or None,
                 )
             debounce_turns.mark_stored(turn)
             return {"accepted": accepted}
