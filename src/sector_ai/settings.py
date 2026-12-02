@@ -29,6 +29,7 @@ from .prompts import (
     DEFAULT_SYSTEM_PROMPT,
     EMOJI_SYSTEM_PROMPT,
     HTML_SYSTEM_PROMPT,
+    STICKER_VISION_SYSTEM_PROMPT,
     SUMMARIZATION_SYSTEM_PROMPT,
     SVG_SYSTEM_PROMPT,
     TOPIC_POLL_SYSTEM_PROMPT,
@@ -73,6 +74,7 @@ class SystemPrompts(BaseModel):
     decide: str = DECIDE_SYSTEM_PROMPT
     decide_autoreply: str = DECIDE_AUTOREPLY_SYSTEM_PROMPT
     vision: str = VISION_SYSTEM_PROMPT
+    sticker_vision: str = STICKER_VISION_SYSTEM_PROMPT
 
 
 class Settings(BaseSettings):

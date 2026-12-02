@@ -7,20 +7,21 @@ agents, durable checkpoints, or separate long-term memory database.
 ## Commands and conversation history
 
 The model may select `generate_svg`, `generate_html`, `create_poll`, `stop_poll`,
-`react_to_message`, `send_file`, `send_sticker`, `generate_sticker`, `send_voice`, or `offer_actions` without a slash
-command. The generation capabilities produce **and deliver** their outputs; `stop_poll` closes an open poll this bot
-posted in the conversation (the newest open one, or a specific poll message ID) and reports the final totals;
-`react_to_message` sets one standard Telegram reaction and never sends text; `send_file` delivers generated
+`react_to_message`, `send_file`, `send_sticker`, `generate_sticker`, `describe_sticker`, `send_voice`, or `offer_actions`
+without a slash command. The generation capabilities produce **and deliver** their outputs; `stop_poll` closes an open
+poll this bot posted in the conversation (the newest open one, or a specific poll message ID) and reports the final
+totals; `react_to_message` sets one standard Telegram reaction and never sends text; `send_file` delivers generated
 CSV, TSV, JSON, Markdown or plain-text files as documents. `send_sticker` re-sends a sticker already observed in the
-conversation by its message ID; `generate_sticker` creates and delivers a static sticker image; `send_voice` speaks
-its text through the separate speech endpoint and delivers it as a voice note (or an audio file when conversion is
-unavailable); `offer_actions` chooses the inline buttons for the reply the model is about to write and never sends
-text itself. A successful delivery receipt states that the content is already visible and that the question/options,
-image, page, file, sticker or voice note must not be repeated, quoted or re-listed by the model, so the same poll,
-artifact, sticker or spoken reply is not sent twice in text. The voice receipt says the audio is delivered and that
-the spoken text need not be repeated. A quiz delivery receipt additionally forbids revealing the correct answers in
-the reply. Results from other tools, including MCP tools, were not delivered to the chat; the model is told to relay
-what matters from them unless their result says otherwise. `/svg`, `/html`, and `/poll`
+conversation by its message ID; `generate_sticker` creates and delivers a static sticker image; `describe_sticker`
+downloads and describes one sticker only when its artwork matters; `send_voice` speaks its text through the separate
+speech endpoint and delivers it as a voice note (or an audio file when conversion is unavailable); `offer_actions`
+chooses the inline buttons for the reply the model is about to write and never sends text itself. A successful delivery
+receipt states that the content is already visible and that the question/options, image, page, file, sticker or voice
+note must not be repeated, quoted or re-listed by the model, so the same poll, artifact, sticker or spoken reply is not
+sent twice in text. The voice receipt says the audio is delivered and that the spoken text need not be repeated. A
+quiz delivery receipt additionally forbids revealing the correct answers in the reply. Results from other tools,
+including MCP tools, were not delivered to the chat; the model is told to relay what matters from them unless their
+result says otherwise. `/svg`, `/html`, and `/poll`
 select the generators directly; `/quiz` selects the poll generator with quiz
 mode forced;
 `/stoppoll` closes the newest open poll (or a message ID) without a model call;
@@ -176,7 +177,7 @@ username exists to recover. Reply targets include their sender, timestamp and up
 topics or messages outside retained history. Cross-chat targets carry the source
 chat and sender, but Telegram sends no text for them; a quoted reply records the
 quoted text, a replied photo is marked but not downloaded, and a replied sticker
-is marked with its emoji, set and file ID. The bot does not fetch the entire
+is marked with its emoji and set (its file ID stays in the internal record). The bot does not fetch the entire
 reply chain. Assistant replies and tool events also carry timestamps. Compaction is instructed to preserve important dates and reply
 relationships, but cannot guarantee verbatim retention of every metadata field.
 
@@ -487,18 +488,19 @@ while twelve to sixteen mostly add tokens.
 
 ## Stickers
 
-A sticker is a user message with no text and no pixels the model reads. Inbound
-stickers are recorded as metadata only and rendered as one bounded marker, for
+A sticker is a user message with no text and, until the model asks for it, no pixels.
+Inbound stickers are recorded as metadata only and rendered as one bounded marker, for
 example `[sticker: 😹, set "CatPack", static, 512x512]`. Static, animated and
 video stickers are named; missing emoji, set names and dimensions are omitted or
 shown as `unknown size` rather than invented. The marker reaches engagement,
 history, compaction, token estimates and later turns like a photo marker, so a
 sticker-only message still triggers the normal decision and agent turn. No
-sticker image is downloaded, which keeps history and compaction cheap. Reply
-metadata marks a replied sticker with its emoji, set and file ID, and the
-replied-to message is also checked directly when an outbound tool resolves it.
-An edit that replaces or removes a sticker rebuilds the marker from the edited
-message and appends a correction event with `sticker_replaced`.
+sticker image is downloaded during ingestion, which keeps history and compaction
+cheap. Reply metadata marks a replied sticker with its emoji and set; its file ID
+stays in the internal record, and the replied-to message is also checked directly
+when a tool resolves it. An edit that replaces or removes a sticker rebuilds the
+marker from the edited message and appends a correction event with
+`sticker_replaced`.
 
 `send_sticker` takes a Telegram message ID, never an arbitrary file ID. It
 resolves the sticker from the current reply target or from retained history in
@@ -517,6 +519,21 @@ other side at most 512), encoded as WebP under 512 KB, and only then sent with
 A successful receipt carries a bounded SVG source, the delivered message
 reference and an "already visible" note. Generated stickers are always static.
 There is no `/sticker` command; the tools are autonomous only.
+
+`describe_sticker` is the on-demand exception to the metadata-only rule. It is
+offered only when image input is available (`image_mode` is `native` or
+`describe`) and takes a sticker's Telegram message ID. It resolves the sticker in
+the same chat/topic, downloads only that file, and asks the vision path to
+describe it. A static sticker is converted to a 512 px JPEG. A video sticker is
+downloaded and sampled into evenly spaced frames with the same ffmpeg path and
+`SECTOR_AI_GIF_*` frame, size, byte and timeout caps as a GIF. An animated TGS
+sticker is gzipped Lottie JSON rather than video, so ffmpeg cannot sample it:
+the tool uses Telegram's still preview and the prompt explicitly says the motion
+was not decoded. The vision call uses the configured `SECTOR_AI_VISION_MODEL` in
+describe mode and the main model in native mode, with the
+`SECTOR_AI_SYSTEM_PROMPTS__STICKER_VISION` prompt. Descriptions are cached by
+sticker identity in a bounded process-local cache, and a successful result is
+labelled as an image model's observation rather than direct pixels.
 
 ## Documents
 
@@ -937,6 +954,14 @@ starts, so a render failure is an ordinary error with nothing delivered. A
 network failure or timeout after either send starts is uncertain and is not
 retried automatically. `send_sticker` reads metadata records only and never
 downloads the sticker artwork.
+
+`describe_sticker` downloads only the requested sticker, before any Telegram
+send, so it has no delivery side effect. A failed download, an empty/oversized
+file, a decode failure or a failed vision call returns an error; it never sends
+a partial sticker or description. Static and still-preview downloads are capped
+at 2 MB; video sampling obeys `SECTOR_AI_GIF_MAX_BYTES`, the frame count and the
+ffmpeg timeout. Without a still preview, an animated TGS sticker is reported as
+undescribable rather than pretending its Lottie animation was seen.
 
 `send_voice` has the same generation-before-delivery split: the speech request,
 response validation and any ffmpeg conversion finish before the side-effect

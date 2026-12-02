@@ -469,7 +469,13 @@ def make_sticker():
         height=512,
         is_animated=False,
         is_video=False,
+        thumbnail_file_id=None,
     ):
+        thumbnail = (
+            SimpleNamespace(file_id=thumbnail_file_id, width=width, height=height)
+            if thumbnail_file_id is not None
+            else None
+        )
         return SimpleNamespace(
             file_unique_id=file_unique_id,
             file_id=file_id,
@@ -479,6 +485,7 @@ def make_sticker():
             height=height,
             is_animated=is_animated,
             is_video=is_video,
+            thumbnail=thumbnail,
         )
 
     return _make

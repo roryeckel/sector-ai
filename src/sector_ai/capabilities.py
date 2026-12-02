@@ -30,6 +30,7 @@ from .documents import flatten_name_text
 from .errors import UserFacingError
 from .gifs import find_ffmpeg
 from .history import plain_history
+from .images import image_mode
 from .interactions import reply_delivered
 from .interactions import set_pending_actions as stage_pending_actions
 from .logging_utils import redact_for_user
@@ -46,7 +47,7 @@ from .speech import (
     speech_filename,
     synthesize,
 )
-from .stickers import MAX_STICKER_SIDE, resolve_sticker, sticker_image, sticker_media_record
+from .stickers import MAX_STICKER_SIDE, describe_sticker, resolve_sticker, sticker_image, sticker_media_record
 from .tools import AgentTool
 from .usage import record_usage
 
@@ -1385,6 +1386,46 @@ def generate_sticker_tool(update, context, model) -> AgentTool:
     )
 
 
+def describe_sticker_tool(update, context, model) -> AgentTool:
+    """The describe-sticker tool: on-demand artwork analysis, no automatic download."""
+
+    async def invoke(arguments):
+        message_id = arguments.get("message_id")
+        if type(message_id) is not int or message_id < 1:
+            return {"status": "error", "error": "message_id must be a positive integer."}
+        record, error = resolve_sticker(context, update, message_id)
+        if error:
+            return {"status": "error", "error": error}
+        result = await describe_sticker(record, context, model)
+        if result.get("status") == "described":
+            result["message_id"] = message_id
+        return result
+
+    return AgentTool(
+        "describe_sticker",
+        (
+            "Look at a sticker already seen in this conversation, selected by its Telegram message ID, and describe "
+            "its artwork. Use when someone asks what a sticker shows or asks you to react to its content. Only that "
+            "sticker is downloaded: static stickers are read directly, video stickers are sampled like GIFs, and "
+            "animated stickers use their still preview. The result is a description, not the image."
+        ),
+        {
+            "type": "object",
+            "properties": {
+                "message_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Telegram message ID of a sticker already seen in this conversation.",
+                },
+            },
+            "required": ["message_id"],
+            "additionalProperties": False,
+        },
+        invoke,
+        context.settings.tool_timeout,
+    )
+
+
 def offer_actions_tool(update, context) -> AgentTool:
     """Stage an inline keyboard for the reply the model is about to write."""
 
@@ -1504,6 +1545,8 @@ def builtin_tools(update, context, model, *, topic=False) -> list[AgentTool]:
     tools.append(send_file_tool(update, context))
     tools.append(send_sticker_tool(update, context))
     tools.append(generate_sticker_tool(update, context, model))
+    if image_mode(context.settings) != "off":
+        tools.append(describe_sticker_tool(update, context, model))
     if speech_enabled(context.settings):
         tools.append(send_voice_tool(update, context))
     tools.append(offer_actions_tool(update, context))
