@@ -28,12 +28,22 @@ from .chat_metadata import (
 )
 from .documents import flatten_name_text
 from .errors import UserFacingError
+from .gifs import find_ffmpeg
 from .history import plain_history
 from .logging_utils import redact_for_user
 from .message_text import message_refused, message_text
 from .poll_tracking import find_open_poll, track_delivered_poll
 from .prompts import STICKER_ART_DIRECTION
 from .reactions import reaction_tool
+from .speech import (
+    VOICE_COMPATIBLE_FORMATS,
+    SpeechAudio,
+    SpeechError,
+    convert_to_voice,
+    speech_enabled,
+    speech_filename,
+    synthesize,
+)
 from .stickers import MAX_STICKER_SIDE, resolve_sticker, sticker_image, sticker_media_record
 from .tools import AgentTool
 from .usage import record_usage
@@ -829,6 +839,176 @@ def send_file_tool(update, context) -> AgentTool:
     )
 
 
+async def deliver_voice(
+    audio: SpeechAudio,
+    text: str,
+    update,
+    context,
+    *,
+    history_text: str | None = None,
+) -> dict:
+    """One send attempt for synthesized speech, as a voice note when possible.
+
+    The audio is generated before this call. The side-effect marker is set only
+    immediately before the Telegram send; from that moment a timeout may mean
+    Telegram accepted it. A non-voice format is converted to OGG/Opus with
+    ffmpeg when available; without ffmpeg, or when conversion fails, the raw
+    bytes are sent as an audio file rather than losing the reply.
+    """
+    settings = context.settings
+    audio_format = audio.format
+    data = audio.data
+    sent_as = "voice"
+    if audio_format not in VOICE_COMPATIBLE_FORMATS:
+        ffmpeg = find_ffmpeg(settings)
+        if ffmpeg is not None:
+            try:
+                converted = await asyncio.to_thread(
+                    convert_to_voice,
+                    data,
+                    audio_format,
+                    ffmpeg,
+                    timeout=min(float(getattr(settings, "speech_timeout", 60.0) or 60.0), 60.0),
+                )
+            except Exception as error:
+                # ffmpeg's stderr can name paths; only the failure kind is logged.
+                logger.warning("Voice conversion failed: %s", type(error).__name__)
+            else:
+                data, audio_format = converted, "opus"
+        if audio_format not in VOICE_COMPATIBLE_FORMATS:
+            sent_as = "audio"
+    result = {
+        "kind": "voice",
+        "text": text,
+        "model": (getattr(settings, "speech_model", "") or "").strip(),
+        "voice": (getattr(settings, "speech_voice", "") or "alloy").strip() or "alloy",
+        "format": audio_format,
+        "sent_as": sent_as,
+        "status": "delivery_pending",
+    }
+    filename = speech_filename(audio_format)
+    # From here a timeout may mean Telegram got it; before, nothing was sent.
+    context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
+    try:
+        if sent_as == "voice":
+            sent = await update.effective_message.reply_voice(voice=BytesIO(data), filename=filename)
+        else:
+            sent = await update.effective_message.reply_audio(audio=BytesIO(data), filename=filename)
+    except asyncio.CancelledError:
+        # Persist this before propagating a run-level timeout/cancellation.
+        result.update(status="delivery_uncertain", error="Delivery was interrupted; do not automatically resend.")
+        context.conversation_data["interrupted_delivery"] = {
+            "tool_call_id": context.conversation_data.get("active_tool_call_id"),
+            "result": result,
+        }
+        raise
+    except BadRequest as error:
+        message = redact_for_user(str(error), context.settings)
+        logger.warning("Telegram %s delivery failed: %s", result["kind"], message)
+        result.update(status="delivery_failed", error=message)
+    except NetworkError as error:
+        logger.warning(
+            "Telegram %s delivery was uncertain: %s",
+            result["kind"],
+            redact_for_user(str(error), context.settings),
+        )
+        result.update(status="delivery_uncertain", error="Telegram delivery is uncertain; do not automatically resend.")
+    except Exception as error:
+        message = redact_for_user(str(error), context.settings)
+        logger.warning("Telegram %s delivery failed: %s", result["kind"], message)
+        result.update(status="delivery_failed", error=message)
+    else:
+        # Telegram accepted it. Bookkeeping must never turn that into a
+        # reported failure, which could make the model send it again.
+        result.update(
+            status="delivered",
+            note=(
+                "Delivered as a voice note in this chat; the audio is already audible. Do not duplicate the spoken "
+                "text as a normal message unless you also want the written version."
+                if sent_as == "voice"
+                else "Delivered as an audio file in this chat; the audio is already available. Do not duplicate the "
+                "spoken text as a normal message unless you also want the written version."
+            ),
+        )
+        try:
+            context.remember_sent(sent)
+            references = telegram_references(sent)
+            result["telegram"] = references
+            if type(references.get("message_id")) is int:
+                result["message_id"] = references["message_id"]
+            duration = _sent_audio_duration(sent)
+            if duration is not None:
+                result["duration"] = duration
+            if history_text:
+                context.save_assistant_message(history_text, sent)
+        except Exception:
+            logger.exception("Recording a delivered voice note failed")
+    # The outcome is known now (a cancellation skips this on purpose).
+    context.conversation_data.pop("side_effect_started", None)
+    return result
+
+
+def _sent_audio_duration(message) -> float | None:
+    """The duration Telegram reported for the delivered voice/audio message."""
+    for attribute in ("voice", "audio"):
+        media = getattr(message, attribute, None)
+        duration = getattr(media, "duration", None)
+        if isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration > 0:
+            return round(float(duration), 1)
+    return None
+
+
+def send_voice_tool(update, context) -> AgentTool:
+    """The speak tool: synthesize text and deliver it as a Telegram voice note."""
+
+    async def invoke(arguments):
+        text = arguments.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return {"status": "error", "error": "text must be nonempty."}
+        if len(text) > context.settings.speech_max_chars:
+            return {
+                "status": "error",
+                "error": f"text is longer than {context.settings.speech_max_chars:,} characters.",
+            }
+        if "\x00" in text:
+            return {"status": "error", "error": "text must not contain NUL characters."}
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            return {"status": "error", "error": "text is not valid UTF-8 text."}
+        try:
+            audio = await synthesize(text, context.settings)
+        except SpeechError as error:
+            # Synthesis failed before any Telegram side effect; the detail is
+            # already redacted and names neither the endpoint nor the key.
+            return {"status": "error", "error": f"Speech synthesis failed ({error})."}
+        return await deliver_voice(audio, text, update, context)
+
+    return AgentTool(
+        "send_voice",
+        (
+            "Speak this text as a Telegram voice note in this chat; the audio is delivered, so do not duplicate it "
+            "as text unless you also want the written version."
+        ),
+        {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": context.settings.speech_max_chars,
+                    "description": "The text to speak.",
+                },
+            },
+            "required": ["text"],
+            "additionalProperties": False,
+        },
+        invoke,
+        context.settings.tool_timeout,
+        marks_side_effects=True,
+    )
+
+
 async def stop_tracked_poll(context, message_id=None, *, defer=False) -> dict:
     """Close one open poll this bot delivered in this conversation.
 
@@ -1265,4 +1445,6 @@ def builtin_tools(update, context, model, *, topic=False) -> list[AgentTool]:
     tools.append(send_file_tool(update, context))
     tools.append(send_sticker_tool(update, context))
     tools.append(generate_sticker_tool(update, context, model))
+    if speech_enabled(context.settings):
+        tools.append(send_voice_tool(update, context))
     return tools

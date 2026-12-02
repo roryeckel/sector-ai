@@ -49,6 +49,7 @@ def settings_secrets(settings: Settings | None) -> set[str]:
         settings.telegram_bot_token.get_secret_value(),
         settings.openai_api_key.get_secret_value(),
         settings.transcription_api_key.get_secret_value(),
+        settings.speech_api_key.get_secret_value(),
     }
     for name, value in settings.llm_headers.items():
         if any(word in name.lower() for word in CREDENTIAL_HEADER_WORDS):
@@ -61,6 +62,10 @@ def settings_secrets(settings: Settings | None) -> set[str]:
     transcription_key = settings.transcription_api_key.get_secret_value().strip()
     if transcription_key:
         secrets.add(transcription_key)
+    # The speech key is sent stripped too, so both forms must be redacted.
+    speech_key = settings.speech_api_key.get_secret_value().strip()
+    if speech_key:
+        secrets.add(speech_key)
     # An explicitly configured key is redacted even when it is short; only
     # empty values are ignored.
     return {secret for secret in secrets if secret}

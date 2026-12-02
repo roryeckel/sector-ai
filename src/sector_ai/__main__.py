@@ -67,6 +67,7 @@ from .poll import poll_cmd, quiz_cmd, stop_poll_cmd
 from .rate_limit import OutboundRateLimiter
 from .sector_context import SectorContext
 from .settings import LLM_PROVIDERS, LOG_LEVELS, Settings
+from .speech import speak_cmd, speech_enabled
 from .stickers import handle_sticker
 from .summarize import summarize_cmd
 from .tokens import tokens_cmd
@@ -319,6 +320,15 @@ def main(argv: list[str] | None = None) -> None:
         logger.info(
             "Voice/audio: transcribed by %s via a separate transcription endpoint", settings.transcription_model.strip()
         )
+    if not speech_enabled(settings):
+        logger.info("Voice replies: disabled (no speech endpoint configured)")
+    else:
+        logger.info(
+            "Voice replies: /speak and send_voice use %s (%s voice, %s) via a separate speech endpoint",
+            settings.speech_model.strip(),
+            settings.speech_voice,
+            settings.speech_format,
+        )
     if settings.observe_reactions or settings.observe_reaction_counts:
         kinds = []
         if settings.observe_reactions:
@@ -356,6 +366,7 @@ def main(argv: list[str] | None = None) -> None:
     application.add_handler(CommandHandler("code", code_cmd, block=False))
     application.add_handler(CommandHandler("svg", svg_cmd, block=False))
     application.add_handler(CommandHandler("html", html_cmd, block=False))
+    application.add_handler(CommandHandler("speak", speak_cmd, block=False))
     application.add_handler(CommandHandler("decide", decide_cmd, block=False))
     application.add_handler(CommandHandler("clear", clear_cmd, block=False))
     application.add_handler(CommandHandler("system", system_prompt_cmd, block=False))

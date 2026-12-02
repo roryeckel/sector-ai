@@ -254,6 +254,14 @@ class RecordingMessage:
         self._record("reply_document", (), {"document": document, **kwargs})
         return self
 
+    async def reply_voice(self, voice=None, **kwargs):
+        self._record("reply_voice", (), {"voice": voice, **kwargs})
+        return self
+
+    async def reply_audio(self, audio=None, **kwargs):
+        self._record("reply_audio", (), {"audio": audio, **kwargs})
+        return self
+
     async def reply_poll(self, question, options, **kwargs):
         self._record("reply_poll", (question, options), kwargs)
         return self

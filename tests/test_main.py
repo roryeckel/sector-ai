@@ -35,6 +35,7 @@ EXPECTED_COMMANDS = {
     "code",
     "svg",
     "html",
+    "speak",
     "decide",
     "clear",
     "system",
@@ -534,6 +535,20 @@ def test_main_cli_overrides_environment(tmp_path, monkeypatch):
     assert settings.log_level == "DEBUG"
     assert settings.llm_provider == "openai"
     assert settings.openai_base_url == "http://lmstudio:1234/v1"
+
+
+def test_main_wires_the_speech_endpoint(tmp_path, monkeypatch):
+    monkeypatch.setenv("SECTOR_AI_SPEECH_BASE_URL", "https://speak.example/v1")
+    monkeypatch.setenv("SECTOR_AI_SPEECH_MODEL", "tts-1")
+    monkeypatch.setenv("SECTOR_AI_SPEECH_VOICE", "nova")
+    monkeypatch.setenv("SECTOR_AI_SPEECH_FORMAT", "mp3")
+
+    application = _run_main(tmp_path, monkeypatch)
+
+    settings = application.bot_data["settings"]
+    assert settings.speech_model == "tts-1"
+    assert settings.speech_voice == "nova"
+    assert settings.speech_format == "mp3"
 
 
 def test_version_flag_prints_version(monkeypatch, capsys):
