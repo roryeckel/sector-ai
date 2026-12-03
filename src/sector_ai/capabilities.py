@@ -31,7 +31,7 @@ from .errors import UserFacingError
 from .gifs import find_ffmpeg
 from .history import plain_history
 from .images import image_mode
-from .interactions import reply_delivered
+from .interactions import reply_delivered, request_attach_to_delivered
 from .interactions import set_pending_actions as stage_pending_actions
 from .logging_utils import redact_for_user
 from .message_text import message_refused, message_text
@@ -1476,19 +1476,23 @@ def offer_actions_tool(update, context) -> AgentTool:
     """Stage an inline keyboard for the reply the model is about to write."""
 
     async def invoke(arguments):
-        if reply_delivered(context):
-            return {
-                "status": "error",
-                "error": (
-                    "Text was already delivered for this response, so buttons cannot be attached to it. "
-                    "Do not resend the reply; buttons can only be attached before the text is delivered."
-                ),
-            }
         raw_buttons = arguments.get("buttons")
         try:
             actions = stage_pending_actions(context, raw_buttons)
         except ValueError as error:
             return {"status": "error", "error": str(error)}
+        if reply_delivered(context):
+            # The text this response already sent is the reply; the agent puts
+            # the buttons on it once this tool batch finishes.
+            request_attach_to_delivered(context)
+            return {
+                "status": "success",
+                "buttons": [action.label for action in actions],
+                "note": (
+                    "These buttons are attached to the message you just wrote. End your turn now unless you "
+                    "have something new to say; do not mention or list the buttons."
+                ),
+            }
         return {
             "status": "success",
             "buttons": [action.label for action in actions],
@@ -1497,7 +1501,8 @@ def offer_actions_tool(update, context) -> AgentTool:
 
     return AgentTool(
         "offer_actions",
-        "Stage follow-up buttons for the reply you are about to write. Each button needs a label (1-30) and, unless "
+        "Stage follow-up buttons for your reply: the text this response already wrote, or else the reply you "
+        "write next. Each button needs a label (1-30) and, unless "
         "it deletes the reply, a prompt (1-500) saying exactly what pressing it should ask for. An optional row (1-4) "
         "puts buttons on the same line exactly as given; omit it and the bot sizes the rows to the labels and follows "
         "the rows you named.",

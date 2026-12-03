@@ -29,7 +29,13 @@ from .documents import document_record, load_documents
 from .errors import UserFacingError
 from .gifs import load_animations, message_animation
 from .images import describe_pending_images, image_mode, load_photos
-from .interactions import clear_pending_actions, interaction_instruction, interaction_registry, reset_reply_delivery
+from .interactions import (
+    clear_pending_actions,
+    interaction_instruction,
+    interaction_registry,
+    reset_reply_delivery,
+    take_attach_to_delivered,
+)
 from .logging_utils import user_error_text
 from .mcp_tools import MCPRegistry
 from .prompts import agent_system_prompt
@@ -200,6 +206,10 @@ async def _run_turn(
         bound_model = None
         # Posted on the first visible text; never an empty placeholder.
         placeholder = None
+        # The reply that carried the text of a response which also called
+        # tools, with that text: offer_actions in the same response attaches
+        # its buttons there.
+        text_reply = None
         # Accumulated over the whole turn: text or a tool can deliver, then a
         # later step may fail. Media release must not depend on the last step.
         delivered_any = False
@@ -446,8 +456,9 @@ async def _run_turn(
             return {}
 
         async def model_node(state):
-            nonlocal bound_model, placeholder, pending_message, delivered_any
+            nonlocal bound_model, placeholder, pending_message, delivered_any, text_reply
             reset_reply_delivery(context)
+            text_reply = None
             if state.get("iterations", 0) >= context.settings.agent_max_iterations:
                 text = "Stopped after reaching the configured agent iteration limit."
                 await placeholder.notify(text)
@@ -568,6 +579,8 @@ async def _run_turn(
                         call["id"] = uuid4().hex
                     used_ids.add(call["id"])
                 response.additional_kwargs["telegram"] = {"kind": "tool_call", "at": utc_now()}
+                if delivered_text and placeholder is not None and not placeholder.failed:
+                    text_reply = (placeholder, delivered_text)
                 if placeholder is not None and placeholder.message is not None:
                     # This response's visible text already has its own Telegram
                     # message. Record its ID so later target checks can tell it
@@ -600,7 +613,7 @@ async def _run_turn(
             return {"finished": True}
 
         async def tool_node(state):
-            nonlocal pending_message, delivered_any
+            nonlocal pending_message, delivered_any, text_reply
             calls = state.get("calls", 0)
             delivered = state.get("delivered", False)
             blocked = state.get("tools_blocked", False)
@@ -679,6 +692,14 @@ async def _run_turn(
             # whole batch's tool results, never between a call and its result.
             flush_deferred_poll_events(context)
             pending_message = None
+            if take_attach_to_delivered(context):
+                # offer_actions came after this response's own text: that text
+                # is the reply, so the buttons go on its last delivered part.
+                if text_reply is not None:
+                    await text_reply[0].attach_markup(text_reply[1])
+                else:
+                    clear_pending_actions(context)
+            text_reply = None
             if command:
                 last = result
                 if last.get("status") != "delivered":

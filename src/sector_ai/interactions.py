@@ -39,6 +39,7 @@ MAX_REPLY_EXCERPT = 1200
 INTERACTION_REGISTRY_KEY = "interaction_registry"
 PENDING_ACTIONS_KEY = "pending_reply_actions"
 REPLY_DELIVERED_KEY = "interaction_reply_delivered"
+ATTACH_DELIVERED_KEY = "interaction_attach_delivered"
 #: A button either runs a follow-up turn its own prompt describes, or deletes the reply.
 ALLOWED_ACTIONS = ("ask", "delete")
 
@@ -513,6 +514,22 @@ def take_pending_actions(context) -> tuple[InteractionAction, ...] | None:
 
 def clear_pending_actions(context) -> None:
     context.conversation_data.pop(PENDING_ACTIONS_KEY, None)
+    context.conversation_data.pop(ATTACH_DELIVERED_KEY, None)
+
+
+def request_attach_to_delivered(context) -> None:
+    """Ask for the staged buttons to go on text this response already sent.
+
+    A model usually writes its text and then calls ``offer_actions`` in the
+    same response. That text is the reply the buttons belong to, so the agent
+    attaches them to it once the tool batch finishes.
+    """
+    context.conversation_data[ATTACH_DELIVERED_KEY] = True
+
+
+def take_attach_to_delivered(context) -> bool:
+    """Consume the request made by :func:`request_attach_to_delivered`."""
+    return bool(context.conversation_data.pop(ATTACH_DELIVERED_KEY, None))
 
 
 def mark_reply_delivered(context) -> None:

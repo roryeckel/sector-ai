@@ -31,6 +31,7 @@ from sector_ai.interactions import (
     parse_callback,
     prepare_markup,
     set_pending_actions,
+    take_attach_to_delivered,
     take_pending_actions,
     validate_actions,
 )
@@ -1216,7 +1217,7 @@ async def test_offer_actions_in_a_real_turn_attaches_the_buttons(make_context, m
     assert take_pending_actions(context) is None
 
 
-async def test_offering_buttons_after_interim_text_is_refused(make_context, make_update, make_settings):
+async def test_buttons_offered_after_text_attach_to_that_text(make_context, make_update, make_settings):
     model = ToolModel(
         responses=[
             AIMessage(
@@ -1249,10 +1250,18 @@ async def test_offering_buttons_after_interim_text_is_refused(make_context, make
 
     await run_agent(update, context, force=True)
 
-    # The model wrote text before asking for buttons, so the offer is refused and
-    # no keyboard is attached to the already-delivered interim text.
-    assert context.bot.edit_message_reply_markup.await_count == 0
-    assert len(interaction_registry(context)) == 0
+    # Text first, then offer_actions in the same response: that text is the
+    # reply, so the buttons go on it, and the later text gets none.
+    context.bot.edit_message_reply_markup.assert_awaited_once()
+    kwargs = context.bot.edit_message_reply_markup.await_args.kwargs
+    assert [button.text for button in kwargs["reply_markup"].inline_keyboard[0]] == ["More"]
+    token = parse_callback(kwargs["reply_markup"].inline_keyboard[0][0].callback_data)[0]
+    assert interaction_registry(context).get(token).reply_text == "One moment."
+    receipt = next(
+        item for item in context.chat_message_history if getattr(item, "tool_call_id", None) == "call-interim"
+    )
+    assert "attached to the message you just wrote" in receipt.content
+    assert PENDING_ACTIONS_KEY not in context.conversation_data
 
 
 @pytest.mark.parametrize(
@@ -1287,7 +1296,7 @@ async def test_offer_actions_rejects_invalid_buttons(make_context, make_update, 
     assert PENDING_ACTIONS_KEY not in context.conversation_data
 
 
-async def test_offer_actions_refuses_after_text_was_delivered(make_context, make_update):
+async def test_offer_actions_after_delivered_text_asks_to_attach_there(make_context, make_update):
     context = make_context()
     update = make_update(text="hello")
     tool = offer_tool(context, update)
@@ -1297,8 +1306,44 @@ async def test_offer_actions_refuses_after_text_was_delivered(make_context, make
         {"buttons": [{"label": "More", "action": "ask", "prompt": "Continue with one more detail."}]}
     )
 
-    assert result["status"] == "error"
-    assert "already delivered" in result["error"]
+    assert result["status"] == "success"
+    assert "attached to the message you just wrote" in result["note"]
+    assert take_attach_to_delivered(context) is True
+    assert take_pending_actions(context) == (InteractionAction("More", "ask", "Continue with one more detail."),)
+
+
+async def test_an_attach_request_without_a_text_reply_drops_the_buttons(
+    make_context, make_update, make_settings, monkeypatch
+):
+    # The tool call comes with no text at all, but delivery was marked anyway
+    # (a defensive path): nothing to attach to, so nothing must linger.
+    model = ToolModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "offer_actions",
+                        "args": {"buttons": [{"label": "More", "action": "ask", "prompt": "Continue."}]},
+                        "id": "call-none",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            AIMessage(content=""),
+        ]
+    )
+    context = make_context(
+        model=model,
+        settings=make_settings(context_length=20000, streaming_interval_sec=999, streaming_chunk_size=999999),
+    )
+    monkeypatch.setattr("sector_ai.capabilities.reply_delivered", lambda ctx: True)
+
+    from sector_ai.agent import run_agent
+
+    await run_agent(make_update(text="hello", message_id=10), context, force=True)
+
+    assert context.bot.edit_message_reply_markup.await_count == 0
     assert PENDING_ACTIONS_KEY not in context.conversation_data
 
 

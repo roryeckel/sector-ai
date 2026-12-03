@@ -113,9 +113,11 @@ the model named; an explicit row is used as given. The
 model decides when a follow-up genuinely helps;
 setting `SECTOR_AI_REPLY_BUTTONS=false` removes the tool and every button. The
 tool sends nothing itself; its receipt says the buttons will be attached to the
-reply written next. It refuses once text from the current model response has
-already been delivered, because silently editing an already-sent message is not
-allowed. There are no URL buttons.
+reply written next. Models often write their text and call `offer_actions` in
+the same response; that text is then the reply, so the buttons go on its last
+delivered part once the tool batch finishes, and the receipt tells the model to
+end its turn without mentioning them. Buttons never attach to text from an
+earlier response. There are no URL buttons.
 
 The callback data is `sector:<random token>:<index>`. The token is generated
 with `secrets`, never derived from a chat, user, message or prompt, and the
