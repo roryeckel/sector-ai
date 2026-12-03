@@ -1498,7 +1498,8 @@ def offer_actions_tool(update, context) -> AgentTool:
     return AgentTool(
         "offer_actions",
         "Stage follow-up buttons for the reply you are about to write. Each button needs a label (1-30) and, unless "
-        "it deletes the reply, a prompt (1-500) saying exactly what pressing it should ask for.",
+        "it deletes the reply, a prompt (1-500) saying exactly what pressing it should ask for. An optional row (1-4) "
+        "puts buttons on the same line; omit it and the layout follows the labels' length.",
         {
             "type": "object",
             "properties": {
@@ -1512,6 +1513,12 @@ def offer_actions_tool(update, context) -> AgentTool:
                             "label": {"type": "string", "minLength": 1, "maxLength": 30},
                             "action": {"type": "string", "enum": ["ask", "delete"]},
                             "prompt": {"type": "string", "minLength": 1, "maxLength": 500},
+                            "row": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 4,
+                                "description": "Optional 1-based row; buttons with the same row share a line.",
+                            },
                         },
                         "required": ["label", "action"],
                         "additionalProperties": False,

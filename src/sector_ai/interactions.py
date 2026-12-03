@@ -29,6 +29,11 @@ MAX_CALLBACK_BYTES = 64
 MAX_ACTIONS = 4
 MAX_LABEL_LENGTH = 30
 MAX_PROMPT_LENGTH = 500
+MAX_ROWS = 4
+#: Approximate width Telegram gives one keyboard row, in display columns.
+ROW_WIDTH = 30
+#: Space a button's border and padding take from its label's width.
+BUTTON_PADDING = 3
 MAX_REPLY_EXCERPT = 1200
 INTERACTION_REGISTRY_KEY = "interaction_registry"
 PENDING_ACTIONS_KEY = "pending_reply_actions"
@@ -48,11 +53,12 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 @dataclass(frozen=True)
 class InteractionAction:
-    """One button: the label shown and the action it runs when pressed."""
+    """One button: the label shown, the action it runs and its optional row."""
 
     label: str
     action: str
     prompt: str | None = None
+    row: int | None = None
 
 
 @dataclass
@@ -143,11 +149,12 @@ def _normalize_action(raw) -> InteractionAction:
     """Validate one model-supplied button; raise ``ValueError`` with a usable reason."""
     if not isinstance(raw, dict):
         raise ValueError("each button must be an object")
-    if set(raw) - {"label", "action", "prompt"}:
-        raise ValueError("buttons allow only label, action and prompt")
+    if set(raw) - {"label", "action", "prompt", "row"}:
+        raise ValueError("buttons allow only label, action, prompt and row")
     label = raw.get("label")
     action = raw.get("action")
     prompt = raw.get("prompt")
+    row = raw.get("row")
     if not isinstance(label, str):
         raise ValueError("each button needs a text label")
     label = label.strip()
@@ -172,7 +179,80 @@ def _normalize_action(raw) -> InteractionAction:
         raise ValueError("ask buttons need a prompt saying what pressing them should do")
     if action == "delete" and prompt is not None:
         raise ValueError("delete buttons do not take a prompt")
-    return InteractionAction(label, action, prompt)
+    if row is not None and (type(row) is not int or not 1 <= row <= MAX_ROWS):
+        raise ValueError(f"row must be an integer from 1 to {MAX_ROWS}")
+    return InteractionAction(label, action, prompt, row)
+
+
+def _display_width(text: str) -> int:
+    """Approximate a label's width in Telegram's character columns.
+
+    Wide characters (CJK, most emoji) take two columns, combining marks and
+    joiners none, everything else one.
+    """
+    width = 0
+    for character in text:
+        if unicodedata.combining(character) or unicodedata.category(character) in {"Mn", "Me", "Cf"}:
+            continue
+        width += 2 if unicodedata.east_asian_width(character) in {"W", "F"} else 1
+    return width
+
+
+def _auto_rows(actions) -> list[list[InteractionAction]]:
+    """Pack buttons into rows, longest label first fit, delete alone.
+
+    Telegram never wraps a button's label: a row wider than the chat shrinks
+    each button and ellipsizes its text. Packing by approximate width keeps
+    the labels whole on a phone-sized screen.
+    """
+    rows: list[list[InteractionAction]] = []
+    widths: list[int] = []
+    deletes: list[InteractionAction] = []
+    for action in actions:
+        if action.action == "delete":
+            deletes.append(action)
+            continue
+        cost = _display_width(action.label) + BUTTON_PADDING
+        if rows and widths[-1] + cost <= ROW_WIDTH:
+            rows[-1].append(action)
+            widths[-1] += cost
+        else:
+            rows.append([action])
+            widths.append(cost)
+    # A destructive action sits on its own last row unless the model says otherwise.
+    rows.extend([action] for action in deletes)
+    return rows
+
+
+def _layout_rows(actions) -> list[list[InteractionAction]]:
+    """Group buttons into keyboard rows, honouring the model's explicit rows.
+
+    Rows the model names keep their buttons in list order. A button without a
+    row joins the highest named row while it fits, then starts a new row, so a
+    partially specified layout still degrades sensibly.
+    """
+    if not any(action.row is not None for action in actions):
+        return _auto_rows(actions)
+    rows: dict[int, list[InteractionAction]] = {}
+    widths: dict[int, int] = {}
+    next_row = max(action.row for action in actions if action.row is not None) + 1
+    for action in actions:
+        cost = _display_width(action.label) + BUTTON_PADDING
+        if action.row is not None:
+            row = action.row
+        elif rows and not any(item.action == "delete" for item in rows[max(rows)]):
+            latest = max(rows)
+            if widths[latest] + cost <= ROW_WIDTH:
+                row = latest
+            else:
+                row = next_row
+                next_row += 1
+        else:
+            row = next_row
+            next_row += 1
+        rows.setdefault(row, []).append(action)
+        widths[row] = widths.get(row, 0) + cost
+    return [rows[key] for key in sorted(rows)]
 
 
 def validate_actions(raw_actions) -> tuple[InteractionAction, ...]:
@@ -376,15 +456,22 @@ def prepare_markup(
     )
     registry.add(state)
     try:
-        row = [
-            InlineKeyboardButton(action.label, callback_data=encode_callback(token, index))
-            for index, action in enumerate(validated)
+        positions = {id(action): index for index, action in enumerate(validated)}
+        keyboard = [
+            [
+                InlineKeyboardButton(
+                    action.label,
+                    callback_data=encode_callback(token, positions[id(action)]),
+                )
+                for action in row
+            ]
+            for row in _layout_rows(validated)
         ]
     except ValueError:
         registry.discard(token)
         raise
     return PreparedMarkup(
-        InlineKeyboardMarkup([row]),
+        InlineKeyboardMarkup(keyboard),
         token,
         registry,
         actions=validated,

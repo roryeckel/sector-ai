@@ -105,7 +105,10 @@ With `SECTOR_AI_REPLY_BUTTONS=true` (the default) a tool-capable model can
 stage one to four buttons for the reply it is about to write with
 `offer_actions`, each with a label (1–30 characters), an action (`ask` or
 `delete`) and, for `ask`, a prompt (at most 500 characters) saying what
-pressing it should ask for. The model decides when a follow-up genuinely helps;
+pressing it should ask for. An optional `row` (1–4) puts buttons on the same
+line; when it is omitted the bot packs rows by the labels' approximate display
+width, counting emoji as two columns, and gives `delete` its own last row. The
+model decides when a follow-up genuinely helps;
 setting `SECTOR_AI_REPLY_BUTTONS=false` removes the tool and every button. The
 tool sends nothing itself; its receipt says the buttons will be attached to the
 reply written next. It refuses once text from the current model response has

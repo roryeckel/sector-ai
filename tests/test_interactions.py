@@ -241,13 +241,15 @@ def test_prepare_markup_stores_state_before_any_message_exists(make_context):
     )
 
     assert prepared is not None
-    assert prepared.markup.inline_keyboard[0][0].text == "Tell me more"
-    assert prepared.markup.inline_keyboard[0][1].text == "Delete"
+    assert [[button.text for button in row] for row in prepared.markup.inline_keyboard] == [
+        ["Tell me more"],
+        ["Delete"],
+    ]
     state = interaction_registry(context).get(prepared.token)
     assert state is not None
     assert state.message_id is None
     assert state.message_thread_id == 42
-    assert encode_callback(prepared.token, 1) == prepared.markup.inline_keyboard[0][1].callback_data
+    assert encode_callback(prepared.token, 1) == prepared.markup.inline_keyboard[1][0].callback_data
 
     prepared.record_message(SimpleNamespace(message_id=77))
     prepared.record_reply_text("the answer")
@@ -264,6 +266,113 @@ def test_prepare_markup_rejects_missing_chat_and_odd_actions(make_context):
     assert prepare_markup(context, chat_id=1, actions=[]) is None
     assert prepare_markup(context, chat_id=1, actions=(FOLLOW_UP,) * 5) is None
     assert prepare_markup(context, chat_id=1, actions=42) is None
+
+
+def texts_by_row(prepared):
+    return [[button.text for button in row] for row in prepared.markup.inline_keyboard]
+
+
+def test_auto_layout_keeps_two_short_buttons_on_one_row(make_context):
+    context = make_context()
+    prepared = prepare_markup(
+        context,
+        chat_id=1,
+        actions=(
+            InteractionAction("Yes", "ask", "Yes please."),
+            InteractionAction("No", "ask", "No thanks."),
+        ),
+    )
+
+    assert texts_by_row(prepared) == [["Yes", "No"]]
+
+
+def test_auto_layout_splits_four_medium_labels_into_two_rows(make_context):
+    context = make_context()
+    prepared = prepare_markup(
+        context,
+        chat_id=1,
+        actions=tuple(InteractionAction(f"Option {number}", "ask", "x") for number in range(4)),
+    )
+
+    assert texts_by_row(prepared) == [["Option 0", "Option 1"], ["Option 2", "Option 3"]]
+
+
+def test_auto_layout_counts_emoji_as_two_columns(make_context):
+    context = make_context()
+    emoji = prepare_markup(
+        context,
+        chat_id=1,
+        actions=tuple(InteractionAction("🐝" * 8, "ask", "x") for _ in range(2)),
+    )
+    ascii_labels = prepare_markup(
+        context,
+        chat_id=1,
+        actions=tuple(InteractionAction("abcdefgh", "ask", "x") for _ in range(2)),
+    )
+
+    assert texts_by_row(emoji) == [["🐝" * 8], ["🐝" * 8]]
+    assert texts_by_row(ascii_labels) == [["abcdefgh", "abcdefgh"]]
+
+
+def test_auto_layout_puts_delete_on_its_own_last_row(make_context):
+    context = make_context()
+    prepared = prepare_markup(
+        context,
+        chat_id=1,
+        actions=(
+            InteractionAction("Yes", "ask", "Yes please."),
+            InteractionAction("Delete", "delete"),
+            InteractionAction("No", "ask", "No thanks."),
+        ),
+    )
+
+    assert texts_by_row(prepared) == [["Yes", "No"], ["Delete"]]
+
+
+def test_explicit_rows_group_buttons_and_keep_flat_callback_indices(make_context):
+    context = make_context()
+    prepared = prepare_markup(
+        context,
+        chat_id=1,
+        actions=(
+            InteractionAction("First", "ask", "x", 1),
+            InteractionAction("Second", "ask", "x", 2),
+            InteractionAction("Third", "ask", "x", 1),
+        ),
+    )
+
+    assert texts_by_row(prepared) == [["First", "Third"], ["Second"]]
+    # The third button lives on the first keyboard row but keeps its flat index.
+    assert prepared.markup.inline_keyboard[0][1].callback_data == encode_callback(prepared.token, 2)
+    assert prepared.markup.inline_keyboard[1][0].callback_data == encode_callback(prepared.token, 1)
+
+
+def test_an_unset_row_joins_the_last_explicit_row_when_it_fits(make_context):
+    context = make_context()
+    prepared = prepare_markup(
+        context,
+        chat_id=1,
+        actions=(
+            InteractionAction("First", "ask", "x", 1),
+            InteractionAction("Also", "ask", "x"),
+        ),
+    )
+
+    assert texts_by_row(prepared) == [["First", "Also"]]
+
+
+def test_an_unset_row_starts_a_new_row_when_the_last_one_is_full(make_context):
+    context = make_context()
+    prepared = prepare_markup(
+        context,
+        chat_id=1,
+        actions=(
+            InteractionAction("A long first label", "ask", "x", 1),
+            InteractionAction("Another fairly long label", "ask", "x"),
+        ),
+    )
+
+    assert texts_by_row(prepared) == [["A long first label"], ["Another fairly long label"]]
 
 
 def test_pending_actions_are_consumed_once(make_context):
@@ -887,6 +996,17 @@ def test_offer_actions_tool_schema_is_strict(make_context, make_update):
     assert buttons["items"]["additionalProperties"] is False
     assert buttons["items"]["properties"]["action"]["enum"] == ["ask", "delete"]
     assert buttons["items"]["properties"]["prompt"]["maxLength"] == 500
+    assert buttons["items"]["properties"]["row"]["minimum"] == 1
+    assert buttons["items"]["properties"]["row"]["maximum"] == 4
+
+
+def test_button_validation_accepts_and_bounds_an_optional_row():
+    [placed] = validate_actions([{"label": "Yes", "action": "ask", "prompt": "x", "row": 2}])
+    assert placed.row == 2
+
+    for row in (0, 5, "2", True, 1.5):
+        with pytest.raises(ValueError, match="row must be"):
+            validate_actions([{"label": "Yes", "action": "ask", "prompt": "x", "row": row}])
 
 
 def test_offer_actions_is_not_offered_when_buttons_are_disabled(make_context, make_update, make_settings):
@@ -1024,6 +1144,8 @@ async def test_offering_buttons_after_interim_text_is_refused(make_context, make
         [{"label": "More", "action": "ask"}],
         [{"label": "More", "action": "ask", "prompt": "x" * 501}],
         [{"label": "More", "action": "ask", "prompt": "x", "extra": True}],
+        [{"label": "More", "action": "ask", "prompt": "x", "row": 0}],
+        [{"label": "More", "action": "ask", "prompt": "x", "row": 5}],
         [{"label": "Delete", "action": "delete", "prompt": "remove it"}],
         ["not-an-object"],
         [{"label": "One", "action": "ask", "prompt": "x"}] * 5,
