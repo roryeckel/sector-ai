@@ -31,7 +31,7 @@ async def stream_chat(
                 context,
                 system_prompt,
                 save_ai_message,
-                response_message=LazyReply(context, update.effective_message),
+                response_message=LazyReply(context, update.effective_message, allow_buttons=system_prompt is None),
             )
 
     delivered = False

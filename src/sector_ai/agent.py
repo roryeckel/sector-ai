@@ -381,7 +381,7 @@ async def _run_turn(
             nonlocal bound_model, placeholder, pending_message
             await indicator.enter_async_context(typing(update.effective_message))
             if not command:
-                placeholder = LazyReply(context, update.effective_message)
+                placeholder = LazyReply(context, update.effective_message, allow_buttons=not system_prompt)
             specs = builtin_tools(update, context, model, topic=command == "topic")
             if command or (context.settings.agent_tools_enabled and model_key not in unsupported and not system_prompt):
                 tools.update((tool.name, tool) for tool in specs)
@@ -462,6 +462,8 @@ async def _run_turn(
                         "\nA tool's side effect is uncertain. Do not claim success or retry. "
                         "Explain the uncertainty to the user. No more tools are available this turn."
                     )
+                    if placeholder is not None:
+                        placeholder.allow_buttons = False
                 chat_delivered = await stream_chat(
                     update, context, final_prompt, save_ai_message, response_message=placeholder
                 )

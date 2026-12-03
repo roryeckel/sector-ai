@@ -658,6 +658,18 @@ async def test_reply_buttons_can_be_disabled(make_context, recording_message, ma
     await handle_streaming_response(context, reply, aiter_chunks(chunks("Hello")), "Chat")
 
     assert "reply_markup" not in source.calls_to("reply_text")[-1][1]
+    assert context.bot.edit_message_reply_markup.await_count == 0
+    assert len(interaction_registry(context)) == 0
+
+
+async def test_custom_system_prompt_replies_get_no_default_buttons(make_context, recording_message, make_settings):
+    context = make_context(settings=make_settings(streaming_interval_sec=999, streaming_chunk_size=999999))
+    source = callback_message(recording_message, message_id=58)
+    reply = LazyReply(context, source, allow_buttons=False)
+
+    await handle_streaming_response(context, reply, aiter_chunks(chunks("Hello")), "Chat")
+
+    assert context.bot.edit_message_reply_markup.await_count == 0
     assert len(interaction_registry(context)) == 0
 
 

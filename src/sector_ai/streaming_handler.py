@@ -75,10 +75,21 @@ class LazyReply:
     message for the rest of the turn.
     """
 
-    def __init__(self, context: SectorContext, source=None, *, message=None, reply_markup=None, markup_factory=None):
+    def __init__(
+        self,
+        context: SectorContext,
+        source=None,
+        *,
+        message=None,
+        reply_markup=None,
+        markup_factory=None,
+        allow_buttons: bool = True,
+    ):
         self.context = context
         self.source = source
         self.message = message
+        #: Whether the default/model-requested keyboard may attach at all.
+        self.allow_buttons = allow_buttons
         #: Inline keyboard attached after the final text, never during a preview.
         self.reply_markup = reply_markup
         #: Builds the keyboard after delivery, so its state exists only then.
@@ -183,7 +194,7 @@ class LazyReply:
 
     async def attach_markup(self, text: str) -> None:
         """Attach the keyboard to the last delivered part, after streaming ends."""
-        if self.reply_markup is not None or self.markup_factory is None:
+        if not self.allow_buttons or self.reply_markup is not None or self.markup_factory is None:
             return
         prepared = self.markup_factory()
         if prepared is None:
@@ -298,7 +309,7 @@ async def handle_streaming_response(
     reply = LazyReply.wrap(context, response_message)
     if reply_markup is not None:
         reply.reply_markup = reply_markup
-    elif reply.markup_factory is None:
+    elif reply.markup_factory is None and reply.allow_buttons:
 
         def markup_factory():
             custom = take_pending_actions(context)
