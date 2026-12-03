@@ -11,6 +11,7 @@ from telegram.error import BadRequest, NetworkError
 from sector_ai.capabilities import builtin_tools
 from sector_ai.reactions import (
     ALLOWED_REACTIONS,
+    SCHEMA_REACTIONS,
     canonical_reaction,
     own_message_ids,
     reaction_tool,
@@ -256,9 +257,55 @@ def test_builtin_tools_expose_the_reaction_without_text(make_context, make_updat
     reaction = next(tool for tool in specs if tool.name == "react_to_message")
     parameters = reaction.schema["function"]["parameters"]
     assert parameters["required"] == ["emoji"]
-    assert parameters["properties"]["emoji"]["enum"] == list(ALLOWED_REACTIONS)
+    assert parameters["properties"]["emoji"]["enum"] == list(SCHEMA_REACTIONS)
     assert parameters["properties"]["target"]["enum"] == ["current", "reply_to"]
     assert "text" not in parameters["properties"]
+
+
+def test_the_schema_accepts_variation_selector_spellings_and_maps_each_one():
+    from jsonschema import validators
+
+    # The agent validates arguments against the schema before the tool runs, so
+    # a spelling missing from the enum never reaches canonical_reaction.
+    assert set(ALLOWED_REACTIONS) <= set(SCHEMA_REACTIONS)
+    assert len(SCHEMA_REACTIONS) - len(ALLOWED_REACTIONS) < 16
+    for spelling in ("❤️", "☃️", "❤‍\U0001f525"):
+        assert spelling in SCHEMA_REACTIONS
+    assert all(canonical_reaction(spelling) in ALLOWED_REACTIONS for spelling in SCHEMA_REACTIONS)
+    schema = {"type": "string", "enum": list(SCHEMA_REACTIONS)}
+    validators.validator_for(schema)(schema).validate("❤️")
+
+
+async def test_a_sticker_style_heart_reaction_is_delivered(make_context, make_update):
+    from langchain_core.language_models import BaseChatModel
+    from langchain_core.outputs import ChatGeneration, ChatResult
+
+    from sector_ai.agent import run_agent
+
+    class OneCall(BaseChatModel):
+        responses: list
+
+        @property
+        def _llm_type(self):
+            return "one-call"
+
+        def bind_tools(self, tools, **kwargs):
+            return self.bind(tools=tools, **kwargs)
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            return ChatResult(generations=[ChatGeneration(message=self.responses.pop(0))])
+
+    reacting = AIMessage(
+        content="",
+        tool_calls=[{"name": "react_to_message", "args": {"emoji": "❤️"}, "id": "r1", "type": "tool_call"}],
+    )
+    context = make_context(model=OneCall(responses=[reacting, AIMessage(content="")]))
+
+    await run_agent(make_update(text="love it", message_id=77), context, force=True)
+
+    context.bot.set_message_reaction.assert_awaited_once()
+    [reaction] = context.bot.set_message_reaction.await_args.kwargs["reaction"]
+    assert reaction.emoji == "❤"
 
 
 async def test_another_bots_message_is_not_labeled_as_its_own(make_context, make_update):
