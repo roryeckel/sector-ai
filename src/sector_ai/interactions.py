@@ -31,7 +31,7 @@ MAX_LABEL_LENGTH = 30
 MAX_PROMPT_LENGTH = 500
 MAX_ROWS = 4
 #: Approximate width Telegram gives one keyboard row, in display columns.
-ROW_WIDTH = 30
+ROW_WIDTH = 36
 #: Space a button's border and padding take from its label's width.
 BUTTON_PADDING = 3
 MAX_REPLY_EXCERPT = 1200
@@ -199,28 +199,22 @@ def _display_width(text: str) -> int:
 
 
 def _auto_rows(actions) -> list[list[InteractionAction]]:
-    """Pack buttons into rows, longest label first fit, delete alone.
+    """Balance buttons across as few rows as their labels need.
 
     Telegram never wraps a button's label: a row wider than the chat shrinks
-    each button and ellipsizes its text. Packing by approximate width keeps
-    the labels whole on a phone-sized screen.
+    each button and ellipsizes its text. Counting approximate display width
+    and splitting evenly keeps labels whole on a phone-sized screen instead of
+    squeezing four long ones onto one line.
     """
+    asks = [action for action in actions if action.action != "delete"]
     rows: list[list[InteractionAction]] = []
-    widths: list[int] = []
-    deletes: list[InteractionAction] = []
-    for action in actions:
-        if action.action == "delete":
-            deletes.append(action)
-            continue
-        cost = _display_width(action.label) + BUTTON_PADDING
-        if rows and widths[-1] + cost <= ROW_WIDTH:
-            rows[-1].append(action)
-            widths[-1] += cost
-        else:
-            rows.append([action])
-            widths.append(cost)
+    if asks:
+        total = sum(_display_width(action.label) + BUTTON_PADDING for action in asks)
+        rows_needed = max(1, min(len(asks), (total + ROW_WIDTH - 1) // ROW_WIDTH))
+        per_row = (len(asks) + rows_needed - 1) // rows_needed
+        rows = [asks[index : index + per_row] for index in range(0, len(asks), per_row)]
     # A destructive action sits on its own last row unless the model says otherwise.
-    rows.extend([action] for action in deletes)
+    rows.extend([action] for action in actions if action.action == "delete")
     return rows
 
 

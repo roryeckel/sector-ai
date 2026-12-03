@@ -297,6 +297,26 @@ def test_auto_layout_splits_four_medium_labels_into_two_rows(make_context):
     assert texts_by_row(prepared) == [["Option 0", "Option 1"], ["Option 2", "Option 3"]]
 
 
+def test_auto_layout_keeps_label_sized_pairs_together(make_context):
+    context = make_context()
+    prepared = prepare_markup(
+        context,
+        chat_id=1,
+        actions=(
+            InteractionAction("🐝 More bee facts", "ask", "x"),
+            InteractionAction("🗣 Say it as a bee", "ask", "x"),
+            InteractionAction("🖼 Bee-dog facts", "ask", "x"),
+            InteractionAction("Delete", "delete"),
+        ),
+    )
+
+    assert texts_by_row(prepared) == [
+        ["🐝 More bee facts", "🗣 Say it as a bee"],
+        ["🖼 Bee-dog facts"],
+        ["Delete"],
+    ]
+
+
 def test_auto_layout_counts_emoji_as_two_columns(make_context):
     context = make_context()
     emoji = prepare_markup(
