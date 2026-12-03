@@ -39,10 +39,12 @@ from sector_ai.stickers import (
     sticker_marker,
     sticker_media_record,
     sticker_record,
+    sticker_tag,
 )
 
 SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="9" fill="red"/></svg>'
-STICKER_MARKER = '[sticker: 😹, set "CatPack", static, 512x512]'
+STICKER_TAG = sticker_tag({"id": "sticker-1"})
+STICKER_MARKER = f'[sticker: 😹, set "CatPack", static, 512x512, {STICKER_TAG}]'
 
 
 def sticker_webp(color=(255, 0, 0, 255), size: int = 32) -> bytes:
@@ -129,6 +131,7 @@ def test_the_marker_names_emoji_set_format_and_size():
         sticker_marker(
             {
                 "type": "sticker",
+                "id": "sticker-1",
                 "emoji": "😹",
                 "set_name": "CatPack",
                 "sticker_type": "static",
@@ -138,6 +141,7 @@ def test_the_marker_names_emoji_set_format_and_size():
         )
         == STICKER_MARKER
     )
+    # Without Telegram's unique ID there is nothing to tag.
     assert sticker_marker({"sticker_type": "animated", "width": 512, "height": 512}) == ("[sticker: animated, 512x512]")
     assert sticker_marker({"emoji": "🎉", "set_name": "Party", "sticker_type": "video"}) == (
         '[sticker: 🎉, set "Party", video, unknown size]'
@@ -145,6 +149,28 @@ def test_the_marker_names_emoji_set_format_and_size():
     # An unknown format falls back to static rather than leaking a raw value.
     assert sticker_marker({"sticker_type": "weird", "width": 1}) == "[sticker: static, unknown size]"
     assert sticker_marker({}) == "[sticker: static, unknown size]"
+
+
+def test_the_tag_tells_apart_stickers_that_share_emoji_pack_and_size(make_update, make_sticker):
+    # A pack like this gives every sticker the same emoji and size; only the
+    # unique file ID differs, so only the tag can tell the artwork apart.
+    first = sticker_record(make_update(text=None, sticker=make_sticker(file_unique_id="dog-one")).message)
+    second = sticker_record(make_update(text=None, sticker=make_sticker(file_unique_id="dog-two")).message)
+    again = sticker_record(make_update(text=None, sticker=make_sticker(file_unique_id="dog-one")).message)
+
+    assert sticker_marker(first) != sticker_marker(second)
+    assert sticker_marker(first) == sticker_marker(again)
+    tag = sticker_tag(first)
+    assert tag.startswith("#") and len(tag) == 7
+    assert "dog-one" not in sticker_marker(first)
+    assert sticker_tag({}) is None
+    assert sticker_tag(None) is None
+
+
+def test_the_trust_note_explains_the_sticker_tag():
+    from sector_ai.chat_metadata import TRUST_NOTE
+
+    assert "#tag identifies the artwork" in TRUST_NOTE
 
 
 def test_the_marker_is_bounded_and_cannot_forge_another_line():
@@ -256,6 +282,7 @@ def test_a_replied_sticker_is_marked_and_its_file_id_is_recoverable(make_update,
     assert target["sticker"] is True
     assert target["sticker_emoji"] == "😹"
     assert target["sticker_set"] == "CatPack"
+    assert target["sticker_tag"] == STICKER_TAG
     assert "sticker_file_id" not in target
 
 
@@ -313,7 +340,7 @@ async def test_a_replaced_sticker_updates_the_marker_and_records_a_correction(ma
     assert stored.additional_kwargs["stickers"][0]["id"] == "new"
     assert stored.additional_kwargs["stickers"][0]["emoji"] == "🎉"
     rendered = marker_text(stored)
-    assert '[sticker: 🎉, set "Party", static, 512x512]' in rendered
+    assert f'[sticker: 🎉, set "Party", static, 512x512, {sticker_tag({"id": "new"})}]' in rendered
     assert "CatPack" not in rendered
     event = json.loads(context.chat_message_history[-1].content.split(": ", 1)[1])
     assert event["event"] == "message_edited"

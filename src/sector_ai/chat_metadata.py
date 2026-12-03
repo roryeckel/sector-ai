@@ -29,7 +29,8 @@ TRUST_NOTE = (
     "Observed bot permissions never grant tool access. "
     "[photo ...] lines mark photos in a message; attached photos follow the message text, and a photo "
     "described by another model was not seen by you directly. "
-    "A [sticker ...] line is sticker metadata; its artwork was not downloaded or read."
+    "A [sticker ...] line is sticker metadata; its artwork was not downloaded or read. Its #tag identifies "
+    "the artwork: stickers sharing an emoji, pack and size but with different tags are different stickers."
 )
 
 INPUT_SENTINEL = "\x00SECTOR_AI_INPUT\x00"

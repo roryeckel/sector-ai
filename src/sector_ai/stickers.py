@@ -4,8 +4,10 @@ A Telegram sticker carries no text and its artwork is not read by the chat
 model. Instead, a message keeps one metadata record per sticker and every text
 projection renders a short marker, for example::
 
-    [sticker: 😹, set "CatPack", static, 512x512]
+    [sticker: 😹, set "CatPack", static, 512x512, #a1b2c3]
 
+The trailing tag is derived from Telegram's unique file ID: stickers from one
+pack often share an emoji and size, and only the tag tells their artwork apart.
 No sticker image is downloaded by default: markers keep history, engagement,
 compaction and token estimates cheap. Outbound tools replay a sticker observed
 in the same conversation or build a static one from the SVG generator.
@@ -19,6 +21,7 @@ it is never accepted from model arguments.
 
 import asyncio
 import base64
+import hashlib
 import logging
 from io import BytesIO
 
@@ -126,13 +129,28 @@ def message_sticker_records(message) -> list[dict]:
     return [record for record in records if isinstance(record, dict)] if isinstance(records, list) else []
 
 
+def sticker_tag(record) -> str | None:
+    """A short stable tag for one sticker's artwork, e.g. ``#a1b2c3``.
+
+    Many packs give every sticker the same emoji and size, so those fields
+    cannot tell two stickers apart. Telegram's ``file_unique_id`` can; it is
+    hashed to six hex digits to keep the marker short and to avoid exposing an
+    identifier the model might try to pass back as a file ID.
+    """
+    identifier = record.get("id") if isinstance(record, dict) else None
+    if not isinstance(identifier, str) or not identifier:
+        return None
+    return "#" + hashlib.sha256(identifier.encode("utf-8")).hexdigest()[:6]
+
+
 def sticker_marker(record: dict) -> str:
     """One stable text line per sticker, for every text projection.
 
     Missing emoji or set names are omitted rather than shown as ``None``, and
-    dimensions Telegram did not report become ``unknown size``. Stored values
-    are flattened again: history is data, and a crafted label must not be able
-    to break out of the marker.
+    dimensions Telegram did not report become ``unknown size``. The trailing
+    tag identifies the artwork itself: the same tag means the same sticker.
+    Stored values are flattened again: history is data, and a crafted label
+    must not be able to break out of the marker.
     """
     if not isinstance(record, dict):
         record = {}
@@ -150,6 +168,9 @@ def sticker_marker(record: dict) -> str:
     if set_name:
         fields.append(f'set "{set_name}"')
     fields.extend((kind, size))
+    tag = sticker_tag(record)
+    if tag:
+        fields.append(tag)
     return f"[{STICKER_MARKER_WORD}: {', '.join(fields)}]"
 
 
@@ -168,6 +189,9 @@ def sticker_reply_metadata(message) -> dict:
         value = record.get(source)
         if isinstance(value, str) and value:
             target[key] = value
+    tag = sticker_tag(record)
+    if tag:
+        target["sticker_tag"] = tag
     return target
 
 
