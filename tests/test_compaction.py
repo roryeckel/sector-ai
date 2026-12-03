@@ -82,6 +82,48 @@ async def test_oversized_context_is_not_sent_to_an_inference_counting_probe(make
     count.assert_not_awaited()
 
 
+async def test_large_tool_schemas_alone_do_not_buy_a_counting_probe(make_context, monkeypatch):
+    context = make_context("summary")
+    _fill(context, 10, size=40)
+    monkeypatch.setattr(context, "get_context_budget", AsyncMock(return_value=8000))
+    monkeypatch.setattr(context, "_message_pressure", lambda: False)
+    real_estimate = context._estimate_token_count
+
+    def estimate(messages, include_tools=False):
+        # Schemas push the full prompt near, but not over, the threshold.
+        return real_estimate(messages) + (5000 if include_tools else 0)
+
+    monkeypatch.setattr(context, "_estimate_token_count", estimate)
+    count = AsyncMock(side_effect=AssertionError("Tool overhead alone must not probe"))
+    monkeypatch.setattr(context, "count_context_tokens", count)
+
+    assert await context.maybe_compact() is False
+    count.assert_not_awaited()
+
+
+async def test_tool_schemas_that_overflow_the_window_still_trim_history(make_context, monkeypatch):
+    context = make_context("summary")
+    _fill(context, 12, size=40)
+    monkeypatch.setattr(context, "get_context_budget", AsyncMock(return_value=8000))
+    monkeypatch.setattr(context, "_message_pressure", lambda: False)
+    real_estimate = context._estimate_token_count
+
+    def estimate(messages, include_tools=False):
+        # Messages are far below the threshold, but schemas overflow the window.
+        return real_estimate(messages) + (9000 if include_tools else 0)
+
+    monkeypatch.setattr(context, "_estimate_token_count", estimate)
+    monkeypatch.setattr(context, "count_context_tokens", AsyncMock(side_effect=AssertionError("no probe")))
+    compact = AsyncMock(return_value={"compacted": True})
+    trim = AsyncMock()
+    monkeypatch.setattr(context, "compact", compact)
+    monkeypatch.setattr(context, "_trim_to_budget", trim)
+
+    assert await context.maybe_compact() is True
+    compact.assert_awaited_once()
+    trim.assert_awaited_once_with(8000)
+
+
 async def test_old_messages_are_folded_into_the_summary(make_context, monkeypatch):
     context = make_context("Rory likes teal.")
     _fill(context, 12, size=200)

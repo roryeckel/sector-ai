@@ -53,7 +53,12 @@ def agent_context(make_context, make_settings):
         return make_context(
             model=ToolModel(responses=list(responses)),
             settings=make_settings(
-                context_length=8192, streaming_interval_sec=999, streaming_chunk_size=999999, **settings
+                **{
+                    "context_length": 8192,
+                    "streaming_interval_sec": 999,
+                    "streaming_chunk_size": 999999,
+                    **settings,
+                }
             ),
         )
 
@@ -1461,14 +1466,18 @@ async def test_a_batch_of_tool_calls_keeps_every_result_adjacent(agent_context, 
     )
 
 
-async def test_identical_stop_poll_calls_close_different_polls(agent_context, make_update):
+async def test_identical_stop_poll_calls_close_different_polls(agent_context, make_update, monkeypatch):
     # The per-turn result cache must not serve stop_poll: a call without a
     # message ID means "the newest open poll", which changes after each close.
     context = agent_context(
         tool_call("stop_poll", {}),
         tool_call("stop_poll", {}, identifier="call-2"),
         AIMessage(content="Both closed."),
+        context_length=20000,
     )
+    # This test is about tool caching, not token counting; a probe here would
+    # consume one of the scripted model responses.
+    monkeypatch.setattr(context, "count_context_tokens", AsyncMock(return_value=100))
     context.bot_data["tracked_polls"] = {"old": origin(message_id=100), "new": origin(message_id=200)}
     context.bot.stop_poll.return_value = closed_poll()
     update = make_update(text="close all the polls")

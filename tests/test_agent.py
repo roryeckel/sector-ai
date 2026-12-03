@@ -430,6 +430,71 @@ async def test_uncertain_side_effect_blocks_further_tools_in_same_batch(agent_co
     assert "tools" not in context.bot_llm.received_kwargs[-1]
 
 
+async def test_an_uncertain_delivery_is_reported_even_when_the_model_says_nothing(agent_context, make_update):
+    from sector_ai.agent import UNCERTAIN_DELIVERY_NOTICE
+
+    context = agent_context(tool_call("create_poll"), AIMessage(content=json.dumps(POLL)), AIMessage(content=""))
+    update = make_update(text="make a poll")
+    update.message.reply_poll = AsyncMock(side_effect=NetworkError("timeout"))
+
+    await run_agent(update, context, force=True)
+
+    assert update.message.shown()[-1] == UNCERTAIN_DELIVERY_NOTICE
+    assert "empty response" not in " ".join(update.message.shown())
+
+
+async def test_uncertainty_outranks_the_iteration_limit(agent_context, make_update):
+    from sector_ai.agent import UNCERTAIN_DELIVERY_NOTICE
+
+    context = agent_context(
+        tool_call("create_poll"), AIMessage(content=json.dumps(POLL)), AIMessage(content=""), agent_max_iterations=1
+    )
+    update = make_update(text="make a poll")
+    update.message.reply_poll = AsyncMock(side_effect=NetworkError("timeout"))
+
+    await run_agent(update, context, force=True)
+
+    shown = update.message.shown()
+    assert shown[-1] == UNCERTAIN_DELIVERY_NOTICE
+    assert not any("iteration limit" in text for text in shown)
+
+
+async def test_an_unsupported_tool_retry_keeps_text_already_on_screen(
+    agent_context, make_update, make_settings, recording_message
+):
+    class UnsupportedToolError(Exception):
+        status_code = 400
+
+    class PartialThenRejecting(ToolModel):
+        async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+            if "tools" in kwargs:
+                yield ChatGenerationChunk(message=AIMessageChunk(content="Partial answer."))
+                raise UnsupportedToolError("This model does not support tools")
+            result = self._generate(messages, stop=stop, **kwargs)
+            yield ChatGenerationChunk(message=AIMessageChunk(content=result.generations[0].message.content))
+
+    context = agent_context()
+    context.bot_data["llm"] = PartialThenRejecting(responses=[AIMessage(content="Plain answer.")])
+    update = make_update(text="hello")
+    sent = []
+
+    async def reply_text(text, **kwargs):
+        message = recording_message(text=text)
+        message.message_id = 101 + len(sent)
+        sent.append(message)
+        return message
+
+    update.message.reply_text = reply_text
+
+    await run_agent(update, context, force=True)
+
+    # The retry posted its own message instead of editing over the first one.
+    assert [message.text for message in sent] == ["Partial answer.", "Plain answer."]
+    assert all(args[0] == "Partial answer." for name, args, _ in sent[0].calls if name == "edit_text")
+    contents = [item.content for item in context.chat_message_history if isinstance(item, AIMessage)]
+    assert contents == ["Partial answer.", "Plain answer."]
+
+
 async def test_disabled_autoreply_records_without_model_calls(agent_context, make_update, monkeypatch):
     context = agent_context()
     context.chat_autoreply_mode = False
@@ -691,13 +756,17 @@ async def test_real_openai_adapter_accepts_normalized_tool_call_completion(agent
 async def test_post_tool_plain_fallback_does_not_send_oversized_context(
     status, max_calls, make_context, make_settings, make_update, monkeypatch
 ):
-    # 3300 tokens leaves room for the fixed tool-schema overhead (six native
+    # 4000 tokens leaves room for the fixed tool-schema overhead (the native
     # tools plus MCP) while still forcing compaction of the oversized result.
+    # Vision and reply buttons are off so the optional describe_sticker and
+    # offer_actions schemas stay out; this test is about compaction only.
     model = ToolModel(responses=[tool_call("mcp_demo__read"), AIMessage(content="Short summary.")])
     context = make_context(
         model=model,
         settings=make_settings(
-            context_length=3300,
+            context_length=4000,
+            default_model_vision=False,
+            reply_buttons=False,
             agent_max_tool_calls=max_calls,
             mcp_config="unused",
             streaming_interval_sec=999,
@@ -715,7 +784,16 @@ async def test_post_tool_plain_fallback_does_not_send_oversized_context(
     invocation.assert_awaited_once()
     assert all(context._estimate_token_count(messages) <= 2700 for messages in model.received)
     assert compact.await_count >= 2
-    assert "context window" in update.message.shown()[-1]
+    shown = update.message.shown()
+    assert any("context window" in text for text in shown)
+    if status == "execution_uncertain":
+        from sector_ai.agent import UNCERTAIN_DELIVERY_NOTICE
+
+        # The fallback's explanation never arrived, so the uncertainty is still
+        # reported after the error.
+        assert shown[-1] == UNCERTAIN_DELIVERY_NOTICE
+    else:
+        assert "context window" in shown[-1]
 
 
 def test_interruption_cleanup_uses_only_current_transaction(agent_context):

@@ -21,6 +21,7 @@ from .poll_tracking import (
     poll_vote_labels,
 )
 from .sector_context import SectorContext
+from .stickers import sticker_record
 
 logger = logging.getLogger(__name__)
 
@@ -279,6 +280,7 @@ async def handle_message_edit(update, context) -> bool:
     # the photos are.
     stored_audio = None
     stored_documents = None
+    stored_stickers = None
     retained = False
     for item in context.chat_message_history:
         item_metadata = getattr(item, "additional_kwargs", {}).get("telegram") or {}
@@ -292,6 +294,9 @@ async def handle_message_edit(update, context) -> bool:
         document_records = getattr(item, "additional_kwargs", {}).get("documents")
         if isinstance(document_records, list) and document_records:
             stored_documents = [record for record in document_records if isinstance(record, dict)]
+        sticker_records = getattr(item, "additional_kwargs", {}).get("stickers")
+        if isinstance(sticker_records, list) and sticker_records:
+            stored_stickers = [record for record in sticker_records if isinstance(record, dict)]
         break
     if stored_documents:
         fresh = document_record(message)
@@ -352,6 +357,15 @@ async def handle_message_edit(update, context) -> bool:
                 )
             break
         event["previous_excerpt"] = item.content[:600]
+        fresh_sticker = sticker_record(message)
+        if stored_stickers and fresh_sticker is None:
+            # The edit replaced or removed the sticker; the rebuilt entry no
+            # longer carries the old marker, and the event says why.
+            event["sticker_replaced"] = True
+        elif fresh_sticker is not None and (
+            not stored_stickers or fresh_sticker.get("id") != stored_stickers[0].get("id")
+        ):
+            event["sticker_replaced"] = True
         if images:
             # A caption edit keeps the photos (and any album) already stored,
             # including whether a reply has already released their pixels.

@@ -77,7 +77,12 @@ def chat(make_context, make_settings, decide):
         first = make_context(
             model=model,
             settings=make_settings(
-                context_length=8192, streaming_interval_sec=999, streaming_chunk_size=999999, **settings
+                **{
+                    "context_length": 8192,
+                    "streaming_interval_sec": 999,
+                    "streaming_chunk_size": 999999,
+                    **settings,
+                }
             ),
         )
         contexts = [first, *(SectorContext(first.application, chat_id=1, user_id=2) for _ in range(3))]
@@ -141,7 +146,10 @@ async def test_a_turn_that_already_acted_is_not_restarted(chat, make_update):
         tool_calls=[{"name": "react_to_message", "args": {"emoji": "👍"}, "id": "call-r", "type": "tool_call"}],
     )
     model, (first, second, *_) = chat(
-        (react, None), (AIMessage(content="first done"), gate), (AIMessage(content="second"), None)
+        (react, None),
+        (AIMessage(content="first done"), gate),
+        (AIMessage(content="second"), None),
+        context_length=9000,
     )
     one = make_update(text="one", message_id=10)
     two = make_update(text="two", message_id=11)
@@ -463,8 +471,12 @@ async def test_a_redelivered_edit_does_not_restart_the_turn(chat, make_update, r
     task = asyncio.create_task(run_agent(one, first, debounce=True))
     await until(lambda: len(model.received) == 1)
     restarted = asyncio.create_task(handle_edited_message(edit, second))
+    # The replacement registers before its model call, so capture it here: the
+    # reply now carries no default keyboard, so the turn can finish (and leave
+    # the list) before the duplicate delivery is handled.
+    await until(lambda: any(turn.restarts == 1 for turn in first.conversation_data[debounce.TURNS]))
+    restarted_turn = next(turn for turn in first.conversation_data[debounce.TURNS] if turn.restarts == 1)
     await until(lambda: len(model.received) == 2)
-    restarted_turn = first.conversation_data[debounce.TURNS][-1]
     # The same edit delivered again: no second restart, no extra model call.
     await settle(handle_edited_message(edit, third))
     assert not restarted_turn.superseded

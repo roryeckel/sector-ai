@@ -61,7 +61,7 @@ async def start_ticker(duration: float) -> tuple[asyncio.Task, asyncio.Event]:
 
 
 async def test_handle_chat_does_not_block_the_event_loop(make_context, make_update, make_settings):
-    settings = make_settings(streaming_interval_sec=999, streaming_chunk_size=999_999)
+    settings = make_settings(context_length=8192, streaming_interval_sec=999, streaming_chunk_size=999_999)
     context = make_context(model=SlowModel(), settings=settings)
     update = make_update(text="/chat hi")
 

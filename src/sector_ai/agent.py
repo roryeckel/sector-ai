@@ -29,14 +29,35 @@ from .documents import document_record, load_documents
 from .errors import UserFacingError
 from .gifs import load_animations, message_animation
 from .images import describe_pending_images, image_mode, load_photos
+from .interactions import (
+    clear_pending_actions,
+    interaction_answered_instruction,
+    interaction_instruction,
+    interaction_registry,
+    mark_reply_delivered,
+    reset_reply_delivery,
+    take_attach_to_delivered,
+)
 from .logging_utils import user_error_text
 from .mcp_tools import MCPRegistry
-from .prompts import AGENT_SYSTEM_PROMPT
+from .prompts import agent_system_prompt
+from .stickers import sticker_record
 from .streaming_handler import LazyReply, handle_streaming_response
 from .tools import result_content
 from .typing_indicator import typing
 
 logger = logging.getLogger(__name__)
+
+#: Shown when a tool's side effect is uncertain and the model explains nothing.
+UNCERTAIN_DELIVERY_NOTICE = (
+    "Something I just tried may not have gone through, such as a message, reaction or poll change. "
+    "Check the chat before asking again, so it is not done twice."
+)
+#: Seconds allowed to put buttons on text this response already sent.
+ATTACH_TIMEOUT_SEC = 15.0
+#: Tools whose delivery does not by itself answer a button press: a reaction
+#: or a keyboard is not the explanation or content the press asked for.
+PRESS_NEUTRAL_TOOLS = frozenset({"react_to_message", "offer_actions"})
 
 
 class AgentState(TypedDict, total=False):
@@ -83,11 +104,13 @@ async def run_agent(
     animations=None,
     audios=None,
     documents=None,
+    stickers=None,
     debounce=False,
     engage=None,
     edited=False,
     restarts=0,
     turn=None,
+    interaction=None,
 ) -> None:
     """Run one turn. ``photos`` lists the messages whose photos belong to it (an album).
 
@@ -95,10 +118,11 @@ async def run_agent(
     transcript as photos. ``audios`` lists voice/audio messages; their
     transcripts (or an "unavailable" marker) join it as text. ``documents``
     lists document messages; their extracted text (or a failure marker) joins
-    it as text. ``debounce`` lets a newer relevant message cancel this turn
-    while it has not sent anything yet (see :mod:`sector_ai.debounce`).
-    ``engage`` skips the engagement decision. ``edited`` runs a turn for an
-    edit that restarted one.
+    it as text. ``stickers`` lists sticker messages; their metadata markers join
+    it as text, and no artwork is downloaded. ``debounce`` lets a newer relevant
+    message cancel this turn while it has not sent anything yet (see
+    :mod:`sector_ai.debounce`). ``engage`` skips the engagement decision.
+    ``edited`` runs a turn for an edit that restarted one.
     """
     if is_message_edit(update) and not edited:
         from .chat_events import handle_message_edit
@@ -134,7 +158,9 @@ async def run_agent(
             animations=animations,
             audios=audios,
             documents=documents,
+            stickers=stickers,
             engage=engage,
+            interaction=interaction,
         )
     finally:
         if turn is not None:
@@ -156,18 +182,33 @@ async def _run_turn(
     animations,
     audios,
     documents,
+    stickers,
     engage,
+    interaction,
 ) -> None:
     async with context.conversation_lock:
+        if interaction is not None and interaction.generation is not None:
+            current_generation = context.conversation_data.get("interaction_generation")
+            if interaction.generation != (current_generation if type(current_generation) is int else 0):
+                logger.info("Ignoring an interaction from before the conversation was cleared")
+                return
         await context.remove_pending_placeholder()
+        clear_pending_actions(context)
+        reset_reply_delivery(context)
         for key in (
             "active_tool_call_id",
             "started_tool_call_ids",
             "interrupted_delivery",
             "side_effect_started",
             "marked_tool_call_ids",
+            "turn_system_suffix",
+            "interaction_source_user_id",
         ):
             context.conversation_data.pop(key, None)
+        if interaction is not None:
+            context.conversation_data["turn_system_suffix"] = interaction_instruction(interaction)
+            if interaction.source_user_id is not None:
+                context.conversation_data["interaction_source_user_id"] = interaction.source_user_id
         # A previous turn may have staged a poll-closed event it never
         # flushed; it is recorded here rather than lost.
         flush_deferred_poll_events(context)
@@ -178,6 +219,13 @@ async def _run_turn(
         bound_model = None
         # Posted on the first visible text; never an empty placeholder.
         placeholder = None
+        # The reply that carried the text of a response which also called
+        # tools, with that text: offer_actions in the same response attaches
+        # its buttons there.
+        text_reply = None
+        # Whether this turn has answered a button press: visible text, or a tool
+        # that delivered content. A reaction alone does not answer "explain this".
+        press_answered = False
         # Accumulated over the whole turn: text or a tool can deliver, then a
         # later step may fail. Media release must not depend on the last step.
         delivered_any = False
@@ -210,6 +258,19 @@ async def _run_turn(
             if turn is not None and reply_target is not None:
                 turn.reply_target = reply_target
             accepted = context.accept_update(update) if ingest else True
+            if accepted and interaction is not None:
+                reply_text = interaction.reply_text
+                if interaction.token:
+                    state = interaction_registry(context).get(interaction.token)
+                    if state is not None and state.reply_text:
+                        reply_text = state.reply_text
+                context.save_interaction_event(
+                    action=interaction.action,
+                    label=interaction.label,
+                    prompt=interaction.prompt,
+                    reply_text=reply_text,
+                    message_id=interaction.message_id,
+                )
             if accepted and ingest:
                 if reply and getattr(getattr(reply, "from_user", None), "id", None) == context.bot.id:
                     text = getattr(reply, "text", None)
@@ -290,6 +351,18 @@ async def _run_turn(
                                 documents_records[position] = loaded[0] if loaded else None
                     edits = turn.edits if turn is not None else {}
                     latest = edits.get(getattr(message, "message_id", None), message)
+                sticker_records = []
+                if stickers:
+                    # No download: a sticker's marker is built from the message
+                    # that ingestion is about to store, including its edited
+                    # version when an edit arrived while the turn waited.
+                    for item in stickers:
+                        candidate = edits.get(getattr(item, "message_id", None), item)
+                        if getattr(candidate, "message_id", None) == getattr(message, "message_id", None):
+                            candidate = message
+                        record = sticker_record(candidate)
+                        if record:
+                            sticker_records.append(record)
                 context.save_user_message(
                     message,
                     include_command=include_command,
@@ -299,6 +372,7 @@ async def _run_turn(
                     # rest, None keeps the derived metadata-only marker.
                     audios=audios_records if audios else None,
                     documents=[record for record in documents_records if record is not None] if documents else None,
+                    stickers=sticker_records or None,
                 )
             debounce_turns.mark_stored(turn)
             return {"accepted": accepted}
@@ -338,7 +412,7 @@ async def _run_turn(
             nonlocal bound_model, placeholder, pending_message
             await indicator.enter_async_context(typing(update.effective_message))
             if not command:
-                placeholder = LazyReply(context, update.effective_message)
+                placeholder = LazyReply(context, update.effective_message, allow_buttons=not system_prompt)
             specs = builtin_tools(update, context, model, topic=command == "topic")
             if command or (context.settings.agent_tools_enabled and model_key not in unsupported and not system_prompt):
                 tools.update((tool.name, tool) for tool in specs)
@@ -398,8 +472,17 @@ async def _run_turn(
             return {}
 
         async def model_node(state):
-            nonlocal bound_model, placeholder, pending_message, delivered_any
-            if state.get("iterations", 0) >= context.settings.agent_max_iterations:
+            nonlocal bound_model, placeholder, pending_message, delivered_any, text_reply, press_answered
+            reset_reply_delivery(context)
+            text_reply = None
+            if interaction is not None and press_answered:
+                # The press is answered; repeating its instruction on the next
+                # call reads as a second press and draws a second answer.
+                context.conversation_data["turn_system_suffix"] = interaction_answered_instruction(interaction)
+            # An uncertain side effect outranks the iteration limit: the blocked
+            # fallback below is a single tool-free reply, so it cannot loop, and
+            # the user must hear about the uncertainty either way.
+            if not state.get("tools_blocked") and state.get("iterations", 0) >= context.settings.agent_max_iterations:
                 text = "Stopped after reaching the configured agent iteration limit."
                 await placeholder.notify(text)
                 context.save_assistant_message(text, placeholder.message)
@@ -418,9 +501,36 @@ async def _run_turn(
                         "\nA tool's side effect is uncertain. Do not claim success or retry. "
                         "Explain the uncertainty to the user. No more tools are available this turn."
                     )
+                    if placeholder is not None:
+                        placeholder.allow_buttons = False
+                else:
+                    # The tool budget is exhausted. Earlier turns are projected
+                    # as prose (see plain_history), but say so explicitly so the
+                    # model cannot mistake the old format for a reply it should
+                    # imitate.
+                    if state.get("calls", 0) >= context.settings.agent_max_tool_calls:
+                        final_prompt = (final_prompt or context.chat_system_prompt) + (
+                            "\nNo tools are available in this reply. "
+                            "Do not write tool-call JSON or 'Tool calls:' lines."
+                        )
+                blocked = bool(state.get("tools_blocked"))
+                # Text or a delivery earlier in this turn already answered, so
+                # an empty final reply is a finished turn, not a model failure.
+                # An uncertain side effect is different: it gets its own notice
+                # below rather than the generic "empty response" one.
                 chat_delivered = await stream_chat(
-                    update, context, final_prompt, save_ai_message, response_message=placeholder
+                    update,
+                    context,
+                    final_prompt,
+                    save_ai_message,
+                    response_message=placeholder,
+                    allow_empty=delivered_any or blocked,
                 )
+                if blocked and not chat_delivered:
+                    # The user must learn that something may not have happened,
+                    # even when the model says nothing or its explanation failed
+                    # to send. notify never raises and never replaces shown text.
+                    await placeholder.notify(UNCERTAIN_DELIVERY_NOTICE)
                 delivered_any = delivered_any or bool(chat_delivered)
                 return {"finished": True}
 
@@ -439,7 +549,15 @@ async def _run_turn(
             messages = context.get_templated_messages(tool_history=True).format_messages(
                 **await context.get_system_template_dict()
             )
-            messages.insert(1, SystemMessage(content=AGENT_SYSTEM_PROMPT))
+            messages.insert(
+                1,
+                SystemMessage(
+                    content=agent_system_prompt(
+                        speech=bool(getattr(context.settings, "speech_base_url", "").strip()),
+                        describe=image_mode(context.settings) != "off",
+                    )
+                ),
+            )
             aggregate = None
             complete = False
             stream_error = None
@@ -466,12 +584,20 @@ async def _run_turn(
                 stream(),
                 "Agent",
                 allow_empty=True,
+                defer_markup=True,
             )
             delivered_any = delivered_any or bool(delivered_text)
+            press_answered = press_answered or bool(delivered_text)
             if stream_error is not None and unsupported_tools(stream_error) and not state.get("calls"):
                 unsupported.add(model_key)
                 bound_model = None
                 context.conversation_data["tool_schemas"] = []
+                if placeholder is not None and placeholder.message is not None:
+                    # Text already on screen stays: keep it in history and let
+                    # the plain retry post its own message instead of editing it.
+                    if delivered_text and save_ai_message:
+                        context.save_assistant_message(delivered_text, placeholder.message)
+                    placeholder = LazyReply(context, update.effective_message, allow_buttons=placeholder.allow_buttons)
                 return await model_node(state)
             if not complete:
                 # The stream failed after some text reached the chat. Keep it
@@ -498,6 +624,13 @@ async def _run_turn(
                         call["id"] = uuid4().hex
                     used_ids.add(call["id"])
                 response.additional_kwargs["telegram"] = {"kind": "tool_call", "at": utc_now()}
+                if delivered_text and placeholder is not None and not placeholder.failed:
+                    text_reply = (placeholder, delivered_text)
+                elif placeholder is not None and placeholder.failed:
+                    # This response wrote text that did not fully arrive. Its
+                    # buttons belong to that text, so offer_actions must take the
+                    # same-response path and fail, never wait for a later reply.
+                    mark_reply_delivered(context)
                 if placeholder is not None and placeholder.message is not None:
                     # This response's visible text already has its own Telegram
                     # message. Record its ID so later target checks can tell it
@@ -508,7 +641,7 @@ async def _run_turn(
                     if sent.get("message_id") != getattr(update.effective_message, "message_id", None):
                         response.additional_kwargs["telegram"].update(sent)
                     response.additional_kwargs["telegram"]["sender"] = {"is_bot": True}
-                    placeholder = LazyReply(context, update.effective_message)
+                    placeholder = LazyReply(context, update.effective_message, allow_buttons=placeholder.allow_buttons)
                 context.chat_message_history.append(response)
                 pending_message = response
                 return {"pending": response.tool_calls, "iterations": state.get("iterations", 0) + 1}
@@ -516,6 +649,7 @@ async def _run_turn(
                 context.save_assistant_message(delivered_text, placeholder.message)
             elif (
                 not state.get("delivered")
+                and not delivered_any
                 and not delivered_text
                 and not placeholder.failed
                 and placeholder.message is None
@@ -523,14 +657,27 @@ async def _run_turn(
                 # Only when nothing reached the chat: never over delivered or
                 # partly delivered text, and never for a failed send.
                 await placeholder.notify("The model returned an empty response.")
+            if delivered_text and placeholder is not None and not placeholder.failed:
+                # This response has no tool calls, so it is the final answer;
+                # attach the keyboard only now, never on interim text.
+                await placeholder.attach_markup(delivered_text)
             return {"finished": True}
 
         async def tool_node(state):
-            nonlocal pending_message, delivered_any
+            nonlocal pending_message, delivered_any, text_reply, press_answered
             calls = state.get("calls", 0)
             delivered = state.get("delivered", False)
             blocked = state.get("tools_blocked", False)
-            for call in state.get("pending", []):
+            pending = state.get("pending", [])
+            # Text already on screen plus nothing but offer_actions: the reply is
+            # complete, and another model call would only answer it a second time.
+            buttons_only = (
+                not command
+                and text_reply is not None
+                and bool(pending)
+                and all(call.get("name") == "offer_actions" for call in pending)
+            )
+            for call in pending:
                 signature = json.dumps([call["name"], call["args"]], sort_keys=True, ensure_ascii=False)
                 tool = tools.get(call["name"])
                 # A tool that reads mutable state (stop_poll targets "the
@@ -589,8 +736,46 @@ async def _run_turn(
                         result = {"status": "error", "error": user_error_text(error, context.settings)}
                     if cacheable:
                         executions[signature] = result
+                if take_attach_to_delivered(context):
+                    # offer_actions came after this response's own text: that
+                    # text is the reply, so the buttons go on its last part now,
+                    # before the receipt is recorded, and never move to a later
+                    # reply, even if Telegram rejects the edit.
+                    attached = False
+                    try:
+                        if text_reply is not None and not text_reply[0].failed:
+                            # The edit runs outside the tool's own timeout, so it
+                            # gets a bound here and cannot eat the turn deadline.
+                            async with asyncio.timeout(ATTACH_TIMEOUT_SEC):
+                                attached = await text_reply[0].attach_markup(text_reply[1])
+                    except TimeoutError:
+                        logger.warning("Attaching reply buttons timed out")
+                        attached = None
+                    finally:
+                        # One keyboard per message: a second offer in this batch
+                        # has nowhere left to go, and nothing moves to a later reply.
+                        text_reply = None
+                        clear_pending_actions(context)
+                    if attached is None:
+                        result = {
+                            "status": "success",
+                            "note": (
+                                "Telegram did not confirm the buttons on the message you just wrote; they may or "
+                                "may not be visible. Do not resend that message or describe the buttons."
+                            ),
+                        }
+                    elif not attached:
+                        result = {
+                            "status": "error",
+                            "error": (
+                                "The buttons could not be attached to the message you just wrote. Do not resend "
+                                "that message or describe the buttons; continue without them."
+                            ),
+                        }
                 delivered = delivered or result.get("status") == "delivered"
                 delivered_any = delivered_any or delivered
+                if result.get("status") == "delivered" and call["name"] not in PRESS_NEUTRAL_TOOLS:
+                    press_answered = True
                 blocked = blocked or result.get("status") in {"execution_uncertain", "delivery_uncertain"}
                 context.chat_message_history.append(
                     ToolMessage(
@@ -605,17 +790,22 @@ async def _run_turn(
             # whole batch's tool results, never between a call and its result.
             flush_deferred_poll_events(context)
             pending_message = None
+            text_reply = None
             if command:
                 last = result
                 if last.get("status") != "delivered":
                     await update.effective_message.reply_text(
                         last.get("error", "The tool could not complete the request.")
                     )
-            return {"calls": calls, "delivered": delivered, "pending": [], "tools_blocked": blocked}
+            update_state = {"calls": calls, "delivered": delivered, "pending": [], "tools_blocked": blocked}
+            if buttons_only:
+                update_state["finished"] = True
+            return update_state
 
         async def finish_node(state):
             context.conversation_data.pop("started_tool_call_ids", None)
             context.conversation_data.pop("marked_tool_call_ids", None)
+            clear_pending_actions(context)
             # A tool that staged a poll event before failing leaves it here;
             # after the turn's tool results, appending is safe again.
             flush_deferred_poll_events(context)
@@ -639,7 +829,7 @@ async def _run_turn(
             "prepare", lambda state: "finish" if state.get("finished") else "tools" if command else "agent"
         )
         builder.add_conditional_edges("agent", lambda state: "finish" if state.get("finished") else "tools")
-        builder.add_conditional_edges("tools", lambda state: "finish" if command else "agent")
+        builder.add_conditional_edges("tools", lambda state: "finish" if command or state.get("finished") else "agent")
         builder.add_edge("finish", END)
         graph = builder.compile()
 
@@ -715,6 +905,10 @@ async def _run_turn(
             if delivered_any:
                 context.mark_media_answered(_answered_message_ids(turn, update, photos, animations, answered_extra))
             context.conversation_data.pop("reply_target", None)
+            context.conversation_data.pop("turn_system_suffix", None)
+            context.conversation_data.pop("interaction_source_user_id", None)
+            clear_pending_actions(context)
+            reset_reply_delivery(context)
             # Forget every delivered reply, on every exit path; only a message
             # whose final edit failed stays tracked for cleanup.
             context.finish_placeholder()

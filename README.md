@@ -5,7 +5,7 @@
 [![Docker](https://img.shields.io/github/v/release/roryeckel/sector-ai?label=ghcr.io&logo=docker&logoColor=white&color=2496ED)](https://github.com/roryeckel/sector-ai/pkgs/container/sector-ai)
 [![License](https://img.shields.io/github/license/roryeckel/sector-ai.svg)](https://github.com/roryeckel/sector-ai/blob/master/LICENSE)
 
-Sector AI is a Telegram bot that brings a chat model into your conversations. LangGraph orchestrates a single bounded agent over LangChain models. It can choose SVG, HTML, generated files, poll (including quiz mode), reaction, poll closing, and explicitly configured MCP tools, while keeping the existing slash commands. Uploaded documents (PDF, DOCX and text-like files) join the conversation as extracted text.
+Sector AI is a Telegram bot that brings a chat model into your conversations. LangGraph orchestrates a single bounded agent over LangChain models. It can choose SVG, HTML, generated files, stickers, poll (including quiz mode), reaction, poll closing, and explicitly configured MCP tools, while keeping the existing slash commands. Uploaded documents (PDF, DOCX and text-like files) join the conversation as extracted text. Stickers enter as metadata-only markers; an image-capable model can fetch one on demand to describe it.
 
 ## Backends
 
@@ -95,6 +95,14 @@ Telegram delivers a GIF as a short MP4 (plus a still thumbnail); the model reads
 
 Sampling requires ffmpeg (`SECTOR_AI_FFMPEG_PATH`, or `ffmpeg` on `PATH`). Without it, or for a file over `SECTOR_AI_GIF_MAX_BYTES`, a failed download, an empty download or a decode timeout, the thumbnail is kept as one still and the marker says `still preview only`; `SECTOR_AI_GIF_MAX_FRAMES=0` selects still-only deliberately. Frames count individually toward the image history and request caps. A GIF document (`image/gif`) is handled the same way. Video messages are not sampled. Media downloads (photos and GIFs alike) are bounded per loader call — two minutes each — so a stalled download records the remaining media as failed (one record per message) instead of holding the conversation lock.
 
+### Stickers
+
+Stickers join the conversation as cheap metadata, not as downloaded artwork. A sticker-only message goes through the same autoreply decision and agent turn as text, and its marker stays in history and compaction, for example `[sticker: 😹, set "CatPack", static, 512x512, #a1b2c3d4]`. Static, animated and video stickers are named, along with whatever emoji, set and dimensions Telegram reported; missing fields are omitted rather than invented. The trailing tag is a short hash of Telegram's unique file ID: many packs give every sticker the same emoji and size, so only the tag tells two stickers apart. A replied sticker is marked in the reply metadata with its emoji and set, and the internal record retains its file ID, so a follow-up can send or describe that exact sticker. No artwork is downloaded unless the model explicitly asks for a description.
+
+`send_sticker` re-sends a sticker this conversation already saw, selected by its Telegram message ID. It takes no file ID from the model, refuses a sticker from another chat, and records a receipt with the source message, file ID, emoji, set and format. `generate_sticker` asks the existing SVG generator for one centered subject with thick outlines, flat colors, a transparent background and no text, then encodes the result as a 512 px static sticker under 512 KB and sends it. Rendering or encoding failures happen before any Telegram send, so nothing is delivered. A delivered sticker receipt says it is already visible and must not be repeated; an uncertain send is never retried automatically.
+
+When the configured model can read images (native vision, or `SECTOR_AI_VISION_MODEL` in describe mode), the model can call `describe_sticker(message_id)` to inspect a sticker already seen here. Only the requested sticker is downloaded. Static stickers become a 512 px JPEG; video stickers are sampled into evenly spaced frames exactly like GIFs, using the `SECTOR_AI_GIF_*` caps and ffmpeg; animated TGS stickers are Lottie JSON, not video, so the bot uses Telegram's still preview and says the motion was not decoded. The result is a description from the vision path, not direct pixels in the main conversation. The tool is not offered when image input is off, and static/still downloads are capped at 2 MB. The sticker prompt is configurable with `SECTOR_AI_SYSTEM_PROMPTS__STICKER_VISION`.
+
 ### Documents
 
 PDF, DOCX and text-like files (plain text, Markdown, source code, CSV/TSV, JSON) join the conversation as extracted text. The bot downloads the file, extracts its text, and stores a record beside the message; the marker describes the file and the extracted text follows the caption in the prompt:
@@ -108,7 +116,7 @@ testuser: Summarize section 2.
 [end of extracted text from report.pdf #3f9c2a7b1d4e6f80]
 ```
 
-The fence lines carry a random tag drawn when the file is extracted, and only the closing line with the matching tag ends the text, so a file cannot close its own fence: it would have to guess the tag. As defense in depth, a line in the text that imitates one of the bot's own markers — its first visible character an opening bracket (look-alikes and invisible prefixes included) followed by a marker word such as `telegram`, `document`, `photo`, `gif`, `voice` or `end of extracted text` and then more text, as every real marker has (case, fullwidth letters, invisible padding and dash look-alikes included) — has that leading bracket turned into a parenthesis, so the text cannot pose as the `[telegram ...]` envelope or a media marker either. Ordinary bracketed lines (TOML tables such as `[telegram]` or `[tool.ruff]`, JSON arrays, Markdown links such as `[Document](url)`, log levels) are left exactly as they are; a line like `[Photo: Reuters]` that has a real marker's shape is the exception.
+The fence lines carry a random tag drawn when the file is extracted, and only the closing line with the matching tag ends the text, so a file cannot close its own fence: it would have to guess the tag. As defense in depth, a line in the text that imitates one of the bot's own markers — its first visible character an opening bracket (look-alikes and invisible prefixes included) followed by a marker word such as `telegram`, `document`, `photo`, `gif`, `sticker`, `voice` or `end of extracted text` and then more text, as every real marker has (case, fullwidth letters, invisible padding and dash look-alikes included) — has that leading bracket turned into a parenthesis, so the text cannot pose as the `[telegram ...]` envelope or a media marker either. Ordinary bracketed lines (TOML tables such as `[telegram]` or `[tool.ruff]`, JSON arrays, Markdown links such as `[Document](url)`, log levels) are left exactly as they are; a line like `[Photo: Reuters]` that has a real marker's shape is the exception.
 
 The allowlist covers `.pdf` (a real PDF reader must be able to open it), DOCX (verified as a ZIP with a `word/document.xml` body), and text-like extensions — `.txt`, `.log`, `.md`, `.csv`, `.tsv`, `.json`, code and configuration files; a recognized extension decides, and only a missing or unrecognized one falls back to the MIME type (`text/*` and a few structured types). Anything else is recorded with a `[document: archive.zip: file type not supported]` marker, so the model knows a file was sent and can say so; no download is attempted for it.
 
@@ -120,9 +128,30 @@ Voice notes (`message.voice`) and audio files (`message.audio`) are transcribed 
 
 The bot POSTs the original bytes to `{base_url}/audio/transcriptions` (`/v1` is added when the base URL omits it) with multipart `file` and `model` fields through the OpenAI SDK, and reads the standard `{"text": …}` response. The API key is optional: an unauthenticated endpoint (a local whisper server) works, and no `Authorization` header is sent at all. Telegram voice notes are OGG/Opus and are sent as `voice.ogg`; audio files keep their own filename and MIME type. Clips longer than `SECTOR_AI_TRANSCRIPTION_MAX_DURATION` (10 minutes) or larger than `SECTOR_AI_TRANSCRIPTION_MAX_BYTES` (20 MB) are recorded without a transcript. If the endpoint answers 415 or 422 (the container was not understood) and ffmpeg is available (`SECTOR_AI_FFMPEG_PATH`, shared with the GIF sampler), the audio is re-encoded as WAV once and tried again — any other 4xx, auth failures included, is final; ffmpeg is never required. The SDK's own retries are disabled (`max_retries=0`) and replaced by ours: one retry on network errors, 429 (honoring a `Retry-After` of up to 30 seconds) and 5xx. The whole transcription is bounded by roughly twice `SECTOR_AI_TRANSCRIPTION_TIMEOUT`, so a slow endpoint cannot stall the conversation. Transcript text is logged like any other message content (the success line and the ingestion journal carry the words, as logged prompts do); the API key never appears in logs (the endpoint URL itself can appear in the HTTP client's request lines, as it does for the main LLM), and errors never name the endpoint or key. The transcription happens inside the message's turn, which is registered on arrival, so a text sent right after a voice note cannot overtake it. Voice notes also take part in the engagement decision: a voice-only message is answered when autoreply decides it should be, and the decision sees the transcript (the one exception is the pre-ingest debounce relevance check, which sees only the marker, as it does for an undownloaded photo).
 
+### Voice replies
+
+Outbound speech is the reverse direction and uses its **own** OpenAI-compatible text-to-speech endpoint, configured with `SECTOR_AI_SPEECH_*`. It is independent of the main chat LLM and of transcription: `SECTOR_AI_OPENAI_*` and `SECTOR_AI_TRANSCRIPTION_*` are never reused. An empty `SECTOR_AI_SPEECH_BASE_URL` disables speech: the `send_voice` tool is not offered to the model, and `/speak` answers with a configuration hint.
+
+The bot POSTs JSON to `{base_url}/audio/speech` (`/v1` is added when missing) with `model`, `input`, `voice` and `response_format`. `instructions` is included only when `SECTOR_AI_SPEECH_INSTRUCTIONS` is set, so other compatible servers do not receive an unknown field they may reject. The API key is optional: with no key, no `Authorization` header is sent, so an unauthenticated local server (for example Kokoro or another OpenAI-compatible TTS server) works. Responses are capped at 20 MB. The first bytes are checked for a real container (Ogg, MP3, M4A, WAV, FLAC or WebM); a generic content type with no recognizable container is rejected rather than sent as the configured format.
+
+`opus` (OGG/Opus, Telegram's native voice-note format), `mp3` and `m4a` are sent directly with `sendVoice`. WebM and other response formats are converted to OGG/Opus with ffmpeg when it is available (`SECTOR_AI_FFMPEG_PATH`, shared with the GIF sampler). If ffmpeg is missing or conversion fails, the bytes are delivered as an audio file rather than losing the reply; headerless PCM is wrapped in a playable WAV container first. The model can call `send_voice` when speech is enabled, and `/speak <text>` does the same without a model call, even when agent tools are disabled or autoreply is off. A delivery receipt records the message ID, model, voice, format, duration when Telegram reports one, and the spoken text; it says the audio was delivered, so the model must not duplicate it as text. The tool is only exposed when the endpoint is configured, and a media send whose reply target was deleted is retried without the reply.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `SECTOR_AI_SPEECH_BASE_URL` | *empty* | OpenAI-compatible text-to-speech endpoint, independent of the main LLM and transcription (`/v1` optional). Empty disables speech. |
+| `SECTOR_AI_SPEECH_API_KEY` | *empty* | Key for the speech endpoint. Empty sends no `Authorization` header, for an unauthenticated local server. |
+| `SECTOR_AI_SPEECH_MODEL` | *empty* | TTS model sent with each request, e.g. `tts-1`, `gpt-4o-mini-tts` or `kokoro`. Required when the base URL is set. |
+| `SECTOR_AI_SPEECH_VOICE` | `alloy` | Provider-specific voice name, e.g. `alloy`, `nova` or `af_heart`. |
+| `SECTOR_AI_SPEECH_FORMAT` | `opus` | Requested response format: `opus`, `mp3`, `aac`, `flac`, `wav` or `pcm`. |
+| `SECTOR_AI_SPEECH_TIMEOUT` | `60.0` | Whole-request budget in seconds, retries included. |
+| `SECTOR_AI_SPEECH_MAX_CHARS` | `2000` | Longest text one request may speak (max 4096). |
+| `SECTOR_AI_SPEECH_INSTRUCTIONS` | *empty* | Optional style instructions for models that support them; omitted entirely when empty. |
+
+One bounded retry follows a network error, a 429 (honoring a `Retry-After` of up to 30 seconds) and a 5xx; other 4xx answers are final. The whole request, including the retry wait, is bounded by `SECTOR_AI_SPEECH_TIMEOUT`; the `send_voice` tool's own timeout includes room for synthesis, conversion and upload. Errors never name the endpoint or key, although the HTTP client may log request URLs at INFO as it does for transcription.
+
 ### Agent and tool-aware history
 
-Ask naturally for a drawing, page, poll, quiz, reaction, or a generated file; a tool-capable model can choose the appropriate capability itself. `send_file` delivers generated CSV, TSV, JSON, Markdown or plain-text files as documents: the model provides the complete file content, the filename must use an allowed extension, JSON is validated before sending, and the delivery receipt tells the model the file is already visible so it does not repeat the contents. There is no outbound PDF: PDFs need a layout engine, and `generate_html` already produces a printable page. `/svg`, `/html`, `/poll`, `/quiz`, and `/topic` explicitly select the generation capabilities, `/stoppoll` closes a poll directly, and all of them work even with autoreply disabled or a model that cannot call tools.
+Ask naturally for a drawing, page, poll, quiz, reaction, sticker, a description of a sticker, a generated file, a spoken reply, or a different set of reply buttons; a tool-capable model can choose the appropriate capability itself. `send_file` delivers generated CSV, TSV, JSON, Markdown or plain-text files as documents: the model provides the complete file content, the filename must use an allowed extension, JSON is validated before sending, and the delivery receipt tells the model the file is already visible so it does not repeat the contents. `send_sticker` re-sends a sticker already seen in the conversation, `generate_sticker` creates a static sticker through the SVG pipeline, `describe_sticker` describes one on demand, and `offer_actions` chooses the reply buttons described below. `send_voice` speaks text through the separate speech endpoint and delivers it as a voice note (or an audio file when conversion is unavailable); the receipt says the audio is delivered, so the model does not repeat the words. There is no outbound PDF: PDFs need a layout engine, and `generate_html` already produces a printable page. `/svg`, `/html`, `/poll`, `/quiz`, `/topic`, and `/speak` explicitly select the generation capabilities or speak directly, `/stoppoll` closes a poll directly, and all of them work even with autoreply disabled or a model that cannot call tools.
 
 Generated content and reaction receipts enter the conversation history: exact poll questions/options (including quiz answer keys), SVG source, HTML source, reaction emoji and target, and delivery outcomes. Follow-up messages can refer to those outputs, including outputs requested through commands. Other content commands also record their requests and replies. History is isolated by chat and forum topic, compacted as it fills, and kept in process memory only. Long replies, including continuation chunks, stay in the originating forum topic.
 
@@ -137,6 +166,12 @@ Prompt assembly keeps static instructions and retained history before the changi
 MCP is opt-in through a separate JSON file, with explicit tool allowlists and optional chat restrictions. See [agent configuration and behavior](docs/agent.md) and [`mcp.example.json`](mcp.example.json).
 
 This project uses the `python-telegram-bot` library, with various command handlers and message handlers to manage different interactions. At startup the bot also registers its command menu with Telegram: everyone sees the public commands, and each numeric ID in `SECTOR_AI_ADMIN_USER_IDS` sees the admin commands in their private chat once Telegram knows that chat. The same pass sets the bot's description and short description, and resets the menu button to the command list. A username-only admin, or an admin who has not started the bot yet, gets the admin menu after their first private `/start` or `/help`, because the bot learns their numeric ID from that update. A failed profile update is logged without stopping polling; the next restart retries it, and a failed admin menu is repaired on that admin's next private `/start` or `/help`.
+
+### Reply buttons
+
+Agent text replies carry no buttons unless the model asks for them. A tool-capable model calls `offer_actions` before or alongside its reply to stage one to four buttons, each with a label chosen for the conversation and a prompt saying what pressing it should ask for; a button whose action is `delete` removes the reply instead and is always labelled **Delete**. Rows are balanced by default to fit the labels' approximate width, and a button may set `row` (1–4) to choose its line; buttons without a row follow the named rows. A delete button sits on its own last row unless the model groups it. The tool never sends a message itself, and `SECTOR_AI_REPLY_BUTTONS=false` removes the tool and all buttons. Button labels are capped at 30 characters and prompts at 500; prompts are single-line, and URL buttons are not supported.
+
+Callback data is a random token plus an action index, never a chat or prompt. The process-local registry expires entries after `SECTOR_AI_INTERACTION_TTL_SEC` (default one day, capped at two days because Telegram turns older callback messages into inaccessible placeholders) and evicts the oldest at `SECTOR_AI_INTERACTION_MAX` (default 512). A click is answered before any slow work, checked against the stored chat, topic and message, generation-checked against `/clear`, and deduplicated while it runs. Presses are rate-limited per user and chat by `SECTOR_AI_INTERACTION_COOLDOWN_SEC` (default 2 seconds). A follow-up button runs a real agent turn with tools and streaming, doing what that button's prompt asks. The clicked row is removed before the turn runs, so a button cannot start an endless chain. The press is recorded as an observed, untrusted event, while its instruction lives only in that turn's system prompt. **Delete** is limited to the person who asked, removes every part of a split reply, and records the deletion as an observed event. The row is attached only after streaming ends, on the last delivered part; a turn that sends no text attaches nothing.
 
 Below is a summary of each command:
 
@@ -193,6 +228,10 @@ Below is a summary of each command:
 - **Description**: Creates an SVG graphic according to detailed descriptions provided by users, often with humorous or nonsensical results.
 - **Usage**: `/svg [description]` (where `[description]` can be anything from a simple shape to a complex scene)
 
+### Speak a Reply as a Voice Note (`/speak`)
+- **Description**: Synthesizes the given text through the separate speech endpoint and sends it as a Telegram voice note. Works without a model call, even when agent tools are disabled or autoreply is off. If ffmpeg is unavailable for a non-native format, the audio is sent as an audio file instead. Requires `SECTOR_AI_SPEECH_BASE_URL` and `SECTOR_AI_SPEECH_MODEL`.
+- **Usage**: `/speak <text>` (where `<text>` is what the voice note should say)
+
 ### Get the Current Context Size (`/tokens`) (Admin Only)
 - **Description**: Counts the system prompt and current chat history with the model server's tokenizer when available, so messages that have not been processed yet are included. On an OpenAI-compatible server it first uses OpenAI's free `/responses/input_tokens` endpoint, which counts the Responses API input and can differ slightly from a Chat Completions request. If that endpoint is missing, it falls back to a one-token probe for the exact chat count; on a paid endpoint that probe sends the whole prompt as a normal request. The result is cached until the context or model changes. If the server reports no count, the reply is marked as an estimate. When the server also reports its context window, the reply shows the count as a percentage of it. Ollama can truncate a prompt that exceeds the server's context window, so the reported number is then a lower bound.
 - **Usage**: `/tokens`
@@ -206,7 +245,7 @@ Below is a summary of each command:
 - **Usage**: `/compact`
 
 ### Toggle Automatic Replies (`/autoreply`)
-- **Description**: Enables or disables automatic replies triggered by the LLM decision. When enabled, the bot decides whether to respond to each message, photos included.
+- **Description**: Enables or disables automatic replies triggered by the LLM decision. When enabled, the bot decides whether to respond to each message, photos and stickers included.
 - **Usage**: `/autoreply` to toggle the feature
 
 ### Reset Chat Context (`/clear`)
@@ -325,6 +364,14 @@ Bot settings come from environment variables, an optional `.env` file in the wor
 | `SECTOR_AI_TRANSCRIPTION_TIMEOUT` | `60.0` | Seconds allowed for one transcription request. |
 | `SECTOR_AI_TRANSCRIPTION_MAX_DURATION` | `600.0` | Longest voice/audio clip transcribed, in seconds. |
 | `SECTOR_AI_TRANSCRIPTION_MAX_BYTES` | `20971520` | Largest file uploaded for transcription, in bytes. |
+| `SECTOR_AI_SPEECH_BASE_URL` | *empty* | OpenAI-compatible text-to-speech endpoint for voice replies, independent of the main LLM and transcription (`/v1` optional). Empty disables speech. |
+| `SECTOR_AI_SPEECH_API_KEY` | *empty* | Key for the speech endpoint. Empty sends no `Authorization` header, for an unauthenticated local server. |
+| `SECTOR_AI_SPEECH_MODEL` | *empty* | TTS model, e.g. `tts-1`, `gpt-4o-mini-tts` or `kokoro`. Required when the base URL is set. |
+| `SECTOR_AI_SPEECH_VOICE` | `alloy` | Provider-specific voice name. |
+| `SECTOR_AI_SPEECH_FORMAT` | `opus` | Requested format: `opus`, `mp3`, `aac`, `flac`, `wav` or `pcm`. |
+| `SECTOR_AI_SPEECH_TIMEOUT` | `60.0` | Whole speech request budget in seconds, retries included. |
+| `SECTOR_AI_SPEECH_MAX_CHARS` | `2000` | Longest text one speech request may carry (max 4096). |
+| `SECTOR_AI_SPEECH_INSTRUCTIONS` | *empty* | Optional style instructions for models that support them; omitted when empty. |
 | `SECTOR_AI_ALBUM_WAIT` | `1.5` | Seconds to collect an album before answering it as one turn. |
 | `SECTOR_AI_DEBOUNCE_MAX_RESTARTS` | `3` | How many times a newer relevant message, or an edit, may restart a turn that has not replied yet (`0` disables debouncing). |
 | `SECTOR_AI_OBSERVE_REACTIONS` | `true` | Record user reaction changes as silent context events. Telegram delivers them only in chats where the bot is an administrator, and never for reactions set by bots. |
@@ -340,6 +387,10 @@ Bot settings come from environment variables, an optional `.env` file in the wor
 | `SECTOR_AI_STREAMING_GROUP_MIN_INTERVAL_SEC` | `4.0` | Safety floor between group and channel preview edits (15 per minute). |
 | `SECTOR_AI_STREAMING_DRAFT_INTERVAL_SEC` | `2.0` | Minimum seconds between live-draft updates. |
 | `SECTOR_AI_MARKDOWN` | `true` | Render model markdown as Telegram formatting. `false` sends raw text. |
+| `SECTOR_AI_REPLY_BUTTONS` | `true` | Allow inline buttons under agent replies. The model decides when to offer them with `offer_actions`; `false` removes the tool and all buttons. |
+| `SECTOR_AI_INTERACTION_TTL_SEC` | `86400` | Seconds a reply-button callback stays valid (`60`-`172800`; two days is Telegram's callback limit). |
+| `SECTOR_AI_INTERACTION_MAX` | `512` | Maximum stored reply-button keyboards; the oldest is evicted first (`1`-`10000`). |
+| `SECTOR_AI_INTERACTION_COOLDOWN_SEC` | `2.0` | Per-user, per-chat cooldown between button presses (`0`-`60`; `0` disables it). |
 | `SECTOR_AI_LLM_TIMEOUT` | `200.0` | Request timeout in seconds. `SECTOR_AI_OLLAMA_TIMEOUT` is also accepted. |
 | `SECTOR_AI_LLM_DISALLOWED_MODELS` | *empty* | Comma separated models hidden from `/models`. `SECTOR_AI_OLLAMA_DISALLOWED_MODELS` is also accepted. |
 | `SECTOR_AI_LLM_HEADERS` | `{}` | JSON object of extra HTTP headers. `SECTOR_AI_OLLAMA_HEADERS` is also accepted. |

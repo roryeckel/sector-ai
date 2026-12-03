@@ -61,12 +61,15 @@ from .documents import handle_document
 from .emoji import emoji_cmd
 from .gifs import find_ffmpeg, handle_animation
 from .images import handle_photo, image_mode
+from .interactions import handle_interaction_callback
 from .logging_utils import configure_logging, user_error_text
 from .mcp_tools import MCPRegistry
 from .poll import poll_cmd, quiz_cmd, stop_poll_cmd
 from .rate_limit import OutboundRateLimiter
 from .sector_context import SectorContext
 from .settings import LLM_PROVIDERS, LOG_LEVELS, Settings
+from .speech import speak_cmd, speech_enabled
+from .stickers import handle_sticker
 from .summarize import summarize_cmd
 from .tokens import tokens_cmd
 from .topic import topic_poll_cmd
@@ -318,6 +321,15 @@ def main(argv: list[str] | None = None) -> None:
         logger.info(
             "Voice/audio: transcribed by %s via a separate transcription endpoint", settings.transcription_model.strip()
         )
+    if not speech_enabled(settings):
+        logger.info("Voice replies: disabled (no speech endpoint configured)")
+    else:
+        logger.info(
+            "Voice replies: /speak and send_voice use %s (%s voice, %s) via a separate speech endpoint",
+            settings.speech_model.strip(),
+            settings.speech_voice,
+            settings.speech_format,
+        )
     if settings.observe_reactions or settings.observe_reaction_counts:
         kinds = []
         if settings.observe_reactions:
@@ -355,12 +367,16 @@ def main(argv: list[str] | None = None) -> None:
     application.add_handler(CommandHandler("code", code_cmd, block=False))
     application.add_handler(CommandHandler("svg", svg_cmd, block=False))
     application.add_handler(CommandHandler("html", html_cmd, block=False))
+    application.add_handler(CommandHandler("speak", speak_cmd, block=False))
     application.add_handler(CommandHandler("decide", decide_cmd, block=False))
     application.add_handler(CommandHandler("clear", clear_cmd, block=False))
     application.add_handler(CommandHandler("system", system_prompt_cmd, block=False))
     application.add_handler(CommandHandler("characterize", characterize_cmd, block=False))
     application.add_handler(CommandHandler("temperature", temperature_cmd, block=False))
     application.add_handler(CommandHandler("models", models_cmd, block=False))
+    # Interaction callbacks are claimed by their own prefix; the /models picker
+    # keeps every other callback. Order matters: PTB stops at the first match.
+    application.add_handler(CallbackQueryHandler(handle_interaction_callback, pattern=r"^sector:", block=False))
     application.add_handler(CallbackQueryHandler(model_callback, block=False))
     application.add_handler(CommandHandler("tokens", tokens_cmd, block=False))
     application.add_handler(CommandHandler("usage", usage_cmd, block=False))
@@ -379,6 +395,9 @@ def main(argv: list[str] | None = None) -> None:
     # Voice notes and audio files are transcribed by a separate
     # OpenAI-compatible endpoint and join the same agent turn as text.
     application.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_audio, block=False))
+    # Stickers join the same agent turn as metadata-only markers; their
+    # artwork is never downloaded.
+    application.add_handler(MessageHandler(filters.Sticker.ALL, handle_sticker, block=False))
     application.add_handler(MessageHandler(CHAT_EVENT_FILTER, handle_chat_event, block=False))
     application.add_handler(PollHandler(handle_poll_result, block=False))
     application.add_handler(PollAnswerHandler(handle_poll_answer, block=False))

@@ -20,7 +20,7 @@ from .usage import record_usage
 logger = logging.getLogger(__name__)
 
 
-def render_svg_png(svg: str, size: int) -> BytesIO:
+def render_svg_png(svg: str, size: int, *, transparent: bool = False) -> BytesIO:
     """Rasterise SVG markup into a PNG buffer, scaled to roughly ``size`` pixels."""
     drawing = svg2rlg(BytesIO(svg.encode("utf-8")))
     if not drawing:
@@ -45,7 +45,8 @@ def render_svg_png(svg: str, size: int) -> BytesIO:
     with PDFIUM_LOCK:
         pdf = pdfium.PdfDocument(pdf_buffer)
         try:
-            pdf[0].render(scale=2).to_pil().save(png_buffer, format="PNG")
+            fill = (0, 0, 0, 0) if transparent else (255, 255, 255, 255)
+            pdf[0].render(scale=2, fill_color=fill).to_pil().save(png_buffer, format="PNG")
         finally:
             pdf.close()
 

@@ -28,11 +28,27 @@ from .chat_metadata import (
 )
 from .documents import flatten_name_text
 from .errors import UserFacingError
+from .gifs import find_ffmpeg
 from .history import plain_history
+from .images import image_mode
+from .interactions import reply_delivered, request_attach_to_delivered
+from .interactions import set_pending_actions as stage_pending_actions
 from .logging_utils import redact_for_user
 from .message_text import message_refused, message_text
 from .poll_tracking import find_open_poll, track_delivered_poll
+from .prompts import STICKER_ART_DIRECTION
 from .reactions import reaction_tool
+from .speech import (
+    VOICE_COMPATIBLE_FORMATS,
+    SpeechAudio,
+    SpeechError,
+    convert_to_voice,
+    pcm_to_wav,
+    speech_enabled,
+    speech_filename,
+    synthesize,
+)
+from .stickers import MAX_STICKER_SIDE, describe_sticker, resolve_sticker, sticker_image, sticker_media_record
 from .tools import AgentTool
 from .usage import record_usage
 
@@ -349,7 +365,15 @@ def normalize_poll_controls(controls) -> dict | None:
 
 
 async def generate_output(
-    kind: str, prompt: str, context, model, *, topic=False, poll_controls=None
+    kind: str,
+    prompt: str,
+    context,
+    model,
+    *,
+    topic=False,
+    poll_controls=None,
+    svg_size=None,
+    svg_transparent=False,
 ) -> GeneratedOutput:
     if kind == "poll" and poll_controls:
         if topic:
@@ -490,7 +514,12 @@ async def generate_output(
             validate_svg(source)
             from .coding import render_svg_png
 
-            png = await asyncio.to_thread(render_svg_png, source, context.chat_svg_size)
+            png = await asyncio.to_thread(
+                render_svg_png,
+                source,
+                svg_size or context.chat_svg_size,
+                transparent=svg_transparent,
+            )
             return GeneratedOutput(kind, {"svg": source}, prompt, png)
         except Exception as error:
             if attempt == 2:
@@ -520,6 +549,10 @@ def telegram_references(message) -> dict:
         file_id = getattr(photos[-1], "file_id", None)
         if isinstance(file_id, str):
             references["file_id"] = file_id
+    sticker = getattr(message, "sticker", None)
+    sticker_id = getattr(sticker, "file_id", None)
+    if isinstance(sticker_id, str):
+        references["file_id"] = sticker_id
     return references
 
 
@@ -710,7 +743,9 @@ async def deliver_file(filename: str, mime_type: str, content: str, update, cont
     }
     context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
     try:
-        sent = await update.effective_message.reply_document(
+        sent = await reply_media(
+            update.effective_message,
+            "reply_document",
             filename=filename,
             document=BytesIO(content.encode("utf-8")),
         )
@@ -819,6 +854,205 @@ def send_file_tool(update, context) -> AgentTool:
         },
         invoke,
         context.settings.tool_timeout,
+        marks_side_effects=True,
+    )
+
+
+async def reply_media(message, method: str, **kwargs):
+    """Call a PTB reply shortcut, retrying unquoted when the target is gone."""
+    try:
+        return await getattr(message, method)(**kwargs)
+    except BadRequest as error:
+        text = str(error).lower()
+        if "replied not found" not in text and "reply message not found" not in text:
+            raise
+        logger.warning("Reply target was deleted; sending media without a reply")
+        # PTB may have consumed these streams on the failed attempt.
+        for value in kwargs.values():
+            seek = getattr(value, "seek", None)
+            if callable(seek):
+                try:
+                    seek(0)
+                except Exception:
+                    pass
+        kwargs["do_quote"] = False
+        return await getattr(message, method)(**kwargs)
+
+
+async def deliver_voice(
+    audio: SpeechAudio,
+    text: str,
+    update,
+    context,
+    *,
+    history_text: str | None = None,
+) -> dict:
+    """One send attempt for synthesized speech, as a voice note when possible.
+
+    The audio is generated before this call. The side-effect marker is set only
+    immediately before the Telegram send; from that moment a timeout may mean
+    Telegram accepted it. A non-voice format is converted to OGG/Opus with
+    ffmpeg when available; without ffmpeg, or when conversion fails, the raw
+    bytes are sent as an audio file rather than losing the reply.
+    """
+    settings = context.settings
+    audio_format = audio.format
+    data = audio.data
+    sent_as = "voice"
+    if audio_format not in VOICE_COMPATIBLE_FORMATS:
+        ffmpeg = find_ffmpeg(settings)
+        if ffmpeg is not None:
+            try:
+                converted = await asyncio.to_thread(
+                    convert_to_voice,
+                    data,
+                    audio_format,
+                    ffmpeg,
+                    timeout=min(float(getattr(settings, "speech_timeout", 60.0) or 60.0), 60.0),
+                )
+            except Exception as error:
+                # ffmpeg's stderr can name paths; only the failure kind is logged.
+                logger.warning("Voice conversion failed: %s", type(error).__name__)
+            else:
+                data, audio_format = converted, "opus"
+        if audio_format == "pcm":
+            # Raw PCM has no container; wrap it so the fallback is playable.
+            data = pcm_to_wav(data)
+            audio_format = "wav"
+        if audio_format not in VOICE_COMPATIBLE_FORMATS:
+            sent_as = "audio"
+    result = {
+        "kind": "voice",
+        "text": text,
+        "model": (getattr(settings, "speech_model", "") or "").strip(),
+        "voice": (getattr(settings, "speech_voice", "") or "alloy").strip() or "alloy",
+        "format": audio_format,
+        "sent_as": sent_as,
+        "status": "delivery_pending",
+    }
+    filename = speech_filename(audio_format)
+    # From here a timeout may mean Telegram got it; before, nothing was sent.
+    context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
+    try:
+        if sent_as == "voice":
+            sent = await reply_media(update.effective_message, "reply_voice", voice=BytesIO(data), filename=filename)
+        else:
+            sent = await reply_media(update.effective_message, "reply_audio", audio=BytesIO(data), filename=filename)
+    except asyncio.CancelledError:
+        # Persist this before propagating a run-level timeout/cancellation.
+        result.update(status="delivery_uncertain", error="Delivery was interrupted; do not automatically resend.")
+        context.conversation_data["interrupted_delivery"] = {
+            "tool_call_id": context.conversation_data.get("active_tool_call_id"),
+            "result": result,
+        }
+        raise
+    except BadRequest as error:
+        message = redact_for_user(str(error), context.settings)
+        logger.warning("Telegram %s delivery failed: %s", result["kind"], message)
+        result.update(status="delivery_failed", error=message)
+    except NetworkError as error:
+        logger.warning(
+            "Telegram %s delivery was uncertain: %s",
+            result["kind"],
+            redact_for_user(str(error), context.settings),
+        )
+        result.update(status="delivery_uncertain", error="Telegram delivery is uncertain; do not automatically resend.")
+    except Exception as error:
+        message = redact_for_user(str(error), context.settings)
+        logger.warning("Telegram %s delivery failed: %s", result["kind"], message)
+        result.update(status="delivery_failed", error=message)
+    else:
+        # Telegram accepted it. Bookkeeping must never turn that into a
+        # reported failure, which could make the model send it again.
+        result.update(
+            status="delivered",
+            note=(
+                "Delivered as a voice note in this chat; the audio is already audible. Do not duplicate the spoken "
+                "text as a normal message unless you also want the written version."
+                if sent_as == "voice"
+                else "Delivered as an audio file in this chat; the audio is already available. Do not duplicate the "
+                "spoken text as a normal message unless you also want the written version."
+            ),
+        )
+        try:
+            context.remember_sent(sent)
+            references = telegram_references(sent)
+            result["telegram"] = references
+            if type(references.get("message_id")) is int:
+                result["message_id"] = references["message_id"]
+            duration = _sent_audio_duration(sent)
+            if duration is not None:
+                result["duration"] = duration
+            if history_text:
+                context.save_assistant_message(history_text, sent)
+        except Exception:
+            logger.exception("Recording a delivered voice note failed")
+    # The outcome is known now (a cancellation skips this on purpose).
+    context.conversation_data.pop("side_effect_started", None)
+    return result
+
+
+def _sent_audio_duration(message) -> float | None:
+    """The duration Telegram reported for the delivered voice/audio message."""
+    for attribute in ("voice", "audio"):
+        media = getattr(message, attribute, None)
+        duration = getattr(media, "duration", None)
+        if isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration > 0:
+            return round(float(duration), 1)
+    return None
+
+
+def send_voice_tool(update, context) -> AgentTool:
+    """The speak tool: synthesize text and deliver it as a Telegram voice note."""
+
+    async def invoke(arguments):
+        text = arguments.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return {"status": "error", "error": "text must be nonempty."}
+        if len(text) > context.settings.speech_max_chars:
+            return {
+                "status": "error",
+                "error": f"text is longer than {context.settings.speech_max_chars:,} characters.",
+            }
+        if "\x00" in text:
+            return {"status": "error", "error": "text must not contain NUL characters."}
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            return {"status": "error", "error": "text is not valid UTF-8 text."}
+        try:
+            audio = await synthesize(text, context.settings)
+        except SpeechError as error:
+            # Synthesis failed before any Telegram side effect; the detail is
+            # already redacted and names neither the endpoint nor the key.
+            return {"status": "error", "error": f"Speech synthesis failed ({error})."}
+        return await deliver_voice(audio, text, update, context)
+
+    tool_timeout = max(
+        float(context.settings.tool_timeout),
+        float(context.settings.speech_timeout) * 2 + 30.0,
+    )
+    return AgentTool(
+        "send_voice",
+        (
+            "Speak this text as a Telegram voice note in this chat; the audio is delivered, so do not duplicate it "
+            "as text unless you also want the written version."
+        ),
+        {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": context.settings.speech_max_chars,
+                    "description": "The text to speak.",
+                },
+            },
+            "required": ["text"],
+            "additionalProperties": False,
+        },
+        invoke,
+        tool_timeout,
         marks_side_effects=True,
     )
 
@@ -979,6 +1213,335 @@ POLL_TOOL_PARAMETERS = {
     "additionalProperties": False,
 }
 
+SEND_STICKER_TOOL_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "message_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Telegram message ID of a sticker already seen in this conversation.",
+        },
+    },
+    "required": ["message_id"],
+    "additionalProperties": False,
+}
+
+GENERATE_STICKER_TOOL_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "prompt": {"type": "string", "minLength": 1, "maxLength": 16000},
+        "emoji": {
+            "type": "string",
+            "maxLength": 16,
+            "description": "Optional emoji for the delivered sticker.",
+        },
+    },
+    "required": ["prompt"],
+    "additionalProperties": False,
+}
+
+
+def sticker_emoji(value) -> tuple[str | None, str | None]:
+    """Validate the optional emoji a generated sticker is sent with."""
+    if value is None or value == "":
+        return None, None
+    if not isinstance(value, str):
+        return None, "emoji must be one emoji character."
+    cleaned = value.strip()
+    if not cleaned:
+        return None, None
+    if len(cleaned) > 16 or any(ord(character) < 32 for character in cleaned):
+        return None, "emoji must be one short emoji without control characters."
+    return cleaned, None
+
+
+async def deliver_sticker(
+    context,
+    update,
+    sticker,
+    *,
+    emoji=None,
+    set_name=None,
+    sticker_type=None,
+    source_message_id=None,
+    source=None,
+) -> dict:
+    """One sticker send attempt; uncertainty rules match the other artifacts."""
+    result = {"kind": "sticker", "status": "delivery_pending"}
+    if source_message_id is not None:
+        result["source_message_id"] = source_message_id
+    if isinstance(sticker, str) and sticker:
+        result["file_id"] = sticker
+    if emoji:
+        result["emoji"] = emoji
+    if set_name:
+        result["set_name"] = set_name
+    if sticker_type:
+        result["sticker_type"] = sticker_type
+    if source:
+        result["source"] = source
+    # From here a timeout may mean Telegram got it; before, nothing was sent.
+    context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
+    try:
+        sent = await reply_media(update.effective_message, "reply_sticker", sticker=sticker, emoji=emoji or None)
+    except asyncio.CancelledError:
+        # Persist this before propagating a run-level timeout/cancellation.
+        result.update(status="delivery_uncertain", error="Delivery was interrupted; do not automatically resend.")
+        context.conversation_data["interrupted_delivery"] = {
+            "tool_call_id": context.conversation_data.get("active_tool_call_id"),
+            "result": result,
+        }
+        raise
+    except BadRequest as error:
+        message = redact_for_user(str(error), context.settings)
+        logger.warning("Telegram sticker delivery failed: %s", message)
+        result.update(status="delivery_failed", error=message)
+    except NetworkError as error:
+        logger.warning(
+            "Telegram sticker delivery was uncertain: %s",
+            redact_for_user(str(error), context.settings),
+        )
+        result.update(status="delivery_uncertain", error="Sticker delivery is uncertain; do not automatically resend.")
+    except Exception as error:
+        message = redact_for_user(str(error), context.settings)
+        logger.warning("Telegram sticker delivery failed: %s", message)
+        result.update(status="delivery_failed", error=message)
+    else:
+        # Telegram accepted it. Bookkeeping must never turn that into a
+        # reported failure, which could make the model send it again.
+        result.update(
+            status="delivered",
+            note=(
+                "Delivered as a sticker in this chat; the sticker is already visible. "
+                "Do not repeat, describe or re-render it in your reply."
+            ),
+        )
+        try:
+            sent_sticker = getattr(sent, "sticker", None)
+            sent_record = sticker_media_record(sent_sticker) if sent_sticker is not None else None
+            if sent_record:
+                for key in ("file_id", "emoji", "set_name", "sticker_type"):
+                    if sent_record.get(key):
+                        result[key] = sent_record[key]
+            context.remember_sent(sent)
+            references = telegram_references(sent)
+            result["telegram"] = references
+            if type(references.get("message_id")) is int:
+                result["message_id"] = references["message_id"]
+        except Exception:
+            logger.exception("Recording a delivered sticker failed")
+    # The outcome is known now (a cancellation skips this on purpose).
+    context.conversation_data.pop("side_effect_started", None)
+    return result
+
+
+def send_sticker_tool(update, context) -> AgentTool:
+    """The send-sticker tool: replay one sticker observed in this conversation."""
+
+    async def invoke(arguments):
+        message_id = arguments.get("message_id")
+        if type(message_id) is not int or message_id < 1:
+            return {"status": "error", "error": "message_id must be a positive integer."}
+        record, error = resolve_sticker(context, update, message_id)
+        if error:
+            return {"status": "error", "error": error}
+        file_id = record.get("file_id")
+        if not isinstance(file_id, str) or not file_id:
+            return {"status": "error", "error": "That sticker cannot be re-sent; Telegram did not retain a file ID."}
+        return await deliver_sticker(
+            context,
+            update,
+            file_id,
+            emoji=record.get("emoji"),
+            set_name=record.get("set_name"),
+            sticker_type=record.get("sticker_type") or "static",
+            source_message_id=message_id,
+        )
+
+    return AgentTool(
+        "send_sticker",
+        (
+            "Re-send a sticker already seen in this conversation by its Telegram message ID. Arbitrary "
+            "file IDs and stickers from another chat are refused. It is delivered and already visible; do "
+            "not repeat or describe it."
+        ),
+        SEND_STICKER_TOOL_PARAMETERS,
+        invoke,
+        context.settings.tool_timeout,
+        marks_side_effects=True,
+    )
+
+
+def generate_sticker_tool(update, context, model) -> AgentTool:
+    """The generate-sticker tool: SVG generation delivered as a static sticker."""
+
+    async def invoke(arguments):
+        prompt = arguments.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return {"status": "error", "error": "prompt must be nonempty text."}
+        emoji, emoji_error = sticker_emoji(arguments.get("emoji"))
+        if emoji_error:
+            return {"status": "error", "error": emoji_error}
+        try:
+            output = await generate_output(
+                "svg",
+                STICKER_ART_DIRECTION + prompt.strip(),
+                context,
+                model,
+                svg_size=MAX_STICKER_SIDE,
+                svg_transparent=True,
+            )
+        except UserFacingError as error:
+            return {"status": "error", "error": str(error)}
+        except Exception as error:
+            logger.warning("Sticker generation failed: %s", redact_for_user(str(error), context.settings))
+            return {"status": "error", "error": "Sticker generation failed; nothing was sent."}
+        try:
+            rendered = await asyncio.to_thread(sticker_image, output.png)
+        except Exception as error:
+            # Validation happened before any send: a bad render or encoding is
+            # an ordinary error, not an uncertain delivery.
+            logger.warning("Could not render a sticker: %s", redact_for_user(str(error), context.settings))
+            return {
+                "status": "error",
+                "error": "The sticker could not be rendered as a 512 px image under 512 KB; nothing was sent.",
+            }
+        source = output.content.get("svg")
+        if isinstance(source, str):
+            source = source[: context.settings.tool_result_max_chars // 2]
+        return await deliver_sticker(
+            context,
+            update,
+            rendered,
+            emoji=emoji,
+            sticker_type="static",
+            source=source,
+        )
+
+    return AgentTool(
+        "generate_sticker",
+        (
+            "Generate and send a static sticker: one centered subject, thick outlines, flat colors, "
+            "transparent background, no text. It is delivered and already visible; do not repeat or "
+            "regenerate it."
+        ),
+        GENERATE_STICKER_TOOL_PARAMETERS,
+        invoke,
+        context.settings.tool_timeout,
+        marks_side_effects=True,
+    )
+
+
+def describe_sticker_tool(update, context, model) -> AgentTool:
+    """The describe-sticker tool: on-demand artwork analysis, no automatic download."""
+
+    async def invoke(arguments):
+        message_id = arguments.get("message_id")
+        if type(message_id) is not int or message_id < 1:
+            return {"status": "error", "error": "message_id must be a positive integer."}
+        record, error = resolve_sticker(context, update, message_id)
+        if error:
+            return {"status": "error", "error": error}
+        result = await describe_sticker(record, context, model)
+        if result.get("status") == "success":
+            result["message_id"] = message_id
+        return result
+
+    return AgentTool(
+        "describe_sticker",
+        (
+            "Look at a sticker already seen in this conversation, selected by its Telegram message ID, and describe "
+            "its artwork. Use when someone asks what a sticker shows or asks you to react to its content. Only that "
+            "sticker is downloaded: static stickers are read directly, video stickers are sampled like GIFs, and "
+            "animated stickers use their still preview. The result is a description, not the image."
+        ),
+        {
+            "type": "object",
+            "properties": {
+                "message_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Telegram message ID of a sticker already seen in this conversation.",
+                },
+            },
+            "required": ["message_id"],
+            "additionalProperties": False,
+        },
+        invoke,
+        context.settings.tool_timeout,
+    )
+
+
+def offer_actions_tool(update, context) -> AgentTool:
+    """Stage an inline keyboard for the reply the model is about to write."""
+
+    async def invoke(arguments):
+        raw_buttons = arguments.get("buttons")
+        try:
+            actions = stage_pending_actions(context, raw_buttons)
+        except ValueError as error:
+            return {"status": "error", "error": str(error)}
+        if reply_delivered(context):
+            # The text this response already sent is the reply; the agent puts
+            # the buttons on it once this tool batch finishes.
+            request_attach_to_delivered(context)
+            return {
+                "status": "success",
+                "buttons": [action.label for action in actions],
+                "note": (
+                    "These buttons are attached to the message you just wrote. End your turn now unless you "
+                    "have something new to say; do not mention or list the buttons."
+                ),
+            }
+        return {
+            "status": "success",
+            "buttons": [action.label for action in actions],
+            "note": (
+                "These buttons will be attached to your next final text reply. "
+                "Do not send another message just to show them."
+            ),
+        }
+
+    return AgentTool(
+        "offer_actions",
+        "Stage follow-up buttons for your reply: the text this response already wrote, or else your next final "
+        "text reply. Each button needs a label (1-30) and, unless "
+        "it deletes the reply, a prompt (1-500) saying exactly what pressing it should ask for. An optional row (1-4) "
+        "puts buttons on the same line exactly as given; omit it and the bot sizes the rows to the labels and follows "
+        "the rows you named.",
+        {
+            "type": "object",
+            "properties": {
+                "buttons": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 4,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "label": {"type": "string", "minLength": 1, "maxLength": 30},
+                            "action": {"type": "string", "enum": ["ask", "delete"]},
+                            "prompt": {"type": "string", "minLength": 1, "maxLength": 500},
+                            "row": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 4,
+                                "description": "Optional 1-based row; buttons with the same row share a line.",
+                            },
+                        },
+                        "required": ["label", "action"],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            "required": ["buttons"],
+            "additionalProperties": False,
+        },
+        invoke,
+        context.settings.tool_timeout,
+        cacheable=False,
+    )
+
 
 def builtin_tools(update, context, model, *, topic=False) -> list[AgentTool]:
     tools = []
@@ -1043,4 +1606,12 @@ def builtin_tools(update, context, model, *, topic=False) -> list[AgentTool]:
     tools.append(stop_poll_tool(update, context))
     tools.append(reaction_tool(update, context))
     tools.append(send_file_tool(update, context))
+    tools.append(send_sticker_tool(update, context))
+    tools.append(generate_sticker_tool(update, context, model))
+    if image_mode(context.settings) != "off":
+        tools.append(describe_sticker_tool(update, context, model))
+    if speech_enabled(context.settings):
+        tools.append(send_voice_tool(update, context))
+    if context.settings.reply_buttons:
+        tools.append(offer_actions_tool(update, context))
     return tools

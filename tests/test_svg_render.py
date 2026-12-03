@@ -43,3 +43,11 @@ def test_render_svg_png(name):
 def test_render_svg_png_rejects_garbage():
     with pytest.raises(Exception):
         render_svg_png("not an svg", size=250)
+
+
+def test_render_svg_png_can_preserve_transparency():
+    png = render_svg_png(SVG_CASES["basic_shape"], size=250, transparent=True)
+
+    with Image.open(BytesIO(png.getvalue())) as image:
+        assert image.mode == "RGBA"
+        assert image.getpixel((0, 0))[3] == 0

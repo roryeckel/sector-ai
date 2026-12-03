@@ -200,6 +200,7 @@ class RecordingMessage:
         photos=None,
         animation=None,
         document=None,
+        sticker=None,
         reply_to_message=None,
         fail_times=0,
     ):
@@ -209,6 +210,7 @@ class RecordingMessage:
         self.photo = photos or []
         self.animation = animation
         self.document = document
+        self.sticker = sticker
         self.reply_to_message = reply_to_message
         self.from_user = SimpleNamespace(username=username, id=user_id)
         self.chat = SimpleNamespace(id=1)
@@ -252,12 +254,28 @@ class RecordingMessage:
         self._record("reply_document", (), {"document": document, **kwargs})
         return self
 
+    async def reply_voice(self, voice=None, **kwargs):
+        self._record("reply_voice", (), {"voice": voice, **kwargs})
+        return self
+
+    async def reply_audio(self, audio=None, **kwargs):
+        self._record("reply_audio", (), {"audio": audio, **kwargs})
+        return self
+
     async def reply_poll(self, question, options, **kwargs):
         self._record("reply_poll", (question, options), kwargs)
         return self
 
+    async def reply_sticker(self, sticker=None, **kwargs):
+        self._record("reply_sticker", (), {"sticker": sticker, **kwargs})
+        return self
+
     async def edit_text(self, text, **kwargs):
         self._record("edit_text", (text,), kwargs)
+        return self
+
+    async def edit_reply_markup(self, reply_markup=None, **kwargs):
+        self._record("edit_reply_markup", (), {"reply_markup": reply_markup, **kwargs})
         return self
 
     async def delete(self):
@@ -307,6 +325,7 @@ def make_update(recording_message):
         document=None,
         voice=None,
         audio=None,
+        sticker=None,
         reply_to_message=None,
         date=None,
         callback_data=None,
@@ -321,6 +340,7 @@ def make_update(recording_message):
             photos=photos,
             animation=animation,
             document=document,
+            sticker=sticker,
             reply_to_message=reply_to_message,
             date=date,
             fail_times=fail_times,
@@ -441,6 +461,41 @@ def make_photo():
 
 
 @pytest.fixture
+def make_sticker():
+    """A Telegram Sticker object; no download is ever expected."""
+
+    def _make(
+        file_unique_id="sticker-1",
+        file_id="file-sticker-1",
+        emoji="😹",
+        set_name="CatPack",
+        width=512,
+        height=512,
+        is_animated=False,
+        is_video=False,
+        thumbnail_file_id=None,
+    ):
+        thumbnail = (
+            SimpleNamespace(file_id=thumbnail_file_id, width=width, height=height)
+            if thumbnail_file_id is not None
+            else None
+        )
+        return SimpleNamespace(
+            file_unique_id=file_unique_id,
+            file_id=file_id,
+            emoji=emoji,
+            set_name=set_name,
+            width=width,
+            height=height,
+            is_animated=is_animated,
+            is_video=is_video,
+            thumbnail=thumbnail,
+        )
+
+    return _make
+
+
+@pytest.fixture
 def make_voice():
     """A Telegram Voice note (OGG/Opus) or audio file, with recorded downloads."""
 
@@ -540,6 +595,7 @@ def make_application(settings, model=None, bot_id: int = 42, username: str = "te
             get_me=get_me,
             send_message=AsyncMock(return_value=SimpleNamespace(message_id=0)),
             send_message_draft=AsyncMock(return_value=True),
+            edit_message_reply_markup=AsyncMock(),
             delete_message=AsyncMock(),
             set_message_reaction=AsyncMock(return_value=True),
             set_my_commands=AsyncMock(return_value=True),

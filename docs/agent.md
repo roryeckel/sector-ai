@@ -7,23 +7,26 @@ agents, durable checkpoints, or separate long-term memory database.
 ## Commands and conversation history
 
 The model may select `generate_svg`, `generate_html`, `create_poll`, `stop_poll`,
-`react_to_message`, or `send_file` without a slash command. The generation
-capabilities produce **and deliver** their outputs; `stop_poll` closes an open
-poll this bot posted in the conversation (the newest open one, or a specific
-poll message ID) and reports the final totals; `react_to_message` sets one
-standard Telegram reaction and never sends text; `send_file` delivers generated
-CSV, TSV, JSON, Markdown or plain-text files as documents. A successful delivery
-receipt states that the content is already visible and that the question/options,
-image, page or file must not be repeated, quoted or re-listed by the model, so
-the same poll or artifact is not sent twice in text. A quiz delivery receipt
-additionally forbids revealing the correct answers in the reply. Results from
-other tools, including MCP tools, were not delivered to the chat; the model is
-told to relay what matters from them unless their result says otherwise. `/svg`, `/html`, and `/poll`
+`react_to_message`, `send_file`, `send_sticker`, `generate_sticker`, `describe_sticker`, `send_voice`, or `offer_actions`
+without a slash command. The generation capabilities produce **and deliver** their outputs; `stop_poll` closes an open
+poll this bot posted in the conversation (the newest open one, or a specific poll message ID) and reports the final
+totals; `react_to_message` sets one standard Telegram reaction and never sends text; `send_file` delivers generated
+CSV, TSV, JSON, Markdown or plain-text files as documents. `send_sticker` re-sends a sticker already observed in the
+conversation by its message ID; `generate_sticker` creates and delivers a static sticker image; `describe_sticker`
+downloads and describes one sticker only when its artwork matters; `send_voice` speaks its text through the separate
+speech endpoint and delivers it as a voice note (or an audio file when conversion is unavailable); `offer_actions`
+chooses the inline buttons for the model's reply and never sends text itself. A successful delivery
+receipt states that the content is already visible and that the question/options, image, page, file, sticker or voice
+note must not be repeated, quoted or re-listed by the model, so the same poll, artifact, sticker or spoken reply is not
+sent twice in text. The voice receipt says the audio is delivered and that the spoken text need not be repeated. A
+quiz delivery receipt additionally forbids revealing the correct answers in the reply. Results from other tools,
+including MCP tools, were not delivered to the chat; the model is told to relay what matters from them unless their
+result says otherwise. `/svg`, `/html`, and `/poll`
 select the generators directly; `/quiz` selects the poll generator with quiz
 mode forced;
 `/stoppoll` closes the newest open poll (or a message ID) without a model call;
 `/topic` shares poll generation with a context-based
-prompt. Reactions have no command. Commands bypass engagement and do not need
+prompt. Reactions and stickers have no command. Commands bypass engagement and do not need
 native model tool calling.
 
 Requests, assistant tool calls, and matching tool results share one conversation
@@ -75,8 +78,9 @@ changes made by users are recorded as context events only where Telegram
 delivers them: in groups and channels where the bot is an administrator, and
 never for reactions set by bots.
 
-`/code`, `/emoji`, `/decide`, and `/summarize` also record content requests and
-responses, but are not autonomous tools. Administrative controls are not tools.
+`/code`, `/emoji`, `/decide`, `/summarize`, and `/speak` also record content
+requests and responses, but are not autonomous tools. `/speak` delivers a voice
+note directly and needs no model. Administrative controls are not tools.
 History is shared within a chat/forum topic, not across topics or chats.
 Long replies and their continuation messages stay in the originating forum
 topic. Replies in ordinary supergroups also carry a thread ID, but it names a
@@ -93,6 +97,80 @@ exits, as before this uplift.
 `/usage` lists each model and workload separately. Its cache hit rate counts
 only requests whose backend reported cache use, and says "no cache data" when
 none did.
+
+## Reply buttons and interactions
+
+Agent text replies carry no inline keyboard unless the model asks for one.
+With `SECTOR_AI_REPLY_BUTTONS=true` (the default) a tool-capable model can
+stage one to four buttons for its reply with
+`offer_actions`, each with a label (1–30 characters), an action (`ask` or
+`delete`) and, for `ask`, a prompt (at most 500 characters) saying what
+pressing it should ask for. An optional `row` (1–4) puts buttons on the same
+line; when it is omitted the bot balances rows by the labels' approximate
+display width, counting emoji and pictographic symbols as two columns, and
+gives an unset `delete` its own last row. Buttons without a row follow the rows
+the model named; an explicit row is used as given. The
+model decides when a follow-up genuinely helps;
+setting `SECTOR_AI_REPLY_BUTTONS=false` removes the tool and every button. The
+tool sends nothing itself. Called before any text, it stages the buttons and
+its receipt says they will be attached to the next final text reply. Models often
+write their text and call `offer_actions` in the same response instead; if that
+text was fully delivered it is the reply, so the buttons go on its last part
+before the receipt is recorded, and the receipt either confirms that and tells
+the model to end its turn, or reports that the edit failed. Such buttons are
+one-shot: they never move to a later reply. When `offer_actions` was the only
+tool in that response, the turn ends there without another model call, since
+the reply is complete; otherwise an empty reply after them ends the turn without
+an "empty response" notice. In a button follow-up turn, the button instruction
+is replaced after the first delivery by a note that the press was already
+answered, so a later model call cannot read it as a second press. Buttons never attach to text from
+an earlier response. There are no URL buttons.
+
+The callback data is `sector:<random token>:<index>`. The token is generated
+with `secrets`, never derived from a chat, user, message or prompt, and the
+whole value stays under Telegram's 64-byte limit. The token maps, in a
+process-local registry in `bot_data`, to the stored chat, forum topic, message
+and action list. `SECTOR_AI_INTERACTION_TTL_SEC` (default 86400, capped at
+172800 because Telegram hides callbacks older than about 48 hours) expires an
+entry and `SECTOR_AI_INTERACTION_MAX` (default 512) evicts the oldest entry at
+the cap. The registry is not persisted: after a restart, old buttons expire
+with the "These buttons expired. Ask again." alert. A callback cannot choose
+a different action index or prompt; it is rejected if its message's chat,
+forum topic, message ID or `/clear` generation differs from the stored state.
+The interaction handler is registered before the `/models` callback, so the
+picker keeps every non-`sector:` callback.
+
+The callback is answered before any model work. Repeated deliveries of the
+same `(token, index)` while it is in flight are ignored, so a double click
+does not run a follow-up twice. Presses share a per-user, per-chat cooldown
+(`SECTOR_AI_INTERACTION_COOLDOWN_SEC`, default 2 seconds; 0 disables it).
+Every follow-up action removes the clicked keyboard before running, so one
+button press cannot chain indefinitely. `delete` is allowed only for the user
+who asked for the reply that carries the buttons, removes every recorded part
+of a split reply, and records a `message_deleted` observed event. Its toast
+reports success or failure; a failed delete leaves the state for a later try.
+
+`more` and `again` run a real follow-up agent turn through the normal graph,
+with the conversation lock, retained chat/topic history, tools, streaming and
+timeouts. `explain` runs the same path with a brief-explanation instruction.
+`again` asks for a genuinely different answer rather than a continuation. The
+press is recorded as an untrusted `HumanMessage` observed event (name
+`telegram_event`) carrying the action, label, message ID and a bounded excerpt;
+the instruction itself is a turn-scoped system-prompt suffix and is never
+stored in history. This keeps model-written labels and prompts out of the
+system role and avoids a mid-conversation `SystemMessage` that some chat
+templates reject. The reply is sent as a reply to the button message, so it
+stays in the same chat and topic; the follow-up's own reply can carry another
+default or model-chosen keyboard.
+
+Markup is attached only after streaming ends, by editing the last delivered
+part's reply markup. No preview carries buttons, a draft final delivery gets
+them once, and a long reply puts them on its last part. The registry stores
+every part's message ID so delete can remove the whole reply. A turn that
+delivers no text attaches nothing. If formatting is rejected, the plain retry
+is delivered first and the model-requested keyboard is attached afterwards; if
+the markup edit fails, the reply remains delivered and the button state is
+discarded.
 
 ## Time, metadata, events, and engagement
 
@@ -114,9 +192,9 @@ username exists to recover. Reply targets include their sender, timestamp and up
 600 characters of text/caption, even for replies to other people, other chats, other
 topics or messages outside retained history. Cross-chat targets carry the source
 chat and sender, but Telegram sends no text for them; a quoted reply records the
-quoted text, and a replied photo is marked but not downloaded. The bot does not
-fetch the entire reply chain. Assistant replies and tool events also carry
-timestamps. Compaction is instructed to preserve important dates and reply
+quoted text, a replied photo is marked but not downloaded, and a replied sticker
+is marked with its emoji and set (its file ID stays in the internal record). The bot does not fetch the entire
+reply chain. Assistant replies and tool events also carry timestamps. Compaction is instructed to preserve important dates and reply
 relationships, but cannot guarantee verbatim retention of every metadata field.
 
 Assistant messages are shown to the model without their own `[telegram ...]`
@@ -424,6 +502,58 @@ a `video_url` part. Sending more frames costs prompt tokens linearly and gives
 diminishing returns; four to eight frames already distinguish a short action,
 while twelve to sixteen mostly add tokens.
 
+## Stickers
+
+A sticker is a user message with no text and, until the model asks for it, no pixels.
+Inbound stickers are recorded as metadata only and rendered as one bounded marker, for
+example `[sticker: 😹, set "CatPack", static, 512x512, #a1b2c3d4]`. Static, animated and
+video stickers are named; missing emoji, set names and dimensions are omitted or
+shown as `unknown size` rather than invented. The trailing tag is eight hex digits
+of a SHA-256 of Telegram's `file_unique_id`; packs often reuse one emoji and size
+for every sticker, so the tag (also in reply metadata as `sticker_tag`) is what
+tells two stickers apart, and the trust note says so. The marker reaches engagement,
+history, compaction, token estimates and later turns like a photo marker, so a
+sticker-only message still triggers the normal decision and agent turn. No
+sticker image is downloaded during ingestion, which keeps history and compaction
+cheap. Reply metadata marks a replied sticker with its emoji and set; its file ID
+stays in the internal record, and the replied-to message is also checked directly
+when a tool resolves it. An edit that replaces or removes a sticker rebuilds the
+marker from the edited message and appends a correction event with
+`sticker_replaced`.
+
+`send_sticker` takes a Telegram message ID, never an arbitrary file ID. It
+resolves the sticker from the current reply target or from retained history in
+the same chat/topic, refuses a sticker that belongs to another chat, and sends it
+with `reply_sticker`. A delivered receipt records the source message ID, file
+ID, emoji, set name and animated/video/static format, and says the sticker is
+already visible so the model must not repeat or describe it. A timeout, network
+failure or interruption after the send starts is uncertain and blocks further
+tools for that turn; there is no automatic replay.
+
+`generate_sticker` reuses the SVG generator, repair loop and validation, asking
+the model for one centered subject, thick outlines, flat colors, a transparent
+background and no text. The rendered image is fitted to a 512 px long side (the
+other side at most 512), encoded as WebP under 512 KB, and only then sent with
+`reply_sticker`. A render or encode failure returns an error and sends nothing.
+A successful receipt carries a bounded SVG source, the delivered message
+reference and an "already visible" note. Generated stickers are always static.
+There is no `/sticker` command; the tools are autonomous only.
+
+`describe_sticker` is the on-demand exception to the metadata-only rule. It is
+offered only when image input is available (`image_mode` is `native` or
+`describe`) and takes a sticker's Telegram message ID. It resolves the sticker in
+the same chat/topic, downloads only that file, and asks the vision path to
+describe it. A static sticker is converted to a 512 px JPEG. A video sticker is
+downloaded and sampled into evenly spaced frames with the same ffmpeg path and
+`SECTOR_AI_GIF_*` frame, size, byte and timeout caps as a GIF. An animated TGS
+sticker is gzipped Lottie JSON rather than video, so ffmpeg cannot sample it:
+the tool uses Telegram's still preview and the prompt explicitly says the motion
+was not decoded. The vision call uses the configured `SECTOR_AI_VISION_MODEL` in
+describe mode and the main model in native mode, with the
+`SECTOR_AI_SYSTEM_PROMPTS__STICKER_VISION` prompt. Descriptions are cached by
+sticker identity in a bounded process-local cache, and a successful result is
+labelled as an image model's observation rather than direct pixels.
+
 ## Documents
 
 PDF, DOCX and text-like files (plain text, Markdown, source code, CSV/TSV, JSON)
@@ -465,7 +595,7 @@ marker. As defense in depth, a line that imitates one of the bot's own markers
 — its first visible character an opening bracket (skipping whitespace,
 zero-width and format characters, combining marks and blank-rendering letters,
 and counting look-alike brackets), followed by a marker word (`telegram`,
-`document`, `photo`, `gif`, `voice`, `audio`, `extracted text`, `end of
+`document`, `photo`, `gif`, `voice`, `audio`, `sticker`, `extracted text`, `end of
 extracted text`, `message edited`, `non-text`, `truncated`) and then more text,
 as every real marker has, or by a compaction role label (`[human] `, `[ai] `,
 `[system] `, `[tool] `) — has that leading bracket turned into a parenthesis.
@@ -598,8 +728,57 @@ the success line and the ingestion journal carry the words, as logged prompts
 do. The API key never appears in logs (the endpoint URL itself can appear in
 the HTTP client's request lines, as it does for the main LLM), and errors never
 name the endpoint or key. Sender-defined file names are flattened before they
-are quoted in a marker. There is no outbound speech synthesis, and video or
-generic document messages are not transcribed.
+are quoted in a marker. Outbound speech is a separate endpoint and is described
+below; video or generic document messages are not transcribed.
+
+## Outbound speech
+
+`send_voice` and `/speak` turn text into a Telegram voice note through a
+separate OpenAI-compatible text-to-speech endpoint. The settings are
+`SECTOR_AI_SPEECH_BASE_URL`, `SECTOR_AI_SPEECH_API_KEY`,
+`SECTOR_AI_SPEECH_MODEL`, `SECTOR_AI_SPEECH_VOICE`,
+`SECTOR_AI_SPEECH_FORMAT`, `SECTOR_AI_SPEECH_TIMEOUT`,
+`SECTOR_AI_SPEECH_MAX_CHARS` and `SECTOR_AI_SPEECH_INSTRUCTIONS`. This endpoint
+is independent of the main chat LLM and of transcription: the
+`SECTOR_AI_OPENAI_*` and `SECTOR_AI_TRANSCRIPTION_*` settings and models are
+never reused. An empty base URL disables speech; a configured base URL requires
+a model, and startup refuses a configuration with one but not the other. When
+speech is disabled the `send_voice` tool is not exposed to the model, and
+`/speak` replies with the two settings needed to enable it.
+
+The bot POSTs JSON to `{base_url}/audio/speech` (a missing `/v1` is added) with
+`model`, `input`, `voice` and `response_format`. `instructions` is included only
+when `SECTOR_AI_SPEECH_INSTRUCTIONS` is nonempty, so a compatible server that
+does not understand the field never receives it. The API key is optional: with
+no key, no `Authorization` header is sent at all. A response must be nonempty
+and must not exceed 20 MB; a generic content type is accepted only when the
+first bytes identify a real container. An empty, non-audio or unrecognized body
+is rejected before any Telegram send. `Content-Type` is a hint, but the Ogg,
+MP3, M4A, WAV, FLAC and WebM signatures decide the real format. `opus`
+(OGG/Opus, Telegram's native voice-note format), `mp3` and `m4a` are sent
+directly with `sendVoice`. Other formats are converted to mono OGG/Opus through
+ffmpeg (`SECTOR_AI_FFMPEG_PATH`, shared with the GIF sampler) when it is
+available; if ffmpeg is missing or conversion fails, the bytes are sent with
+`sendAudio`. Headerless PCM is first wrapped in a WAV container so the fallback
+is playable. Conversion happens before the side-effect marker is set; only the
+Telegram send can make delivery uncertain.
+
+One bounded retry follows a network error, a 429 (honoring a `Retry-After` of up
+to 30 seconds) and a 5xx; every other 4xx (an auth failure, an unknown model or
+voice, a rejected format) is final. The whole call — including the retry wait —
+is bounded by `SECTOR_AI_SPEECH_TIMEOUT`. Text is capped at
+`SECTOR_AI_SPEECH_MAX_CHARS` (2,000 characters by default, 4,096 at most) and
+the tool schema advertises the same bound; a tool call over it is rejected
+before synthesis. `send_voice` has no ffmpeg requirement for `opus` or `mp3`,
+and its tool timeout includes room for synthesis, conversion and upload.
+A successful receipt names the message ID (with the usual Telegram references),
+model, voice, format, duration when Telegram reports one, and the spoken text,
+and says the audio is already delivered, so the model does not repeat the words
+as a normal message. `/speak <text>` does the same without a model call and
+works with agent tools disabled or autoreply off; it records the user's request
+and the `[voice note: ...]` reply in history like other content commands. Empty
+`/speak` text gets a usage reply, and a disabled endpoint gets a configuration
+reply before any request is made.
 
 ## Prompt caching and usage
 
@@ -786,6 +965,38 @@ NUL-containing content) return an error to the model before any side effect,
 so a corrected second attempt is possible. The file carries no caption: the
 receipt states that the file is already visible and that its contents must
 not be repeated or restated.
+
+Sticker sends follow the same side-effect rules. `send_sticker` resolves only a
+sticker retained in this conversation (or the current reply target) and never a
+file ID supplied by the model; a sticker from another chat is refused.
+`generate_sticker` validates and encodes the 512 px/512 KB image before its send
+starts, so a render failure is an ordinary error with nothing delivered. A
+network failure or timeout after either send starts is uncertain and is not
+retried automatically. `send_sticker` reads metadata records only and never
+downloads the sticker artwork.
+
+`describe_sticker` downloads only the requested sticker, before any Telegram
+send, so it has no delivery side effect. A failed download, an empty/oversized
+file, a decode failure or a failed vision call returns an error; it never sends
+a partial sticker or description. Static and still-preview downloads are capped
+at 2 MB; video sampling obeys `SECTOR_AI_GIF_MAX_BYTES`, the frame count and the
+ffmpeg timeout. Without a still preview, an animated TGS sticker is reported as
+undescribable rather than pretending its Lottie animation was seen.
+
+`send_voice` has the same generation-before-delivery split: the speech request,
+response validation and any ffmpeg conversion finish before the side-effect
+marker is set, so a synthesis or conversion failure is an ordinary error that
+changes nothing in Telegram and may be retried with corrected text. Only the
+`sendVoice`/`sendAudio` call can make delivery uncertain. An uncertain voice
+send is never retried automatically; the receipt says so. A voice note whose
+format Telegram cannot take directly falls back to `sendAudio`, and headerless
+PCM is wrapped as WAV first, so ffmpeg is never required to send a playable
+reply. Empty, non-audio or oversized speech responses are rejected before
+delivery. A media send whose reply target was deleted is retried without the
+reply, like `LazyReply` does for text. `/speak` records the request and a
+`[voice note: ...]` reply in history; the tool path records its self-describing
+result as the tool result. Errors never name the endpoint or key, although the
+HTTP client may log request URLs at INFO as it does for transcription.
 
 Once the bot decides to respond (never while it is still deciding whether to),
 the chat shows Telegram's typing indicator until the turn ends. No placeholder

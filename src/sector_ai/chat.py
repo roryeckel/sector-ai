@@ -4,6 +4,7 @@ import logging
 from telegram import Update
 from telegram.error import NetworkError
 
+from .agent import run_agent
 from .errors import UserFacingError
 from .images import describe_pending_images
 from .logging_utils import user_error_text
@@ -15,7 +16,13 @@ logger = logging.getLogger(__name__)
 
 
 async def stream_chat(
-    update: Update, context: SectorContext, system_prompt: str = None, save_ai_message=True, *, response_message=None
+    update: Update,
+    context: SectorContext,
+    system_prompt: str = None,
+    save_ai_message=True,
+    *,
+    response_message=None,
+    allow_empty=False,
 ) -> bool:
     """Stream a plain reply into ``response_message``; report visible delivery.
 
@@ -30,7 +37,7 @@ async def stream_chat(
                 context,
                 system_prompt,
                 save_ai_message,
-                response_message=LazyReply(context, update.effective_message),
+                response_message=LazyReply(context, update.effective_message, allow_buttons=system_prompt is None),
             )
 
     delivered = False
@@ -59,7 +66,9 @@ async def stream_chat(
         logger.info("Respond Prompt: %s", messages)
         stream_generator = context.bind_cache(context.bot_llm, "chat").astream(messages)
         # Delivery failures are handled inside and never re-run the model.
-        response = await handle_streaming_response(context, response_message, stream_generator, "Chat")
+        response = await handle_streaming_response(
+            context, response_message, stream_generator, "Chat", allow_empty=allow_empty
+        )
 
         if response.startswith("AI:"):
             logger.warning("Removing AI Prefix from response")
@@ -81,14 +90,11 @@ async def stream_chat(
 async def chat_cmd(update: Update, context: SectorContext) -> None:
     if len((update.effective_message.text or "").split(maxsplit=1)) <= 1:
         return await update.message.reply_text("Please enter your message to me.")
-    from .agent import run_agent
 
     await run_agent(update, context, force=True)
 
 
 async def handle_chat(update: Update, context: SectorContext, system_prompt: str = None, save_ai_message=True) -> None:
-    from .agent import run_agent
-
     await run_agent(
         update, context, force=True, ingest=False, system_prompt=system_prompt, save_ai_message=save_ai_message
     )

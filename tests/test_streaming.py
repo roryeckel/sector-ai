@@ -32,6 +32,17 @@ async def aiter_chunks(items):
         yield item
 
 
+async def test_a_copied_tool_call_projection_is_never_sent(make_context, recording_message, quiet_settings):
+    context = make_context(settings=quiet_settings)
+    message = recording_message()
+    leaked = 'Tool calls: [{"name": "send_voice", "args": {"text": "hi"}, "id": "1", "type": "tool_call"}]'
+
+    response = await handle_streaming_response(context, message, aiter_chunks(chunks(leaked)), "Chat")
+
+    assert response == ""
+    assert all("Tool calls:" not in text for text in message.texts("reply_text") + message.texts("edit_text"))
+
+
 async def test_single_flush_when_thresholds_not_reached(make_context, recording_message, quiet_settings):
     context = make_context(settings=quiet_settings)
     message = recording_message()
@@ -195,7 +206,9 @@ async def test_rejected_formatting_falls_back_to_plain(make_context, quiet_setti
     assert response == "**bold**"
     assert message.calls[0][0] == "bold"
     assert message.calls[0][1]["entities"]
-    assert message.calls[-1] == ("bold", {"entities": None})
+    assert message.calls[-1][0] == "bold"
+    assert message.calls[-1][1]["entities"] is None
+    assert "reply_markup" not in message.calls[-1][1]
 
 
 async def test_a_long_reply_is_split_across_messages(make_context, recording_message, quiet_settings):

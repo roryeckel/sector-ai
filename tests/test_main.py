@@ -35,6 +35,7 @@ EXPECTED_COMMANDS = {
     "code",
     "svg",
     "html",
+    "speak",
     "decide",
     "clear",
     "system",
@@ -329,13 +330,19 @@ def test_main_registers_every_command(tmp_path, monkeypatch):
     assert admin_commands == {command.command for command in ADMIN_COMMANDS}
     assert public_commands == {command.command for command in USER_COMMANDS}
     assert any(isinstance(handler, CallbackQueryHandler) for handler in application.handlers)
+    callback_handlers = [handler for handler in application.handlers if isinstance(handler, CallbackQueryHandler)]
+    # Interaction callbacks are claimed by their prefix; the /models picker must
+    # remain the fallback for every other callback.
+    assert callback_handlers[0].callback is entrypoint.handle_interaction_callback
+    assert callback_handlers[1].callback is entrypoint.model_callback
     # Edits, text, photos, animations, documents (GIF documents route through
-    # the document handler), chat events, voice/audio.
-    assert len([handler for handler in application.handlers if isinstance(handler, MessageHandler)]) == 7
+    # the document handler), chat events, voice/audio, stickers.
+    assert len([handler for handler in application.handlers if isinstance(handler, MessageHandler)]) == 8
     assert any(handler.callback is entrypoint.handle_chat_event for handler in application.handlers)
     assert any(handler.callback is entrypoint.handle_animation for handler in application.handlers)
     assert any(handler.callback is entrypoint.handle_document for handler in application.handlers)
     assert any(handler.callback is entrypoint.handle_audio for handler in application.handlers)
+    assert any(handler.callback is entrypoint.handle_sticker for handler in application.handlers)
     assert application.handlers[0].callback is entrypoint.handle_edited_message
     # Every handler runs concurrently: a newer message can supersede an
     # unanswered turn, and one waiting on a conversation lock (a command, an
@@ -377,6 +384,40 @@ def _run_main(tmp_path, monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
     entrypoint.main([])
     return application
+
+
+def test_interaction_callbacks_are_claimed_before_the_models_picker(tmp_path, monkeypatch):
+    from telegram import Update
+
+    application = FakeApplication()
+    monkeypatch.setattr(entrypoint, "Application", SimpleNamespace(builder=lambda: FakeBuilder(application)))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    entrypoint.main([])
+
+    def callback(data, message_id):
+        return Update.de_json(
+            {
+                "update_id": message_id,
+                "callback_query": {
+                    "id": f"cb-{message_id}",
+                    "from": {"id": 99, "is_bot": False, "first_name": "Alice"},
+                    "chat_instance": "1",
+                    "data": data,
+                    "message": {
+                        "message_id": message_id,
+                        "date": 1795348800,
+                        "chat": {"id": 1, "type": "private"},
+                    },
+                },
+            },
+            None,
+        )
+
+    first = next(handler for handler in application.handlers if handler.check_update(callback("sector:abcdefgh:0", 10)))
+    assert first.callback is entrypoint.handle_interaction_callback
+    first_models = next(handler for handler in application.handlers if handler.check_update(callback("page:1", 11)))
+    assert first_models.callback is entrypoint.model_callback
 
 
 def test_reaction_observation_uses_only_enabled_updates(tmp_path, monkeypatch):
@@ -533,6 +574,20 @@ def test_main_cli_overrides_environment(tmp_path, monkeypatch):
     assert settings.log_level == "DEBUG"
     assert settings.llm_provider == "openai"
     assert settings.openai_base_url == "http://lmstudio:1234/v1"
+
+
+def test_main_wires_the_speech_endpoint(tmp_path, monkeypatch):
+    monkeypatch.setenv("SECTOR_AI_SPEECH_BASE_URL", "https://speak.example/v1")
+    monkeypatch.setenv("SECTOR_AI_SPEECH_MODEL", "tts-1")
+    monkeypatch.setenv("SECTOR_AI_SPEECH_VOICE", "nova")
+    monkeypatch.setenv("SECTOR_AI_SPEECH_FORMAT", "mp3")
+
+    application = _run_main(tmp_path, monkeypatch)
+
+    settings = application.bot_data["settings"]
+    assert settings.speech_model == "tts-1"
+    assert settings.speech_voice == "nova"
+    assert settings.speech_format == "mp3"
 
 
 def test_version_flag_prints_version(monkeypatch, capsys):

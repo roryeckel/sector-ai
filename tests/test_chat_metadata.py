@@ -12,6 +12,7 @@ from sector_ai.chat_metadata import (
     render_metadata,
     render_prompt_message,
     strip_internal_envelope,
+    strip_leaked_tool_calls,
 )
 from sector_ai.history import history_text
 from sector_ai.sector_context import SectorContext
@@ -300,6 +301,31 @@ def test_assistant_envelopes_are_not_repeated_in_prompts_but_human_ones_are():
 )
 def test_internal_envelopes_are_stripped_from_model_output(text, expected):
     assert strip_internal_envelope(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        (
+            'Tool calls: [{"name": "send_voice", "args": {"text": "hi"}, "id": "1", "type": "tool_call"}]',
+            "",
+        ),
+        (
+            'Here you go.\nTool calls: [{"name": "send_voice", "args": {"text": "hi"}, "id": "1"}]',
+            "Here you go.\n",
+        ),
+        (
+            'Before\nTool calls: [{"name": "send_voice", "args": {"text": "hi"}}]\nAfter',
+            "Before\nAfter",
+        ),
+        ("Tool calls: none today", "Tool calls: none today"),
+        ('Tool calls: ["not a call"]', 'Tool calls: ["not a call"]'),
+        ('Tool calls: [{"name": "send_voice"', ""),
+        ('The phrase "Tool calls:" appears in prose.', 'The phrase "Tool calls:" appears in prose.'),
+    ],
+)
+def test_leaked_tool_call_projections_are_stripped_from_model_output(text, expected):
+    assert strip_leaked_tool_calls(text) == expected
 
 
 def test_prompt_history_does_not_show_the_assistants_own_envelope(make_context):

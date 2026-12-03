@@ -43,6 +43,14 @@ def test_defaults_match_the_shipped_configuration(make_settings):
     assert settings.llm_headers == {}
     assert settings.llm_disallowed_models == []
     assert settings.log_level == "INFO"
+    assert settings.speech_base_url == ""
+    assert settings.speech_api_key.get_secret_value() == ""
+    assert settings.speech_model == ""
+    assert settings.speech_voice == "alloy"
+    assert settings.speech_format == "opus"
+    assert settings.speech_timeout == 60.0
+    assert settings.speech_max_chars == 2000
+    assert settings.speech_instructions == ""
     assert settings.system_prompts.default == DEFAULT_SYSTEM_PROMPT
     assert settings.system_prompts.svg == SVG_SYSTEM_PROMPT
     assert settings.system_prompts.vision == VISION_SYSTEM_PROMPT
@@ -55,6 +63,10 @@ def test_streaming_defaults_match_the_shipped_configuration():
     assert settings.streaming_private_min_interval_sec == 1.0
     assert settings.streaming_group_min_interval_sec == 4.0
     assert settings.streaming_draft_interval_sec == 2.0
+    assert settings.reply_buttons is True
+    assert settings.interaction_ttl_sec == 86400
+    assert settings.interaction_max == 512
+    assert settings.interaction_cooldown_sec == 2.0
 
 
 def test_streaming_transport_can_be_configured(monkeypatch):
@@ -286,6 +298,12 @@ def test_invalid_log_level_is_rejected(monkeypatch):
         {"llm_timeout": 0},
         {"default_svg_size": 1},
         {"default_svg_size": 4096},
+        {"interaction_ttl_sec": 59},
+        {"interaction_ttl_sec": 604801},
+        {"interaction_max": 0},
+        {"interaction_max": 10001},
+        {"interaction_cooldown_sec": -1},
+        {"interaction_cooldown_sec": 61},
     ],
 )
 def test_out_of_range_values_are_rejected(make_settings, overrides):
@@ -349,3 +367,46 @@ def test_invalid_cache_settings_are_rejected_before_startup(make_settings):
         make_settings(prompt_cache_mode="sometimes")
     with pytest.raises(ValidationError):
         make_settings(prompt_cache_retention="1h")
+
+
+def test_speech_format_is_case_insensitive_and_validated(make_settings):
+    import pytest
+    from pydantic import ValidationError
+
+    assert make_settings(speech_format="MP3").speech_format == "mp3"
+    assert make_settings(speech_format="  ").speech_format == "opus"
+    for audio_format in ("opus", "mp3", "aac", "flac", "wav", "pcm"):
+        assert make_settings(speech_format=audio_format).speech_format == audio_format
+    with pytest.raises(ValidationError, match="must be one of"):
+        make_settings(speech_format="ogg")
+
+
+def test_speech_voice_defaults_when_blank(make_settings):
+    assert make_settings(speech_voice="  ").speech_voice == "alloy"
+    assert make_settings(speech_voice="af_heart").speech_voice == "af_heart"
+
+
+def test_speech_bounds_are_enforced(make_settings):
+    import pytest
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        make_settings(speech_timeout=0)
+    with pytest.raises(ValidationError):
+        make_settings(speech_timeout=601)
+    with pytest.raises(ValidationError):
+        make_settings(speech_max_chars=0)
+    with pytest.raises(ValidationError):
+        make_settings(speech_max_chars=4097)
+
+
+def test_speech_model_is_required_once_the_endpoint_is_configured(make_settings):
+    import pytest
+    from pydantic import ValidationError
+
+    settings = make_settings(speech_base_url="https://speak.example/v1", speech_model="kokoro")
+    assert settings.speech_model == "kokoro"
+    with pytest.raises(ValidationError, match="SECTOR_AI_SPEECH_MODEL"):
+        make_settings(speech_base_url="https://speak.example/v1")
+    # An empty endpoint still disables speech without a model.
+    assert make_settings(speech_base_url="", speech_model="").speech_model == ""

@@ -7,8 +7,14 @@ from collections.abc import AsyncIterator
 from telegram import Message, MessageEntity
 from telegram.error import BadRequest, Forbidden, InvalidToken, NetworkError, RetryAfter, TelegramError
 
-from .chat_metadata import strip_internal_envelope
+from .chat_metadata import strip_internal_envelope, strip_leaked_tool_calls
 from .debounce import commit_or_stop
+from .interactions import (
+    PENDING_ACTIONS_KEY,
+    mark_reply_delivered,
+    prepare_markup,
+    take_pending_actions,
+)
 from .logging_utils import user_error_text
 from .message_text import message_text
 from .retry import MAX_FINAL_RETRY_AFTER, MAX_RETRY_AFTER, retry_after_seconds, retry_on_network_error
@@ -55,6 +61,11 @@ def _preview_interval(settings, *, draft: bool, group: bool) -> float:
     return max(settings.streaming_interval_sec, floor)
 
 
+def _clean_model_text(text: str) -> str:
+    """Remove observed-data markers and any copied tool-call projection."""
+    return strip_leaked_tool_calls(strip_internal_envelope(text))
+
+
 class LazyReply:
     """The bot's reply to ``source``, posted only once there is text to show.
 
@@ -68,10 +79,25 @@ class LazyReply:
     message for the rest of the turn.
     """
 
-    def __init__(self, context: SectorContext, source=None, *, message=None):
+    def __init__(
+        self,
+        context: SectorContext,
+        source=None,
+        *,
+        message=None,
+        markup_factory=None,
+        allow_buttons: bool = True,
+    ):
         self.context = context
         self.source = source
         self.message = message
+        #: Whether the default/model-requested keyboard may attach at all.
+        self.allow_buttons = allow_buttons
+        #: Builds the keyboard after delivery, so its state exists only then.
+        self.markup_factory = markup_factory
+        self.prepared_markup = None
+        #: Every real message this reply posted, first part through last.
+        self.part_messages: list = []
         #: A visible answer reached the chat, as opposed to a status notice.
         self.delivered = message is not None and bool(getattr(message, "text", None))
         #: The last streamed response was not fully delivered. Its text must not
@@ -148,15 +174,68 @@ class LazyReply:
         return True
 
     async def _reply(self, text: str, entities: list[MessageEntity] | None = None):
+        kwargs = {"entities": entities}
         try:
-            return await self.source.reply_text(text, entities=entities)
+            return await self.source.reply_text(text, **kwargs)
         except BadRequest as error:
             if "replied not found" not in str(error).lower() and "reply message not found" not in str(error).lower():
                 raise
             logger.warning("Reply target was deleted; sending the answer without a reply")
             # PTB's shortcut carries direct-message and business routing fields
             # that a raw bot.send_message would drop.
-            return await self.source.reply_text(text, entities=entities, do_quote=False)
+            kwargs["do_quote"] = False
+            return await self.source.reply_text(text, **kwargs)
+
+    def _discard_markup(self) -> None:
+        """Drop keyboard state whose message or markup edit never reached Telegram."""
+        if self.prepared_markup is not None:
+            self.prepared_markup.discard()
+            self.prepared_markup = None
+
+    async def attach_markup(self, text: str) -> bool | None:
+        """Attach the keyboard to the last delivered part, after streaming ends.
+
+        Returns True when Telegram accepted the keyboard, None when the edit's
+        outcome is unknown (a network failure: it may have been applied, so its
+        state is kept), and False otherwise, including "no buttons were staged"
+        and "buttons are not allowed here".
+        """
+        if not self.allow_buttons or self.markup_factory is None:
+            return False
+        prepared = self.markup_factory()
+        if prepared is None:
+            return False
+        self.prepared_markup = prepared
+        target = self.part_messages[-1] if self.part_messages else self.message
+        if target is None or type(getattr(target, "message_id", None)) is not int:
+            self._discard_markup()
+            return False
+        prepared.record_messages(self.part_messages or [target])
+        prepared.record_reply_text(text)
+        try:
+            await self.context.bot.edit_message_reply_markup(
+                chat_id=self.chat_id,
+                message_id=target.message_id,
+                reply_markup=prepared.markup,
+            )
+        except BadRequest as error:
+            # A definite rejection (PTB derives BadRequest from NetworkError).
+            logger.warning("Could not attach reply buttons: %s", error)
+            self._discard_markup()
+            return False
+        except NetworkError as error:
+            # Telegram may have applied the edit before the connection failed.
+            # Keep the state so visible buttons still work; it expires anyway.
+            logger.warning("Attaching reply buttons was uncertain: %s", error)
+            self.prepared_markup = None
+            return None
+        except TelegramError as error:
+            # Buttons are optional; a failed markup edit must not turn a
+            # delivered reply into a failed one.
+            logger.warning("Could not attach reply buttons: %s", error)
+            self._discard_markup()
+            return False
+        return True
 
     async def _write_real(self, text: str, entities: list[MessageEntity] | None, *, delivered: bool = True):
         if self.message is not None:
@@ -165,13 +244,15 @@ class LazyReply:
                 self.delivered = True
             return result
         sent = await self._reply(text, entities)
-        if sent is not None:
-            self.message = sent
-            if delivered:
-                self.delivered = True
-            self.context.remember_sent(sent)
-            # Tracked so a cursor left behind by a failed edit can be removed.
-            self.context.remember_placeholder(sent)
+        if sent is None:
+            return sent
+        self.message = sent
+        self.part_messages.append(sent)
+        if delivered:
+            self.delivered = True
+        self.context.remember_sent(sent)
+        # Tracked so a cursor left behind by a failed edit can be removed.
+        self.context.remember_placeholder(sent)
         return sent
 
     async def write(
@@ -241,8 +322,34 @@ async def handle_streaming_response(
     log_prefix: str,
     *,
     allow_empty: bool = False,
+    defer_markup: bool = False,
 ) -> str:
     reply = LazyReply.wrap(context, response_message)
+    if reply.markup_factory is None and reply.allow_buttons:
+
+        def markup_factory():
+            custom = take_pending_actions(context)
+            if custom is None or not context.settings.reply_buttons:
+                # No automatic row: the model asks for buttons with offer_actions
+                # only when a specific follow-up would help this reply.
+                return None
+            source_user = getattr(reply.source, "from_user", None)
+            source_user_id = context.conversation_data.get("interaction_source_user_id")
+            if type(source_user_id) is not int:
+                source_user_id = getattr(source_user, "id", None)
+            prepared = prepare_markup(
+                context,
+                chat_id=reply.chat_id,
+                message_thread_id=reply.message_thread_id,
+                actions=custom,
+                source_user_id=source_user_id,
+                restore_pending=True,
+            )
+            if prepared is None:
+                context.conversation_data[PENDING_ACTIONS_KEY] = custom
+            return prepared
+
+        reply.markup_factory = markup_factory
     reply.draft = reply.can_use_drafts()
     response = ""
     buffer = ""
@@ -317,7 +424,7 @@ async def handle_streaming_response(
             if buffer:
                 response += buffer
             buffer = ""
-        text, entities = render_preview(strip_internal_envelope(response), enabled=markdown_enabled, cursor=cursor)
+        text, entities = render_preview(_clean_model_text(response), enabled=markdown_enabled, cursor=cursor)
         return await edit(text, telegram_entities(entities) if entities_ok else None)
 
     async def send_first(text: str, entities) -> bool:
@@ -342,7 +449,7 @@ async def handle_streaming_response(
             return False
         return True
 
-    async def send_part(text: str, entities) -> bool:
+    async def send_part(text: str, entities):
         """Send one continuation message; formatting is dropped if Telegram rejects it."""
         kwargs = {"chat_id": reply.chat_id, "text": text, "entities": entities}
         thread_id = reply.message_thread_id
@@ -363,11 +470,12 @@ async def handle_streaming_response(
             logger.warning("Telegram rejected formatted text (%s); falling back to plain", error)
             return await send_part(text, None)
         if sent is None:
-            return False
+            return None
         context.remember_sent(sent)
-        return True
+        reply.part_messages.append(sent)
+        return sent
 
-    async def deliver_final() -> bool:
+    async def deliver_final(attach: bool = True) -> bool:
         """Post or edit the reply with the first message, then send the rest."""
         nonlocal buffer, response, final_edit_ok
         async with buffer_lock:
@@ -375,7 +483,7 @@ async def handle_streaming_response(
                 response += buffer
             buffer = ""
 
-        chunks = render_chunks(strip_internal_envelope(response), enabled=markdown_enabled)
+        chunks = render_chunks(_clean_model_text(response), enabled=markdown_enabled)
         if not chunks:
             final_edit_ok = True
             return True
@@ -391,12 +499,16 @@ async def handle_streaming_response(
         # not put it back.
         final_edit_ok = True
         delivered_parts.append(text)
+        mark_reply_delivered(context)
 
         for text, entities in chunks[1:]:
-            if not await send_part(text, telegram_entities(entities) if entities_ok else None):
+            sent = await send_part(text, telegram_entities(entities) if entities_ok else None)
+            if not sent:
                 logger.error("%s could not deliver every message part", log_prefix)
                 return False
             delivered_parts.append(text)
+        if attach:
+            await reply.attach_markup(_clean_model_text(response))
         return True
 
     settled = False
@@ -417,7 +529,7 @@ async def handle_streaming_response(
         nonlocal final_edit_ok
         if reply.message is None or final_edit_ok:
             return
-        chunks = render_chunks(strip_internal_envelope(response + buffer), enabled=markdown_enabled)
+        chunks = render_chunks(_clean_model_text(response + buffer), enabled=markdown_enabled)
         if not chunks:
             return
         text, entities = chunks[0]
@@ -464,8 +576,8 @@ async def handle_streaming_response(
         if update_task:
             await update_task
 
-        delivered = await deliver_final()
-        visible = strip_internal_envelope(response)
+        delivered = await deliver_final(attach=not defer_markup)
+        visible = _clean_model_text(response)
         settle()
 
         if usage_chunk is not None:
@@ -511,7 +623,7 @@ async def handle_streaming_response(
             if not final_edit_ok:
                 # Nothing complete is on screen yet: finish the partial text.
                 # A reply that was already delivered must never be sent again.
-                await deliver_final()
+                await deliver_final(attach=False)
             # Keep what the user was reading; the error follows as its own message.
             await reply.notify(error_message)
         elif await reply.notify(error_message) and reply.message is not None:

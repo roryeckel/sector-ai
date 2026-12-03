@@ -32,6 +32,28 @@ def _reaction_aliases() -> dict[str, str]:
 _CANONICAL_REACTIONS = _reaction_aliases()
 
 
+def _schema_reactions() -> tuple[str, ...]:
+    """The canonical emoji plus the variation-selector spellings models really use.
+
+    Arguments are validated against the schema before the tool runs, so an
+    alias missing here could never reach :func:`canonical_reaction`. Only the
+    spellings that occur are added (U+FE0F on a single text-presentation symbol
+    such as ❤, and its absence inside a ZWJ sequence such as ❤️‍🔥), not one
+    variant for every emoji, to keep the cached tool prefix small.
+    """
+    variants = set(ALLOWED_REACTIONS)
+    for emoji in ALLOWED_REACTIONS:
+        if "️" in emoji:
+            variants.add(emoji.replace("️", ""))
+        elif len(emoji) == 1 and ord(emoji) < 0x1F000:
+            variants.add(emoji + "️")
+    return tuple(sorted(variants))
+
+
+#: Every spelling the tool schema accepts; each maps to one canonical emoji.
+SCHEMA_REACTIONS = _schema_reactions()
+
+
 def canonical_reaction(value) -> str | None:
     """Return Telegram's canonical emoji string, or None when it is unsupported."""
     if not isinstance(value, str):
@@ -273,7 +295,7 @@ def reaction_tool(update, context) -> AgentTool:
             "properties": {
                 "emoji": {
                     "type": "string",
-                    "enum": list(ALLOWED_REACTIONS),
+                    "enum": list(SCHEMA_REACTIONS),
                     "description": "One standard Telegram reaction emoji.",
                 },
                 "target": {
