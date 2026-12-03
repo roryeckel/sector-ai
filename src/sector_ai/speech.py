@@ -210,15 +210,14 @@ def _response_format(content_type: str, configured: str) -> str:
 
 def _sniff_audio(data: bytes, configured: str | None = None) -> str | None:
     """Identify a container from its first bytes, independent of Content-Type."""
-    if configured == "pcm":
-        # Raw PCM has no container; a sample can coincidentally look like a
-        # frame sync, so never guess another format here.
-        return None
     if data[:4] == b"OggS":
         return "opus"
     # MPEG frame sync, but the layer bits must be non-zero: AAC ADTS shares
-    # 0xFF 0xF1/0xF9, whose layer bits are zero.
-    if data[:3] == b"ID3" or (len(data) >= 2 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0 and data[1] & 0x06):
+    # 0xFF 0xF1/0xF9, whose layer bits are zero. Raw PCM (configured as pcm)
+    # is never guessed from a coincidental frame sync.
+    if configured != "pcm" and (
+        data[:3] == b"ID3" or (len(data) >= 2 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0 and data[1] & 0x06)
+    ):
         return "mp3"
     if data[4:8] == b"ftyp":
         return "m4a"

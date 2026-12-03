@@ -751,6 +751,8 @@ def test_aac_and_raw_pcm_are_not_mistaken_for_mp3():
     assert _sniff_audio(b"\xff\xf9....") is None
     # Raw PCM is never guessed by a coincidental 0xFF byte.
     assert _sniff_audio(b"\xff\xfe....", "pcm") is None
+    # A real container still wins even when PCM was requested.
+    assert _sniff_audio(b"OggS....", "pcm") == "opus"
 
 
 async def test_reply_media_rewinds_an_upload_before_retrying():
