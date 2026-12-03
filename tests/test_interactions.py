@@ -395,6 +395,90 @@ def test_an_unset_row_starts_a_new_row_when_the_last_one_is_full(make_context):
     assert texts_by_row(prepared) == [["A long first label"], ["Another fairly long label"]]
 
 
+def test_named_rows_come_first_even_when_an_unset_button_precedes_them(make_context):
+    context = make_context()
+    prepared = prepare_markup(
+        context,
+        chat_id=1,
+        actions=(
+            InteractionAction("Early", "ask", "x"),
+            InteractionAction("Named", "ask", "x", 1),
+        ),
+    )
+
+    # Unset buttons follow the named rows; the number is a row, not a list position.
+    assert texts_by_row(prepared) == [["Named", "Early"]]
+
+
+def test_explicit_rows_are_ordered_by_their_number(make_context):
+    context = make_context()
+    prepared = prepare_markup(
+        context,
+        chat_id=1,
+        actions=(
+            InteractionAction("Third", "ask", "x", 3),
+            InteractionAction("First", "ask", "x", 1),
+        ),
+    )
+
+    assert texts_by_row(prepared) == [["First"], ["Third"]]
+
+
+def test_an_unset_delete_still_gets_its_own_row_in_explicit_mode(make_context):
+    context = make_context()
+    prepared = prepare_markup(
+        context,
+        chat_id=1,
+        actions=(
+            InteractionAction("First", "ask", "x", 1),
+            InteractionAction("Second", "ask", "x", 2),
+            InteractionAction("Delete", "delete"),
+        ),
+    )
+
+    assert texts_by_row(prepared) == [["First"], ["Second"], ["Delete"]]
+
+
+def test_each_delete_button_gets_its_own_row(make_context):
+    context = make_context()
+    prepared = prepare_markup(
+        context,
+        chat_id=1,
+        actions=(
+            InteractionAction("Delete", "delete"),
+            InteractionAction("Delete", "delete"),
+        ),
+    )
+
+    assert len(prepared.markup.inline_keyboard) == 2
+    assert all(len(row) == 1 for row in prepared.markup.inline_keyboard)
+
+
+def test_symbol_emoji_count_as_two_columns(make_context):
+    context = make_context()
+    # U+2764 is East Asian "N" but still a pictograph: counting it as one
+    # column would squeeze two of these labels onto one row.
+    prepared = prepare_markup(
+        context,
+        chat_id=1,
+        actions=tuple(InteractionAction("❤" * 8, "ask", "x") for _ in range(2)),
+    )
+
+    assert texts_by_row(prepared) == [["❤" * 8], ["❤" * 8]]
+
+
+def test_the_same_action_object_twice_keeps_both_callback_indices(make_context):
+    context = make_context()
+    shared = InteractionAction("Same", "ask", "x")
+    prepared = prepare_markup(context, chat_id=1, actions=(shared, shared))
+
+    assert texts_by_row(prepared) == [["Same", "Same"]]
+    assert [button.callback_data for button in prepared.markup.inline_keyboard[0]] == [
+        encode_callback(prepared.token, 0),
+        encode_callback(prepared.token, 1),
+    ]
+
+
 def test_pending_actions_are_consumed_once(make_context):
     context = make_context()
 

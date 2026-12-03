@@ -1499,7 +1499,8 @@ def offer_actions_tool(update, context) -> AgentTool:
         "offer_actions",
         "Stage follow-up buttons for the reply you are about to write. Each button needs a label (1-30) and, unless "
         "it deletes the reply, a prompt (1-500) saying exactly what pressing it should ask for. An optional row (1-4) "
-        "puts buttons on the same line; omit it and the layout follows the labels' length.",
+        "puts buttons on the same line exactly as given; omit it and the bot sizes the rows to the labels and follows "
+        "the rows you named.",
         {
             "type": "object",
             "properties": {
