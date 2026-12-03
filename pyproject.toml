@@ -33,7 +33,7 @@ dependencies = [
     "referencing==0.37.0",
     "python-telegram-bot==22.8",
     # Backs the outbound limiter, which extends PTB's AIORateLimiter.
-    "aiolimiter==1.2.1",
+    "aiolimiter==1.3.0",
     "telegramify-markdown==1.4.2",
     "svglib==2.4.0",
     "reportlab==5.1.0",
@@ -46,7 +46,7 @@ dependencies = [
     # openai>=2.45.0; 3.57.0 is the version tested here. The SDK ships its own
     # HTTP client (httpx2), which audio.py uses for the transport hook.
     "openai==3.57.0",
-    "httpx2>=2.12.0,<3"
+    "httpx2>=2.16.2,<3"
 ]
 
 [project.scripts]
@@ -59,8 +59,8 @@ dev = [
     "pytest-asyncio==1.5.0",
     "pytest-cov==7.1.0",
     # Pinned directly: ``[tool.coverage.run] patch`` needs coverage >= 7.10.
-    "coverage==7.17.4",
-    "packaging==26.3"
+    "coverage==7.18.0",
+    "packaging==26.4"
 ]
 
 [project.urls]
