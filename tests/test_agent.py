@@ -740,16 +740,17 @@ async def test_real_openai_adapter_accepts_normalized_tool_call_completion(agent
 async def test_post_tool_plain_fallback_does_not_send_oversized_context(
     status, max_calls, make_context, make_settings, make_update, monkeypatch
 ):
-    # 4000 tokens leaves room for the fixed tool-schema overhead (nine native
+    # 4000 tokens leaves room for the fixed tool-schema overhead (the native
     # tools plus MCP) while still forcing compaction of the oversized result.
-    # Vision is off here so the optional describe_sticker tool is not in the
-    # schema; this test is about compaction, not image input.
+    # Vision and reply buttons are off so the optional describe_sticker and
+    # offer_actions schemas stay out; this test is about compaction only.
     model = ToolModel(responses=[tool_call("mcp_demo__read"), AIMessage(content="Short summary.")])
     context = make_context(
         model=model,
         settings=make_settings(
             context_length=4000,
             default_model_vision=False,
+            reply_buttons=False,
             agent_max_tool_calls=max_calls,
             mcp_config="unused",
             streaming_interval_sec=999,
