@@ -375,7 +375,11 @@ async def describe_sticker(record: dict, context, model=None) -> dict:
                     return {"status": "error", "error": "That sticker has no file ID to download."}
                 limit = min(max(1024, int(getattr(settings, "gif_max_bytes", MAX_DESCRIBE_BYTES))), 20 * 1024 * 1024)
                 data = await _download_file(context, file_id, limit=limit)
-                frames = await asyncio.to_thread(_video_frames, data, settings)
+                try:
+                    frames = await asyncio.to_thread(_video_frames, data, settings)
+                except Exception:
+                    logger.warning("Could not sample a video sticker", exc_info=True)
+                    frames = []
                 if not frames:
                     still = True
                     reason = "video frame sampling unavailable"
@@ -456,7 +460,7 @@ async def describe_sticker(record: dict, context, model=None) -> dict:
         context._request_model_name = previous
 
     result = {
-        "status": "described",
+        "status": "success",
         "kind": "sticker",
         "sticker_type": sticker_type,
         "description": description[:DESCRIPTION_MAX_CHARS],

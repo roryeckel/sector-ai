@@ -493,7 +493,10 @@ async def _run_turn(
             messages.insert(
                 1,
                 SystemMessage(
-                    content=agent_system_prompt(speech=bool(getattr(context.settings, "speech_base_url", "").strip()))
+                    content=agent_system_prompt(
+                        speech=bool(getattr(context.settings, "speech_base_url", "").strip()),
+                        describe=image_mode(context.settings) != "off",
+                    )
                 ),
             )
             aggregate = None
@@ -522,6 +525,7 @@ async def _run_turn(
                 stream(),
                 "Agent",
                 allow_empty=True,
+                defer_markup=True,
             )
             delivered_any = delivered_any or bool(delivered_text)
             if stream_error is not None and unsupported_tools(stream_error) and not state.get("calls"):
@@ -579,6 +583,10 @@ async def _run_turn(
                 # Only when nothing reached the chat: never over delivered or
                 # partly delivered text, and never for a failed send.
                 await placeholder.notify("The model returned an empty response.")
+            if delivered_text and placeholder is not None and not placeholder.failed:
+                # This response has no tool calls, so it is the final answer;
+                # attach the keyboard only now, never on interim text.
+                await placeholder.attach_markup(delivered_text)
             return {"finished": True}
 
         async def tool_node(state):

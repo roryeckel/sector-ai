@@ -1624,7 +1624,10 @@ class SectorContext(CallbackContext):
             messages.insert(
                 1,
                 SystemMessage(
-                    content=agent_system_prompt(speech=bool(getattr(self.settings, "speech_base_url", "").strip()))
+                    content=agent_system_prompt(
+                        speech=bool(getattr(self.settings, "speech_base_url", "").strip()),
+                        describe=image_mode(self.settings) != "off",
+                    )
                 ),
             )
         return messages

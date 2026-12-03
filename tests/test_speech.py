@@ -747,8 +747,8 @@ def test_audio_containers_are_identified_from_bytes():
 
 def test_aac_and_raw_pcm_are_not_mistaken_for_mp3():
     # AAC ADTS shares the MPEG frame sync but has zero layer bits.
-    assert _sniff_audio(b"\xff\xf1....", "aac") is None
-    assert _sniff_audio(b"\xff\xf9....") is None
+    assert _sniff_audio(b"\xff\xf1....", "aac") == "aac"
+    assert _sniff_audio(b"\xff\xf9....") == "aac"
     # Raw PCM is never guessed by a coincidental 0xFF byte.
     assert _sniff_audio(b"\xff\xfe....", "pcm") is None
     # A real container still wins even when PCM was requested.
@@ -835,3 +835,5 @@ def test_the_voice_tool_timeout_covers_synthesis_and_conversion(voice_context, m
 def test_the_agent_prompt_mentions_speech_only_when_configured():
     assert "send_voice" not in agent_system_prompt()
     assert "send_voice" in agent_system_prompt(speech=True)
+    assert "describe_sticker" not in agent_system_prompt()
+    assert "describe_sticker" in agent_system_prompt(describe=True)

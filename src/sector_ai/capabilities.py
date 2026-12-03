@@ -1443,7 +1443,7 @@ def describe_sticker_tool(update, context, model) -> AgentTool:
         if error:
             return {"status": "error", "error": error}
         result = await describe_sticker(record, context, model)
-        if result.get("status") == "described":
+        if result.get("status") == "success":
             result["message_id"] = message_id
         return result
 

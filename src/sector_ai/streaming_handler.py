@@ -81,7 +81,6 @@ class LazyReply:
         source=None,
         *,
         message=None,
-        reply_markup=None,
         markup_factory=None,
         allow_buttons: bool = True,
     ):
@@ -90,8 +89,6 @@ class LazyReply:
         self.message = message
         #: Whether the default/model-requested keyboard may attach at all.
         self.allow_buttons = allow_buttons
-        #: Inline keyboard attached after the final text, never during a preview.
-        self.reply_markup = reply_markup
         #: Builds the keyboard after delivery, so its state exists only then.
         self.markup_factory = markup_factory
         self.prepared_markup = None
@@ -190,17 +187,15 @@ class LazyReply:
         if self.prepared_markup is not None:
             self.prepared_markup.discard()
             self.prepared_markup = None
-        self.reply_markup = None
 
     async def attach_markup(self, text: str) -> None:
         """Attach the keyboard to the last delivered part, after streaming ends."""
-        if not self.allow_buttons or self.reply_markup is not None or self.markup_factory is None:
+        if not self.allow_buttons or self.markup_factory is None:
             return
         prepared = self.markup_factory()
         if prepared is None:
             return
         self.prepared_markup = prepared
-        self.reply_markup = prepared.markup
         target = self.part_messages[-1] if self.part_messages else self.message
         if target is None or type(getattr(target, "message_id", None)) is not int:
             self._discard_markup()
@@ -304,12 +299,10 @@ async def handle_streaming_response(
     log_prefix: str,
     *,
     allow_empty: bool = False,
-    reply_markup=None,
+    defer_markup: bool = False,
 ) -> str:
     reply = LazyReply.wrap(context, response_message)
-    if reply_markup is not None:
-        reply.reply_markup = reply_markup
-    elif reply.markup_factory is None and reply.allow_buttons:
+    if reply.markup_factory is None and reply.allow_buttons:
 
         def markup_factory():
             custom = take_pending_actions(context)
@@ -460,7 +453,7 @@ async def handle_streaming_response(
         reply.part_messages.append(sent)
         return sent
 
-    async def deliver_final() -> bool:
+    async def deliver_final(attach: bool = True) -> bool:
         """Post or edit the reply with the first message, then send the rest."""
         nonlocal buffer, response, final_edit_ok
         async with buffer_lock:
@@ -492,7 +485,8 @@ async def handle_streaming_response(
                 logger.error("%s could not deliver every message part", log_prefix)
                 return False
             delivered_parts.append(text)
-        await reply.attach_markup(strip_internal_envelope(response))
+        if attach:
+            await reply.attach_markup(strip_internal_envelope(response))
         return True
 
     settled = False
@@ -560,7 +554,7 @@ async def handle_streaming_response(
         if update_task:
             await update_task
 
-        delivered = await deliver_final()
+        delivered = await deliver_final(attach=not defer_markup)
         visible = strip_internal_envelope(response)
         settle()
 
@@ -607,7 +601,7 @@ async def handle_streaming_response(
             if not final_edit_ok:
                 # Nothing complete is on screen yet: finish the partial text.
                 # A reply that was already delivered must never be sent again.
-                await deliver_final()
+                await deliver_final(attach=False)
             # Keep what the user was reading; the error follows as its own message.
             await reply.notify(error_message)
         elif await reply.notify(error_message) and reply.message is not None:

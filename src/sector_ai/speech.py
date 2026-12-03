@@ -219,6 +219,9 @@ def _sniff_audio(data: bytes, configured: str | None = None) -> str | None:
         data[:3] == b"ID3" or (len(data) >= 2 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0 and data[1] & 0x06)
     ):
         return "mp3"
+    if configured != "pcm" and len(data) >= 2 and data[0] == 0xFF and (data[1] & 0xF6) == 0xF0:
+        # AAC ADTS: 12-bit sync, zero layer bits and a valid profile.
+        return "aac"
     if data[4:8] == b"ftyp":
         return "m4a"
     if data[:4] == b"RIFF" and data[8:12] == b"WAVE":

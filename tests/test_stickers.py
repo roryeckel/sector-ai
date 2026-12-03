@@ -808,7 +808,7 @@ async def test_describe_sticker_reads_a_static_sticker_on_demand(make_context, m
 
     result = await describe_tool(update, context).invoke({"message_id": 5})
 
-    assert result["status"] == "described"
+    assert result["status"] == "success"
     assert result["kind"] == "sticker"
     assert result["message_id"] == 5
     assert result["description"] == "A red square."
@@ -836,7 +836,7 @@ async def test_describe_sticker_uses_the_configured_vision_model(
 
     result = await describe_tool(update, context).invoke({"message_id": 5})
 
-    assert result["status"] == "described"
+    assert result["status"] == "success"
     assert result["described_by"] == "eyes"
     assert created == ["eyes"]
     assert describer.received[0][-1].content[0]["text"].startswith("A Telegram sticker")
@@ -860,7 +860,7 @@ async def test_describe_sticker_samples_video_frames_like_a_gif(make_context, ma
 
     result = await describe_tool(update, context).invoke({"message_id": 5})
 
-    assert result["status"] == "described"
+    assert result["status"] == "success"
     assert result["frames"] == 2
     assert result["still"] is False
     assert calls == ["file-sticker-1"]
@@ -891,7 +891,7 @@ async def test_animated_tgs_uses_its_still_preview_and_never_calls_ffmpeg(
 
     result = await describe_tool(update, context).invoke({"message_id": 5})
 
-    assert result["status"] == "described"
+    assert result["status"] == "success"
     assert result["sticker_type"] == "animated"
     assert result["still"] is True
     assert result["still_reason"] == "animated sticker still preview"
@@ -998,13 +998,47 @@ async def test_video_sticker_falls_back_to_its_still_preview(make_context, make_
 
     result = await describe_tool(update, context).invoke({"message_id": 5})
 
-    assert result["status"] == "described"
+    assert result["status"] == "success"
     assert result["still"] is True
     assert result["still_reason"] == "video frame sampling unavailable"
     assert result["frames"] == 1
     assert calls == ["file-sticker-1", "thumb-1"]
     sent = context.bot_llm.received[-1][-1]
     assert "Frame sampling was unavailable" in sent.content[0]["text"]
+
+
+async def test_video_sticker_falls_back_when_sampling_raises(make_context, make_update, make_sticker, monkeypatch):
+    context = make_context("A still frame.")
+    observed = make_update(
+        text=None,
+        sticker=make_sticker(is_video=True, thumbnail_file_id="thumb-1"),
+        message_id=5,
+    )
+    context.save_user_message(observed.message)
+    update = make_update(text="what happens in it?", message_id=10)
+    payloads = {"file-sticker-1": b"webm-bytes", "thumb-1": sticker_webp()}
+    calls = []
+
+    async def get_file(file_id, read_timeout=None, connect_timeout=None):
+        calls.append(file_id)
+
+        async def download_as_bytearray():
+            return bytearray(payloads[file_id])
+
+        return SimpleNamespace(download_as_bytearray=download_as_bytearray)
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("bad codec")
+
+    context.bot.get_file = get_file
+    monkeypatch.setattr("sector_ai.gifs.find_ffmpeg", lambda settings: "ffmpeg")
+    monkeypatch.setattr("sector_ai.gifs.extract_frames", explode)
+
+    result = await describe_tool(update, context).invoke({"message_id": 5})
+
+    assert result["status"] == "success"
+    assert result["still"] is True
+    assert calls == ["file-sticker-1", "thumb-1"]
 
 
 async def test_describe_sticker_rejects_non_stickers_missing_files_and_off_mode(make_context, make_settings):

@@ -497,6 +497,10 @@ async def _delete_message(query, context, registry, state) -> None:
         # toast, so a tool transaction cannot be split by this message.
         try:
             async with context.conversation_lock:
+                current_generation = context.conversation_data.get("interaction_generation")
+                if state.generation != (current_generation if type(current_generation) is int else 0):
+                    logger.info("Not recording a delete from before the conversation was cleared")
+                    return
                 context.save_message_deleted(deleted_ids)
         except Exception:
             logger.exception("Recording a deleted interaction reply failed")
@@ -586,9 +590,6 @@ async def handle_interaction_callback(update, context) -> None:
     if action.action == "delete" and state.source_user_id is not None and clicker != state.source_user_id:
         await _answer(query, "Only the person who asked can delete this reply.", alert=True)
         return
-    if not registry.allow_click(state.chat_id, clicker, context.settings.interaction_cooldown_sec):
-        await _answer(query, "Please wait a moment before pressing another button.", alert=True)
-        return
     if action.action != "delete" and getattr(message, "from_user", None) is None:
         await _answer(query, "This message is too old to use these buttons.", alert=True)
         return
@@ -597,11 +598,14 @@ async def handle_interaction_callback(update, context) -> None:
         # already answered and is running.
         await _answer(query)
         return
-    if action.action != "delete":
-        # One-shot: the row is removed best-effort, and the state is consumed
-        # even if that edit fails.
-        state.used = True
     try:
+        if not registry.allow_click(state.chat_id, clicker, context.settings.interaction_cooldown_sec):
+            await _answer(query, "Please wait a moment before pressing another button.", alert=True)
+            return
+        if action.action != "delete":
+            # One-shot: the row is removed best-effort, and the state is consumed
+            # even if that edit fails.
+            state.used = True
         if action.action == "delete":
             # Deletion is one quick API call and its toast is the result, so it
             # is answered with the outcome rather than a placeholder.

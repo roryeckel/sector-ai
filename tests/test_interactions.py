@@ -557,18 +557,24 @@ async def test_button_actions_are_rate_limited_per_user(make_context, recording_
     context = make_context(settings=make_settings(interaction_cooldown_sec=30))
     run = AsyncMock()
     monkeypatch.setattr("sector_ai.agent.run_agent", run)
-    message = callback_message(recording_message, message_id=70)
-    state = state_for(
+    first_message = callback_message(recording_message, message_id=70)
+    first_state = state_for(
         actions=(InteractionAction("More", "more"),),
         message_id=70,
         source_user_id=99,
     )
-    store(context, state)
-    data = encode_callback(state.token, 0)
+    store(context, first_state)
+    second_message = callback_message(recording_message, message_id=71)
+    second_state = state_for(
+        actions=(InteractionAction("More", "more"),),
+        message_id=71,
+        source_user_id=99,
+    )
+    store(context, second_state)
 
-    first = callback_update(message, data, user_id=99)
+    first = callback_update(first_message, encode_callback(first_state.token, 0), user_id=99)
     await handle_interaction_callback(first, context)
-    second = callback_update(message, data, user_id=99)
+    second = callback_update(second_message, encode_callback(second_state.token, 0), user_id=99)
     await handle_interaction_callback(second, context)
 
     assert run.await_count == 1
@@ -630,7 +636,7 @@ async def test_delete_records_its_event_under_the_conversation_lock(make_context
 # --- Markup on delivered replies ---
 
 
-async def test_default_buttons_go_on_the_first_send_and_the_final_edit(make_context, recording_message, make_settings):
+async def test_default_buttons_attach_after_the_final_edit(make_context, recording_message, make_settings):
     context = make_context(settings=make_settings(streaming_interval_sec=0, streaming_chunk_size=0))
     source = callback_message(recording_message, message_id=50)
     reply = LazyReply(context, source)
@@ -671,7 +677,7 @@ async def test_draft_previews_carry_no_markup_but_the_final_send_does(make_conte
     assert markup.inline_keyboard[0][1].text == "Explain"
 
 
-async def test_only_the_first_part_of_a_long_reply_gets_buttons(make_context, recording_message, make_settings):
+async def test_a_long_reply_puts_buttons_on_the_last_part(make_context, recording_message, make_settings):
     context = make_context(settings=make_settings(streaming_interval_sec=999, streaming_chunk_size=999999))
     source = callback_message(recording_message, message_id=52)
     reply = LazyReply(context, source)
@@ -705,6 +711,21 @@ async def test_custom_system_prompt_replies_get_no_default_buttons(make_context,
     reply = LazyReply(context, source, allow_buttons=False)
 
     await handle_streaming_response(context, reply, aiter_chunks(chunks("Hello")), "Chat")
+
+    assert context.bot.edit_message_reply_markup.await_count == 0
+    assert len(interaction_registry(context)) == 0
+
+
+async def test_a_partial_stream_that_errors_gets_no_buttons(make_context, recording_message, make_settings):
+    context = make_context(settings=make_settings(streaming_interval_sec=999, streaming_chunk_size=999999))
+    source = callback_message(recording_message, message_id=59)
+    reply = LazyReply(context, source)
+
+    async def broken():
+        yield SimpleNamespace(content="Partial")
+        raise RuntimeError("stream broke")
+
+    await handle_streaming_response(context, reply, broken(), "Chat")
 
     assert context.bot.edit_message_reply_markup.await_count == 0
     assert len(interaction_registry(context)) == 0
@@ -901,6 +922,42 @@ async def test_offer_actions_in_a_real_turn_attaches_the_buttons(make_context, m
     markup = context.bot.edit_message_reply_markup.await_args.kwargs["reply_markup"]
     assert [button.text for button in markup.inline_keyboard[0]] == ["Again"]
     assert take_pending_actions(context) is None
+
+
+async def test_interim_text_before_a_tool_call_gets_no_keyboard(make_context, make_update, make_settings):
+    model = ToolModel(
+        responses=[
+            AIMessage(
+                content="One moment.",
+                tool_calls=[
+                    {
+                        "name": "offer_actions",
+                        "args": {"buttons": [{"label": "More", "action": "more"}]},
+                        "id": "call-interim",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            AIMessage(content="Here is the answer."),
+        ]
+    )
+    context = make_context(
+        model=model,
+        settings=make_settings(
+            context_length=20000,
+            streaming_interval_sec=999,
+            streaming_chunk_size=999999,
+        ),
+    )
+    update = make_update(text="hello", message_id=10)
+
+    from sector_ai.agent import run_agent
+
+    await run_agent(update, context, force=True)
+
+    # Only the final answer carries a keyboard; the interim text does not.
+    assert context.bot.edit_message_reply_markup.await_count == 1
+    assert len(interaction_registry(context)) == 1
 
 
 @pytest.mark.parametrize(
