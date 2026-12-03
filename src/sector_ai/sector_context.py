@@ -1419,12 +1419,17 @@ class SectorContext(CallbackContext):
             messages = await self._current_context_messages()
             estimate = self._estimate_token_count(messages, include_tools=True)
             # A cheap preflight that scales with the configured threshold. Fixed
-            # tool-schema overhead alone must not buy a counting probe: no
-            # conversation turn can be compacted into a smaller tool list, and a
-            # small transcript with large tool schemas is still far from the
-            # window. The real window and the exact count are resolved past this
-            # point.
-            if not message_pressure and self._estimate_token_count(messages) < budget * threshold * 0.5:
+            # tool-schema overhead alone must not buy a counting probe while the
+            # whole prompt still fits under the threshold: no conversation turn
+            # can be compacted into a smaller tool list. Once schemas plus
+            # messages exceed it, though, dropping older history is what makes
+            # the turn fit, so fall through. The real window and the exact count
+            # are resolved past this point.
+            if (
+                not message_pressure
+                and self._estimate_token_count(messages) < budget * threshold * 0.5
+                and estimate <= budget * threshold
+            ):
                 return False
 
             # A one-token counting probe is itself an inference request. Do
