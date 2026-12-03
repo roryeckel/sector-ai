@@ -1448,6 +1448,65 @@ async def test_a_partly_delivered_reply_gets_no_buttons_and_an_honest_receipt(
     assert PENDING_ACTIONS_KEY not in context.conversation_data
 
 
+async def test_a_failed_first_send_never_hands_its_buttons_to_a_later_reply(
+    make_context, make_update, make_settings, recording_message
+):
+    context = tool_turn_context(
+        make_context,
+        make_settings,
+        offer_call(content="Report's in the chat."),
+        AIMessage(content="Here it is again."),
+    )
+    update = make_update(text="hello", message_id=10)
+    sent = distinct_replies(update, recording_message)
+    working = update.message.reply_text
+    calls = []
+
+    async def first_fails(text, **kwargs):
+        calls.append(text)
+        if len(calls) == 1:
+            raise BadRequest("chat write forbidden")
+        return await working(text, **kwargs)
+
+    update.message.reply_text = first_fails
+
+    from sector_ai.agent import run_agent
+
+    await run_agent(update, context, force=True)
+
+    context.bot.edit_message_reply_markup.assert_not_awaited()
+    receipt = receipt_for(context, "call-offer")
+    assert receipt.status == "error"
+    assert "could not be attached" in receipt.content
+    assert "Here it is again." in [message.text for message in sent]
+    assert PENDING_ACTIONS_KEY not in context.conversation_data
+
+
+async def test_an_unconfirmed_markup_edit_keeps_its_buttons_usable(
+    make_context, make_update, make_settings, recording_message
+):
+    context = tool_turn_context(
+        make_context,
+        make_settings,
+        offer_call(content="Report's in the chat."),
+        AIMessage(content=""),
+    )
+    context.bot.edit_message_reply_markup = AsyncMock(side_effect=NetworkError("timed out"))
+    update = make_update(text="hello", message_id=10)
+    distinct_replies(update, recording_message)
+
+    from sector_ai.agent import run_agent
+
+    await run_agent(update, context, force=True)
+
+    receipt = receipt_for(context, "call-offer")
+    assert receipt.status == "success"
+    assert "did not confirm" in receipt.content
+    # Telegram may have shown them, so their callback state must still resolve.
+    assert len(interaction_registry(context)) == 1
+    assert PENDING_ACTIONS_KEY not in context.conversation_data
+
+
 async def test_a_second_offer_in_the_same_batch_has_nowhere_to_go(
     make_context, make_update, make_settings, recording_message
 ):

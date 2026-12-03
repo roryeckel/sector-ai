@@ -137,7 +137,7 @@ AGENT_SYSTEM_PROMPT = (
     "contents, and do not repeat the spoken text or describe a delivered sticker unless you deliberately also "
     "want it written. "
     "offer_actions puts up to four buttons under your reply (the text this response already wrote, or else the "
-    "reply you write next), and buttons appear only when you ask "
+    "next final text reply), and buttons appear only when you ask "
     "for them: never promise buttons you did not attach. Use them when a specific follow-up would genuinely help, "
     "not on every reply; each label should use this chat's own words, and each prompt says exactly what pressing "
     "it should ask for. Buttons share a line by default, sized to their labels; set row only when the grouping "

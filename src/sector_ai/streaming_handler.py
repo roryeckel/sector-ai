@@ -192,11 +192,13 @@ class LazyReply:
             self.prepared_markup.discard()
             self.prepared_markup = None
 
-    async def attach_markup(self, text: str) -> bool:
+    async def attach_markup(self, text: str) -> bool | None:
         """Attach the keyboard to the last delivered part, after streaming ends.
 
-        Returns whether Telegram accepted a keyboard; False also covers \"no
-        buttons were staged\" and \"buttons are not allowed here\".
+        Returns True when Telegram accepted the keyboard, None when the edit's
+        outcome is unknown (a network failure: it may have been applied, so its
+        state is kept), and False otherwise, including "no buttons were staged"
+        and "buttons are not allowed here".
         """
         if not self.allow_buttons or self.markup_factory is None:
             return False
@@ -216,6 +218,17 @@ class LazyReply:
                 message_id=target.message_id,
                 reply_markup=prepared.markup,
             )
+        except BadRequest as error:
+            # A definite rejection (PTB derives BadRequest from NetworkError).
+            logger.warning("Could not attach reply buttons: %s", error)
+            self._discard_markup()
+            return False
+        except NetworkError as error:
+            # Telegram may have applied the edit before the connection failed.
+            # Keep the state so visible buttons still work; it expires anyway.
+            logger.warning("Attaching reply buttons was uncertain: %s", error)
+            self.prepared_markup = None
+            return None
         except TelegramError as error:
             # Buttons are optional; a failed markup edit must not turn a
             # delivered reply into a failed one.

@@ -1496,13 +1496,16 @@ def offer_actions_tool(update, context) -> AgentTool:
         return {
             "status": "success",
             "buttons": [action.label for action in actions],
-            "note": "These buttons will be attached to the reply you write next. Do not send another message just to show them.",
+            "note": (
+                "These buttons will be attached to your next final text reply. "
+                "Do not send another message just to show them."
+            ),
         }
 
     return AgentTool(
         "offer_actions",
-        "Stage follow-up buttons for your reply: the text this response already wrote, or else the reply you "
-        "write next. Each button needs a label (1-30) and, unless "
+        "Stage follow-up buttons for your reply: the text this response already wrote, or else your next final "
+        "text reply. Each button needs a label (1-30) and, unless "
         "it deletes the reply, a prompt (1-500) saying exactly what pressing it should ask for. An optional row (1-4) "
         "puts buttons on the same line exactly as given; omit it and the bot sizes the rows to the labels and follows "
         "the rows you named.",

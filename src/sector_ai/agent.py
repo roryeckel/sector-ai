@@ -33,6 +33,7 @@ from .interactions import (
     clear_pending_actions,
     interaction_instruction,
     interaction_registry,
+    mark_reply_delivered,
     reset_reply_delivery,
     take_attach_to_delivered,
 )
@@ -45,6 +46,13 @@ from .tools import result_content
 from .typing_indicator import typing
 
 logger = logging.getLogger(__name__)
+
+#: Shown when a tool's delivery is uncertain and the model explains nothing.
+UNCERTAIN_DELIVERY_NOTICE = (
+    "Something I tried to send may not have arrived. Check the chat before asking again, so it is not sent twice."
+)
+#: Seconds allowed to put buttons on text this response already sent.
+ATTACH_TIMEOUT_SEC = 15.0
 
 
 class AgentState(TypedDict, total=False):
@@ -490,16 +498,23 @@ async def _run_turn(
                             "\nNo tools are available in this reply. "
                             "Do not write tool-call JSON or 'Tool calls:' lines."
                         )
+                blocked = bool(state.get("tools_blocked"))
                 # Text or a delivery earlier in this turn already answered, so
                 # an empty final reply is a finished turn, not a model failure.
+                # An uncertain side effect is different: it gets its own notice
+                # below rather than the generic "empty response" one.
                 chat_delivered = await stream_chat(
                     update,
                     context,
                     final_prompt,
                     save_ai_message,
                     response_message=placeholder,
-                    allow_empty=delivered_any,
+                    allow_empty=delivered_any or blocked,
                 )
+                if blocked and not chat_delivered and placeholder.message is None and not placeholder.failed:
+                    # The user must learn that something may not have arrived,
+                    # even when the model says nothing about it.
+                    await placeholder.notify(UNCERTAIN_DELIVERY_NOTICE)
                 delivered_any = delivered_any or bool(chat_delivered)
                 return {"finished": True}
 
@@ -594,6 +609,11 @@ async def _run_turn(
                 response.additional_kwargs["telegram"] = {"kind": "tool_call", "at": utc_now()}
                 if delivered_text and placeholder is not None and not placeholder.failed:
                     text_reply = (placeholder, delivered_text)
+                elif placeholder is not None and placeholder.failed:
+                    # This response wrote text that did not fully arrive. Its
+                    # buttons belong to that text, so offer_actions must take the
+                    # same-response path and fail, never wait for a later reply.
+                    mark_reply_delivered(context)
                 if placeholder is not None and placeholder.message is not None:
                     # This response's visible text already has its own Telegram
                     # message. Record its ID so later target checks can tell it
@@ -696,13 +716,29 @@ async def _run_turn(
                     # before the receipt is recorded, and never move to a later
                     # reply, even if Telegram rejects the edit.
                     attached = False
-                    if text_reply is not None and not text_reply[0].failed:
-                        attached = await text_reply[0].attach_markup(text_reply[1])
-                    # One keyboard per message: a second offer in this batch has
-                    # nowhere left to go.
-                    text_reply = None
-                    clear_pending_actions(context)
-                    if not attached:
+                    try:
+                        if text_reply is not None and not text_reply[0].failed:
+                            # The edit runs outside the tool's own timeout, so it
+                            # gets a bound here and cannot eat the turn deadline.
+                            async with asyncio.timeout(ATTACH_TIMEOUT_SEC):
+                                attached = await text_reply[0].attach_markup(text_reply[1])
+                    except TimeoutError:
+                        logger.warning("Attaching reply buttons timed out")
+                        attached = None
+                    finally:
+                        # One keyboard per message: a second offer in this batch
+                        # has nowhere left to go, and nothing moves to a later reply.
+                        text_reply = None
+                        clear_pending_actions(context)
+                    if attached is None:
+                        result = {
+                            "status": "success",
+                            "note": (
+                                "Telegram did not confirm the buttons on the message you just wrote; they may or "
+                                "may not be visible. Do not resend that message or describe the buttons."
+                            ),
+                        }
+                    elif not attached:
                         result = {
                             "status": "error",
                             "error": (

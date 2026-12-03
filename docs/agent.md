@@ -113,7 +113,7 @@ the model named; an explicit row is used as given. The
 model decides when a follow-up genuinely helps;
 setting `SECTOR_AI_REPLY_BUTTONS=false` removes the tool and every button. The
 tool sends nothing itself. Called before any text, it stages the buttons and
-its receipt says they will be attached to the next final reply. Models often
+its receipt says they will be attached to the next final text reply. Models often
 write their text and call `offer_actions` in the same response instead; if that
 text was fully delivered it is the reply, so the buttons go on its last part
 before the receipt is recorded, and the receipt either confirms that and tells
