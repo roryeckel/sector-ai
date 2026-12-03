@@ -1312,39 +1312,158 @@ async def test_offer_actions_after_delivered_text_asks_to_attach_there(make_cont
     assert take_pending_actions(context) == (InteractionAction("More", "ask", "Continue with one more detail."),)
 
 
-async def test_an_attach_request_without_a_text_reply_drops_the_buttons(
-    make_context, make_update, make_settings, monkeypatch
-):
-    # The tool call comes with no text at all, but delivery was marked anyway
-    # (a defensive path): nothing to attach to, so nothing must linger.
-    model = ToolModel(
-        responses=[
-            AIMessage(
-                content="",
-                tool_calls=[
-                    {
-                        "name": "offer_actions",
-                        "args": {"buttons": [{"label": "More", "action": "ask", "prompt": "Continue."}]},
-                        "id": "call-none",
-                        "type": "tool_call",
-                    }
-                ],
-            ),
-            AIMessage(content=""),
-        ]
+def offer_call(identifier="call-offer", content="", label="More"):
+    return AIMessage(
+        content=content,
+        tool_calls=[
+            {
+                "name": "offer_actions",
+                "args": {"buttons": [{"label": label, "action": "ask", "prompt": "Continue with one more detail."}]},
+                "id": identifier,
+                "type": "tool_call",
+            }
+        ],
     )
-    context = make_context(
-        model=model,
+
+
+def distinct_replies(update, recording_message, start=101):
+    """Give every reply its own Telegram message, so targets can be told apart."""
+    sent = []
+
+    async def reply_text(text, **kwargs):
+        message = recording_message(text=text)
+        message.message_id = start + len(sent)
+        sent.append(message)
+        return message
+
+    update.message.reply_text = reply_text
+    return sent
+
+
+def receipt_for(context, identifier):
+    return next(item for item in context.chat_message_history if getattr(item, "tool_call_id", None) == identifier)
+
+
+def tool_turn_context(make_context, make_settings, *responses):
+    return make_context(
+        model=ToolModel(responses=list(responses)),
         settings=make_settings(context_length=20000, streaming_interval_sec=999, streaming_chunk_size=999999),
     )
-    monkeypatch.setattr("sector_ai.capabilities.reply_delivered", lambda ctx: True)
+
+
+async def test_same_response_buttons_target_that_text_not_the_later_reply(
+    make_context, make_update, make_settings, recording_message
+):
+    context = tool_turn_context(
+        make_context,
+        make_settings,
+        offer_call(content="Report's in the chat."),
+        AIMessage(content="One more thing."),
+    )
+    update = make_update(text="hello", message_id=10)
+    sent = distinct_replies(update, recording_message)
 
     from sector_ai.agent import run_agent
 
-    await run_agent(make_update(text="hello", message_id=10), context, force=True)
+    await run_agent(update, context, force=True)
 
-    assert context.bot.edit_message_reply_markup.await_count == 0
+    assert [message.message_id for message in sent] == [101, 102]
+    context.bot.edit_message_reply_markup.assert_awaited_once()
+    kwargs = context.bot.edit_message_reply_markup.await_args.kwargs
+    assert kwargs["message_id"] == 101
+    token = parse_callback(kwargs["reply_markup"].inline_keyboard[0][0].callback_data)[0]
+    state = interaction_registry(context).get(token)
+    assert state.message_ids == [101]
+    assert state.source_user_id == 99
+
+
+async def test_ending_the_turn_after_same_response_buttons_posts_no_notice(
+    make_context, make_update, make_settings, recording_message
+):
+    context = tool_turn_context(
+        make_context,
+        make_settings,
+        offer_call(content="Report's in the chat."),
+        AIMessage(content=""),
+    )
+    update = make_update(text="hello", message_id=10)
+    sent = distinct_replies(update, recording_message)
+
+    from sector_ai.agent import run_agent
+
+    await run_agent(update, context, force=True)
+
+    assert [message.text for message in sent] == ["Report's in the chat."]
+    context.bot.edit_message_reply_markup.assert_awaited_once()
+
+
+async def test_a_failed_same_response_attach_never_moves_to_the_next_reply(
+    make_context, make_update, make_settings, recording_message
+):
+    context = tool_turn_context(
+        make_context,
+        make_settings,
+        offer_call(content="Report's in the chat."),
+        AIMessage(content="Anything else?"),
+    )
+    context.bot.edit_message_reply_markup = AsyncMock(side_effect=BadRequest("message is not modified"))
+    update = make_update(text="hello", message_id=10)
+    distinct_replies(update, recording_message)
+
+    from sector_ai.agent import run_agent
+
+    await run_agent(update, context, force=True)
+
+    # One attempt on the first message only; the later reply is not retried.
+    context.bot.edit_message_reply_markup.assert_awaited_once()
+    assert context.bot.edit_message_reply_markup.await_args.kwargs["message_id"] == 101
+    receipt = receipt_for(context, "call-offer")
+    assert receipt.status == "error"
+    assert "could not be attached" in receipt.content
+    assert len(interaction_registry(context)) == 0
     assert PENDING_ACTIONS_KEY not in context.conversation_data
+
+
+async def test_a_partly_delivered_reply_gets_no_buttons_and_an_honest_receipt(
+    make_context, make_update, make_settings, recording_message
+):
+    context = tool_turn_context(
+        make_context,
+        make_settings,
+        offer_call(content="x" * 5000),
+        AIMessage(content="Sorry, that was cut off."),
+    )
+    context.bot.send_message = AsyncMock(side_effect=NetworkError("connection lost"))
+    update = make_update(text="hello", message_id=10)
+    distinct_replies(update, recording_message)
+
+    from sector_ai.agent import run_agent
+
+    await run_agent(update, context, force=True)
+
+    context.bot.edit_message_reply_markup.assert_not_awaited()
+    receipt = receipt_for(context, "call-offer")
+    assert receipt.status == "error"
+    assert "could not be attached" in receipt.content
+    assert PENDING_ACTIONS_KEY not in context.conversation_data
+
+
+async def test_a_second_offer_in_the_same_batch_has_nowhere_to_go(
+    make_context, make_update, make_settings, recording_message
+):
+    double = offer_call(content="Report's in the chat.")
+    double.tool_calls.append({**offer_call("call-second", label="Again").tool_calls[0]})
+    context = tool_turn_context(make_context, make_settings, double, AIMessage(content=""))
+    update = make_update(text="hello", message_id=10)
+    distinct_replies(update, recording_message)
+
+    from sector_ai.agent import run_agent
+
+    await run_agent(update, context, force=True)
+
+    context.bot.edit_message_reply_markup.assert_awaited_once()
+    assert receipt_for(context, "call-offer").status == "success"
+    assert receipt_for(context, "call-second").status == "error"
 
 
 async def test_offer_actions_does_not_send_a_second_message_when_text_is_delivered(make_context, make_update):

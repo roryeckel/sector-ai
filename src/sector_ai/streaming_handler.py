@@ -192,18 +192,22 @@ class LazyReply:
             self.prepared_markup.discard()
             self.prepared_markup = None
 
-    async def attach_markup(self, text: str) -> None:
-        """Attach the keyboard to the last delivered part, after streaming ends."""
+    async def attach_markup(self, text: str) -> bool:
+        """Attach the keyboard to the last delivered part, after streaming ends.
+
+        Returns whether Telegram accepted a keyboard; False also covers \"no
+        buttons were staged\" and \"buttons are not allowed here\".
+        """
         if not self.allow_buttons or self.markup_factory is None:
-            return
+            return False
         prepared = self.markup_factory()
         if prepared is None:
-            return
+            return False
         self.prepared_markup = prepared
         target = self.part_messages[-1] if self.part_messages else self.message
         if target is None or type(getattr(target, "message_id", None)) is not int:
             self._discard_markup()
-            return
+            return False
         prepared.record_messages(self.part_messages or [target])
         prepared.record_reply_text(text)
         try:
@@ -217,6 +221,8 @@ class LazyReply:
             # delivered reply into a failed one.
             logger.warning("Could not attach reply buttons: %s", error)
             self._discard_markup()
+            return False
+        return True
 
     async def _write_real(self, text: str, entities: list[MessageEntity] | None, *, delivered: bool = True):
         if self.message is not None:

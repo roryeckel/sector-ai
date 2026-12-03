@@ -490,8 +490,15 @@ async def _run_turn(
                             "\nNo tools are available in this reply. "
                             "Do not write tool-call JSON or 'Tool calls:' lines."
                         )
+                # Text or a delivery earlier in this turn already answered, so
+                # an empty final reply is a finished turn, not a model failure.
                 chat_delivered = await stream_chat(
-                    update, context, final_prompt, save_ai_message, response_message=placeholder
+                    update,
+                    context,
+                    final_prompt,
+                    save_ai_message,
+                    response_message=placeholder,
+                    allow_empty=delivered_any,
                 )
                 delivered_any = delivered_any or bool(chat_delivered)
                 return {"finished": True}
@@ -553,6 +560,12 @@ async def _run_turn(
                 unsupported.add(model_key)
                 bound_model = None
                 context.conversation_data["tool_schemas"] = []
+                if placeholder is not None and placeholder.message is not None:
+                    # Text already on screen stays: keep it in history and let
+                    # the plain retry post its own message instead of editing it.
+                    if delivered_text and save_ai_message:
+                        context.save_assistant_message(delivered_text, placeholder.message)
+                    placeholder = LazyReply(context, update.effective_message, allow_buttons=placeholder.allow_buttons)
                 return await model_node(state)
             if not complete:
                 # The stream failed after some text reached the chat. Keep it
@@ -591,7 +604,7 @@ async def _run_turn(
                     if sent.get("message_id") != getattr(update.effective_message, "message_id", None):
                         response.additional_kwargs["telegram"].update(sent)
                     response.additional_kwargs["telegram"]["sender"] = {"is_bot": True}
-                    placeholder = LazyReply(context, update.effective_message)
+                    placeholder = LazyReply(context, update.effective_message, allow_buttons=placeholder.allow_buttons)
                 context.chat_message_history.append(response)
                 pending_message = response
                 return {"pending": response.tool_calls, "iterations": state.get("iterations", 0) + 1}
@@ -599,6 +612,7 @@ async def _run_turn(
                 context.save_assistant_message(delivered_text, placeholder.message)
             elif (
                 not state.get("delivered")
+                and not delivered_any
                 and not delivered_text
                 and not placeholder.failed
                 and placeholder.message is None
@@ -676,6 +690,26 @@ async def _run_turn(
                         result = {"status": "error", "error": user_error_text(error, context.settings)}
                     if cacheable:
                         executions[signature] = result
+                if take_attach_to_delivered(context):
+                    # offer_actions came after this response's own text: that
+                    # text is the reply, so the buttons go on its last part now,
+                    # before the receipt is recorded, and never move to a later
+                    # reply, even if Telegram rejects the edit.
+                    attached = False
+                    if text_reply is not None and not text_reply[0].failed:
+                        attached = await text_reply[0].attach_markup(text_reply[1])
+                    # One keyboard per message: a second offer in this batch has
+                    # nowhere left to go.
+                    text_reply = None
+                    clear_pending_actions(context)
+                    if not attached:
+                        result = {
+                            "status": "error",
+                            "error": (
+                                "The buttons could not be attached to the message you just wrote. Do not resend "
+                                "that message or describe the buttons; continue without them."
+                            ),
+                        }
                 delivered = delivered or result.get("status") == "delivered"
                 delivered_any = delivered_any or delivered
                 blocked = blocked or result.get("status") in {"execution_uncertain", "delivery_uncertain"}
@@ -692,13 +726,6 @@ async def _run_turn(
             # whole batch's tool results, never between a call and its result.
             flush_deferred_poll_events(context)
             pending_message = None
-            if take_attach_to_delivered(context):
-                # offer_actions came after this response's own text: that text
-                # is the reply, so the buttons go on its last delivered part.
-                if text_reply is not None:
-                    await text_reply[0].attach_markup(text_reply[1])
-                else:
-                    clear_pending_actions(context)
             text_reply = None
             if command:
                 last = result

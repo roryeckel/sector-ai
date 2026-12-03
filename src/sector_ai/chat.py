@@ -16,7 +16,13 @@ logger = logging.getLogger(__name__)
 
 
 async def stream_chat(
-    update: Update, context: SectorContext, system_prompt: str = None, save_ai_message=True, *, response_message=None
+    update: Update,
+    context: SectorContext,
+    system_prompt: str = None,
+    save_ai_message=True,
+    *,
+    response_message=None,
+    allow_empty=False,
 ) -> bool:
     """Stream a plain reply into ``response_message``; report visible delivery.
 
@@ -60,7 +66,9 @@ async def stream_chat(
         logger.info("Respond Prompt: %s", messages)
         stream_generator = context.bind_cache(context.bot_llm, "chat").astream(messages)
         # Delivery failures are handled inside and never re-run the model.
-        response = await handle_streaming_response(context, response_message, stream_generator, "Chat")
+        response = await handle_streaming_response(
+            context, response_message, stream_generator, "Chat", allow_empty=allow_empty
+        )
 
         if response.startswith("AI:"):
             logger.warning("Removing AI Prefix from response")

@@ -15,7 +15,7 @@ CSV, TSV, JSON, Markdown or plain-text files as documents. `send_sticker` re-sen
 conversation by its message ID; `generate_sticker` creates and delivers a static sticker image; `describe_sticker`
 downloads and describes one sticker only when its artwork matters; `send_voice` speaks its text through the separate
 speech endpoint and delivers it as a voice note (or an audio file when conversion is unavailable); `offer_actions`
-chooses the inline buttons for the reply the model is about to write and never sends text itself. A successful delivery
+chooses the inline buttons for the model's reply and never sends text itself. A successful delivery
 receipt states that the content is already visible and that the question/options, image, page, file, sticker or voice
 note must not be repeated, quoted or re-listed by the model, so the same poll, artifact, sticker or spoken reply is not
 sent twice in text. The voice receipt says the audio is delivered and that the spoken text need not be repeated. A
@@ -102,7 +102,7 @@ none did.
 
 Agent text replies carry no inline keyboard unless the model asks for one.
 With `SECTOR_AI_REPLY_BUTTONS=true` (the default) a tool-capable model can
-stage one to four buttons for the reply it is about to write with
+stage one to four buttons for its reply with
 `offer_actions`, each with a label (1–30 characters), an action (`ask` or
 `delete`) and, for `ask`, a prompt (at most 500 characters) saying what
 pressing it should ask for. An optional `row` (1–4) puts buttons on the same
@@ -112,12 +112,15 @@ gives an unset `delete` its own last row. Buttons without a row follow the rows
 the model named; an explicit row is used as given. The
 model decides when a follow-up genuinely helps;
 setting `SECTOR_AI_REPLY_BUTTONS=false` removes the tool and every button. The
-tool sends nothing itself; its receipt says the buttons will be attached to the
-reply written next. Models often write their text and call `offer_actions` in
-the same response; that text is then the reply, so the buttons go on its last
-delivered part once the tool batch finishes, and the receipt tells the model to
-end its turn without mentioning them. Buttons never attach to text from an
-earlier response. There are no URL buttons.
+tool sends nothing itself. Called before any text, it stages the buttons and
+its receipt says they will be attached to the next final reply. Models often
+write their text and call `offer_actions` in the same response instead; if that
+text was fully delivered it is the reply, so the buttons go on its last part
+before the receipt is recorded, and the receipt either confirms that and tells
+the model to end its turn, or reports that the edit failed. Such buttons are
+one-shot: they never move to a later reply, and an empty reply after them ends
+the turn without an "empty response" notice. Buttons never attach to text from
+an earlier response. There are no URL buttons.
 
 The callback data is `sector:<random token>:<index>`. The token is generated
 with `secrets`, never derived from a chat, user, message or prompt, and the
