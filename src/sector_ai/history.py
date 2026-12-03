@@ -32,11 +32,29 @@ def prompt_history_text(message: BaseMessage) -> str:
     return _history_text(message, render_prompt_message)
 
 
+def _tool_call_note(message: AIMessage) -> str:
+    """A human-readable attribution of a tool call for text-only prompts.
+
+    The raw ``Tool calls: [{...}]`` shape is exactly what a model may copy as
+    its own reply when it has no tools, so never expose it. Arguments still
+    appear, because a summarizer or a custom prompt may need what was asked.
+    """
+    parts = []
+    for call in message.tool_calls:
+        name = call.get("name") if isinstance(call, dict) else None
+        args = call.get("args") if isinstance(call, dict) else None
+        parts.append(f"{name or 'unknown'} with arguments {json.dumps(args or {}, ensure_ascii=False)}")
+    return "\n(Assistant used " + "; ".join(parts) + ".)"
+
+
 def plain_history(messages: list[BaseMessage]) -> list[BaseMessage]:
     """Project tool events into assistant text for non-tool-calling requests."""
     result = []
     for message in messages:
-        if isinstance(message, ToolMessage) or (isinstance(message, AIMessage) and message.tool_calls):
+        if isinstance(message, AIMessage) and message.tool_calls:
+            text = message_text(render_prompt_message(message))
+            result.append(AIMessage(content=(text + _tool_call_note(message)).strip()))
+        elif isinstance(message, ToolMessage):
             result.append(AIMessage(content=prompt_history_text(message)))
         else:
             result.append(message)

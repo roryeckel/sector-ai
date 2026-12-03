@@ -469,6 +469,16 @@ async def _run_turn(
                     )
                     if placeholder is not None:
                         placeholder.allow_buttons = False
+                else:
+                    # The tool budget is exhausted. Earlier turns are projected
+                    # as prose (see plain_history), but say so explicitly so the
+                    # model cannot mistake the old format for a reply it should
+                    # imitate.
+                    if state.get("calls", 0) >= context.settings.agent_max_tool_calls:
+                        final_prompt = (final_prompt or context.chat_system_prompt) + (
+                            "\nNo tools are available in this reply. "
+                            "Do not write tool-call JSON or 'Tool calls:' lines."
+                        )
                 chat_delivered = await stream_chat(
                     update, context, final_prompt, save_ai_message, response_message=placeholder
                 )

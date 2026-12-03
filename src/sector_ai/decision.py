@@ -1,4 +1,6 @@
 import logging
+import re
+from types import SimpleNamespace
 
 from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import SystemMessage
@@ -29,6 +31,23 @@ class EngagementDecision(BaseModel):
     )
 
 
+#: A reasoning model sometimes wraps the object in prose or returns a bare
+#: boolean instead of the requested object. Recover the value instead of
+#: silently dropping the user's message.
+_RESULT_BOOLEAN = re.compile(r'"result"\s*:\s*(true|false)', re.IGNORECASE)
+
+
+def _fallback_decision(text: str):
+    """Best-effort recovery when the parser cannot read the whole answer."""
+    match = _RESULT_BOOLEAN.search(text)
+    if match:
+        return SimpleNamespace(result=match.group(1).lower() == "true")
+    stripped = text.strip().lower()
+    if stripped in {"true", "false"}:
+        return SimpleNamespace(result=stripped == "true")
+    return None
+
+
 async def make_decision(prompt: str, context: SectorContext, partial_variables=None, *, update=None) -> bool | str:
     partial_variables = partial_variables or {}
     system_template_dict = await context.get_system_template_dict()
@@ -55,8 +74,19 @@ async def make_decision(prompt: str, context: SectorContext, partial_variables=N
     async def attempt(prompt_messages):
         response = await context.bind_cache(context.bot_llm, workload).ainvoke(prompt_messages)
         record_usage(context, workload, response)
-        response = response.model_copy(update={"content": strip_internal_envelope(message_text(response))})
-        return parser.invoke(response)
+        raw = message_text(response)
+        cleaned = strip_internal_envelope(raw)
+        try:
+            return parser.invoke(response.model_copy(update={"content": cleaned}))
+        except OutputParserException:
+            # Reasoning backends occasionally leave the object inside prose,
+            # or answer with just `true` / `false`. Recover that value rather
+            # than dropping the message; a plain prose answer still fails and
+            # is handled by the strict retry below.
+            recovered = _fallback_decision(cleaned) or _fallback_decision(raw)
+            if recovered is None:
+                raise
+            return recovered
 
     try:
         try:
@@ -80,7 +110,7 @@ async def make_decision(prompt: str, context: SectorContext, partial_variables=N
         logger.info(f"Decision: {decision.result}")
         return decision.result
     except OutputParserException as e:
-        logger.error("Decision Error: model did not return a valid JSON decision")
+        logger.error("Decision Error: model did not return a valid JSON decision: %r", (e.llm_output or "")[:300])
         return e.llm_output
 
 

@@ -32,6 +32,17 @@ async def aiter_chunks(items):
         yield item
 
 
+async def test_a_copied_tool_call_projection_is_never_sent(make_context, recording_message, quiet_settings):
+    context = make_context(settings=quiet_settings)
+    message = recording_message()
+    leaked = 'Tool calls: [{"name": "send_voice", "args": {"text": "hi"}, "id": "1", "type": "tool_call"}]'
+
+    response = await handle_streaming_response(context, message, aiter_chunks(chunks(leaked)), "Chat")
+
+    assert response == ""
+    assert all("Tool calls:" not in text for text in message.texts("reply_text") + message.texts("edit_text"))
+
+
 async def test_single_flush_when_thresholds_not_reached(make_context, recording_message, quiet_settings):
     context = make_context(settings=quiet_settings)
     message = recording_message()

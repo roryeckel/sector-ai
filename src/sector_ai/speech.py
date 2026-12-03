@@ -339,6 +339,10 @@ async def synthesize(text: str, settings) -> SpeechAudio:
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     timeout = float(getattr(settings, "speech_timeout", 60.0) or 60.0)
     payload = _payload(text, settings)
+    # The spoken text is the only reliable way to diagnose pacing; keep the
+    # excerpt bounded and show whitespace/punctuation exactly as the endpoint
+    # receives it.
+    logger.info("Speech input (%d chars): %r", len(text), text[:500])
     try:
         async with asyncio.timeout(timeout):
             return await _request_speech(url, payload, headers, timeout)

@@ -40,6 +40,8 @@ def test_projection_preserves_arguments_and_results_without_tool_roles():
     projected = plain_history(transaction())
     assert all(isinstance(message, AIMessage) for message in projected)
     assert "Pick a color" in projected[0].content
+    assert "Assistant used create_poll" in projected[0].content
+    assert "Tool calls:" not in projected[0].content
     assert "Red" in projected[1].content
 
 

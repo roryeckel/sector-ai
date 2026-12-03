@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator
 from telegram import Message, MessageEntity
 from telegram.error import BadRequest, Forbidden, InvalidToken, NetworkError, RetryAfter, TelegramError
 
-from .chat_metadata import strip_internal_envelope
+from .chat_metadata import strip_internal_envelope, strip_leaked_tool_calls
 from .debounce import commit_or_stop
 from .interactions import (
     DEFAULT_ACTIONS,
@@ -60,6 +60,11 @@ def _preview_interval(settings, *, draft: bool, group: bool) -> float:
     else:
         floor = settings.streaming_private_min_interval_sec
     return max(settings.streaming_interval_sec, floor)
+
+
+def _clean_model_text(text: str) -> str:
+    """Remove observed-data markers and any copied tool-call projection."""
+    return strip_leaked_tool_calls(strip_internal_envelope(text))
 
 
 class LazyReply:
@@ -402,7 +407,7 @@ async def handle_streaming_response(
             if buffer:
                 response += buffer
             buffer = ""
-        text, entities = render_preview(strip_internal_envelope(response), enabled=markdown_enabled, cursor=cursor)
+        text, entities = render_preview(_clean_model_text(response), enabled=markdown_enabled, cursor=cursor)
         return await edit(text, telegram_entities(entities) if entities_ok else None)
 
     async def send_first(text: str, entities) -> bool:
@@ -461,7 +466,7 @@ async def handle_streaming_response(
                 response += buffer
             buffer = ""
 
-        chunks = render_chunks(strip_internal_envelope(response), enabled=markdown_enabled)
+        chunks = render_chunks(_clean_model_text(response), enabled=markdown_enabled)
         if not chunks:
             final_edit_ok = True
             return True
@@ -486,7 +491,7 @@ async def handle_streaming_response(
                 return False
             delivered_parts.append(text)
         if attach:
-            await reply.attach_markup(strip_internal_envelope(response))
+            await reply.attach_markup(_clean_model_text(response))
         return True
 
     settled = False
@@ -507,7 +512,7 @@ async def handle_streaming_response(
         nonlocal final_edit_ok
         if reply.message is None or final_edit_ok:
             return
-        chunks = render_chunks(strip_internal_envelope(response + buffer), enabled=markdown_enabled)
+        chunks = render_chunks(_clean_model_text(response + buffer), enabled=markdown_enabled)
         if not chunks:
             return
         text, entities = chunks[0]
@@ -555,7 +560,7 @@ async def handle_streaming_response(
             await update_task
 
         delivered = await deliver_final(attach=not defer_markup)
-        visible = strip_internal_envelope(response)
+        visible = _clean_model_text(response)
         settle()
 
         if usage_chunk is not None:

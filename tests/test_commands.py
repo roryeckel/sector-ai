@@ -73,6 +73,31 @@ async def test_make_decision_retries_once_after_a_prose_answer(mock_context):
     assert "Return only one JSON object" in retry_messages[0].content
 
 
+async def test_make_decision_recovers_an_object_wrapped_in_prose(mock_context):
+    mock_context.get_system_template_dict = AsyncMock(return_value={"MAX_LEN": 4096, "USERNAME": "testbot"})
+    mock_context.bind_cache = lambda model, workload: model
+    mock_context.bot_llm.ainvoke = AsyncMock(return_value=AIMessage(content='I think so. {"result": true}'))
+
+    with patch("sector_ai.decision.PydanticOutputParser") as parser_class:
+        parser_class.return_value.invoke.side_effect = OutputParserException("bad", llm_output="prose")
+        result = await make_decision("test prompt", mock_context)
+
+    assert result is True
+    assert mock_context.bot_llm.ainvoke.await_count == 1
+
+
+async def test_make_decision_recovers_a_bare_boolean(mock_context):
+    mock_context.get_system_template_dict = AsyncMock(return_value={"MAX_LEN": 4096, "USERNAME": "testbot"})
+    mock_context.bind_cache = lambda model, workload: model
+    mock_context.bot_llm.ainvoke = AsyncMock(return_value=AIMessage(content="false"))
+
+    with patch("sector_ai.decision.PydanticOutputParser") as parser_class:
+        parser_class.return_value.invoke.side_effect = OutputParserException("bad", llm_output="false")
+        result = await make_decision("test prompt", mock_context)
+
+    assert result is False
+
+
 async def test_make_decision_returns_string_on_parse_error(mock_context):
     mock_context.get_system_template_dict = AsyncMock(return_value={"MAX_LEN": 4096, "USERNAME": "testbot"})
     mock_context.bind_cache = lambda model, workload: model

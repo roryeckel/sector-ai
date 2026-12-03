@@ -353,6 +353,65 @@ def strip_internal_envelope(text: str) -> str:
     return "".join(parts)
 
 
+_TOOL_CALLS_MARKER = "Tool calls:"
+
+
+def _is_tool_call_list(value) -> bool:
+    return isinstance(value, list) and all(
+        isinstance(item, dict) and isinstance(item.get("name"), str) and isinstance(item.get("args"), dict)
+        for item in value
+    )
+
+
+def strip_leaked_tool_calls(text: str) -> str:
+    """Remove a tool-call projection a text-only model copied into a reply.
+
+    History shown to a request without tools attributes tool calls in prose
+    (see ``history.plain_history``), but a model can still imitate the old
+    ``Tool calls: [{...}]`` shape. That is never a real tool call on an output
+    stream and must not reach Telegram. A partially streamed block is held
+    back until it either parses or the stream ends.
+    """
+    parts = []
+    index = 0
+    while True:
+        start = text.find(_TOOL_CALLS_MARKER, index)
+        if start < 0:
+            parts.append(text[index:])
+            break
+        after = start + len(_TOOL_CALLS_MARKER)
+        position = after
+        while position < len(text) and text[position].isspace():
+            position += 1
+        if position >= len(text) or text[position] != "[":
+            parts.append(text[index:after])
+            index = after
+            continue
+        try:
+            value, end = json.JSONDecoder().raw_decode(text, position)
+        except ValueError:
+            # Incomplete while streaming. Hold the marker and everything after
+            # it back only when it looks like a real tool-call payload.
+            candidate = text[position : position + 200]
+            if '"name"' in candidate or candidate.lstrip().startswith("[{"):
+                parts.append(text[index:start])
+                return "".join(parts).rstrip()
+            parts.append(text[index:after])
+            index = after
+            continue
+        if not _is_tool_call_list(value):
+            parts.append(text[index:after])
+            index = after
+            continue
+        parts.append(text[index:start])
+        index = end
+        if text.startswith("\r\n", index):
+            index += 2
+        elif text.startswith("\n", index):
+            index += 1
+    return "".join(parts)
+
+
 def context_messages(now: str, chat: dict, topic: dict, bot_membership=None):
     """Split the trust note from the volatile snapshot.
 
