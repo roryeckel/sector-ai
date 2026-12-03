@@ -100,17 +100,17 @@ none did.
 
 ## Reply buttons and interactions
 
-Agent text replies can carry one inline-keyboard row. With
-`SECTOR_AI_REPLY_BUTTONS=true` (the default) the row is **More** and
-**Explain**; setting it to `false` removes only that automatic row. A
-tool-capable model can replace the row for one reply with `offer_actions`,
-which stages one to four buttons with a label (1–30 characters), an action
-(`more`, `explain`, `again` or `delete`) and an optional prompt (at most 500
-characters). The tool sends nothing itself; its receipt says the buttons will
-be attached to the reply written next. It refuses once text from the current
-model response has already been delivered, because silently editing an
-already-sent message is not allowed. Model-requested buttons still attach when
-the automatic row is disabled. There are no URL buttons.
+Agent text replies carry no inline keyboard unless the model asks for one.
+With `SECTOR_AI_REPLY_BUTTONS=true` (the default) a tool-capable model can
+stage one to four buttons for the reply it is about to write with
+`offer_actions`, each with a label (1–30 characters), an action (`ask` or
+`delete`) and, for `ask`, a prompt (at most 500 characters) saying what
+pressing it should ask for. The model decides when a follow-up genuinely helps;
+setting `SECTOR_AI_REPLY_BUTTONS=false` removes the tool and every button. The
+tool sends nothing itself; its receipt says the buttons will be attached to the
+reply written next. It refuses once text from the current model response has
+already been delivered, because silently editing an already-sent message is not
+allowed. There are no URL buttons.
 
 The callback data is `sector:<random token>:<index>`. The token is generated
 with `secrets`, never derived from a chat, user, message or prompt, and the

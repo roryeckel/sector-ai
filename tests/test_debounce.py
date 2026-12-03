@@ -471,8 +471,12 @@ async def test_a_redelivered_edit_does_not_restart_the_turn(chat, make_update, r
     task = asyncio.create_task(run_agent(one, first, debounce=True))
     await until(lambda: len(model.received) == 1)
     restarted = asyncio.create_task(handle_edited_message(edit, second))
+    # The replacement registers before its model call, so capture it here: the
+    # reply now carries no default keyboard, so the turn can finish (and leave
+    # the list) before the duplicate delivery is handled.
+    await until(lambda: any(turn.restarts == 1 for turn in first.conversation_data[debounce.TURNS]))
+    restarted_turn = next(turn for turn in first.conversation_data[debounce.TURNS] if turn.restarts == 1)
     await until(lambda: len(model.received) == 2)
-    restarted_turn = first.conversation_data[debounce.TURNS][-1]
     # The same edit delivered again: no second restart, no extra model call.
     await settle(handle_edited_message(edit, third))
     assert not restarted_turn.superseded

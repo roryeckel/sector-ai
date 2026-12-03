@@ -1497,7 +1497,8 @@ def offer_actions_tool(update, context) -> AgentTool:
 
     return AgentTool(
         "offer_actions",
-        "Stage reply buttons before writing. label 1-30, action more|explain|again|delete, optional prompt <=500.",
+        "Stage follow-up buttons for the reply you are about to write. Each button needs a label (1-30) and, unless "
+        "it deletes the reply, a prompt (1-500) saying exactly what pressing it should ask for.",
         {
             "type": "object",
             "properties": {
@@ -1509,8 +1510,8 @@ def offer_actions_tool(update, context) -> AgentTool:
                         "type": "object",
                         "properties": {
                             "label": {"type": "string", "minLength": 1, "maxLength": 30},
-                            "action": {"type": "string", "enum": ["more", "explain", "again", "delete"]},
-                            "prompt": {"type": "string", "maxLength": 500},
+                            "action": {"type": "string", "enum": ["ask", "delete"]},
+                            "prompt": {"type": "string", "minLength": 1, "maxLength": 500},
                         },
                         "required": ["label", "action"],
                         "additionalProperties": False,
@@ -1595,5 +1596,6 @@ def builtin_tools(update, context, model, *, topic=False) -> list[AgentTool]:
         tools.append(describe_sticker_tool(update, context, model))
     if speech_enabled(context.settings):
         tools.append(send_voice_tool(update, context))
-    tools.append(offer_actions_tool(update, context))
+    if context.settings.reply_buttons:
+        tools.append(offer_actions_tool(update, context))
     return tools

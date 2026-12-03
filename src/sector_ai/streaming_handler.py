@@ -10,7 +10,6 @@ from telegram.error import BadRequest, Forbidden, InvalidToken, NetworkError, Re
 from .chat_metadata import strip_internal_envelope, strip_leaked_tool_calls
 from .debounce import commit_or_stop
 from .interactions import (
-    DEFAULT_ACTIONS,
     PENDING_ACTIONS_KEY,
     mark_reply_delivered,
     prepare_markup,
@@ -311,11 +310,10 @@ async def handle_streaming_response(
 
         def markup_factory():
             custom = take_pending_actions(context)
-            actions = custom
-            if actions is None:
-                if not context.settings.reply_buttons:
-                    return None
-                actions = DEFAULT_ACTIONS
+            if custom is None or not context.settings.reply_buttons:
+                # No automatic row: the model asks for buttons with offer_actions
+                # only when a specific follow-up would help this reply.
+                return None
             source_user = getattr(reply.source, "from_user", None)
             source_user_id = context.conversation_data.get("interaction_source_user_id")
             if type(source_user_id) is not int:
@@ -324,11 +322,11 @@ async def handle_streaming_response(
                 context,
                 chat_id=reply.chat_id,
                 message_thread_id=reply.message_thread_id,
-                actions=actions,
+                actions=custom,
                 source_user_id=source_user_id,
-                restore_pending=custom is not None,
+                restore_pending=True,
             )
-            if prepared is None and custom is not None:
+            if prepared is None:
                 context.conversation_data[PENDING_ACTIONS_KEY] = custom
             return prepared
 

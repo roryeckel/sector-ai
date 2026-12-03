@@ -14,7 +14,6 @@ from telegram.error import BadRequest, Forbidden, NetworkError
 from sector_ai.capabilities import builtin_tools
 from sector_ai.interactions import (
     CALLBACK_PREFIX,
-    DEFAULT_ACTIONS,
     DELETE_FAILED_TEXT,
     DELETED_TEXT,
     EXPIRED_TEXT,
@@ -36,6 +35,8 @@ from sector_ai.interactions import (
     validate_actions,
 )
 from sector_ai.streaming_handler import LazyReply, handle_streaming_response
+
+FOLLOW_UP = InteractionAction("Tell me more", "ask", "Continue with a fresh detail, without repeating yourself.")
 
 
 class ToolModel(BaseChatModel):
@@ -98,7 +99,7 @@ def state_for(
     thread_id=None,
     message_id=50,
     message_ids=None,
-    actions=DEFAULT_ACTIONS,
+    actions=None,
     created_at=None,
     reply_text=None,
     source_user_id=None,
@@ -107,7 +108,7 @@ def state_for(
     return InteractionState(
         token=new_token(),
         chat_id=chat_id,
-        actions=tuple(actions),
+        actions=tuple(actions or (FOLLOW_UP,)),
         created_at=time.monotonic() if created_at is None else created_at,
         message_thread_id=thread_id,
         message_id=message_id,
@@ -233,12 +234,15 @@ def test_prepare_markup_stores_state_before_any_message_exists(make_context):
         context,
         chat_id=1,
         message_thread_id=42,
-        actions=DEFAULT_ACTIONS,
+        actions=(
+            InteractionAction("Tell me more", "ask", "Continue with one fresh detail."),
+            InteractionAction("Delete", "delete"),
+        ),
     )
 
     assert prepared is not None
-    assert prepared.markup.inline_keyboard[0][0].text == "More"
-    assert prepared.markup.inline_keyboard[0][1].text == "Explain"
+    assert prepared.markup.inline_keyboard[0][0].text == "Tell me more"
+    assert prepared.markup.inline_keyboard[0][1].text == "Delete"
     state = interaction_registry(context).get(prepared.token)
     assert state is not None
     assert state.message_id is None
@@ -256,19 +260,19 @@ def test_prepare_markup_stores_state_before_any_message_exists(make_context):
 def test_prepare_markup_rejects_missing_chat_and_odd_actions(make_context):
     context = make_context()
 
-    assert prepare_markup(context, chat_id=None, actions=DEFAULT_ACTIONS) is None
+    assert prepare_markup(context, chat_id=None, actions=(FOLLOW_UP,)) is None
     assert prepare_markup(context, chat_id=1, actions=[]) is None
-    assert prepare_markup(context, chat_id=1, actions=DEFAULT_ACTIONS * 3) is None
+    assert prepare_markup(context, chat_id=1, actions=(FOLLOW_UP,) * 5) is None
     assert prepare_markup(context, chat_id=1, actions=42) is None
 
 
 def test_pending_actions_are_consumed_once(make_context):
     context = make_context()
 
-    set_pending_actions(context, [{"label": "Again", "action": "again"}])
+    set_pending_actions(context, [{"label": "Again", "action": "ask", "prompt": "Answer again differently."}])
     pending = take_pending_actions(context)
 
-    assert pending == (InteractionAction("Again", "again"),)
+    assert pending == (InteractionAction("Again", "ask", "Answer again differently."),)
     assert take_pending_actions(context) is None
     with pytest.raises(ValueError):
         set_pending_actions(context, [])
@@ -334,7 +338,7 @@ async def test_wrong_chat_and_topic_are_rejected_without_acting(make_context, re
 
 async def test_an_out_of_range_index_or_unknown_action_expires(make_context, recording_message):
     context = make_context()
-    state = state_for(actions=(InteractionAction("More", "more"),))
+    state = state_for(actions=(FOLLOW_UP,))
     store(context, state)
     message = callback_message(recording_message, message_id=50)
 
@@ -356,7 +360,7 @@ async def test_an_out_of_range_index_or_unknown_action_expires(make_context, rec
 
 async def test_a_double_click_runs_the_action_once(make_context, recording_message, monkeypatch):
     context = make_context()
-    state = state_for(actions=(InteractionAction("More", "more"),), reply_text="old")
+    state = state_for(actions=(FOLLOW_UP,), reply_text="old")
     store(context, state)
     message = callback_message(recording_message, message_id=50)
     started = asyncio.Event()
@@ -378,14 +382,14 @@ async def test_a_double_click_runs_the_action_once(make_context, recording_messa
     release.set()
     await task
 
-    assert [call.action for call in calls] == ["more"]
+    assert [call.action for call in calls] == ["ask"]
     first.callback_query.answer.assert_awaited_once()
     second.callback_query.answer.assert_awaited_once()
 
 
 async def test_answering_the_callback_does_not_wait_for_the_follow_up(make_context, recording_message, monkeypatch):
     context = make_context()
-    state = state_for(actions=(InteractionAction("Explain", "explain"),))
+    state = state_for(actions=(InteractionAction("Explain that", "ask", "Explain it in simpler terms."),))
     store(context, state)
     message = callback_message(recording_message, message_id=50)
     update = callback_update(message, encode_callback(state.token, 0))
@@ -403,7 +407,7 @@ async def test_answering_the_callback_does_not_wait_for_the_follow_up(make_conte
 
 async def test_a_follow_up_failure_does_not_escape_the_handler(make_context, recording_message, monkeypatch):
     context = make_context()
-    state = state_for(actions=(InteractionAction("More", "more"),))
+    state = state_for(actions=(FOLLOW_UP,))
     store(context, state)
     message = callback_message(recording_message, message_id=50)
     update = callback_update(message, encode_callback(state.token, 0))
@@ -416,7 +420,7 @@ async def test_a_follow_up_failure_does_not_escape_the_handler(make_context, rec
 
 async def test_a_failed_callback_answer_does_not_block_the_action(make_context, recording_message, monkeypatch):
     context = make_context()
-    state = state_for(actions=(InteractionAction("More", "more"),))
+    state = state_for(actions=(FOLLOW_UP,))
     store(context, state)
     message = callback_message(recording_message, message_id=50)
     update = callback_update(message, encode_callback(state.token, 0))
@@ -430,22 +434,19 @@ async def test_a_failed_callback_answer_does_not_block_the_action(make_context, 
 
 
 @pytest.mark.parametrize(
-    "action,needle",
+    "prompt",
     [
-        ("more", "fresh angle"),
-        ("again", "fresh alternative"),
-        ("explain", "simpler terms"),
+        "Explain the previous reply in simpler terms.",
+        "Tell a completely different joke.",
     ],
 )
-async def test_follow_up_actions_run_the_graph_and_record_an_interaction_event(
-    make_context, recording_message, action, needle
-):
+async def test_follow_up_actions_run_the_graph_and_record_an_interaction_event(make_context, recording_message, prompt):
     context = make_context("Fresh answer")
     message = callback_message(recording_message, message_id=60, thread_id=42)
     state = state_for(
         thread_id=42,
         message_id=60,
-        actions=(InteractionAction(action.capitalize(), action),),
+        actions=(InteractionAction("Go on", "ask", prompt),),
         reply_text="The old answer",
     )
     store(context, state)
@@ -460,15 +461,16 @@ async def test_follow_up_actions_run_the_graph_and_record_an_interaction_event(
     assert events
     event = events[-1]
     assert "Telegram interaction event (observed data)" in event.content
-    assert action in event.content
+    assert prompt in event.content
     assert "The old answer" in event.content
-    assert event.additional_kwargs["interaction"]["action"] == action
+    assert event.additional_kwargs["interaction"]["action"] == "ask"
     assert not any(isinstance(item, SystemMessage) for item in history)
-    # The instruction is turn-scoped, not stored; it reaches the model prompt.
+    # The instruction is turn-scoped, not stored; it reaches the model prompt and
+    # points at the prompt recorded with the event.
     assert any(
-        needle in str(message.content)
-        for prompt in context.bot_llm.received
-        for message in prompt
+        "button's prompt" in str(message.content)
+        for request in context.bot_llm.received
+        for message in request
         if isinstance(message, SystemMessage)
     )
     # The synthetic event did not become a Telegram reply target.
@@ -559,14 +561,14 @@ async def test_button_actions_are_rate_limited_per_user(make_context, recording_
     monkeypatch.setattr("sector_ai.agent.run_agent", run)
     first_message = callback_message(recording_message, message_id=70)
     first_state = state_for(
-        actions=(InteractionAction("More", "more"),),
+        actions=(FOLLOW_UP,),
         message_id=70,
         source_user_id=99,
     )
     store(context, first_state)
     second_message = callback_message(recording_message, message_id=71)
     second_state = state_for(
-        actions=(InteractionAction("More", "more"),),
+        actions=(FOLLOW_UP,),
         message_id=71,
         source_user_id=99,
     )
@@ -636,7 +638,11 @@ async def test_delete_records_its_event_under_the_conversation_lock(make_context
 # --- Markup on delivered replies ---
 
 
-async def test_default_buttons_attach_after_the_final_edit(make_context, recording_message, make_settings):
+def stage(context, label="Tell me more", prompt="Continue with a fresh detail."):
+    set_pending_actions(context, [{"label": label, "action": "ask", "prompt": prompt}])
+
+
+async def test_a_reply_without_model_buttons_gets_no_keyboard(make_context, recording_message, make_settings):
     context = make_context(settings=make_settings(streaming_interval_sec=0, streaming_chunk_size=0))
     source = callback_message(recording_message, message_id=50)
     reply = LazyReply(context, source)
@@ -646,14 +652,30 @@ async def test_default_buttons_attach_after_the_final_edit(make_context, recordi
     assert response == "alpha beta"
     assert "reply_markup" not in source.calls_to("reply_text")[-1][1]
     assert "reply_markup" not in source.calls_to("edit_text")[-1][1]
+    assert context.bot.edit_message_reply_markup.await_count == 0
+    assert len(interaction_registry(context)) == 0
+
+
+async def test_model_buttons_attach_after_the_final_edit(make_context, recording_message, make_settings):
+    context = make_context(settings=make_settings(streaming_interval_sec=0, streaming_chunk_size=0))
+    stage(context)
+    source = callback_message(recording_message, message_id=50)
+    reply = LazyReply(context, source)
+
+    response = await handle_streaming_response(context, reply, aiter_chunks(chunks("alpha", " ", "beta")), "Chat")
+
+    assert response == "alpha beta"
+    assert "reply_markup" not in source.calls_to("reply_text")[-1][1]
+    assert "reply_markup" not in source.calls_to("edit_text")[-1][1]
     markup = context.bot.edit_message_reply_markup.await_args.kwargs["reply_markup"]
-    assert markup.inline_keyboard[0][0].text == "More"
+    assert markup.inline_keyboard[0][0].text == "Tell me more"
     assert context.bot.edit_message_reply_markup.await_args.kwargs["message_id"] == 50
     token = parse_callback(markup.inline_keyboard[0][0].callback_data)[0]
     stored = interaction_registry(context).get(token)
     assert stored is not None
     assert stored.message_id == 50
     assert stored.reply_text == "alpha beta"
+    assert stored.actions[0].prompt == "Continue with a fresh detail."
 
 
 async def test_draft_previews_carry_no_markup_but_the_final_send_does(make_context, recording_message, make_settings):
@@ -665,6 +687,7 @@ async def test_draft_previews_carry_no_markup_but_the_final_send_does(make_conte
             streaming_draft_interval_sec=0,
         )
     )
+    stage(context)
     source = callback_message(recording_message, message_id=51)
     reply = LazyReply(context, source)
 
@@ -674,11 +697,12 @@ async def test_draft_previews_carry_no_markup_but_the_final_send_does(make_conte
     assert all("reply_markup" not in call.kwargs for call in context.bot.send_message_draft.await_args_list)
     assert "reply_markup" not in source.calls_to("reply_text")[-1][1]
     markup = context.bot.edit_message_reply_markup.await_args.kwargs["reply_markup"]
-    assert markup.inline_keyboard[0][1].text == "Explain"
+    assert markup.inline_keyboard[0][0].text == "Tell me more"
 
 
 async def test_a_long_reply_puts_buttons_on_the_last_part(make_context, recording_message, make_settings):
     context = make_context(settings=make_settings(streaming_interval_sec=999, streaming_chunk_size=999999))
+    stage(context)
     source = callback_message(recording_message, message_id=52)
     reply = LazyReply(context, source)
 
@@ -695,6 +719,7 @@ async def test_reply_buttons_can_be_disabled(make_context, recording_message, ma
     context = make_context(
         settings=make_settings(reply_buttons=False, streaming_interval_sec=999, streaming_chunk_size=999999)
     )
+    stage(context)
     source = callback_message(recording_message, message_id=53)
     reply = LazyReply(context, source)
 
@@ -705,8 +730,9 @@ async def test_reply_buttons_can_be_disabled(make_context, recording_message, ma
     assert len(interaction_registry(context)) == 0
 
 
-async def test_custom_system_prompt_replies_get_no_default_buttons(make_context, recording_message, make_settings):
+async def test_custom_system_prompt_replies_get_no_buttons(make_context, recording_message, make_settings):
     context = make_context(settings=make_settings(streaming_interval_sec=999, streaming_chunk_size=999999))
+    stage(context)
     source = callback_message(recording_message, message_id=58)
     reply = LazyReply(context, source, allow_buttons=False)
 
@@ -718,6 +744,7 @@ async def test_custom_system_prompt_replies_get_no_default_buttons(make_context,
 
 async def test_a_partial_stream_that_errors_gets_no_buttons(make_context, recording_message, make_settings):
     context = make_context(settings=make_settings(streaming_interval_sec=999, streaming_chunk_size=999999))
+    stage(context)
     source = callback_message(recording_message, message_id=59)
     reply = LazyReply(context, source)
 
@@ -745,6 +772,7 @@ async def test_a_turn_without_text_attaches_nothing(make_context, recording_mess
 
 async def test_an_error_notice_carries_no_buttons(make_context, recording_message, make_settings):
     context = make_context(settings=make_settings(streaming_interval_sec=999, streaming_chunk_size=999999))
+    stage(context)
     source = callback_message(recording_message, message_id=59)
     reply = LazyReply(context, source)
 
@@ -762,6 +790,7 @@ async def test_an_error_notice_carries_no_buttons(make_context, recording_messag
 
 async def test_a_failed_first_send_discards_the_keyboard_state(make_context, recording_message, make_settings):
     context = make_context(settings=make_settings(streaming_interval_sec=999, streaming_chunk_size=999999))
+    stage(context)
     source = callback_message(recording_message, message_id=55, fail_times=10)
     reply = LazyReply(context, source)
 
@@ -795,7 +824,7 @@ class FormattingRejectingMessage:
 
 async def test_a_plain_text_retry_keeps_model_requested_buttons(make_context, make_settings):
     context = make_context(settings=make_settings(streaming_interval_sec=999, streaming_chunk_size=999999))
-    set_pending_actions(context, [{"label": "Again", "action": "again"}])
+    stage(context, "Again", "Answer again with a different angle.")
     source = FormattingRejectingMessage()
     reply = LazyReply(context, source)
 
@@ -811,9 +840,9 @@ async def test_a_plain_text_retry_keeps_model_requested_buttons(make_context, ma
     assert take_pending_actions(context) is None
 
 
-async def test_model_requested_buttons_override_the_default_row(make_context, recording_message, make_settings):
+async def test_the_model_buttons_are_the_whole_row(make_context, recording_message, make_settings):
     context = make_context(settings=make_settings(streaming_interval_sec=999, streaming_chunk_size=999999))
-    set_pending_actions(context, [{"label": "Again", "action": "again"}])
+    stage(context, "Again", "Answer again with a different angle.")
     source = callback_message(recording_message, message_id=56)
     reply = LazyReply(context, source)
 
@@ -824,19 +853,18 @@ async def test_model_requested_buttons_override_the_default_row(make_context, re
     assert take_pending_actions(context) is None
 
 
-async def test_model_requested_buttons_still_work_when_defaults_are_off(make_context, recording_message, make_settings):
+async def test_reply_buttons_false_suppresses_even_model_buttons(make_context, recording_message, make_settings):
     context = make_context(
         settings=make_settings(reply_buttons=False, streaming_interval_sec=999, streaming_chunk_size=999999)
     )
-    set_pending_actions(context, [{"label": "Again", "action": "again"}])
+    stage(context, "Again", "Answer again with a different angle.")
     source = callback_message(recording_message, message_id=57)
     reply = LazyReply(context, source)
 
     await handle_streaming_response(context, reply, aiter_chunks(chunks("Hello")), "Chat")
 
-    markup = context.bot.edit_message_reply_markup.await_args.kwargs["reply_markup"]
-    assert [button.text for button in markup.inline_keyboard[0]] == ["Again"]
-    assert take_pending_actions(context) is None
+    assert context.bot.edit_message_reply_markup.await_count == 0
+    assert len(interaction_registry(context)) == 0
 
 
 # --- offer_actions tool ---
@@ -857,17 +885,28 @@ def test_offer_actions_tool_schema_is_strict(make_context, make_update):
     assert buttons["maxItems"] == 4
     assert buttons["items"]["required"] == ["label", "action"]
     assert buttons["items"]["additionalProperties"] is False
-    assert buttons["items"]["properties"]["action"]["enum"] == ["more", "explain", "again", "delete"]
+    assert buttons["items"]["properties"]["action"]["enum"] == ["ask", "delete"]
+    assert buttons["items"]["properties"]["prompt"]["maxLength"] == 500
 
 
-def test_button_validation_forces_delete_labels_and_rejects_injected_text():
+def test_offer_actions_is_not_offered_when_buttons_are_disabled(make_context, make_update, make_settings):
+    context = make_context(settings=make_settings(reply_buttons=False))
+    names = [tool.name for tool in builtin_tools(make_update(text="hi"), context, context.bot_llm)]
+    assert "offer_actions" not in names
+
+
+def test_button_validation_requires_a_prompt_for_follow_ups_and_forces_delete_labels():
     [delete] = validate_actions([{"label": "More info", "action": "delete"}])
     assert delete.label == "Delete"
 
+    with pytest.raises(ValueError, match="need a prompt"):
+        validate_actions([{"label": "More", "action": "ask"}])
+    with pytest.raises(ValueError, match="do not take a prompt"):
+        validate_actions([{"label": "Delete", "action": "delete", "prompt": "remove it"}])
     with pytest.raises(ValueError, match="single line"):
-        validate_actions([{"label": "More", "action": "more", "prompt": "one\ntwo"}])
+        validate_actions([{"label": "More", "action": "ask", "prompt": "one\ntwo"}])
     with pytest.raises(ValueError, match="formatting"):
-        validate_actions([{"label": "\u202eMore", "action": "more"}])
+        validate_actions([{"label": "\u202eMore", "action": "ask", "prompt": "x"}])
 
 
 async def test_offer_actions_stages_valid_buttons_without_sending(make_context, make_update):
@@ -876,14 +915,19 @@ async def test_offer_actions_stages_valid_buttons_without_sending(make_context, 
     tool = offer_tool(context, update)
 
     result = await tool.invoke(
-        {"buttons": [{"label": "More", "action": "more"}, {"label": "Explain", "action": "explain"}]}
+        {
+            "buttons": [
+                {"label": "Tell me more", "action": "ask", "prompt": "Continue with a fresh detail."},
+                {"label": "Delete", "action": "delete"},
+            ]
+        }
     )
 
     assert result["status"] == "success"
-    assert result["buttons"] == ["More", "Explain"]
+    assert result["buttons"] == ["Tell me more", "Delete"]
     assert take_pending_actions(context) == (
-        InteractionAction("More", "more"),
-        InteractionAction("Explain", "explain"),
+        InteractionAction("Tell me more", "ask", "Continue with a fresh detail."),
+        InteractionAction("Delete", "delete"),
     )
     assert update.message.calls == []
 
@@ -896,7 +940,11 @@ async def test_offer_actions_in_a_real_turn_attaches_the_buttons(make_context, m
                 tool_calls=[
                     {
                         "name": "offer_actions",
-                        "args": {"buttons": [{"label": "Again", "action": "again"}]},
+                        "args": {
+                            "buttons": [
+                                {"label": "Again", "action": "ask", "prompt": "Answer again with a different angle."}
+                            ]
+                        },
                         "id": "call-actions",
                         "type": "tool_call",
                     }
@@ -924,7 +972,7 @@ async def test_offer_actions_in_a_real_turn_attaches_the_buttons(make_context, m
     assert take_pending_actions(context) is None
 
 
-async def test_interim_text_before_a_tool_call_gets_no_keyboard(make_context, make_update, make_settings):
+async def test_offering_buttons_after_interim_text_is_refused(make_context, make_update, make_settings):
     model = ToolModel(
         responses=[
             AIMessage(
@@ -932,7 +980,9 @@ async def test_interim_text_before_a_tool_call_gets_no_keyboard(make_context, ma
                 tool_calls=[
                     {
                         "name": "offer_actions",
-                        "args": {"buttons": [{"label": "More", "action": "more"}]},
+                        "args": {
+                            "buttons": [{"label": "More", "action": "ask", "prompt": "Continue with one more detail."}]
+                        },
                         "id": "call-interim",
                         "type": "tool_call",
                     }
@@ -955,9 +1005,10 @@ async def test_interim_text_before_a_tool_call_gets_no_keyboard(make_context, ma
 
     await run_agent(update, context, force=True)
 
-    # Only the final answer carries a keyboard; the interim text does not.
-    assert context.bot.edit_message_reply_markup.await_count == 1
-    assert len(interaction_registry(context)) == 1
+    # The model wrote text before asking for buttons, so the offer is refused and
+    # no keyboard is attached to the already-delivered interim text.
+    assert context.bot.edit_message_reply_markup.await_count == 0
+    assert len(interaction_registry(context)) == 0
 
 
 @pytest.mark.parametrize(
@@ -965,15 +1016,17 @@ async def test_interim_text_before_a_tool_call_gets_no_keyboard(make_context, ma
     [
         [],
         [{}],
-        [{"label": "", "action": "more"}],
-        [{"label": " " * 2, "action": "more"}],
-        [{"label": "x" * 31, "action": "more"}],
-        [{"label": "bad\nlabel", "action": "more"}],
+        [{"label": "", "action": "ask", "prompt": "x"}],
+        [{"label": " " * 2, "action": "ask", "prompt": "x"}],
+        [{"label": "x" * 31, "action": "ask", "prompt": "x"}],
+        [{"label": "bad\nlabel", "action": "ask", "prompt": "x"}],
         [{"label": "More", "action": "jump"}],
-        [{"label": "More", "action": "more", "prompt": "x" * 501}],
-        [{"label": "More", "action": "more", "extra": True}],
+        [{"label": "More", "action": "ask"}],
+        [{"label": "More", "action": "ask", "prompt": "x" * 501}],
+        [{"label": "More", "action": "ask", "prompt": "x", "extra": True}],
+        [{"label": "Delete", "action": "delete", "prompt": "remove it"}],
         ["not-an-object"],
-        [{"label": "One", "action": "more"}] * 5,
+        [{"label": "One", "action": "ask", "prompt": "x"}] * 5,
         {"not": "a list"},
     ],
 )
@@ -994,7 +1047,9 @@ async def test_offer_actions_refuses_after_text_was_delivered(make_context, make
     tool = offer_tool(context, update)
     mark_reply_delivered(context)
 
-    result = await tool.invoke({"buttons": [{"label": "More", "action": "more"}]})
+    result = await tool.invoke(
+        {"buttons": [{"label": "More", "action": "ask", "prompt": "Continue with one more detail."}]}
+    )
 
     assert result["status"] == "error"
     assert "already delivered" in result["error"]
@@ -1007,7 +1062,7 @@ async def test_offer_actions_does_not_send_a_second_message_when_text_is_deliver
     tool = offer_tool(context, update)
     mark_reply_delivered(context)
 
-    await tool.invoke({"buttons": [{"label": "More", "action": "more"}]})
+    await tool.invoke({"buttons": [{"label": "More", "action": "ask", "prompt": "Continue with one more detail."}]})
 
     assert update.message.calls_to("reply_text") == []
     assert update.message.calls_to("edit_text") == []

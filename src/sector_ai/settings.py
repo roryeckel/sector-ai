@@ -188,9 +188,8 @@ class Settings(BaseSettings):
     streaming_draft_interval_sec: float = Field(default=2.0, ge=0)
     # Render model markdown as Telegram entities (bold, code, lists, quotes).
     markdown: bool = True
-    # Inline action buttons under agent replies. The default row is More and
-    # Explain; the offer_actions tool can replace it per reply. False removes
-    # only the automatic row, not buttons the model deliberately requests.
+    # Inline action buttons under agent replies. The model decides when to offer
+    # them with offer_actions; False removes the tool and any buttons entirely.
     reply_buttons: bool = True
     # Callback state is process-local. Old entries expire, and the registry
     # evicts its oldest entry at the cap so a busy bot cannot grow unbounded.
