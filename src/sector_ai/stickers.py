@@ -353,8 +353,10 @@ async def describe_sticker(record: dict, context, model=None) -> dict:
     frames: list[str] = []
     still = False
     reason = None
+    tool_limit = max(10.0, float(getattr(settings, "tool_timeout", 90.0)))
+    download_limit = min(DESCRIBE_TIMEOUT, max(10.0, tool_limit * 0.4))
     try:
-        async with asyncio.timeout(DESCRIBE_TIMEOUT):
+        async with asyncio.timeout(download_limit):
             file_id = record.get("file_id")
             if sticker_type == "animated":
                 # TGS is gzipped Lottie JSON; ffmpeg cannot decode it. Telegram
@@ -435,7 +437,7 @@ async def describe_sticker(record: dict, context, model=None) -> dict:
     context._request_model_name = name
     try:
         client = model if mode == "native" and model is not None else context.create_model(name)
-        timeout = min(float(settings.llm_timeout), float(getattr(settings, "tool_timeout", settings.llm_timeout)))
+        timeout = max(10.0, min(float(settings.llm_timeout), tool_limit - download_limit - 5.0))
         async with asyncio.timeout(timeout):
             response = await context.bind_cache(client, "describe_sticker").ainvoke(prompt)
         from .usage import record_usage

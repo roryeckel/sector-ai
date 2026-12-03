@@ -208,11 +208,17 @@ def _response_format(content_type: str, configured: str) -> str:
     return CONTENT_TYPE_FORMATS.get(content_type, configured)
 
 
-def _sniff_audio(data: bytes) -> str | None:
+def _sniff_audio(data: bytes, configured: str | None = None) -> str | None:
     """Identify a container from its first bytes, independent of Content-Type."""
+    if configured == "pcm":
+        # Raw PCM has no container; a sample can coincidentally look like a
+        # frame sync, so never guess another format here.
+        return None
     if data[:4] == b"OggS":
         return "opus"
-    if data[:3] == b"ID3" or (len(data) >= 2 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0):
+    # MPEG frame sync, but the layer bits must be non-zero: AAC ADTS shares
+    # 0xFF 0xF1/0xF9, whose layer bits are zero.
+    if data[:3] == b"ID3" or (len(data) >= 2 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0 and data[1] & 0x06):
         return "mp3"
     if data[4:8] == b"ftyp":
         return "m4a"
@@ -261,7 +267,7 @@ async def _read_response_audio(response, configured_format: str) -> SpeechAudio:
     data = b"".join(chunks)
     if not data:
         raise SpeechError("empty response")
-    sniffed = _sniff_audio(data)
+    sniffed = _sniff_audio(data, configured_format)
     if sniffed:
         audio_format = sniffed
     elif content_type in GENERIC_CONTENT_TYPES:

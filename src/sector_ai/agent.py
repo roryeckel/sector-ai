@@ -168,6 +168,11 @@ async def _run_turn(
     interaction,
 ) -> None:
     async with context.conversation_lock:
+        if interaction is not None and interaction.generation is not None:
+            current_generation = context.conversation_data.get("interaction_generation")
+            if interaction.generation != (current_generation if type(current_generation) is int else 0):
+                logger.info("Ignoring an interaction from before the conversation was cleared")
+                return
         await context.remove_pending_placeholder()
         clear_pending_actions(context)
         reset_reply_delivery(context)

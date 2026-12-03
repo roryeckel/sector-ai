@@ -590,6 +590,43 @@ async def test_buttons_from_before_clear_expire(make_context, recording_message)
     update.callback_query.answer.assert_awaited_once_with(EXPIRED_TEXT, show_alert=True)
 
 
+async def test_topic_generation_is_checked_in_the_topic(make_context, recording_message):
+    context = make_context()
+    context.chat_data["topics"] = {42: {"interaction_generation": 1}}
+    message = callback_message(recording_message, message_id=70, thread_id=42)
+    state = state_for(message_id=70, thread_id=42, generation=0)
+    store(context, state)
+    update = callback_update(message, encode_callback(state.token, 0))
+
+    await handle_interaction_callback(update, context)
+
+    update.callback_query.answer.assert_awaited_once_with(EXPIRED_TEXT, show_alert=True)
+
+
+async def test_delete_records_its_event_under_the_conversation_lock(make_context, recording_message):
+    context = make_context()
+    message = callback_message(recording_message, message_id=70)
+    state = state_for(
+        actions=(InteractionAction("Delete", "delete"),),
+        message_id=70,
+        message_ids=[70],
+    )
+    store(context, state)
+    update = callback_update(message, encode_callback(state.token, 0))
+    locked = []
+    original = context.save_message_deleted
+
+    def save(identifiers):
+        locked.append(context.conversation_lock.locked())
+        original(identifiers)
+
+    context.save_message_deleted = save
+
+    await handle_interaction_callback(update, context)
+
+    assert locked == [True]
+
+
 # --- Markup on delivered replies ---
 
 

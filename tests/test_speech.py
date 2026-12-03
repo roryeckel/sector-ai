@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,7 +13,7 @@ import pytest
 from telegram.error import BadRequest, NetworkError
 
 from sector_ai import speech as speech_module
-from sector_ai.capabilities import builtin_tools, deliver_voice
+from sector_ai.capabilities import builtin_tools, deliver_voice, reply_media
 from sector_ai.prompts import agent_system_prompt
 from sector_ai.speech import (
     SpeechAudio,
@@ -742,6 +743,30 @@ def test_audio_containers_are_identified_from_bytes():
     assert _sniff_audio(b"fLaC....") == "flac"
     assert _sniff_audio(b"\x1aE\xdf\xa3....") == "webm"
     assert _sniff_audio(b"junk") is None
+
+
+def test_aac_and_raw_pcm_are_not_mistaken_for_mp3():
+    # AAC ADTS shares the MPEG frame sync but has zero layer bits.
+    assert _sniff_audio(b"\xff\xf1....", "aac") is None
+    assert _sniff_audio(b"\xff\xf9....") is None
+    # Raw PCM is never guessed by a coincidental 0xFF byte.
+    assert _sniff_audio(b"\xff\xfe....", "pcm") is None
+
+
+async def test_reply_media_rewinds_an_upload_before_retrying():
+    calls = []
+
+    class Message:
+        async def reply_voice(self, voice, **kwargs):
+            calls.append(voice.read())
+            if len(calls) == 1:
+                raise BadRequest("message to be replied not found")
+            return SimpleNamespace(message_id=1)
+
+    sent = await reply_media(Message(), "reply_voice", voice=BytesIO(b"audio-bytes"))
+
+    assert sent.message_id == 1
+    assert calls == [b"audio-bytes", b"audio-bytes"]
 
 
 async def test_a_generic_content_type_is_checked_for_a_real_container(make_settings, monkeypatch):

@@ -365,7 +365,15 @@ def normalize_poll_controls(controls) -> dict | None:
 
 
 async def generate_output(
-    kind: str, prompt: str, context, model, *, topic=False, poll_controls=None, svg_size=None
+    kind: str,
+    prompt: str,
+    context,
+    model,
+    *,
+    topic=False,
+    poll_controls=None,
+    svg_size=None,
+    svg_transparent=False,
 ) -> GeneratedOutput:
     if kind == "poll" and poll_controls:
         if topic:
@@ -506,7 +514,12 @@ async def generate_output(
             validate_svg(source)
             from .coding import render_svg_png
 
-            png = await asyncio.to_thread(render_svg_png, source, svg_size or context.chat_svg_size)
+            png = await asyncio.to_thread(
+                render_svg_png,
+                source,
+                svg_size or context.chat_svg_size,
+                transparent=svg_transparent,
+            )
             return GeneratedOutput(kind, {"svg": source}, prompt, png)
         except Exception as error:
             if attempt == 2:
@@ -854,6 +867,14 @@ async def reply_media(message, method: str, **kwargs):
         if "replied not found" not in text and "reply message not found" not in text:
             raise
         logger.warning("Reply target was deleted; sending media without a reply")
+        # PTB may have consumed these streams on the failed attempt.
+        for value in kwargs.values():
+            seek = getattr(value, "seek", None)
+            if callable(seek):
+                try:
+                    seek(0)
+                except Exception:
+                    pass
         kwargs["do_quote"] = False
         return await getattr(message, method)(**kwargs)
 
@@ -1368,6 +1389,7 @@ def generate_sticker_tool(update, context, model) -> AgentTool:
                 context,
                 model,
                 svg_size=MAX_STICKER_SIDE,
+                svg_transparent=True,
             )
         except UserFacingError as error:
             return {"status": "error", "error": str(error)}
@@ -1459,7 +1481,7 @@ def offer_actions_tool(update, context) -> AgentTool:
                 "status": "error",
                 "error": (
                     "Text was already delivered for this response, so buttons cannot be attached to it. "
-                    "Use offer_actions before writing the reply."
+                    "Do not resend the reply; buttons can only be attached before the text is delivered."
                 ),
             }
         raw_buttons = arguments.get("buttons")

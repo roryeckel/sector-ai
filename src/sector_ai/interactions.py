@@ -75,6 +75,7 @@ class InteractionState:
     source_user_id: int | None = None
     reply_text: str | None = None
     generation: int = 0
+    used: bool = False
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,7 @@ class InteractionTrigger:
     message_id: int | None = None
     token: str | None = None
     source_user_id: int | None = None
+    generation: int | None = None
 
 
 @dataclass
@@ -308,7 +310,10 @@ class InteractionRegistry:
         self._in_flight = {key for key in self._in_flight if key[0] != token}
 
     def begin(self, token: str, index: int) -> bool:
-        """Claim a click; False means an identical click is already being handled."""
+        """Claim a click; False means it was already used or is running."""
+        state = self.get(token)
+        if state is not None and state.used:
+            return False
         key = (token, index)
         if key in self._in_flight:
             return False
@@ -482,15 +487,19 @@ async def _delete_message(query, context, registry, state) -> None:
             deleted_ids.append(message_id)
     if deleted_ids:
         registry.discard(state.token)
-        try:
-            context.save_message_deleted(deleted_ids)
-        except Exception:
-            logger.exception("Recording a deleted interaction reply failed")
     await _answer(
         query,
         DELETED_TEXT if deleted_ids else DELETE_FAILED_TEXT,
         alert=not deleted_ids,
     )
+    if deleted_ids:
+        # Record under the same lock every other history event uses, after the
+        # toast, so a tool transaction cannot be split by this message.
+        try:
+            async with context.conversation_lock:
+                context.save_message_deleted(deleted_ids)
+        except Exception:
+            logger.exception("Recording a deleted interaction reply failed")
 
 
 async def _remove_keyboard(query) -> None:
@@ -535,6 +544,7 @@ async def _run_follow_up(update, context, state: InteractionState, action: Inter
         message_id=state.message_id,
         token=state.token,
         source_user_id=state.source_user_id,
+        generation=state.generation,
     )
     await run_agent(update, context, force=True, ingest=False, interaction=trigger)
 
@@ -544,6 +554,9 @@ async def handle_interaction_callback(update, context) -> None:
     query = getattr(update, "callback_query", None)
     if query is None:
         return
+    # The topic-specific conversation data (including its /clear generation)
+    # only exists after the update is bound.
+    context.bind_update(update)
     parsed = parse_callback(getattr(query, "data", None))
     if parsed is None:
         await _answer(query, EXPIRED_TEXT, alert=True)
@@ -584,6 +597,10 @@ async def handle_interaction_callback(update, context) -> None:
         # already answered and is running.
         await _answer(query)
         return
+    if action.action != "delete":
+        # One-shot: the row is removed best-effort, and the state is consumed
+        # even if that edit fails.
+        state.used = True
     try:
         if action.action == "delete":
             # Deletion is one quick API call and its toast is the result, so it

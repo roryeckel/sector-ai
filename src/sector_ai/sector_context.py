@@ -1888,9 +1888,6 @@ class SectorContext(CallbackContext):
     def get_templated_messages(self, system_prompt=None, num_history=None, *, tool_history=False) -> ChatPromptTemplate:
         # logger.info(f"System Prompt: {system_prompt or self.chat_system_prompt}")
         system_prompt = system_prompt or self.chat_system_prompt
-        suffix = self.conversation_data.get("turn_system_suffix")
-        if isinstance(suffix, str) and suffix.strip():
-            system_prompt = f"{system_prompt}\n\n{suffix.strip()}"
         included_history = (
             self.chat_message_history
             if num_history is None
@@ -1917,4 +1914,8 @@ class SectorContext(CallbackContext):
         messages.extend(render_prompt_message(message) for message in self.shared_chat_events())
         if dynamic is not None:
             messages.append(dynamic)
+        suffix = self.conversation_data.get("turn_system_suffix")
+        if isinstance(suffix, str) and suffix.strip():
+            # A trailing system message keeps the reusable prompt prefix intact.
+            messages.append(SystemMessage(content=suffix.strip()))
         return ChatPromptTemplate.from_messages(messages)
