@@ -81,7 +81,7 @@ jobs:
           fi
           printf 'version=%s\nref=%s\n' "$VERSION" "$REF" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ steps.meta.outputs.ref }}
           fetch-depth: 0
