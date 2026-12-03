@@ -118,8 +118,12 @@ write their text and call `offer_actions` in the same response instead; if that
 text was fully delivered it is the reply, so the buttons go on its last part
 before the receipt is recorded, and the receipt either confirms that and tells
 the model to end its turn, or reports that the edit failed. Such buttons are
-one-shot: they never move to a later reply, and an empty reply after them ends
-the turn without an "empty response" notice. Buttons never attach to text from
+one-shot: they never move to a later reply. When `offer_actions` was the only
+tool in that response, the turn ends there without another model call, since
+the reply is complete; otherwise an empty reply after them ends the turn without
+an "empty response" notice. In a button follow-up turn, the button instruction
+is replaced after the first delivery by a note that the press was already
+answered, so a later model call cannot read it as a second press. Buttons never attach to text from
 an earlier response. There are no URL buttons.
 
 The callback data is `sector:<random token>:<index>`. The token is generated

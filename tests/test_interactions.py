@@ -1351,7 +1351,7 @@ def tool_turn_context(make_context, make_settings, *responses):
     )
 
 
-async def test_same_response_buttons_target_that_text_not_the_later_reply(
+async def test_same_response_buttons_end_the_turn_on_that_text(
     make_context, make_update, make_settings, recording_message
 ):
     context = tool_turn_context(
@@ -1367,7 +1367,10 @@ async def test_same_response_buttons_target_that_text_not_the_later_reply(
 
     await run_agent(update, context, force=True)
 
-    assert [message.message_id for message in sent] == [101, 102]
+    # Text plus nothing but offer_actions is a finished reply: no second model
+    # call, so no second message answering the same request again.
+    assert [message.message_id for message in sent] == [101]
+    assert [message.content for message in context.bot_llm.responses] == ["One more thing."]
     context.bot.edit_message_reply_markup.assert_awaited_once()
     kwargs = context.bot.edit_message_reply_markup.await_args.kwargs
     assert kwargs["message_id"] == 101
@@ -1375,6 +1378,60 @@ async def test_same_response_buttons_target_that_text_not_the_later_reply(
     state = interaction_registry(context).get(token)
     assert state.message_ids == [101]
     assert state.source_user_id == 99
+
+
+def press(label="Outbox pattern"):
+    from sector_ai.interactions import InteractionTrigger
+
+    return InteractionTrigger(action="ask", label=label, prompt="Explain the outbox pattern.", reply_text="Earlier.")
+
+
+def system_texts(request):
+    return [str(message.content) for message in request if isinstance(message, SystemMessage)]
+
+
+async def test_a_button_press_answered_with_buttons_gets_exactly_one_reply(
+    make_context, make_update, make_settings, recording_message
+):
+    context = tool_turn_context(
+        make_context,
+        make_settings,
+        offer_call(content="Here is the outbox pattern."),
+        AIMessage(content="That press is the same one as before."),
+    )
+    update = make_update(text="previous answer", message_id=50)
+    sent = distinct_replies(update, recording_message)
+
+    from sector_ai.agent import run_agent
+
+    await run_agent(update, context, force=True, ingest=False, interaction=press())
+
+    assert [message.text for message in sent] == ["Here is the outbox pattern."]
+    assert len(context.bot_llm.received) == 1
+    context.bot.edit_message_reply_markup.assert_awaited_once()
+
+
+async def test_a_later_call_in_a_button_turn_is_told_the_press_is_answered(
+    make_context, make_update, make_settings, recording_message
+):
+    mixed = offer_call(content="Here is the outbox pattern.")
+    mixed.tool_calls.insert(
+        0, {"name": "react_to_message", "args": {"emoji": "👍"}, "id": "call-react", "type": "tool_call"}
+    )
+    context = tool_turn_context(make_context, make_settings, mixed, AIMessage(content=""))
+    update = make_update(text="previous answer", message_id=50)
+    distinct_replies(update, recording_message)
+
+    from sector_ai.agent import run_agent
+
+    await run_agent(update, context, force=True, ingest=False, interaction=press())
+
+    # Another tool ran, so the loop continues, but with the one-shot suffix.
+    first, second = context.bot_llm.received
+    assert any("Do what that button's prompt asks" in text for text in system_texts(first))
+    assert not any("Do what that button's prompt asks" in text for text in system_texts(second))
+    assert any("already answered that press" in text for text in system_texts(second))
+    assert "turn_system_suffix" not in context.conversation_data
 
 
 async def test_ending_the_turn_after_same_response_buttons_posts_no_notice(

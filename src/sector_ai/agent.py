@@ -31,6 +31,7 @@ from .gifs import load_animations, message_animation
 from .images import describe_pending_images, image_mode, load_photos
 from .interactions import (
     clear_pending_actions,
+    interaction_answered_instruction,
     interaction_instruction,
     interaction_registry,
     mark_reply_delivered,
@@ -467,6 +468,10 @@ async def _run_turn(
             nonlocal bound_model, placeholder, pending_message, delivered_any, text_reply
             reset_reply_delivery(context)
             text_reply = None
+            if interaction is not None and delivered_any:
+                # The press is answered; repeating its instruction on the next
+                # call reads as a second press and draws a second answer.
+                context.conversation_data["turn_system_suffix"] = interaction_answered_instruction(interaction)
             if state.get("iterations", 0) >= context.settings.agent_max_iterations:
                 text = "Stopped after reaching the configured agent iteration limit."
                 await placeholder.notify(text)
@@ -651,7 +656,16 @@ async def _run_turn(
             calls = state.get("calls", 0)
             delivered = state.get("delivered", False)
             blocked = state.get("tools_blocked", False)
-            for call in state.get("pending", []):
+            pending = state.get("pending", [])
+            # Text already on screen plus nothing but offer_actions: the reply is
+            # complete, and another model call would only answer it a second time.
+            buttons_only = (
+                not command
+                and text_reply is not None
+                and bool(pending)
+                and all(call.get("name") == "offer_actions" for call in pending)
+            )
+            for call in pending:
                 signature = json.dumps([call["name"], call["args"]], sort_keys=True, ensure_ascii=False)
                 tool = tools.get(call["name"])
                 # A tool that reads mutable state (stop_poll targets "the
@@ -769,7 +783,10 @@ async def _run_turn(
                     await update.effective_message.reply_text(
                         last.get("error", "The tool could not complete the request.")
                     )
-            return {"calls": calls, "delivered": delivered, "pending": [], "tools_blocked": blocked}
+            update_state = {"calls": calls, "delivered": delivered, "pending": [], "tools_blocked": blocked}
+            if buttons_only:
+                update_state["finished"] = True
+            return update_state
 
         async def finish_node(state):
             context.conversation_data.pop("started_tool_call_ids", None)
@@ -798,7 +815,7 @@ async def _run_turn(
             "prepare", lambda state: "finish" if state.get("finished") else "tools" if command else "agent"
         )
         builder.add_conditional_edges("agent", lambda state: "finish" if state.get("finished") else "tools")
-        builder.add_conditional_edges("tools", lambda state: "finish" if command else "agent")
+        builder.add_conditional_edges("tools", lambda state: "finish" if command or state.get("finished") else "agent")
         builder.add_edge("finish", END)
         graph = builder.compile()
 

@@ -649,6 +649,20 @@ def interaction_instruction(trigger: "InteractionTrigger") -> str:
     )
 
 
+def interaction_answered_instruction(trigger: "InteractionTrigger") -> str:
+    """The suffix once this turn has already answered the press.
+
+    Every model call in a turn carries the suffix. Repeating the original
+    "do what the button asks" after the answer is on screen makes the model
+    read it as a second press and answer again.
+    """
+    return (
+        f"A chat member pressed the {trigger.label!r} button once, and you already answered that press earlier "
+        "in this turn. Do not answer it again or mention a repeated press. Only add text if a tool result above "
+        "needs it; otherwise end your turn without writing anything."
+    )
+
+
 async def _run_follow_up(update, context, state: InteractionState, action: InteractionAction) -> None:
     # Imported here: agent imports the streaming layer, which imports this module.
     from .agent import run_agent
