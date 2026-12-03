@@ -161,7 +161,7 @@ def test_the_tag_tells_apart_stickers_that_share_emoji_pack_and_size(make_update
     assert sticker_marker(first) != sticker_marker(second)
     assert sticker_marker(first) == sticker_marker(again)
     tag = sticker_tag(first)
-    assert tag.startswith("#") and len(tag) == 7
+    assert tag.startswith("#") and len(tag) == 9
     assert "dog-one" not in sticker_marker(first)
     assert sticker_tag({}) is None
     assert sticker_tag(None) is None

@@ -48,12 +48,16 @@ from .typing_indicator import typing
 
 logger = logging.getLogger(__name__)
 
-#: Shown when a tool's delivery is uncertain and the model explains nothing.
+#: Shown when a tool's side effect is uncertain and the model explains nothing.
 UNCERTAIN_DELIVERY_NOTICE = (
-    "Something I tried to send may not have arrived. Check the chat before asking again, so it is not sent twice."
+    "Something I just tried may not have gone through, such as a message, reaction or poll change. "
+    "Check the chat before asking again, so it is not done twice."
 )
 #: Seconds allowed to put buttons on text this response already sent.
 ATTACH_TIMEOUT_SEC = 15.0
+#: Tools whose delivery does not by itself answer a button press: a reaction
+#: or a keyboard is not the explanation or content the press asked for.
+PRESS_NEUTRAL_TOOLS = frozenset({"react_to_message", "offer_actions"})
 
 
 class AgentState(TypedDict, total=False):
@@ -219,6 +223,9 @@ async def _run_turn(
         # tools, with that text: offer_actions in the same response attaches
         # its buttons there.
         text_reply = None
+        # Whether this turn has answered a button press: visible text, or a tool
+        # that delivered content. A reaction alone does not answer "explain this".
+        press_answered = False
         # Accumulated over the whole turn: text or a tool can deliver, then a
         # later step may fail. Media release must not depend on the last step.
         delivered_any = False
@@ -465,14 +472,17 @@ async def _run_turn(
             return {}
 
         async def model_node(state):
-            nonlocal bound_model, placeholder, pending_message, delivered_any, text_reply
+            nonlocal bound_model, placeholder, pending_message, delivered_any, text_reply, press_answered
             reset_reply_delivery(context)
             text_reply = None
-            if interaction is not None and delivered_any:
+            if interaction is not None and press_answered:
                 # The press is answered; repeating its instruction on the next
                 # call reads as a second press and draws a second answer.
                 context.conversation_data["turn_system_suffix"] = interaction_answered_instruction(interaction)
-            if state.get("iterations", 0) >= context.settings.agent_max_iterations:
+            # An uncertain side effect outranks the iteration limit: the blocked
+            # fallback below is a single tool-free reply, so it cannot loop, and
+            # the user must hear about the uncertainty either way.
+            if not state.get("tools_blocked") and state.get("iterations", 0) >= context.settings.agent_max_iterations:
                 text = "Stopped after reaching the configured agent iteration limit."
                 await placeholder.notify(text)
                 context.save_assistant_message(text, placeholder.message)
@@ -516,9 +526,10 @@ async def _run_turn(
                     response_message=placeholder,
                     allow_empty=delivered_any or blocked,
                 )
-                if blocked and not chat_delivered and placeholder.message is None and not placeholder.failed:
-                    # The user must learn that something may not have arrived,
-                    # even when the model says nothing about it.
+                if blocked and not chat_delivered:
+                    # The user must learn that something may not have happened,
+                    # even when the model says nothing or its explanation failed
+                    # to send. notify never raises and never replaces shown text.
                     await placeholder.notify(UNCERTAIN_DELIVERY_NOTICE)
                 delivered_any = delivered_any or bool(chat_delivered)
                 return {"finished": True}
@@ -576,6 +587,7 @@ async def _run_turn(
                 defer_markup=True,
             )
             delivered_any = delivered_any or bool(delivered_text)
+            press_answered = press_answered or bool(delivered_text)
             if stream_error is not None and unsupported_tools(stream_error) and not state.get("calls"):
                 unsupported.add(model_key)
                 bound_model = None
@@ -652,7 +664,7 @@ async def _run_turn(
             return {"finished": True}
 
         async def tool_node(state):
-            nonlocal pending_message, delivered_any, text_reply
+            nonlocal pending_message, delivered_any, text_reply, press_answered
             calls = state.get("calls", 0)
             delivered = state.get("delivered", False)
             blocked = state.get("tools_blocked", False)
@@ -762,6 +774,8 @@ async def _run_turn(
                         }
                 delivered = delivered or result.get("status") == "delivered"
                 delivered_any = delivered_any or delivered
+                if result.get("status") == "delivered" and call["name"] not in PRESS_NEUTRAL_TOOLS:
+                    press_answered = True
                 blocked = blocked or result.get("status") in {"execution_uncertain", "delivery_uncertain"}
                 context.chat_message_history.append(
                     ToolMessage(

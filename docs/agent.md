@@ -506,9 +506,9 @@ while twelve to sixteen mostly add tokens.
 
 A sticker is a user message with no text and, until the model asks for it, no pixels.
 Inbound stickers are recorded as metadata only and rendered as one bounded marker, for
-example `[sticker: 😹, set "CatPack", static, 512x512, #a1b2c3]`. Static, animated and
+example `[sticker: 😹, set "CatPack", static, 512x512, #a1b2c3d4]`. Static, animated and
 video stickers are named; missing emoji, set names and dimensions are omitted or
-shown as `unknown size` rather than invented. The trailing tag is six hex digits
+shown as `unknown size` rather than invented. The trailing tag is eight hex digits
 of a SHA-256 of Telegram's `file_unique_id`; packs often reuse one emoji and size
 for every sticker, so the tag (also in reply metadata as `sticker_tag`) is what
 tells two stickers apart, and the trust note says so. The marker reaches engagement,

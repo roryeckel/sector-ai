@@ -443,6 +443,22 @@ async def test_an_uncertain_delivery_is_reported_even_when_the_model_says_nothin
     assert "empty response" not in " ".join(update.message.shown())
 
 
+async def test_uncertainty_outranks_the_iteration_limit(agent_context, make_update):
+    from sector_ai.agent import UNCERTAIN_DELIVERY_NOTICE
+
+    context = agent_context(
+        tool_call("create_poll"), AIMessage(content=json.dumps(POLL)), AIMessage(content=""), agent_max_iterations=1
+    )
+    update = make_update(text="make a poll")
+    update.message.reply_poll = AsyncMock(side_effect=NetworkError("timeout"))
+
+    await run_agent(update, context, force=True)
+
+    shown = update.message.shown()
+    assert shown[-1] == UNCERTAIN_DELIVERY_NOTICE
+    assert not any("iteration limit" in text for text in shown)
+
+
 async def test_an_unsupported_tool_retry_keeps_text_already_on_screen(
     agent_context, make_update, make_settings, recording_message
 ):
@@ -768,7 +784,16 @@ async def test_post_tool_plain_fallback_does_not_send_oversized_context(
     invocation.assert_awaited_once()
     assert all(context._estimate_token_count(messages) <= 2700 for messages in model.received)
     assert compact.await_count >= 2
-    assert "context window" in update.message.shown()[-1]
+    shown = update.message.shown()
+    assert any("context window" in text for text in shown)
+    if status == "execution_uncertain":
+        from sector_ai.agent import UNCERTAIN_DELIVERY_NOTICE
+
+        # The fallback's explanation never arrived, so the uncertainty is still
+        # reported after the error.
+        assert shown[-1] == UNCERTAIN_DELIVERY_NOTICE
+    else:
+        assert "context window" in shown[-1]
 
 
 def test_interruption_cleanup_uses_only_current_transaction(agent_context):

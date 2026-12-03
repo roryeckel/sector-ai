@@ -4,7 +4,7 @@ A Telegram sticker carries no text and its artwork is not read by the chat
 model. Instead, a message keeps one metadata record per sticker and every text
 projection renders a short marker, for example::
 
-    [sticker: 😹, set "CatPack", static, 512x512, #a1b2c3]
+    [sticker: 😹, set "CatPack", static, 512x512, #a1b2c3d4]
 
 The trailing tag is derived from Telegram's unique file ID: stickers from one
 pack often share an emoji and size, and only the tag tells their artwork apart.
@@ -130,17 +130,20 @@ def message_sticker_records(message) -> list[dict]:
 
 
 def sticker_tag(record) -> str | None:
-    """A short stable tag for one sticker's artwork, e.g. ``#a1b2c3``.
+    """A short stable tag for one sticker's artwork, e.g. ``#a1b2c3d4``.
 
     Many packs give every sticker the same emoji and size, so those fields
     cannot tell two stickers apart. Telegram's ``file_unique_id`` can; it is
-    hashed to six hex digits to keep the marker short and to avoid exposing an
-    identifier the model might try to pass back as a file ID.
+    hashed to eight hex digits to keep the marker short and to avoid exposing an
+    identifier the model might try to pass back as a file ID. Different tags
+    always mean different stickers; a matching tag is a strong hint, not proof
+    (a hash can collide, and a record without ``file_unique_id`` falls back to
+    the per-message ``file_id``).
     """
     identifier = record.get("id") if isinstance(record, dict) else None
     if not isinstance(identifier, str) or not identifier:
         return None
-    return "#" + hashlib.sha256(identifier.encode("utf-8")).hexdigest()[:6]
+    return "#" + hashlib.sha256(identifier.encode("utf-8")).hexdigest()[:8]
 
 
 def sticker_marker(record: dict) -> str:
@@ -148,7 +151,7 @@ def sticker_marker(record: dict) -> str:
 
     Missing emoji or set names are omitted rather than shown as ``None``, and
     dimensions Telegram did not report become ``unknown size``. The trailing
-    tag identifies the artwork itself: the same tag means the same sticker.
+    tag identifies the artwork itself: different tags mean different stickers.
     Stored values are flattened again: history is data, and a crafted label
     must not be able to break out of the marker.
     """

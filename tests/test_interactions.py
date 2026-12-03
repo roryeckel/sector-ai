@@ -1434,6 +1434,61 @@ async def test_a_later_call_in_a_button_turn_is_told_the_press_is_answered(
     assert "turn_system_suffix" not in context.conversation_data
 
 
+async def test_a_reaction_alone_does_not_answer_a_button_press(
+    make_context, make_update, make_settings, recording_message
+):
+    reaction_only = AIMessage(
+        content="",
+        tool_calls=[{"name": "react_to_message", "args": {"emoji": "👍"}, "id": "call-react", "type": "tool_call"}],
+    )
+    context = tool_turn_context(
+        make_context, make_settings, reaction_only, AIMessage(content="Here is the outbox pattern.")
+    )
+    update = make_update(text="previous answer", message_id=50)
+    sent = distinct_replies(update, recording_message)
+
+    from sector_ai.agent import run_agent
+
+    await run_agent(update, context, force=True, ingest=False, interaction=press())
+
+    # The reaction landed, but the explanation the button asked for had not:
+    # the second call must still carry the original instruction.
+    _, second = context.bot_llm.received
+    assert any("Do what that button's prompt asks" in text for text in system_texts(second))
+    assert not any("already answered that press" in text for text in system_texts(second))
+    assert [message.text for message in sent] == ["Here is the outbox pattern."]
+
+
+async def test_a_slow_same_response_attach_is_bounded_and_kept(
+    make_context, make_update, make_settings, recording_message, monkeypatch
+):
+    context = tool_turn_context(make_context, make_settings, offer_call(content="Report's in the chat."))
+    monkeypatch.setattr("sector_ai.agent.ATTACH_TIMEOUT_SEC", 0.05)
+    release = asyncio.Event()
+
+    async def stalled(**kwargs):
+        await release.wait()
+
+    context.bot.edit_message_reply_markup = AsyncMock(side_effect=stalled)
+    update = make_update(text="hello", message_id=10)
+    distinct_replies(update, recording_message)
+
+    from sector_ai.agent import run_agent
+
+    await asyncio.wait_for(run_agent(update, context, force=True), timeout=5)
+    release.set()
+
+    receipt = receipt_for(context, "call-offer")
+    assert receipt.status == "success"
+    assert "did not confirm" in receipt.content
+    # The edit may still land, so the attempted keyboard's state stays resolvable.
+    token = parse_callback(
+        context.bot.edit_message_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+    )[0]
+    assert interaction_registry(context).get(token).message_ids == [101]
+    assert PENDING_ACTIONS_KEY not in context.conversation_data
+
+
 async def test_ending_the_turn_after_same_response_buttons_posts_no_notice(
     make_context, make_update, make_settings, recording_message
 ):
@@ -1457,21 +1512,22 @@ async def test_ending_the_turn_after_same_response_buttons_posts_no_notice(
 async def test_a_failed_same_response_attach_never_moves_to_the_next_reply(
     make_context, make_update, make_settings, recording_message
 ):
-    context = tool_turn_context(
-        make_context,
-        make_settings,
-        offer_call(content="Report's in the chat."),
-        AIMessage(content="Anything else?"),
+    # A reaction in the same batch keeps the loop going, so a later reply exists.
+    batch = offer_call(content="Report's in the chat.")
+    batch.tool_calls.insert(
+        0, {"name": "react_to_message", "args": {"emoji": "👍"}, "id": "call-react", "type": "tool_call"}
     )
+    context = tool_turn_context(make_context, make_settings, batch, AIMessage(content="Anything else?"))
     context.bot.edit_message_reply_markup = AsyncMock(side_effect=BadRequest("message is not modified"))
     update = make_update(text="hello", message_id=10)
-    distinct_replies(update, recording_message)
+    sent = distinct_replies(update, recording_message)
 
     from sector_ai.agent import run_agent
 
     await run_agent(update, context, force=True)
 
-    # One attempt on the first message only; the later reply is not retried.
+    # One attempt on the first message only; the later reply gets no keyboard.
+    assert [message.text for message in sent] == ["Report's in the chat.", "Anything else?"]
     context.bot.edit_message_reply_markup.assert_awaited_once()
     assert context.bot.edit_message_reply_markup.await_args.kwargs["message_id"] == 101
     receipt = receipt_for(context, "call-offer")
