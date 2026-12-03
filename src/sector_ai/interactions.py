@@ -31,7 +31,8 @@ MAX_LABEL_LENGTH = 30
 MAX_PROMPT_LENGTH = 500
 MAX_ROWS = 4
 #: Approximate width Telegram gives one keyboard row, in display columns.
-ROW_WIDTH = 36
+#: A phone chat is roughly this wide; a wider row shrinks buttons and clips labels.
+ROW_WIDTH = 42
 #: Space a button's border and padding take from its label's width.
 BUTTON_PADDING = 3
 MAX_REPLY_EXCERPT = 1200
@@ -205,13 +206,32 @@ def _row_cost(row) -> int:
     return sum(_display_width(action.label) + BUTTON_PADDING for _, action in row)
 
 
+def _greedy_rows(items) -> list[list[tuple[int, InteractionAction]]]:
+    """Fill each row in list order, never putting a second button over the width."""
+    rows: list[list[tuple[int, InteractionAction]]] = []
+    current: list[tuple[int, InteractionAction]] = []
+    width = 0
+    for item in items:
+        cost = _display_width(item[1].label) + BUTTON_PADDING
+        if current and width + cost > ROW_WIDTH:
+            rows.append(current)
+            current = []
+            width = 0
+        current.append(item)
+        width += cost
+    if current:
+        rows.append(current)
+    return rows
+
+
 def _auto_rows(items) -> list[list[tuple[int, InteractionAction]]]:
     """Balance buttons across as few rows as their labels need.
 
     Telegram never wraps a button's label: a row wider than the chat shrinks
     each button and ellipsizes its text. Counting approximate display width
-    and splitting evenly keeps labels whole on a phone-sized screen instead of
-    squeezing four long ones onto one line.
+    keeps labels whole on a phone-sized screen. Rows are split evenly first;
+    when that would pair over-wide labels, a greedy pass keeps every
+    multi-button row inside the budget instead.
     """
     asks = [item for item in items if item[1].action != "delete"]
     rows: list[list[tuple[int, InteractionAction]]] = []
@@ -220,6 +240,8 @@ def _auto_rows(items) -> list[list[tuple[int, InteractionAction]]]:
         rows_needed = max(1, min(len(asks), (total + ROW_WIDTH - 1) // ROW_WIDTH))
         per_row = (len(asks) + rows_needed - 1) // rows_needed
         rows = [asks[index : index + per_row] for index in range(0, len(asks), per_row)]
+        if any(len(row) > 1 and _row_cost(row) > ROW_WIDTH for row in rows):
+            rows = _greedy_rows(asks)
     # A destructive action sits on its own last row unless the model says otherwise.
     rows.extend([item] for item in items if item[1].action == "delete")
     return rows

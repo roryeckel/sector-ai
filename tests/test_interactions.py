@@ -322,16 +322,36 @@ def test_auto_layout_counts_emoji_as_two_columns(make_context):
     emoji = prepare_markup(
         context,
         chat_id=1,
-        actions=tuple(InteractionAction("🐝" * 8, "ask", "x") for _ in range(2)),
+        actions=tuple(InteractionAction("🐝" * 10, "ask", "x") for _ in range(2)),
     )
     ascii_labels = prepare_markup(
         context,
         chat_id=1,
-        actions=tuple(InteractionAction("abcdefgh", "ask", "x") for _ in range(2)),
+        actions=tuple(InteractionAction("abcdefghij", "ask", "x") for _ in range(2)),
     )
 
-    assert texts_by_row(emoji) == [["🐝" * 8], ["🐝" * 8]]
-    assert texts_by_row(ascii_labels) == [["abcdefgh", "abcdefgh"]]
+    assert texts_by_row(emoji) == [["🐝" * 10], ["🐝" * 10]]
+    assert texts_by_row(ascii_labels) == [["abcdefghij", "abcdefghij"]]
+
+
+def test_auto_layout_never_pairs_labels_wider_than_a_row(make_context):
+    context = make_context()
+    prepared = prepare_markup(
+        context,
+        chat_id=1,
+        actions=(
+            InteractionAction("X" * 28, "ask", "x"),
+            InteractionAction("Y" * 28, "ask", "x"),
+            InteractionAction("Hi", "ask", "x"),
+            InteractionAction("No", "ask", "x"),
+        ),
+    )
+
+    rows = [row for row in prepared.markup.inline_keyboard]
+    assert [[button.text for button in row] for row in rows] == [
+        ["X" * 28],
+        ["Y" * 28, "Hi", "No"],
+    ]
 
 
 def test_auto_layout_puts_delete_on_its_own_last_row(make_context):
@@ -461,10 +481,10 @@ def test_symbol_emoji_count_as_two_columns(make_context):
     prepared = prepare_markup(
         context,
         chat_id=1,
-        actions=tuple(InteractionAction("❤" * 8, "ask", "x") for _ in range(2)),
+        actions=tuple(InteractionAction("❤" * 10, "ask", "x") for _ in range(2)),
     )
 
-    assert texts_by_row(prepared) == [["❤" * 8], ["❤" * 8]]
+    assert texts_by_row(prepared) == [["❤" * 10], ["❤" * 10]]
 
 
 def test_the_same_action_object_twice_keeps_both_callback_indices(make_context):
