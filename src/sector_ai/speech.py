@@ -18,7 +18,8 @@ works.
 Opus (Telegram's native voice-note format) and MP3 are sent directly. Other
 formats are converted to OGG/Opus with ffmpeg when it is available; if it is
 not, or conversion fails, the raw bytes are delivered as an audio file rather
-than losing the reply. Errors and logs never name the endpoint or the key.
+than losing the reply. Errors and logs never name the endpoint or the key. Success-path request logs
+from the HTTP client can still include the URL, as they do for transcription.
 """
 
 import asyncio
@@ -54,6 +55,7 @@ SPEECH_MIME_TYPES = {
     "wav": "audio/wav",
     "pcm": "audio/pcm",
     "m4a": "audio/mp4",
+    "webm": "audio/webm",
 }
 SPEECH_EXTENSIONS = {
     "opus": "ogg",
@@ -63,6 +65,7 @@ SPEECH_EXTENSIONS = {
     "wav": "wav",
     "pcm": "pcm",
     "m4a": "m4a",
+    "webm": "webm",
 }
 #: Content types that identify the response's real format even when the
 #: endpoint ignored ``response_format``. Unknown ``audio/*`` keeps the request.
@@ -87,6 +90,8 @@ CONTENT_TYPE_FORMATS = {
     "audio/wave": "wav",
     "audio/pcm": "pcm",
     "audio/l16": "pcm",
+    "audio/webm": "webm",
+    "video/webm": "webm",
 }
 #: A missing or generic content type is accepted; an explicit non-audio type
 #: (an HTML error page, JSON error object) is not.
@@ -203,6 +208,37 @@ def _response_format(content_type: str, configured: str) -> str:
     return CONTENT_TYPE_FORMATS.get(content_type, configured)
 
 
+def _sniff_audio(data: bytes) -> str | None:
+    """Identify a container from its first bytes, independent of Content-Type."""
+    if data[:4] == b"OggS":
+        return "opus"
+    if data[:3] == b"ID3" or (len(data) >= 2 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0):
+        return "mp3"
+    if data[4:8] == b"ftyp":
+        return "m4a"
+    if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return "wav"
+    if data[:4] == b"fLaC":
+        return "flac"
+    if data[:4] == b"\x1aE\xdf\xa3":
+        return "webm"
+    return None
+
+
+def pcm_to_wav(data: bytes, *, rate: int = 24000) -> bytes:
+    """Wrap headerless 16-bit mono PCM in a playable WAV container."""
+    import wave
+    from io import BytesIO
+
+    output = BytesIO()
+    with wave.open(output, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(data)
+    return output.getvalue()
+
+
 async def _read_response_audio(response, configured_format: str) -> SpeechAudio:
     """Validate the status body shape and return the bytes with their format."""
     content_type = (response.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
@@ -225,7 +261,18 @@ async def _read_response_audio(response, configured_format: str) -> SpeechAudio:
     data = b"".join(chunks)
     if not data:
         raise SpeechError("empty response")
-    audio_format = _response_format(content_type, configured_format)
+    sniffed = _sniff_audio(data)
+    if sniffed:
+        audio_format = sniffed
+    elif content_type in GENERIC_CONTENT_TYPES:
+        if configured_format != "pcm":
+            # A generic type and no recognizable container cannot be trusted;
+            # sending the bytes as the configured format risks an unplayable
+            # voice note.
+            raise SpeechError("response is not audio")
+        audio_format = "pcm"
+    else:
+        audio_format = _response_format(content_type, configured_format)
     return SpeechAudio(data, audio_format, SPEECH_MIME_TYPES.get(audio_format, "audio/ogg"))
 
 

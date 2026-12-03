@@ -29,10 +29,10 @@ from .documents import document_record, load_documents
 from .errors import UserFacingError
 from .gifs import load_animations, message_animation
 from .images import describe_pending_images, image_mode, load_photos
-from .interactions import clear_pending_actions, reset_reply_delivery
+from .interactions import clear_pending_actions, interaction_instruction, interaction_registry, reset_reply_delivery
 from .logging_utils import user_error_text
 from .mcp_tools import MCPRegistry
-from .prompts import AGENT_SYSTEM_PROMPT
+from .prompts import agent_system_prompt
 from .stickers import sticker_record
 from .streaming_handler import LazyReply, handle_streaming_response
 from .tools import result_content
@@ -177,8 +177,14 @@ async def _run_turn(
             "interrupted_delivery",
             "side_effect_started",
             "marked_tool_call_ids",
+            "turn_system_suffix",
+            "interaction_source_user_id",
         ):
             context.conversation_data.pop(key, None)
+        if interaction is not None:
+            context.conversation_data["turn_system_suffix"] = interaction_instruction(interaction)
+            if interaction.source_user_id is not None:
+                context.conversation_data["interaction_source_user_id"] = interaction.source_user_id
         # A previous turn may have staged a poll-closed event it never
         # flushed; it is recorded here rather than lost.
         flush_deferred_poll_events(context)
@@ -222,11 +228,16 @@ async def _run_turn(
                 turn.reply_target = reply_target
             accepted = context.accept_update(update) if ingest else True
             if accepted and interaction is not None:
+                reply_text = interaction.reply_text
+                if interaction.token:
+                    state = interaction_registry(context).get(interaction.token)
+                    if state is not None and state.reply_text:
+                        reply_text = state.reply_text
                 context.save_interaction_event(
                     action=interaction.action,
                     label=interaction.label,
                     prompt=interaction.prompt,
-                    reply_text=interaction.reply_text,
+                    reply_text=reply_text,
                     message_id=interaction.message_id,
                 )
             if accepted and ingest:
@@ -472,7 +483,12 @@ async def _run_turn(
             messages = context.get_templated_messages(tool_history=True).format_messages(
                 **await context.get_system_template_dict()
             )
-            messages.insert(1, SystemMessage(content=AGENT_SYSTEM_PROMPT))
+            messages.insert(
+                1,
+                SystemMessage(
+                    content=agent_system_prompt(speech=bool(getattr(context.settings, "speech_base_url", "").strip()))
+                ),
+            )
             aggregate = None
             complete = False
             stream_error = None
@@ -749,6 +765,8 @@ async def _run_turn(
             if delivered_any:
                 context.mark_media_answered(_answered_message_ids(turn, update, photos, animations, answered_extra))
             context.conversation_data.pop("reply_target", None)
+            context.conversation_data.pop("turn_system_suffix", None)
+            context.conversation_data.pop("interaction_source_user_id", None)
             clear_pending_actions(context)
             reset_reply_delivery(context)
             # Forget every delivered reply, on every exit path; only a message

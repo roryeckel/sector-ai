@@ -194,8 +194,10 @@ class Settings(BaseSettings):
     reply_buttons: bool = True
     # Callback state is process-local. Old entries expire, and the registry
     # evicts its oldest entry at the cap so a busy bot cannot grow unbounded.
-    interaction_ttl_sec: int = Field(default=86400, ge=60, le=604800)
+    interaction_ttl_sec: int = Field(default=86400, ge=60, le=172800)
     interaction_max: int = Field(default=512, ge=1, le=10000)
+    # Per-chat, per-user cooldown between button presses; 0 disables it.
+    interaction_cooldown_sec: float = Field(default=2.0, ge=0, le=60)
 
     ollama_url: str = Field(
         default="http://localhost:11434",

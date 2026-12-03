@@ -3,7 +3,7 @@
 import asyncio
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import pytest
 from langchain_core.language_models import BaseChatModel
@@ -33,6 +33,7 @@ from sector_ai.interactions import (
     prepare_markup,
     set_pending_actions,
     take_pending_actions,
+    validate_actions,
 )
 from sector_ai.streaming_handler import LazyReply, handle_streaming_response
 
@@ -91,7 +92,18 @@ def callback_update(message, data, *, user_id=99):
     )
 
 
-def state_for(*, chat_id=1, thread_id=None, message_id=50, actions=DEFAULT_ACTIONS, created_at=None, reply_text=None):
+def state_for(
+    *,
+    chat_id=1,
+    thread_id=None,
+    message_id=50,
+    message_ids=None,
+    actions=DEFAULT_ACTIONS,
+    created_at=None,
+    reply_text=None,
+    source_user_id=None,
+    generation=0,
+):
     return InteractionState(
         token=new_token(),
         chat_id=chat_id,
@@ -99,7 +111,10 @@ def state_for(*, chat_id=1, thread_id=None, message_id=50, actions=DEFAULT_ACTIO
         created_at=time.monotonic() if created_at is None else created_at,
         message_thread_id=thread_id,
         message_id=message_id,
+        message_ids=list(message_ids or []),
         reply_text=reply_text,
+        source_user_id=source_user_id,
+        generation=generation,
     )
 
 
@@ -418,7 +433,7 @@ async def test_a_failed_callback_answer_does_not_block_the_action(make_context, 
     "action,needle",
     [
         ("more", "fresh angle"),
-        ("again", "fresh angle"),
+        ("again", "fresh alternative"),
         ("explain", "simpler terms"),
     ],
 )
@@ -429,6 +444,7 @@ async def test_follow_up_actions_run_the_graph_and_record_an_interaction_event(
     message = callback_message(recording_message, message_id=60, thread_id=42)
     state = state_for(
         thread_id=42,
+        message_id=60,
         actions=(InteractionAction(action.capitalize(), action),),
         reply_text="The old answer",
     )
@@ -440,31 +456,51 @@ async def test_follow_up_actions_run_the_graph_and_record_an_interaction_event(
     update.callback_query.answer.assert_awaited_once()
     assert message.texts("reply_text")[-1] == "Fresh answer"
     history = context.chat_data["topics"][42]["message_history"]
+    events = [item for item in history if isinstance(item, HumanMessage) and item.name == "telegram_event"]
+    assert events
+    event = events[-1]
+    assert "Telegram interaction event (observed data)" in event.content
+    assert action in event.content
+    assert "The old answer" in event.content
+    assert event.additional_kwargs["interaction"]["action"] == action
+    assert not any(isinstance(item, SystemMessage) for item in history)
+    # The instruction is turn-scoped, not stored; it reaches the model prompt.
     assert any(
-        isinstance(item, SystemMessage)
-        and "[interaction]" in item.content
-        and needle in item.content
-        and "The old answer" in item.content
-        and item.additional_kwargs["interaction"]["action"] == action
-        for item in history
+        needle in str(message.content)
+        for prompt in context.bot_llm.received
+        for message in prompt
+        if isinstance(message, SystemMessage)
     )
-    assert not any(isinstance(item, HumanMessage) for item in history)
-    # The synthetic event did not become a user message or a Telegram reply target.
+    # The synthetic event did not become a Telegram reply target.
     assert message.message_id == 60
+    # The clicked row is one-shot: it is removed before the follow-up runs.
+    assert message.calls_to("edit_reply_markup")[-1][1]["reply_markup"] is None
 
 
 async def test_delete_removes_only_the_registered_button_message(make_context, recording_message):
     context = make_context()
     message = callback_message(recording_message, message_id=70)
-    state = state_for(actions=(InteractionAction("Delete", "delete"),), message_id=60)
+    state = state_for(
+        actions=(InteractionAction("Delete", "delete"),),
+        message_id=70,
+        message_ids=[60, 70],
+    )
     registry = store(context, state)
     update = callback_update(message, encode_callback(state.token, 0))
 
     await handle_interaction_callback(update, context)
 
-    context.bot.delete_message.assert_awaited_once_with(chat_id=1, message_id=60)
+    context.bot.delete_message.assert_has_awaits(
+        [
+            call(chat_id=1, message_id=60),
+            call(chat_id=1, message_id=70),
+        ]
+    )
     assert len(registry) == 0
     update.callback_query.answer.assert_awaited_once_with(DELETED_TEXT, show_alert=False)
+    assert any(
+        "message_deleted" in item.content and "[60, 70]" in item.content for item in context.chat_message_history
+    )
 
 
 @pytest.mark.parametrize(
@@ -475,7 +511,7 @@ async def test_a_failed_delete_is_toasted_and_keeps_the_state(make_context, reco
     context = make_context()
     context.bot.delete_message = AsyncMock(side_effect=error)
     message = callback_message(recording_message, message_id=70)
-    state = state_for(actions=(InteractionAction("Delete", "delete"),), message_id=60)
+    state = state_for(actions=(InteractionAction("Delete", "delete"),), message_id=70)
     registry = store(context, state)
     update = callback_update(message, encode_callback(state.token, 0))
 
@@ -498,6 +534,62 @@ async def test_delete_without_a_known_message_id_reports_failure(make_context, r
     assert len(registry) == 1
 
 
+async def test_delete_is_limited_to_the_person_who_asked(make_context, recording_message):
+    context = make_context()
+    message = callback_message(recording_message, message_id=70)
+    state = state_for(
+        actions=(InteractionAction("Delete", "delete"),),
+        message_id=70,
+        source_user_id=99,
+    )
+    store(context, state)
+    update = callback_update(message, encode_callback(state.token, 0), user_id=98)
+
+    await handle_interaction_callback(update, context)
+
+    context.bot.delete_message.assert_not_awaited()
+    update.callback_query.answer.assert_awaited_once_with(
+        "Only the person who asked can delete this reply.", show_alert=True
+    )
+
+
+async def test_button_actions_are_rate_limited_per_user(make_context, recording_message, make_settings, monkeypatch):
+    context = make_context(settings=make_settings(interaction_cooldown_sec=30))
+    run = AsyncMock()
+    monkeypatch.setattr("sector_ai.agent.run_agent", run)
+    message = callback_message(recording_message, message_id=70)
+    state = state_for(
+        actions=(InteractionAction("More", "more"),),
+        message_id=70,
+        source_user_id=99,
+    )
+    store(context, state)
+    data = encode_callback(state.token, 0)
+
+    first = callback_update(message, data, user_id=99)
+    await handle_interaction_callback(first, context)
+    second = callback_update(message, data, user_id=99)
+    await handle_interaction_callback(second, context)
+
+    assert run.await_count == 1
+    second.callback_query.answer.assert_awaited_once_with(
+        "Please wait a moment before pressing another button.", show_alert=True
+    )
+
+
+async def test_buttons_from_before_clear_expire(make_context, recording_message):
+    context = make_context()
+    context.conversation_data["interaction_generation"] = 1
+    message = callback_message(recording_message, message_id=70)
+    state = state_for(message_id=70, generation=0)
+    store(context, state)
+    update = callback_update(message, encode_callback(state.token, 0))
+
+    await handle_interaction_callback(update, context)
+
+    update.callback_query.answer.assert_awaited_once_with(EXPIRED_TEXT, show_alert=True)
+
+
 # --- Markup on delivered replies ---
 
 
@@ -509,11 +601,12 @@ async def test_default_buttons_go_on_the_first_send_and_the_final_edit(make_cont
     response = await handle_streaming_response(context, reply, aiter_chunks(chunks("alpha", " ", "beta")), "Chat")
 
     assert response == "alpha beta"
-    first = source.calls_to("reply_text")[-1][1]
-    final = source.calls_to("edit_text")[-1][1]
-    assert first["reply_markup"].inline_keyboard[0][0].text == "More"
-    assert final["reply_markup"].inline_keyboard[0][0].text == "More"
-    token = parse_callback(first["reply_markup"].inline_keyboard[0][0].callback_data)[0]
+    assert "reply_markup" not in source.calls_to("reply_text")[-1][1]
+    assert "reply_markup" not in source.calls_to("edit_text")[-1][1]
+    markup = context.bot.edit_message_reply_markup.await_args.kwargs["reply_markup"]
+    assert markup.inline_keyboard[0][0].text == "More"
+    assert context.bot.edit_message_reply_markup.await_args.kwargs["message_id"] == 50
+    token = parse_callback(markup.inline_keyboard[0][0].callback_data)[0]
     stored = interaction_registry(context).get(token)
     assert stored is not None
     assert stored.message_id == 50
@@ -536,8 +629,9 @@ async def test_draft_previews_carry_no_markup_but_the_final_send_does(make_conte
 
     assert context.bot.send_message_draft.await_count >= 1
     assert all("reply_markup" not in call.kwargs for call in context.bot.send_message_draft.await_args_list)
-    final = source.calls_to("reply_text")[-1][1]
-    assert final["reply_markup"].inline_keyboard[0][1].text == "Explain"
+    assert "reply_markup" not in source.calls_to("reply_text")[-1][1]
+    markup = context.bot.edit_message_reply_markup.await_args.kwargs["reply_markup"]
+    assert markup.inline_keyboard[0][1].text == "Explain"
 
 
 async def test_only_the_first_part_of_a_long_reply_gets_buttons(make_context, recording_message, make_settings):
@@ -548,8 +642,10 @@ async def test_only_the_first_part_of_a_long_reply_gets_buttons(make_context, re
     response = await handle_streaming_response(context, reply, aiter_chunks(chunks("x" * 5000)), "Chat")
 
     assert response == "x" * 5000
-    assert source.calls_to("reply_text")[0][1]["reply_markup"] is not None
+    assert "reply_markup" not in source.calls_to("reply_text")[0][1]
     assert "reply_markup" not in context.bot.send_message.await_args.kwargs
+    # The keyboard goes on the last delivered part, not the first.
+    assert context.bot.edit_message_reply_markup.await_args.kwargs["message_id"] == 0
 
 
 async def test_reply_buttons_can_be_disabled(make_context, recording_message, make_settings):
@@ -638,9 +734,10 @@ async def test_a_plain_text_retry_keeps_model_requested_buttons(make_context, ma
     assert response == "**bold**"
     assert len(source.calls) == 2
     assert source.calls[0][1]["entities"]
-    assert "reply_markup" in source.calls[0][1]
+    assert "reply_markup" not in source.calls[0][1]
     assert source.calls[1][1]["entities"] is None
-    assert [button.text for button in source.calls[1][1]["reply_markup"].inline_keyboard[0]] == ["Again"]
+    markup = context.bot.edit_message_reply_markup.await_args.kwargs["reply_markup"]
+    assert [button.text for button in markup.inline_keyboard[0]] == ["Again"]
     assert take_pending_actions(context) is None
 
 
@@ -652,7 +749,7 @@ async def test_model_requested_buttons_override_the_default_row(make_context, re
 
     await handle_streaming_response(context, reply, aiter_chunks(chunks("Hello")), "Chat")
 
-    markup = source.calls_to("reply_text")[-1][1]["reply_markup"]
+    markup = context.bot.edit_message_reply_markup.await_args.kwargs["reply_markup"]
     assert [button.text for button in markup.inline_keyboard[0]] == ["Again"]
     assert take_pending_actions(context) is None
 
@@ -667,7 +764,7 @@ async def test_model_requested_buttons_still_work_when_defaults_are_off(make_con
 
     await handle_streaming_response(context, reply, aiter_chunks(chunks("Hello")), "Chat")
 
-    markup = source.calls_to("reply_text")[-1][1]["reply_markup"]
+    markup = context.bot.edit_message_reply_markup.await_args.kwargs["reply_markup"]
     assert [button.text for button in markup.inline_keyboard[0]] == ["Again"]
     assert take_pending_actions(context) is None
 
@@ -691,6 +788,16 @@ def test_offer_actions_tool_schema_is_strict(make_context, make_update):
     assert buttons["items"]["required"] == ["label", "action"]
     assert buttons["items"]["additionalProperties"] is False
     assert buttons["items"]["properties"]["action"]["enum"] == ["more", "explain", "again", "delete"]
+
+
+def test_button_validation_forces_delete_labels_and_rejects_injected_text():
+    [delete] = validate_actions([{"label": "More info", "action": "delete"}])
+    assert delete.label == "Delete"
+
+    with pytest.raises(ValueError, match="single line"):
+        validate_actions([{"label": "More", "action": "more", "prompt": "one\ntwo"}])
+    with pytest.raises(ValueError, match="formatting"):
+        validate_actions([{"label": "\u202eMore", "action": "more"}])
 
 
 async def test_offer_actions_stages_valid_buttons_without_sending(make_context, make_update):
@@ -742,7 +849,7 @@ async def test_offer_actions_in_a_real_turn_attaches_the_buttons(make_context, m
 
     await run_agent(update, context, force=True)
 
-    markup = update.message.calls_to("reply_text")[-1][1]["reply_markup"]
+    markup = context.bot.edit_message_reply_markup.await_args.kwargs["reply_markup"]
     assert [button.text for button in markup.inline_keyboard[0]] == ["Again"]
     assert take_pending_actions(context) is None
 

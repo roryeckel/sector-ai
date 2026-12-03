@@ -274,6 +274,10 @@ class RecordingMessage:
         self._record("edit_text", (text,), kwargs)
         return self
 
+    async def edit_reply_markup(self, reply_markup=None, **kwargs):
+        self._record("edit_reply_markup", (), {"reply_markup": reply_markup, **kwargs})
+        return self
+
     async def delete(self):
         self._record("delete", (), {})
 
@@ -591,6 +595,7 @@ def make_application(settings, model=None, bot_id: int = 42, username: str = "te
             get_me=get_me,
             send_message=AsyncMock(return_value=SimpleNamespace(message_id=0)),
             send_message_draft=AsyncMock(return_value=True),
+            edit_message_reply_markup=AsyncMock(),
             delete_message=AsyncMock(),
             set_message_reaction=AsyncMock(return_value=True),
             set_my_commands=AsyncMock(return_value=True),

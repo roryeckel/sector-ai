@@ -13,13 +13,16 @@ from telegram.error import BadRequest, NetworkError
 
 from sector_ai import speech as speech_module
 from sector_ai.capabilities import builtin_tools, deliver_voice
+from sector_ai.prompts import agent_system_prompt
 from sector_ai.speech import (
     SpeechAudio,
     SpeechError,
     _read_response_audio,
     _retry_after_seconds,
     _retry_delay,
+    _sniff_audio,
     convert_to_voice,
+    pcm_to_wav,
     speak_cmd,
     speech_enabled,
     speech_url,
@@ -728,3 +731,80 @@ async def test_neither_the_endpoint_nor_the_key_reaches_the_error_or_logs(make_s
     assert "secret-key" not in str(info.value)
     assert not any("speak.example" in record.getMessage() for record in caplog.records)
     assert not any("secret-key" in record.getMessage() for record in caplog.records)
+
+
+def test_audio_containers_are_identified_from_bytes():
+    assert _sniff_audio(b"OggS....") == "opus"
+    assert _sniff_audio(b"ID3....") == "mp3"
+    assert _sniff_audio(b"\xff\xfb....") == "mp3"
+    assert _sniff_audio(b"....ftypM4A ") == "m4a"
+    assert _sniff_audio(b"RIFF....WAVE") == "wav"
+    assert _sniff_audio(b"fLaC....") == "flac"
+    assert _sniff_audio(b"\x1aE\xdf\xa3....") == "webm"
+    assert _sniff_audio(b"junk") is None
+
+
+async def test_a_generic_content_type_is_checked_for_a_real_container(make_settings, monkeypatch):
+    settings = make_settings(**ENABLED)
+    requests = []
+    use_transport(monkeypatch, canned([audio_response(b"not-a-container", None)], requests))
+
+    with pytest.raises(SpeechError, match="response is not audio"):
+        await synthesize("Hello", settings)
+
+    use_transport(
+        monkeypatch,
+        canned([audio_response(b"\x1aE\xdf\xa3webm-bytes", None)], requests),
+    )
+    audio = await synthesize("Hello", settings)
+    assert audio.format == "webm"
+
+
+async def test_pcm_is_wrapped_as_a_playable_wav_when_ffmpeg_is_missing(voice_context, make_update, monkeypatch):
+    context = voice_context("unused", speech_format="pcm")
+    update = make_update(text="speak", message_id=11)
+    tool = send_voice_tool(update, context)
+    use_transport(monkeypatch, canned([audio_response(b"\x00\x00\x01\x00", "audio/pcm")], []))
+    monkeypatch.setattr("sector_ai.capabilities.find_ffmpeg", lambda settings: None)
+
+    result = await tool.invoke({"text": "Hello"})
+
+    assert result["status"] == "delivered"
+    assert result["format"] == "wav"
+    assert result["sent_as"] == "audio"
+    [(args, kwargs)] = update.message.calls_to("reply_audio")
+    assert kwargs["filename"] == "voice.wav"
+    assert kwargs["audio"].getvalue().startswith(b"RIFF")
+    assert b"WAVE" in kwargs["audio"].getvalue()[:16]
+
+
+def test_pcm_to_wav_uses_the_standard_header():
+    data = pcm_to_wav(b"\x00\x00\x01\x00")
+    assert data.startswith(b"RIFF")
+    assert data[8:12] == b"WAVE"
+
+
+async def test_a_deleted_reply_target_falls_back_to_an_unquoted_send(voice_context, make_update):
+    context = voice_context("unused")
+    update = make_update(text="speak", message_id=11)
+    accepted = SimpleNamespace(message_id=12, voice=SimpleNamespace(duration=1.0))
+    update.message.reply_voice = AsyncMock(side_effect=[BadRequest("message to be replied not found"), accepted])
+
+    result = await deliver_voice(SpeechAudio(b"OggS", "opus", "audio/ogg"), "Hello", update, context)
+
+    assert result["status"] == "delivered"
+    assert update.message.reply_voice.await_count == 2
+    assert update.message.reply_voice.await_args.kwargs["do_quote"] is False
+
+
+def test_the_voice_tool_timeout_covers_synthesis_and_conversion(voice_context, make_update):
+    context = voice_context("unused")
+    update = make_update(text="speak", message_id=11)
+    tool = send_voice_tool(update, context)
+
+    assert tool.timeout >= context.settings.speech_timeout * 2
+
+
+def test_the_agent_prompt_mentions_speech_only_when_configured():
+    assert "send_voice" not in agent_system_prompt()
+    assert "send_voice" in agent_system_prompt(speech=True)

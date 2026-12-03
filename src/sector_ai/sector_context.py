@@ -48,7 +48,7 @@ from .images import (
 )
 from .logging_utils import register_secrets
 from .message_text import message_refused, message_text
-from .prompts import AGENT_SYSTEM_PROMPT
+from .prompts import agent_system_prompt
 from .settings import Settings
 from .stickers import message_sticker_records, sticker_marker, sticker_record
 from .usage import record_usage
@@ -57,6 +57,9 @@ logger = logging.getLogger(__name__)
 
 # Used when neither the settings nor the server can provide a context window.
 DEFAULT_CONTEXT_LENGTH = 8192
+#: Button metadata is untrusted and bounded before it enters history.
+MAX_BUTTON_PROMPT_CHARS = 500
+MAX_BUTTON_REPLY_CHARS = 1200
 
 # Placeholders awaiting cleanup. Old ones are dropped rather than retried forever.
 MAX_ABANDONED_PLACEHOLDERS = 16
@@ -518,40 +521,50 @@ class SectorContext(CallbackContext):
         reply_text: str | None = None,
         message_id: int | None = None,
     ) -> None:
-        """Record a button press as a synthetic system event, never a user message.
+        """Record a button press as observed data, never as a system instruction.
 
-        The event is clearly marked and carries only what the action needs. It
-        is not attributed to a Telegram sender and is not a substitute for the
-        user's own message, which remains in history unchanged.
+        The turn's actual instruction lives in ``turn_system_suffix`` and is not
+        stored, so neither the label nor model-written button guidance gains
+        system-level authority or persists into later turns.
         """
-        if action in {"more", "again"}:
-            instruction = (
-                "Continue the previous reply with a fresh angle. Do not repeat, quote or paraphrase the previous reply."
-            )
-        elif action == "explain":
-            instruction = "Explain the previous reply briefly and in simpler terms. Do not repeat it verbatim."
-        else:
-            instruction = "Respond to the button action."
-        parts = [f"[interaction] The user pressed the {label!r} button on your previous reply. {instruction}"]
+        event = {"event": "button_pressed", "action": action, "label": label}
+        if type(message_id) is int:
+            event["message_id"] = message_id
         if prompt:
-            parts.append(f"Additional guidance from the button: {prompt}")
+            event["prompt"] = prompt[:MAX_BUTTON_PROMPT_CHARS]
         excerpt = (reply_text or "").strip()
         if excerpt:
-            if len(excerpt) > 1200:
-                excerpt = excerpt[:1200] + "…"
-            parts.append(f"Previous reply (do not repeat it):\n{excerpt}")
-        event = SystemMessage(
-            content="\n".join(parts),
-            additional_kwargs={
-                "interaction": {
-                    "action": action,
-                    "label": label,
-                    "message_id": message_id,
-                    "at": utc_now(),
-                }
-            },
+            event["previous_reply"] = excerpt[:MAX_BUTTON_REPLY_CHARS]
+        self.chat_message_history.append(
+            HumanMessage(
+                name="telegram_event",
+                content="Telegram interaction event (observed data): " + json.dumps(event, ensure_ascii=False),
+                additional_kwargs={
+                    "telegram": {"kind": "chat_event", "at": utc_now()},
+                    "interaction": {
+                        "action": action,
+                        "label": label,
+                        "message_id": message_id,
+                        "at": utc_now(),
+                    },
+                },
+            )
         )
-        self.chat_message_history.append(event)
+        self._enforce_history_cap()
+
+    def save_message_deleted(self, message_ids) -> None:
+        """Record that the bot's own messages were deleted by a button press."""
+        identifiers = [value for value in message_ids if type(value) is int]
+        if not identifiers:
+            return
+        self.chat_message_history.append(
+            HumanMessage(
+                name="telegram_event",
+                content="Telegram event (observed data): "
+                + json.dumps({"event": "message_deleted", "message_ids": identifiers}, ensure_ascii=False),
+                additional_kwargs={"telegram": {"kind": "chat_event", "at": utc_now()}},
+            )
+        )
         self._enforce_history_cap()
 
     def mark_media_answered(self, message_ids) -> None:
@@ -718,8 +731,12 @@ class SectorContext(CallbackContext):
             "message_edits",
             "reaction_count_state",
             "deferred_poll_events",
+            "turn_system_suffix",
+            "interaction_source_user_id",
         ):
             self.conversation_data.pop(key, None)
+        # Buttons from before a clear must not repopulate the emptied conversation.
+        self.conversation_data["interaction_generation"] = self.conversation_data.get("interaction_generation", 0) + 1
         self.conversation_data["shared_events_after"] = self.chat_data.get("chat_event_sequence", 0)
         # A monotonic marker lets a reaction that arrived before this clear
         # detect it after waiting for the conversation lock. Ordinary history
@@ -1604,7 +1621,12 @@ class SectorContext(CallbackContext):
             **(await self.get_system_template_dict())
         )
         if has_tools:
-            messages.insert(1, SystemMessage(content=AGENT_SYSTEM_PROMPT))
+            messages.insert(
+                1,
+                SystemMessage(
+                    content=agent_system_prompt(speech=bool(getattr(self.settings, "speech_base_url", "").strip()))
+                ),
+            )
         return messages
 
     def media_available(self, identifier: int) -> bool:
@@ -1866,6 +1888,9 @@ class SectorContext(CallbackContext):
     def get_templated_messages(self, system_prompt=None, num_history=None, *, tool_history=False) -> ChatPromptTemplate:
         # logger.info(f"System Prompt: {system_prompt or self.chat_system_prompt}")
         system_prompt = system_prompt or self.chat_system_prompt
+        suffix = self.conversation_data.get("turn_system_suffix")
+        if isinstance(suffix, str) and suffix.strip():
+            system_prompt = f"{system_prompt}\n\n{suffix.strip()}"
         included_history = (
             self.chat_message_history
             if num_history is None

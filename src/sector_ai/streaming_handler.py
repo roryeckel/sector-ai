@@ -79,12 +79,13 @@ class LazyReply:
         self.context = context
         self.source = source
         self.message = message
-        #: Inline keyboard sent with the first real message and its final edit.
+        #: Inline keyboard attached after the final text, never during a preview.
         self.reply_markup = reply_markup
-        #: Called once, immediately before the first real send, to build the
-        #: keyboard and store its callback state. A failed send discards it.
+        #: Builds the keyboard after delivery, so its state exists only then.
         self.markup_factory = markup_factory
         self.prepared_markup = None
+        #: Every real message this reply posted, first part through last.
+        self.part_messages: list = []
         #: A visible answer reached the chat, as opposed to a status notice.
         self.delivered = message is not None and bool(getattr(message, "text", None))
         #: The last streamed response was not fully delivered. Its text must not
@@ -160,10 +161,8 @@ class LazyReply:
             return self._draft_unavailable(error)
         return True
 
-    async def _reply(self, text: str, entities: list[MessageEntity] | None = None, reply_markup=None):
+    async def _reply(self, text: str, entities: list[MessageEntity] | None = None):
         kwargs = {"entities": entities}
-        if reply_markup is not None:
-            kwargs["reply_markup"] = reply_markup
         try:
             return await self.source.reply_text(text, **kwargs)
         except BadRequest as error:
@@ -176,49 +175,50 @@ class LazyReply:
             return await self.source.reply_text(text, **kwargs)
 
     def _discard_markup(self) -> None:
-        """Drop keyboard state whose first real send never reached Telegram."""
+        """Drop keyboard state whose message or markup edit never reached Telegram."""
         if self.prepared_markup is not None:
             self.prepared_markup.discard()
             self.prepared_markup = None
         self.reply_markup = None
 
-    def _prepare_markup(self, *, delivered: bool) -> None:
-        if not delivered or self.reply_markup is not None or self.markup_factory is None:
+    async def attach_markup(self, text: str) -> None:
+        """Attach the keyboard to the last delivered part, after streaming ends."""
+        if self.reply_markup is not None or self.markup_factory is None:
             return
         prepared = self.markup_factory()
-        if prepared is not None:
-            self.prepared_markup = prepared
-            self.reply_markup = prepared.markup
-
-    def record_markup_reply_text(self, text: str) -> None:
-        """Remember the delivered text for a More/Explain follow-up."""
-        if self.prepared_markup is not None:
-            self.prepared_markup.record_reply_text(text)
+        if prepared is None:
+            return
+        self.prepared_markup = prepared
+        self.reply_markup = prepared.markup
+        target = self.part_messages[-1] if self.part_messages else self.message
+        if target is None or type(getattr(target, "message_id", None)) is not int:
+            self._discard_markup()
+            return
+        prepared.record_messages(self.part_messages or [target])
+        prepared.record_reply_text(text)
+        try:
+            await self.context.bot.edit_message_reply_markup(
+                chat_id=self.chat_id,
+                message_id=target.message_id,
+                reply_markup=prepared.markup,
+            )
+        except TelegramError as error:
+            # Buttons are optional; a failed markup edit must not turn a
+            # delivered reply into a failed one.
+            logger.warning("Could not attach reply buttons: %s", error)
+            self._discard_markup()
 
     async def _write_real(self, text: str, entities: list[MessageEntity] | None, *, delivered: bool = True):
-        first_send = self.message is None
-        self._prepare_markup(delivered=delivered)
         if self.message is not None:
-            kwargs = {"entities": entities}
-            if self.reply_markup is not None:
-                kwargs["reply_markup"] = self.reply_markup
-            result = await self.message.edit_text(text, **kwargs)
+            result = await self.message.edit_text(text, entities=entities)
             if delivered:
                 self.delivered = True
             return result
-        try:
-            sent = await self._reply(text, entities, self.reply_markup)
-        except Exception:
-            if first_send:
-                self._discard_markup()
-            raise
+        sent = await self._reply(text, entities)
         if sent is None:
-            if first_send:
-                self._discard_markup()
             return sent
         self.message = sent
-        if self.prepared_markup is not None:
-            self.prepared_markup.record_message(sent)
+        self.part_messages.append(sent)
         if delivered:
             self.delivered = True
         self.context.remember_sent(sent)
@@ -308,12 +308,15 @@ async def handle_streaming_response(
                     return None
                 actions = DEFAULT_ACTIONS
             source_user = getattr(reply.source, "from_user", None)
+            source_user_id = context.conversation_data.get("interaction_source_user_id")
+            if type(source_user_id) is not int:
+                source_user_id = getattr(source_user, "id", None)
             prepared = prepare_markup(
                 context,
                 chat_id=reply.chat_id,
                 message_thread_id=reply.message_thread_id,
                 actions=actions,
-                source_user_id=getattr(source_user, "id", None),
+                source_user_id=source_user_id,
                 restore_pending=custom is not None,
             )
             if prepared is None and custom is not None:
@@ -420,7 +423,7 @@ async def handle_streaming_response(
             return False
         return True
 
-    async def send_part(text: str, entities) -> bool:
+    async def send_part(text: str, entities):
         """Send one continuation message; formatting is dropped if Telegram rejects it."""
         kwargs = {"chat_id": reply.chat_id, "text": text, "entities": entities}
         thread_id = reply.message_thread_id
@@ -441,9 +444,10 @@ async def handle_streaming_response(
             logger.warning("Telegram rejected formatted text (%s); falling back to plain", error)
             return await send_part(text, None)
         if sent is None:
-            return False
+            return None
         context.remember_sent(sent)
-        return True
+        reply.part_messages.append(sent)
+        return sent
 
     async def deliver_final() -> bool:
         """Post or edit the reply with the first message, then send the rest."""
@@ -469,14 +473,15 @@ async def handle_streaming_response(
         # not put it back.
         final_edit_ok = True
         delivered_parts.append(text)
-        reply.record_markup_reply_text(text)
         mark_reply_delivered(context)
 
         for text, entities in chunks[1:]:
-            if not await send_part(text, telegram_entities(entities) if entities_ok else None):
+            sent = await send_part(text, telegram_entities(entities) if entities_ok else None)
+            if not sent:
                 logger.error("%s could not deliver every message part", log_prefix)
                 return False
             delivered_parts.append(text)
+        await reply.attach_markup(strip_internal_envelope(response))
         return True
 
     settled = False

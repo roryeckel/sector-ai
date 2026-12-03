@@ -116,45 +116,47 @@ The callback data is `sector:<random token>:<index>`. The token is generated
 with `secrets`, never derived from a chat, user, message or prompt, and the
 whole value stays under Telegram's 64-byte limit. The token maps, in a
 process-local registry in `bot_data`, to the stored chat, forum topic, message
-and action list. `SECTOR_AI_INTERACTION_TTL_SEC` (default 86400) expires an
+and action list. `SECTOR_AI_INTERACTION_TTL_SEC` (default 86400, capped at
+172800 because Telegram hides callbacks older than about 48 hours) expires an
 entry and `SECTOR_AI_INTERACTION_MAX` (default 512) evicts the oldest entry at
 the cap. The registry is not persisted: after a restart, old buttons expire
 with the "These buttons expired. Ask again." alert. A callback cannot choose
-a different action index or prompt; it is rejected if its message's chat or
-forum topic differs from the stored state. The message ID is recorded after a
-successful send for deletion and follow-up context, but is not the security
-boundary. The interaction handler is registered before the `/models` callback,
-so the picker keeps every non-`sector:` callback.
+a different action index or prompt; it is rejected if its message's chat,
+forum topic, message ID or `/clear` generation differs from the stored state.
+The interaction handler is registered before the `/models` callback, so the
+picker keeps every non-`sector:` callback.
 
 The callback is answered before any model work. Repeated deliveries of the
 same `(token, index)` while it is in flight are ignored, so a double click
-does not run a follow-up twice. `delete` removes only the bot message carrying
-the buttons (the stored message ID, not whatever message the callback names),
-then discards the state; its toast reports success or failure. A failed delete
-leaves the state for a later attempt.
+does not run a follow-up twice. Presses share a per-user, per-chat cooldown
+(`SECTOR_AI_INTERACTION_COOLDOWN_SEC`, default 2 seconds; 0 disables it).
+Every follow-up action removes the clicked keyboard before running, so one
+button press cannot chain indefinitely. `delete` is allowed only for the user
+who asked for the reply that carries the buttons, removes every recorded part
+of a split reply, and records a `message_deleted` observed event. Its toast
+reports success or failure; a failed delete leaves the state for a later try.
 
 `more` and `again` run a real follow-up agent turn through the normal graph,
 with the conversation lock, retained chat/topic history, tools, streaming and
 timeouts. `explain` runs the same path with a brief-explanation instruction.
-The prompt asks for a fresh angle and forbids repeating the prior reply; an
-optional button prompt is included as additional guidance. The reply is sent
-as a reply to the button message, so it stays in the same chat and topic. Each
-click appends a clearly marked `SystemMessage` interaction event with
-`additional_kwargs["interaction"]` (action, label, prior message ID and time)
-and an excerpt of the delivered reply. It is not a fake user message and is
-not attributed to a Telegram sender; the original user message remains
-unchanged. The follow-up's own reply can carry another default or model-chosen
-keyboard.
+`again` asks for a genuinely different answer rather than a continuation. The
+press is recorded as an untrusted `HumanMessage` observed event (name
+`telegram_event`) carrying the action, label, message ID and a bounded excerpt;
+the instruction itself is a turn-scoped system-prompt suffix and is never
+stored in history. This keeps model-written labels and prompts out of the
+system role and avoids a mid-conversation `SystemMessage` that some chat
+templates reject. The reply is sent as a reply to the button message, so it
+stays in the same chat and topic; the follow-up's own reply can carry another
+default or model-chosen keyboard.
 
-Markup is threaded through `LazyReply` and `handle_streaming_response`. The
-keyboard is created, and its state stored, immediately before the first real
-send; the first text message or final edit carries it, a draft preview does
-not (the final draft delivery does), and a long reply puts it only on its
-first part. A turn that delivers no text attaches nothing. If formatting is
-rejected and the text is retried plainly, model-requested buttons are restored
-and retried with it. If the first real send fails, the callback state is
-discarded so no unreachable buttons remain; a status or error notice is never
-given a keyboard.
+Markup is attached only after streaming ends, by editing the last delivered
+part's reply markup. No preview carries buttons, a draft final delivery gets
+them once, and a long reply puts them on its last part. The registry stores
+every part's message ID so delete can remove the whole reply. A turn that
+delivers no text attaches nothing. If formatting is rejected, the plain retry
+is delivered first and the model-requested keyboard is attached afterwards; if
+the markup edit fails, the reply remains delivered and the button state is
+discarded.
 
 ## Time, metadata, events, and engagement
 
@@ -731,18 +733,18 @@ The bot POSTs JSON to `{base_url}/audio/speech` (a missing `/v1` is added) with
 `model`, `input`, `voice` and `response_format`. `instructions` is included only
 when `SECTOR_AI_SPEECH_INSTRUCTIONS` is nonempty, so a compatible server that
 does not understand the field never receives it. The API key is optional: with
-no key, no `Authorization` header is sent at all. A response must be nonempty,
-must not exceed 20 MB, and must have an audio (or generic binary) content type;
-an empty or non-audio body is rejected before any Telegram send. The
-`Content-Type` decides the real format when the server ignores
-`response_format`. `opus` (OGG/Opus, Telegram's native voice-note format) and
-`mp3` are sent directly with `sendVoice`; `audio/mp4`/`m4a` is also treated as
-voice-compatible. Other formats are converted to mono OGG/Opus through ffmpeg
-(`SECTOR_AI_FFMPEG_PATH`, shared with the GIF sampler) when it is available; if
-ffmpeg is missing or conversion fails, the original bytes are sent with
-`sendAudio` and an extension-derived filename, so the reply is not lost.
-Conversion happens before the side-effect marker is set; only the Telegram send
-can make delivery uncertain.
+no key, no `Authorization` header is sent at all. A response must be nonempty
+and must not exceed 20 MB; a generic content type is accepted only when the
+first bytes identify a real container. An empty, non-audio or unrecognized body
+is rejected before any Telegram send. `Content-Type` is a hint, but the Ogg,
+MP3, M4A, WAV, FLAC and WebM signatures decide the real format. `opus`
+(OGG/Opus, Telegram's native voice-note format), `mp3` and `m4a` are sent
+directly with `sendVoice`. Other formats are converted to mono OGG/Opus through
+ffmpeg (`SECTOR_AI_FFMPEG_PATH`, shared with the GIF sampler) when it is
+available; if ffmpeg is missing or conversion fails, the bytes are sent with
+`sendAudio`. Headerless PCM is first wrapped in a WAV container so the fallback
+is playable. Conversion happens before the side-effect marker is set; only the
+Telegram send can make delivery uncertain.
 
 One bounded retry follows a network error, a 429 (honoring a `Retry-After` of up
 to 30 seconds) and a 5xx; every other 4xx (an auth failure, an unknown model or
@@ -750,7 +752,8 @@ voice, a rejected format) is final. The whole call — including the retry wait 
 is bounded by `SECTOR_AI_SPEECH_TIMEOUT`. Text is capped at
 `SECTOR_AI_SPEECH_MAX_CHARS` (2,000 characters by default, 4,096 at most) and
 the tool schema advertises the same bound; a tool call over it is rejected
-before synthesis. `send_voice` has no ffmpeg requirement for `opus` or `mp3`.
+before synthesis. `send_voice` has no ffmpeg requirement for `opus` or `mp3`,
+and its tool timeout includes room for synthesis, conversion and upload.
 A successful receipt names the message ID (with the usual Telegram references),
 model, voice, format, duration when Telegram reports one, and the spoken text,
 and says the audio is already delivered, so the model does not repeat the words
@@ -969,12 +972,14 @@ marker is set, so a synthesis or conversion failure is an ordinary error that
 changes nothing in Telegram and may be retried with corrected text. Only the
 `sendVoice`/`sendAudio` call can make delivery uncertain. An uncertain voice
 send is never retried automatically; the receipt says so. A voice note whose
-format Telegram cannot take directly falls back to `sendAudio` with the raw
-bytes when ffmpeg is unavailable or fails, so ffmpeg is never required to send
-a reply. Empty, non-audio or oversized speech responses are rejected before
-delivery. `/speak` records the request and a `[voice note: ...]` reply in
-history; the tool path records its self-describing result as the tool result.
-Neither the endpoint nor the key appears in an error, receipt or log.
+format Telegram cannot take directly falls back to `sendAudio`, and headerless
+PCM is wrapped as WAV first, so ffmpeg is never required to send a playable
+reply. Empty, non-audio or oversized speech responses are rejected before
+delivery. A media send whose reply target was deleted is retried without the
+reply, like `LazyReply` does for text. `/speak` records the request and a
+`[voice note: ...]` reply in history; the tool path records its self-describing
+result as the tool result. Errors never name the endpoint or key, although the
+HTTP client may log request URLs at INFO as it does for transcription.
 
 Once the bot decides to respond (never while it is still deciding whether to),
 the chat shows Telegram's typing indicator until the turn ends. No placeholder

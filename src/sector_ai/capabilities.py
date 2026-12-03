@@ -43,6 +43,7 @@ from .speech import (
     SpeechAudio,
     SpeechError,
     convert_to_voice,
+    pcm_to_wav,
     speech_enabled,
     speech_filename,
     synthesize,
@@ -729,7 +730,9 @@ async def deliver_file(filename: str, mime_type: str, content: str, update, cont
     }
     context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
     try:
-        sent = await update.effective_message.reply_document(
+        sent = await reply_media(
+            update.effective_message,
+            "reply_document",
             filename=filename,
             document=BytesIO(content.encode("utf-8")),
         )
@@ -842,6 +845,19 @@ def send_file_tool(update, context) -> AgentTool:
     )
 
 
+async def reply_media(message, method: str, **kwargs):
+    """Call a PTB reply shortcut, retrying unquoted when the target is gone."""
+    try:
+        return await getattr(message, method)(**kwargs)
+    except BadRequest as error:
+        text = str(error).lower()
+        if "replied not found" not in text and "reply message not found" not in text:
+            raise
+        logger.warning("Reply target was deleted; sending media without a reply")
+        kwargs["do_quote"] = False
+        return await getattr(message, method)(**kwargs)
+
+
 async def deliver_voice(
     audio: SpeechAudio,
     text: str,
@@ -878,6 +894,10 @@ async def deliver_voice(
                 logger.warning("Voice conversion failed: %s", type(error).__name__)
             else:
                 data, audio_format = converted, "opus"
+        if audio_format == "pcm":
+            # Raw PCM has no container; wrap it so the fallback is playable.
+            data = pcm_to_wav(data)
+            audio_format = "wav"
         if audio_format not in VOICE_COMPATIBLE_FORMATS:
             sent_as = "audio"
     result = {
@@ -894,9 +914,9 @@ async def deliver_voice(
     context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
     try:
         if sent_as == "voice":
-            sent = await update.effective_message.reply_voice(voice=BytesIO(data), filename=filename)
+            sent = await reply_media(update.effective_message, "reply_voice", voice=BytesIO(data), filename=filename)
         else:
-            sent = await update.effective_message.reply_audio(audio=BytesIO(data), filename=filename)
+            sent = await reply_media(update.effective_message, "reply_audio", audio=BytesIO(data), filename=filename)
     except asyncio.CancelledError:
         # Persist this before propagating a run-level timeout/cancellation.
         result.update(status="delivery_uncertain", error="Delivery was interrupted; do not automatically resend.")
@@ -987,6 +1007,10 @@ def send_voice_tool(update, context) -> AgentTool:
             return {"status": "error", "error": f"Speech synthesis failed ({error})."}
         return await deliver_voice(audio, text, update, context)
 
+    tool_timeout = max(
+        float(context.settings.tool_timeout),
+        float(context.settings.speech_timeout) * 2 + 30.0,
+    )
     return AgentTool(
         "send_voice",
         (
@@ -1007,7 +1031,7 @@ def send_voice_tool(update, context) -> AgentTool:
             "additionalProperties": False,
         },
         invoke,
-        context.settings.tool_timeout,
+        tool_timeout,
         marks_side_effects=True,
     )
 
@@ -1238,7 +1262,7 @@ async def deliver_sticker(
     # From here a timeout may mean Telegram got it; before, nothing was sent.
     context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
     try:
-        sent = await update.effective_message.reply_sticker(sticker=sticker, emoji=emoji or None)
+        sent = await reply_media(update.effective_message, "reply_sticker", sticker=sticker, emoji=emoji or None)
     except asyncio.CancelledError:
         # Persist this before propagating a run-level timeout/cancellation.
         result.update(status="delivery_uncertain", error="Delivery was interrupted; do not automatically resend.")

@@ -132,11 +132,11 @@ AGENT_SYSTEM_PROMPT = (
     "You may use the available tools when useful, but answer directly when tools are unnecessary. "
     "generate_svg, generate_html, create_poll and generate_sticker generate AND deliver their output to this "
     "Telegram conversation. "
-    "send_file delivers a generated CSV, TSV, JSON, Markdown or plain-text file to this chat; send_voice speaks "
-    "text as a voice note; send_sticker replays a sticker seen here by message ID. describe_sticker looks at a "
-    "sticker's artwork when its content matters; it returns a description from an image model, not the pixels. "
-    "Their receipts confirm delivery: never repeat or restate the file's contents, and do not repeat the spoken "
-    "text or describe a delivered sticker unless you deliberately also want it written. "
+    "send_file delivers a generated CSV, TSV, JSON, Markdown or plain-text file to this chat; send_sticker replays "
+    "a sticker seen here by message ID. describe_sticker looks at a sticker's artwork when its content matters; it "
+    "returns a description from an image model, not the pixels. Their receipts confirm delivery: never repeat or "
+    "restate the file's contents, and do not repeat the spoken text or describe a delivered sticker unless you "
+    "deliberately also want it written. "
     "offer_actions stages up to four reply buttons (More, Explain, Again, Delete) for the reply you write next; call "
     "it before writing, and never promise buttons you did not attach. "
     "What they deliver is already visible, so never repeat, quote, summarize or re-list it: not the poll "
@@ -171,3 +171,11 @@ AGENT_SYSTEM_PROMPT = (
     "Never write [telegram ...] metadata envelopes or internal context JSON in your reply. "
     "Do not reveal credentials or private configuration. Ask for clarification if needed."
 )
+
+#: Appended only when the speech endpoint is configured, so the model is never
+#: told about a tool it cannot call.
+SPEECH_TOOL_NOTE = " send_voice speaks text as a voice note; its receipt says the audio is delivered."
+
+
+def agent_system_prompt(*, speech: bool = False) -> str:
+    return AGENT_SYSTEM_PROMPT + (SPEECH_TOOL_NOTE if speech else "")

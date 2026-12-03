@@ -66,6 +66,7 @@ def test_streaming_defaults_match_the_shipped_configuration():
     assert settings.reply_buttons is True
     assert settings.interaction_ttl_sec == 86400
     assert settings.interaction_max == 512
+    assert settings.interaction_cooldown_sec == 2.0
 
 
 def test_streaming_transport_can_be_configured(monkeypatch):
@@ -301,6 +302,8 @@ def test_invalid_log_level_is_rejected(monkeypatch):
         {"interaction_ttl_sec": 604801},
         {"interaction_max": 0},
         {"interaction_max": 10001},
+        {"interaction_cooldown_sec": -1},
+        {"interaction_cooldown_sec": 61},
     ],
 )
 def test_out_of_range_values_are_rejected(make_settings, overrides):
