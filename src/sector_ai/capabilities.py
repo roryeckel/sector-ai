@@ -18,6 +18,7 @@ from telegram import Poll
 from telegram.constants import PollLimit
 from telegram.error import BadRequest, NetworkError
 
+from .artifacts import artifact_source_fields, html_filename, split_filename_header
 from .chat_events import record_poll_closed
 from .chat_metadata import (
     instruction_messages,
@@ -34,7 +35,7 @@ from .images import image_mode
 from .interactions import reply_delivered, request_attach_to_delivered
 from .interactions import set_pending_actions as stage_pending_actions
 from .logging_utils import redact_for_user
-from .message_text import message_refused, message_text
+from .message_text import message_refused, message_text, output_was_truncated
 from .poll_tracking import find_open_poll, track_delivered_poll
 from .prompts import STICKER_ART_DIRECTION
 from .reactions import reaction_tool
@@ -181,7 +182,6 @@ HTML_CAPTION = ""
 
 DELIVERY_NOTES = {
     "svg": "Delivered as an image in this chat; the user can already see it. Do not repeat or restate its content.",
-    "html": "Delivered as the Website.html document in this chat. Do not repeat or restate its contents.",
     "poll": "Delivered as a Telegram poll in this chat; its question and options are already visible. Do not repeat them.",
 }
 
@@ -384,6 +384,11 @@ async def generate_output(
         # generator's; it must not consume the repair attempt.
         poll_controls = normalize_poll_controls(poll_controls)
     variables = await context.get_system_template_dict()
+    if kind == "poll":
+        source_limit = context.settings.tool_result_max_chars // 2
+    else:
+        source_limit = getattr(context.settings, f"{kind}_max_source_chars")
+        variables["MAX_LEN"] = source_limit
     # Generation is a text-only subrequest; never expose a tool-result role
     # without its call, or recursively bind tools to the generator itself.
     history = [render_prompt_message(message) for message in plain_history(context.chat_message_history)]
@@ -435,8 +440,10 @@ async def generate_output(
     if context._estimate_token_count(messages) > budget * 0.8:
         raise UserFacingError("The generation request is too large for the model's context window.")
     workload = f"generate_{kind}" + ("_topic" if topic else "")
-    generator = model.bind(response_format={"type": "json_object"}) if topic else model
-    generator = context.bind_cache(generator, workload)
+    request = context.generation_request(model, kind, workload=workload) if kind in {"svg", "html"} else None
+    generator = request or context.bind_cache(
+        model.bind(response_format={"type": "json_object"}) if topic else model, workload
+    )
     # A poll's answer key can miss the options it just generated; one repair
     # attempt shows the model what failed. Topic generation keeps one attempt.
     attempts = 3 if kind == "svg" else 2 if kind == "poll" and not topic else 1
@@ -454,13 +461,23 @@ async def generate_output(
         record_usage(context, workload, response)
         if message_refused(response):
             raise UserFacingError(message_text(response) or "The model refused the request.")
+        if request and output_was_truncated(response):
+            raise UserFacingError(f"The generated {kind.upper()} hit its output limit. Try a smaller request.")
         text = strip_internal_envelope(message_text(response))
+        filename = None
+        if kind == "html":
+            suggestion, text = split_filename_header(text)
+            filename = html_filename(suggestion)
         # The poll parser handles its own fences (```json included).
         source = text.strip() if kind == "poll" else strip_fence(text)
         if not source:
             raise UserFacingError("The model returned an empty response.")
-        if len(source) > context.settings.tool_result_max_chars // 2:
-            raise UserFacingError("Generated output exceeds the configured tool result size limit.")
+        if len(source) > source_limit:
+            if kind == "poll":
+                raise UserFacingError("Generated output exceeds the configured tool result size limit.")
+            raise UserFacingError(
+                f"Generated {kind.upper()} exceeds the configured {source_limit:,}-character source limit."
+            )
         if kind == "poll":
             try:
                 if poll_controls and not topic:
@@ -509,7 +526,7 @@ async def generate_output(
                 continue
             return GeneratedOutput(kind, parsed.model_dump(mode="json"), prompt)
         if kind == "html":
-            return GeneratedOutput(kind, {"html": source}, HTML_CAPTION)
+            return GeneratedOutput(kind, {"html": source, "filename": filename}, HTML_CAPTION)
         try:
             validate_svg(source)
             from .coding import render_svg_png
@@ -562,12 +579,23 @@ def delivery_note(kind: str, content: dict) -> str:
         if content.get("quiz"):
             return QUIZ_EXPLANATION_DELIVERY_NOTE if content.get("explanation") else QUIZ_DELIVERY_NOTE
         return DELIVERY_NOTES["poll"]
+    if kind == "html":
+        filename = html_filename(content.get("filename"))
+        return f"Delivered as the {filename} document in this chat. Do not repeat or restate its contents."
     return DELIVERY_NOTES[kind]
 
 
 async def deliver_output(output: GeneratedOutput, update, context) -> dict:
     """One send attempt. A network error can mean Telegram accepted the send."""
-    result = {"kind": output.kind, **output.content, "status": "delivery_pending"}
+    kind = output.kind
+    receipt = (
+        artifact_source_fields(kind, output.content[kind], context.settings)
+        if kind in {"svg", "html"}
+        else output.content
+    )
+    result = {"kind": kind, **receipt, "status": "delivery_pending"}
+    if kind == "html":
+        result["filename"] = html_filename(output.content.get("filename"))
     # The poll content that actually reached Telegram, for the receipt: the
     # validated model, not the caller's raw dict.
     validated_poll = None
@@ -580,7 +608,7 @@ async def deliver_output(output: GeneratedOutput, update, context) -> dict:
             sent = await message.reply_photo(photo=output.png)
         elif output.kind == "html":
             sent = await message.reply_document(
-                filename="Website.html",
+                filename=result["filename"],
                 caption=output.caption[:1024] or None,
                 document=BytesIO(output.content["html"].encode("utf-8")),
             )
@@ -1279,7 +1307,7 @@ async def deliver_sticker(
     if sticker_type:
         result["sticker_type"] = sticker_type
     if source:
-        result["source"] = source
+        result.update(artifact_source_fields("source", source, context.settings))
     # From here a timeout may mean Telegram got it; before, nothing was sent.
     context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
     try:
@@ -1407,15 +1435,13 @@ def generate_sticker_tool(update, context, model) -> AgentTool:
                 "error": "The sticker could not be rendered as a 512 px image under 512 KB; nothing was sent.",
             }
         source = output.content.get("svg")
-        if isinstance(source, str):
-            source = source[: context.settings.tool_result_max_chars // 2]
         return await deliver_sticker(
             context,
             update,
             rendered,
             emoji=emoji,
             sticker_type="static",
-            source=source,
+            source=source if isinstance(source, str) else None,
         )
 
     return AgentTool(

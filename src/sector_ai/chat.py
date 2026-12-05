@@ -64,7 +64,7 @@ async def stream_chat(
         if await context.prompt_exceeds(context._estimate_token_count(messages), budget):
             raise UserFacingError("Conversation exceeds the model's context window. Compact or clear context.")
         logger.info("Respond Prompt: %s", messages)
-        stream_generator = context.bind_cache(context.bot_llm, "chat").astream(messages)
+        stream_generator = context.generation_request(context.bot_llm, "chat").astream(messages)
         # Delivery failures are handled inside and never re-run the model.
         response = await handle_streaming_response(
             context, response_message, stream_generator, "Chat", allow_empty=allow_empty

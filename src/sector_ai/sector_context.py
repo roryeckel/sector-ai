@@ -3,9 +3,10 @@ import json
 import logging
 import math
 import re
-from time import time
+from time import monotonic, time
 from typing import Optional
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 from langchain_core.language_models import BaseChatModel
@@ -31,6 +32,7 @@ from .chat_metadata import (
     utc_now,
 )
 from .documents import document_record, document_summary
+from .generation import GenerationRequest
 from .gifs import animation_record, is_gif, record_data
 from .history import history_groups, history_text, plain_history, prompt_history_text, safe_cut
 from .images import (
@@ -49,9 +51,9 @@ from .images import (
 from .logging_utils import register_secrets
 from .message_text import message_refused, message_text
 from .prompts import agent_system_prompt
-from .settings import Settings
+from .settings import GenerationSurface, Settings
 from .stickers import message_sticker_records, sticker_marker, sticker_record
-from .usage import record_usage
+from .usage import record_usage, trace_finish_reason
 
 logger = logging.getLogger(__name__)
 
@@ -948,6 +950,36 @@ class SectorContext(CallbackContext):
         options = self.cache_request_options(workload)
         return model.bind(**options) if options else model
 
+    def generation_request(
+        self, model, surface: GenerationSurface, *, workload: str | None = None, tool_schemas: list[dict] | None = None
+    ) -> GenerationRequest:
+        """Apply a surface profile without changing the shared model or cache key."""
+        controls = self.settings.generation_for(surface)
+        options = self.cache_request_options(workload or surface)
+        reasoning = None if controls.reasoning == "default" else controls.reasoning
+        cap = controls.max_output_tokens
+        if self.settings.llm_provider == "ollama":
+            if reasoning is not None:
+                options["reasoning"] = {"on": True, "off": False}.get(reasoning, reasoning)
+            if cap:
+                if isinstance(model, ChatOllama):
+                    # Passing an `options` dict would replace Ollama's defaults,
+                    # including the temperature set by /temperature.
+                    model = model.model_copy(update={"num_predict": cap})
+                else:
+                    options["options"] = {"num_predict": cap}
+        elif reasoning is not None or cap:
+            extra = options.setdefault("extra_body", {})
+            if reasoning is not None:
+                extra["reasoning_effort"] = {"on": "medium", "off": "none"}.get(reasoning, reasoning)
+            if cap:
+                # Send max_tokens directly; LangChain otherwise renames it to
+                # max_completion_tokens, which some compatible servers ignore.
+                extra["max_tokens"] = cap
+        if tool_schemas is not None:
+            model = model.bind_tools(tool_schemas)
+        return GenerationRequest(model.bind(**options) if options else model, controls)
+
     def usage_summary(self) -> list[dict]:
         stats = self.bot_data.get("usage_stats")
         if not isinstance(stats, dict):
@@ -1209,6 +1241,7 @@ class SectorContext(CallbackContext):
         returned without another request. If the server cannot report a count,
         a local estimate is returned and ``token_count_is_exact`` is False.
         """
+        started = monotonic()
         self._refresh_model_if_settings_changed()
         messages = await self._current_context_messages()
         fingerprint = self._token_count_fingerprint(messages)
@@ -1216,22 +1249,36 @@ class SectorContext(CallbackContext):
         if isinstance(cached, dict) and cached.get("fingerprint") == fingerprint:
             cached_tokens = cached.get("tokens")
             if isinstance(cached_tokens, int):
+                logger.debug(
+                    "Context token count source=cache tokens=%d elapsed_ms=%.0f",
+                    cached_tokens,
+                    (monotonic() - started) * 1000,
+                )
                 return cached_tokens
 
         tokens = None
         exact = True
+        source = "input_tokens_endpoint"
         if self.settings.llm_provider == "openai":
             # Free on OpenAI and any server that implements it; Ollama does not.
             tokens = await self._count_with_openai_endpoint(messages)
         if tokens is None:
             try:
+                source = "inference_probe"
                 tokens = await self._probe_token_count(messages)
             except Exception:
                 logger.warning("Exact token count failed; using a local estimate", exc_info=True)
+                source = "local_estimate"
                 tokens = self._estimate_token_count(messages, include_tools=True)
                 exact = False
 
         self.conversation_data["token_count"] = {"fingerprint": fingerprint, "tokens": tokens, "exact": exact}
+        logger.debug(
+            "Context token count source=%s tokens=%d elapsed_ms=%.0f",
+            source,
+            tokens,
+            (monotonic() - started) * 1000,
+        )
         return tokens
 
     def _estimate_token_count(self, messages: list[BaseMessage], *, include_tools: bool = False) -> int:
@@ -1445,12 +1492,26 @@ class SectorContext(CallbackContext):
             if not message_pressure and not token_pressure:
                 return False
 
+            logger.debug(
+                "Automatic compaction triggered: tokens=%d estimate=%d budget=%d threshold=%.2f message_pressure=%s",
+                tokens,
+                estimate,
+                budget,
+                threshold,
+                message_pressure,
+            )
             compacted = False
+            started = monotonic()
             try:
                 result = await self.compact()
                 compacted = bool(result.get("compacted"))
-            except Exception:
-                logger.warning("Context compaction failed; dropping the oldest messages", exc_info=True)
+            except Exception as error:
+                logger.warning(
+                    "Context compaction failed after %.1fs (%s); dropping the oldest messages if needed",
+                    monotonic() - started,
+                    type(error).__name__,
+                    exc_info=True,
+                )
             # Count pressure alone only asks for a summary. Trimming is for a
             # prompt that actually risks the token window, not a failed summary
             # on a transcript that still fits.
@@ -1484,12 +1545,16 @@ class SectorContext(CallbackContext):
         budget = await self.get_context_budget()
         summary = self.context_summary
         remaining = list(evicted)
+        trace_id = uuid4().hex[:12]
+        started = monotonic()
+        chunk_number = 0
         while remaining:
             # The summary grows between requests, so size each chunk against
             # the space left after it and the reply allowance.
             capacity = self._chunk_capacity(budget, summary, max_chars)
             chunk, remaining = self._take_summary_chunk(remaining, capacity)
-            summary = await self._summarize_chunk(summary, chunk, max_chars)
+            chunk_number += 1
+            summary = await self._summarize_chunk(summary, chunk, max_chars, trace_id=f"{trace_id}/{chunk_number}")
 
         # The prompt prefix changes here anyway, so this is where older photos
         # are detached without costing an extra cache miss.
@@ -1510,27 +1575,73 @@ class SectorContext(CallbackContext):
             "at": time(),
         }
         self.conversation_data.pop("token_count", None)
-        logger.info("Compacted %s messages into a %s character summary", len(evicted), len(summary))
+        logger.info(
+            "Compacted %s messages into a %s character summary (trace=%s chunks=%d elapsed_ms=%.0f)",
+            len(evicted),
+            len(summary),
+            trace_id,
+            chunk_number,
+            (monotonic() - started) * 1000,
+        )
         return {"compacted": True, "evicted": len(evicted), "kept": len(history) - len(evicted), "summary": summary}
 
-    async def _summarize_chunk(self, previous: str, messages: list, max_chars: int) -> str:
+    async def _summarize_chunk(self, previous: str, messages: list, max_chars: int, *, trace_id: str) -> str:
         system_prompt = self.settings.system_prompts.compaction.replace("{MAX_CHARS}", str(max_chars))
         transcript = "\n".join(f"[{message.type}] {history_text(message)}" for message in messages)
+        user_prompt = (
+            f"Previous summary:\n{previous or '(none yet)'}\n\nTranscript to merge into the summary:\n{transcript}"
+        )
         prompt = [
             SystemMessage(content=system_prompt),
-            HumanMessage(
-                content=(
-                    f"Previous summary:\n{previous or '(none yet)'}\n\n"
-                    f"Transcript to merge into the summary:\n{transcript}"
-                )
-            ),
+            HumanMessage(content=user_prompt),
         ]
 
-        response = await self.bind_cache(self.bot_llm, "compaction").ainvoke(prompt)
-        record_usage(self, "compaction", response)
+        request = self.generation_request(self.bot_llm, "compaction")
+        controls = request.controls
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "Compaction request trace=%s model=%s messages=%d input_chars=%d estimated_input_tokens=%d "
+                "summary_char_target=%d transport_timeout_s=%.1f deadline_s=%s reasoning=%s max_output_tokens=%s",
+                trace_id,
+                self.get_model(),
+                len(messages),
+                len(system_prompt) + len(user_prompt),
+                _estimate_text_tokens(system_prompt) + _estimate_text_tokens(user_prompt),
+                max_chars,
+                self.settings.llm_timeout,
+                controls.timeout,
+                controls.reasoning or "default",
+                controls.max_output_tokens or None,
+            )
+        started = monotonic()
+        try:
+            response = await request.ainvoke(prompt)
+        except Exception as error:
+            logger.debug(
+                "Compaction request failed trace=%s elapsed_ms=%.0f error_type=%s",
+                trace_id,
+                (monotonic() - started) * 1000,
+                type(error).__name__,
+            )
+            raise
+        elapsed_ms = (monotonic() - started) * 1000
+        usage = record_usage(self, "compaction", response)
+        text = message_text(response)
+        metadata = response.response_metadata
+        reason = trace_finish_reason(
+            metadata.get("normalized_finish_reason") or metadata.get("finish_reason") or metadata.get("done_reason")
+        )
+        logger.debug(
+            "Compaction response trace=%s elapsed_ms=%.0f finish_reason=%s visible_chars=%d usage=%s",
+            trace_id,
+            elapsed_ms,
+            reason,
+            len(text),
+            usage or {},
+        )
         if message_refused(response):
             raise RuntimeError("the model refused to summarize the transcript")
-        summary = strip_internal_envelope(message_text(response)).strip()
+        summary = strip_internal_envelope(text).strip()
         if not summary:
             raise RuntimeError("the model returned an empty summary")
         return summary[:max_chars]
@@ -1538,7 +1649,7 @@ class SectorContext(CallbackContext):
     def _chunk_capacity(self, budget: int, summary: str, max_chars: int) -> int:
         """Tokens available for one summarization transcript."""
         instructions = _estimate_text_tokens(self.settings.system_prompts.compaction)
-        output = min(max_chars // 4, max(1, budget // 4))
+        output = self.settings.generation_for("compaction").max_output_tokens or min(max_chars // 4, max(1, budget // 4))
         capacity = budget - instructions - _estimate_text_tokens(summary) - output - 64
         if capacity < 128:
             raise RuntimeError("no room to summarize inside the context window")

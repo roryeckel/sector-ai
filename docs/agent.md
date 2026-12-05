@@ -30,15 +30,16 @@ prompt. Reactions and stickers have no command. Commands bypass engagement and d
 native model tool calling.
 
 Requests, assistant tool calls, and matching tool results share one conversation
-history. SVG/HTML results include generated source; polls include the actual
+history. SVG/HTML results include a source excerpt; polls include the actual
 question and options. A result records whether delivery succeeded, failed, or
 could not be confirmed, plus Telegram identifiers where available. Only a
 confirmed delivery carries the "already visible, do not repeat" note. Text-only
 models receive an attributed textual projection of those events.
 
-The SVG source is context, not a claim that a model visually inspected the PNG.
-There is no artifact database: follow-ups depend on the content still being in
-recent history or its compacted summary. Compaction and history limits keep tool
+The retained SVG source excerpt is context, not a claim that a model visually
+inspected the PNG. There is no artifact database: follow-ups depend on recent
+history or its compacted summary. To revise a long HTML or code file exactly,
+attach the original rather than relying on its excerpt. Compaction and history limits keep tool
 call/result groups together. Large external results are explicitly truncated.
 Tool schemas and arguments count toward the context budget.
 
@@ -97,6 +98,14 @@ exits, as before this uplift.
 `/usage` lists each model and workload separately. Its cache hit rate counts
 only requests whose backend reported cache use, and says "no cache data" when
 none did.
+
+With `SECTOR_AI_LOG_LEVEL=DEBUG`, context diagnostics distinguish token counting,
+compaction requests, and reply streaming. Compaction traces include estimated
+input size, timing, output character count before truncation, finish reason,
+and provider-reported token usage (including reasoning tokens when available).
+Reply traces report time to first chunk and first visible text separately from
+total stream time. These trace lines do not include prompt, reply, or reasoning
+text; other existing log lines may still contain chat content.
 
 ## Reply buttons and interactions
 
@@ -915,8 +924,11 @@ Successful discovery is cached until restart. Restart after editing the file.
 - `SECTOR_AI_AGENT_TIMEOUT` defaults to 240 seconds for the whole turn.
 - `SECTOR_AI_TOOL_TIMEOUT` defaults to 90 seconds for built-ins. MCP calls use
   each server's `tool_timeout` (default 60 seconds).
-- `SECTOR_AI_TOOL_RESULT_MAX_CHARS` defaults to 16000. Native generated source
-  is limited to half this size to leave room for result metadata/JSON escaping.
+- `SECTOR_AI_TOOL_RESULT_MAX_CHARS` defaults to 16000. Delivered SVG and HTML
+  have independent source limits. Their receipts retain up to
+  `SECTOR_AI_ARTIFACT_HISTORY_MAX_CHARS` of source, further bounded by half the
+  tool result budget to leave room for JSON escaping and metadata. Receipts mark
+  shortened source explicitly.
 
 The bot serializes work within a conversation and deduplicates the most recent
 512 identifiable updates. Repeated identical tool calls in one run reuse their
@@ -946,7 +958,8 @@ Reactions are also sent once per execution. Re-setting the same reaction is
 idempotent, so a network failure is retried once; a reaction that cannot be
 confirmed is reported as uncertain rather than delivered.
 
-Generated HTML pages are sent as `Website.html` without a caption and without
+Generated HTML pages are sent under a safe model-suggested `.html` filename
+(falling back to `Website.html`), without a caption and without
 any restriction on what the page does. Any chat member can ask for a page, and
 the page can contain scripts or forms that send data anywhere when someone opens
 the file in a browser. Treat these files like any attachment from a chat

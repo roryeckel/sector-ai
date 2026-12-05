@@ -102,6 +102,42 @@ async def test_autonomous_poll_uses_shared_capability_and_records_exact_history(
     assert "say you cannot verify it" in instruction
 
 
+@pytest.mark.parametrize("tools_enabled", [True, False])
+async def test_chat_profile_applies_with_or_without_tools(agent_context, make_update, tools_enabled):
+    context = agent_context(
+        AIMessage(content="done"),
+        agent_tools_enabled=tools_enabled,
+        llm_provider="openai",
+        generation={"chat": {"reasoning": "low", "max_output_tokens": 768}},
+    )
+    update = make_update(text="/chat hello")
+
+    await run_agent(update, context, force=True)
+
+    assert update.message.shown() == ["done"]
+    (request,) = context.bot_llm.received_kwargs
+    assert request["extra_body"] == {"reasoning_effort": "low", "max_tokens": 768}
+    assert bool(request.get("tools")) is tools_enabled
+
+
+async def test_autonomous_html_preserves_the_generated_filename(agent_context, make_update):
+    context = agent_context(
+        tool_call("generate_html", prompt="make a small site"),
+        AIMessage(content="[[filename: yard-sale.html]]\n<h1>Yard sale</h1>"),
+        AIMessage(content=""),
+    )
+    update = make_update(text="make a small site")
+
+    await run_agent(update, context, force=True)
+
+    [(_, kwargs)] = update.message.calls_to("reply_document")
+    assert kwargs["filename"] == "yard-sale.html"
+    assert kwargs["document"].getvalue() == b"<h1>Yard sale</h1>"
+    receipt = json.loads(context.chat_message_history[-1].content)
+    assert receipt["filename"] == "yard-sale.html"
+    assert "yard-sale.html document" in receipt["note"]
+
+
 async def test_new_turn_removes_an_abandoned_placeholder(agent_context, make_update):
     context = agent_context(AIMessage(content="done"))
     context.conversation_data["pending_placeholder"] = {"chat_id": 1, "message_id": 42}

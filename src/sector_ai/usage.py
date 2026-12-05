@@ -17,8 +17,9 @@ def usage_details(message) -> dict:
     """Extract normalized usage fields from a message or streamed chunk.
 
     ``langchain-openai`` exposes cache reads/writes under
-    ``usage_metadata.input_token_details``; some compatible servers only put the
-    same counters in ``response_metadata``. Both spellings are accepted.
+    ``usage_metadata.input_token_details`` and reasoning under
+    ``output_token_details``. Some compatible servers only put the same counters
+    in ``response_metadata``.
     """
     usage = getattr(message, "usage_metadata", None)
     if not isinstance(usage, dict):
@@ -32,14 +33,41 @@ def usage_details(message) -> dict:
     prompt_details = metadata.get("prompt_tokens_details") or metadata.get("input_tokens_details")
     if not isinstance(prompt_details, dict):
         prompt_details = {}
+    output_details = usage.get("output_token_details")
+    if not isinstance(output_details, dict):
+        output_details = {}
+    completion_details = metadata.get("completion_tokens_details") or metadata.get("output_tokens_details")
+    if not completion_details and isinstance(metadata.get("token_usage"), dict):
+        completion_details = metadata["token_usage"].get("completion_tokens_details")
+    if not isinstance(completion_details, dict):
+        completion_details = {}
 
     values = {
         "input_tokens": usage.get("input_tokens"),
         "output_tokens": usage.get("output_tokens"),
+        "reasoning_tokens": output_details.get("reasoning", completion_details.get("reasoning_tokens")),
         "cache_read": details.get("cache_read", prompt_details.get("cached_tokens")),
         "cache_write": details.get("cache_creation", prompt_details.get("cache_write_tokens")),
     }
     return {key: value for key, value in values.items() if type(value) is int and value >= 0}
+
+
+def trace_finish_reason(value: object) -> str | None:
+    """Log a known finish reason, never arbitrary response metadata."""
+    if value is None:
+        return None
+    if isinstance(value, str) and value in {
+        "stop",
+        "length",
+        "tool_call",
+        "tool_calls",
+        "function_call",
+        "content_filter",
+        "refusal",
+        "error",
+    }:
+        return value
+    return "other"
 
 
 def record_usage(context, workload: str, message) -> dict | None:

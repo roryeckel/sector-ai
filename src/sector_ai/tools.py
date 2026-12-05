@@ -98,4 +98,6 @@ def result_content(result: dict, settings) -> str:
 
 
 #: Receipt fields that survive truncation of a long tool result.
-RECEIPT_KEYS = ("kind", "telegram", "note", "error", "target", "emoji", "message_id")
+RECEIPT_KEYS = (
+    "kind", "telegram", "note", "error", "filename", "source_truncated", "source_chars", "target", "emoji", "message_id"
+)

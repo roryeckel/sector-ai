@@ -262,6 +262,17 @@ def test_usage_details_reads_openai_and_compatible_shapes():
     assert usage_details(compatible)["cache_write"] == 1
 
 
+def test_usage_details_distinguishes_zero_reasoning_from_unreported():
+    zero = AIMessage(
+        content="", response_metadata={"token_usage": {"completion_tokens_details": {"reasoning_tokens": 0}}}
+    )
+    invalid = AIMessage(content="", response_metadata={"completion_tokens_details": {"reasoning_tokens": True}})
+
+    assert usage_details(zero)["reasoning_tokens"] == 0
+    assert "reasoning_tokens" not in usage_details(invalid)
+    assert "reasoning_tokens" not in usage_details(AIMessage(content=""))
+
+
 def test_usage_summary_accumulates_and_computes_hit_rate(make_context):
     context = make_context("unused")
     message = AIMessage(

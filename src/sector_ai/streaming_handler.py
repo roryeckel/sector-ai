@@ -3,6 +3,7 @@ import contextlib
 import itertools
 import logging
 from collections.abc import AsyncIterator
+from time import monotonic
 
 from telegram import Message, MessageEntity
 from telegram.error import BadRequest, Forbidden, InvalidToken, NetworkError, RetryAfter, TelegramError
@@ -20,7 +21,7 @@ from .message_text import message_text
 from .retry import MAX_FINAL_RETRY_AFTER, MAX_RETRY_AFTER, retry_after_seconds, retry_on_network_error
 from .sector_context import SectorContext
 from .telegram_format import render_chunks, render_preview, telegram_entities
-from .usage import record_usage, usage_details
+from .usage import record_usage, trace_finish_reason, usage_details
 
 logger = logging.getLogger(__name__)
 
@@ -536,6 +537,10 @@ async def handle_streaming_response(
         if await edit(text, telegram_entities(entities) if entities_ok else None, final=True):
             final_edit_ok = True
 
+    stream_started = monotonic()
+    first_chunk_ms = first_text_ms = None
+    output_chars = 0
+    stream_usage = {}
     try:
         async for chunk in stream_generator:
             if not chunk:
@@ -543,12 +548,19 @@ async def handle_streaming_response(
                 break
 
             saw_chunk = True
+            if first_chunk_ms is None:
+                first_chunk_ms = round((monotonic() - stream_started) * 1000)
             metadata = getattr(chunk, "response_metadata", None) or {}
             finish_reason = metadata.get("normalized_finish_reason") or metadata.get("finish_reason") or finish_reason
-            if usage_details(chunk):
+            if details := usage_details(chunk):
                 usage_chunk = chunk
+                stream_usage = details
+            text = message_text(chunk)
+            if first_text_ms is None and text.strip():
+                first_text_ms = round((monotonic() - stream_started) * 1000)
+            output_chars += len(text)
             async with buffer_lock:
-                buffer += message_text(chunk)
+                buffer += text
 
             current_time = asyncio.get_running_loop().time()
             first_preview = (
@@ -573,6 +585,17 @@ async def handle_streaming_response(
                     saw_preview = True
                     update_task = asyncio.create_task(update_message())
 
+        logger.debug(
+            "%s stream finished: elapsed_ms=%.0f first_chunk_ms=%s first_text_ms=%s "
+            "finish_reason=%s visible_chars=%d usage=%s",
+            log_prefix,
+            (monotonic() - stream_started) * 1000,
+            first_chunk_ms,
+            first_text_ms,
+            trace_finish_reason(finish_reason),
+            output_chars,
+            stream_usage,
+        )
         if update_task:
             await update_task
 
@@ -612,6 +635,14 @@ async def handle_streaming_response(
         return "\n".join(delivered_parts)
     except Exception as e:
         reply.failed = True
+        logger.debug(
+            "%s response failed: elapsed_ms=%.0f first_chunk_ms=%s first_text_ms=%s error_type=%s",
+            log_prefix,
+            (monotonic() - stream_started) * 1000,
+            first_chunk_ms,
+            first_text_ms,
+            type(e).__name__,
+        )
         error_message = f"Error processing {log_prefix.lower()}: {user_error_text(e, context.settings)}"
         logger.error(error_message)
         if update_task and not update_task.done():

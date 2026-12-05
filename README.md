@@ -63,6 +63,48 @@ Compaction uses the model server itself, so it works the same on every backend. 
 
 If summarization fails, the oldest messages are dropped to fit the window instead and the bot keeps chatting; `SECTOR_AI_COMPACTION_MAX_MESSAGES` still bounds the history as a safety net. With a positive cap, the next answering turn compacts at 80% of it so messages are summarized before the cap can drop them. Set the cap to `0` to disable the message limit entirely and let the context window and compaction be the only guardrail; this requires compaction to stay enabled. A chat where the bot never answers does not run compaction, so with `0` its history grows until the next reply, and with a positive cap the safety cap remains the only passive bound. `/compact` (admin only) forces a compaction and reports the token change.
 
+### Per-surface generation settings
+
+Set `SECTOR_AI_GENERATION__<SURFACE>__<SETTING>` in the environment or `.env`. Each surface
+is independent: `CHAT` applies to both tool-enabled replies and plain chat, `COMPACTION`
+applies to automatic summaries and `/compact`, `CODE` applies to `/code`, and `SVG` and
+`HTML` apply to both commands and their corresponding agent tools. Generating a sticker
+also uses `SVG` because it renders a generated SVG. Polls, engagement decisions, and
+internal token probes are unchanged.
+
+```dotenv
+# Example for a reasoning-capable compatible backend:
+SECTOR_AI_GENERATION__COMPACTION__REASONING=off
+SECTOR_AI_GENERATION__COMPACTION__MAX_OUTPUT_TOKENS=2048
+SECTOR_AI_GENERATION__COMPACTION__TIMEOUT=45
+SECTOR_AI_GENERATION__CHAT__TIMEOUT=90
+SECTOR_AI_GENERATION__SVG__MAX_OUTPUT_TOKENS=0
+```
+
+- `REASONING`: `default` sends no override. The OpenAI-compatible provider sends
+  `reasoning_effort`; `on` maps to `medium` and `off` to `none`. Native Ollama
+  sends `think` as a boolean or as `low`, `medium`, or `high`. Use only levels
+  your endpoint and model support; an unsupported option can be rejected.
+- `MAX_OUTPUT_TOKENS`: a positive per-request cap; `0` leaves the backend's limit
+  unchanged. This sends `num_predict` to native Ollama or `max_tokens` to a compatible
+  Chat Completions endpoint. Reasoning may count against the same cap, leaving no room
+  for visible text. Code, SVG, and HTML generators do not send a result if the backend
+  reports that it hit its output limit, whether the limit was configured in the bot or inherited.
+- `TIMEOUT`: an optional wall-clock deadline in seconds for one model request,
+  including a streamed reply. Each compaction chunk or generator retry has its own
+  deadline. It does not replace the shared `SECTOR_AI_LLM_TIMEOUT` transport timeout
+  or extend the overall agent and tool timeouts.
+
+Omitted settings preserve current behavior. The older
+`SECTOR_AI_COMPACTION_DISABLE_REASONING` and `SECTOR_AI_COMPACTION_MAX_OUTPUT_TOKENS`
+still apply unless the corresponding `COMPACTION` setting is provided. Use
+`REASONING=default` or `MAX_OUTPUT_TOKENS=0` to explicitly clear a legacy override.
+History thresholds and retained-message counts remain compaction-only.
+
+Custom code and HTML prompts can request an optional first line of the form
+`[[filename: example.ext]]`. The bot removes it before delivery and still accepts
+source without a filename.
+
 ### Message formatting
 
 Model replies are rendered with Telegram formatting: bold and italic, inline and fenced code with the language label, links, block quotes, spoilers, and list markers. Headings become bold or underlined text and tables become monospace blocks, because Telegram has no heading, list or table entities.
@@ -216,13 +258,13 @@ Below is a summary of each command:
 - **Usage**: `/decide [prompt]` (where `[prompt]` is the question you want decided by the bot)
 
 ### Generate a Code Block Based on Specification (`/code`)
-- **Description**: Generates a code snippet according to specific requirements or inputs provided by the user.
+- **Description**: Generates a code snippet. Short snippets are sent inline. Longer code is sent as a file without the enclosing Markdown fence, using a safe model-suggested name and source extension. If there is no usable name, the bot infers one from the language tag (for example, `Code.py`), or falls back to `Code.txt`.
 - **Usage**: `/code [specification]` (where `[specification]` describes what kind of code to generate, e.g., Python function)
 
 ### Generate Fake Website Based on Specification (`/html`)
 - **Description**: Renders a mock HTML website based on given specifications or details from the user.
 - **Usage**: `/html [specification]` (where `[specification]` includes layout and content requirements)
-- **Note**: The page is sent as `Website.html` without restrictions, so it may contain scripts or forms requested by any chat member. Open it like any other attachment from the chat.
+- **Note**: The page is sent with a safe model-suggested `.html` filename (or `Website.html` as a fallback). It may contain scripts or forms requested by any chat member. Open it like any other attachment from the chat.
 
 ### Generate Horrible SVG Image Based on Description (`/svg`)
 - **Description**: Creates an SVG graphic according to detailed descriptions provided by users, often with humorous or nonsensical results.
@@ -406,7 +448,11 @@ Bot settings come from environment variables, an optional `.env` file in the wor
 | `SECTOR_AI_AGENT_MAX_ITERATIONS` | `8` | Maximum autonomous model iterations per turn. |
 | `SECTOR_AI_AGENT_TIMEOUT` | `240` | Overall agent turn timeout in seconds, excluding time waiting for the conversation lock. |
 | `SECTOR_AI_TOOL_TIMEOUT` | `90` | Built-in capability timeout in seconds. |
-| `SECTOR_AI_TOOL_RESULT_MAX_CHARS` | `16000` | Maximum history result size. Oversized external results are explicitly marked truncated; generated source is limited to half this size. |
+| `SECTOR_AI_TOOL_RESULT_MAX_CHARS` | `16000` | Maximum serialized tool result size in history. Does not cap delivered SVG or HTML source. |
+| `SECTOR_AI_CODE_MAX_SOURCE_CHARS` | `64000` | Maximum generated code length, excluding an enclosing Markdown fence. |
+| `SECTOR_AI_SVG_MAX_SOURCE_CHARS` | `32000` | Maximum SVG source length before validation and rendering, including generated stickers. |
+| `SECTOR_AI_HTML_MAX_SOURCE_CHARS` | `64000` | Maximum HTML source length before delivery. |
+| `SECTOR_AI_ARTIFACT_HISTORY_MAX_CHARS` | `4096` | Maximum source excerpt kept in chat history; `0` keeps only a receipt. Tool output can be bounded further by its own history limit. |
 | `SECTOR_AI_MCP_CONFIG` | *empty* | Optional MCP-only JSON configuration file. |
 | `SECTOR_AI_CONTEXT_LENGTH` | `0` | Context window in tokens. `0` detects it from the server and falls back to 8192. |
 | `SECTOR_AI_COMPACTION_ENABLED` | `true` | Fold old messages into a summary instead of dropping them. |
@@ -414,6 +460,7 @@ Bot settings come from environment variables, an optional `.env` file in the wor
 | `SECTOR_AI_COMPACTION_KEEP_MESSAGES` | `8` | Recent messages kept verbatim after a compaction. |
 | `SECTOR_AI_COMPACTION_MAX_MESSAGES` | `500` | Safety cap used when compaction is off or fails. A positive value compacts at 80% on answering turns; `0` disables the cap and requires compaction enabled. |
 | `SECTOR_AI_COMPACTION_SUMMARY_MAX_CHARS` | `4000` | Maximum summary length; longer summaries are truncated. |
+| `SECTOR_AI_GENERATION__<SURFACE>__<SETTING>` | *unset* | See [per-surface generation settings](#per-surface-generation-settings) for reasoning, output cap, timeout, and legacy compaction options. |
 | `SECTOR_AI_SYSTEM_PROMPTS__<NAME>` | built-in | Override one system prompt, e.g. `SECTOR_AI_SYSTEM_PROMPTS__SVG`. |
 | `SECTOR_AI_LOG_LEVEL` | `INFO` | `CRITICAL`, `ERROR`, `WARNING`, `INFO` or `DEBUG`. |
 

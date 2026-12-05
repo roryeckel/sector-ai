@@ -428,7 +428,7 @@ async def _run_turn(
                 if not command:
                     try:
                         schemas = [tool.schema for tool in sorted(tools.values(), key=lambda item: item.name)]
-                        bound_model = context.bind_cache(model.bind_tools(schemas), "agent")
+                        bound_model = context.generation_request(model, "chat", workload="agent", tool_schemas=schemas)
                     except Exception as error:
                         if not unsupported_tools(error):
                             raise

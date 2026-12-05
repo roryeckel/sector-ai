@@ -14,9 +14,9 @@ vLLM or OpenRouter.
 """
 
 import json
-from typing import Annotated
+from typing import Annotated, Literal
 
-from pydantic import AliasChoices, BaseModel, Field, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from .prompts import (
@@ -75,6 +75,30 @@ class SystemPrompts(BaseModel):
     decide_autoreply: str = DECIDE_AUTOREPLY_SYSTEM_PROMPT
     vision: str = VISION_SYSTEM_PROMPT
     sticker_vision: str = STICKER_VISION_SYSTEM_PROMPT
+
+
+GenerationSurface = Literal["chat", "compaction", "code", "svg", "html"]
+GenerationReasoning = Literal["default", "on", "off", "minimal", "low", "medium", "high", "xhigh"]
+
+
+class GenerationControls(BaseModel):
+    """Optional overrides for one kind of model request."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reasoning: GenerationReasoning | None = None
+    max_output_tokens: int | None = Field(default=None, ge=0)
+    timeout: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+
+
+class GenerationSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    chat: GenerationControls = Field(default_factory=GenerationControls)
+    compaction: GenerationControls = Field(default_factory=GenerationControls)
+    code: GenerationControls = Field(default_factory=GenerationControls)
+    svg: GenerationControls = Field(default_factory=GenerationControls)
+    html: GenerationControls = Field(default_factory=GenerationControls)
 
 
 class Settings(BaseSettings):
@@ -239,6 +263,11 @@ class Settings(BaseSettings):
     agent_timeout: float = Field(default=240.0, gt=0)
     tool_timeout: float = Field(default=90.0, gt=0)
     tool_result_max_chars: int = Field(default=16000, ge=1024, le=100000)
+    # Artifact delivery is bounded separately from the excerpt retained in history.
+    code_max_source_chars: int = Field(default=64000, ge=1, le=100000)
+    svg_max_source_chars: int = Field(default=32000, ge=1, le=100000)
+    html_max_source_chars: int = Field(default=64000, ge=1, le=100000)
+    artifact_history_max_chars: int = Field(default=4096, ge=0, le=16000)
     # The send_file tool delivers generated CSV/TSV/JSON/Markdown/text; this
     # caps the content one call may carry, in characters.
     send_file_max_chars: int = Field(default=50000, ge=1024, le=1000000)
@@ -255,10 +284,25 @@ class Settings(BaseSettings):
     #: 0 means no hard message cap: the token guardrail and compaction decide.
     compaction_max_messages: int = Field(default=500, ge=0)
     compaction_summary_max_chars: int = Field(default=4000, ge=200)
+    compaction_disable_reasoning: bool = False
+    compaction_max_output_tokens: int = Field(default=0, ge=0)
 
+    generation: GenerationSettings = Field(default_factory=GenerationSettings)
     system_prompts: SystemPrompts = Field(default_factory=SystemPrompts)
 
     log_level: str = "INFO"
+
+    def generation_for(self, surface: GenerationSurface) -> GenerationControls:
+        controls = getattr(self.generation, surface)
+        if surface != "compaction":
+            return controls
+        # Retain the earlier flat settings for any field not set in the profile.
+        legacy = {}
+        if controls.reasoning is None and self.compaction_disable_reasoning:
+            legacy["reasoning"] = "off"
+        if controls.max_output_tokens is None and self.compaction_max_output_tokens:
+            legacy["max_output_tokens"] = self.compaction_max_output_tokens
+        return controls.model_copy(update=legacy) if legacy else controls
 
     @field_validator("admin_usernames", "llm_disallowed_models", mode="before")
     @classmethod
@@ -348,6 +392,17 @@ class Settings(BaseSettings):
         # speech deliberately.
         if self.speech_base_url.strip() and not self.speech_model.strip():
             raise ValueError("SECTOR_AI_SPEECH_MODEL must be set when SECTOR_AI_SPEECH_BASE_URL is configured")
+        return self
+
+    @model_validator(mode="after")
+    def _native_ollama_reasoning_levels(self) -> "Settings":
+        if self.llm_provider == "ollama":
+            for surface, controls in self.generation:
+                if controls.reasoning in {"minimal", "xhigh"}:
+                    raise ValueError(
+                        f"SECTOR_AI_GENERATION__{surface.upper()}__REASONING={controls.reasoning} "
+                        "is not a native Ollama reasoning level; use low, medium, or high"
+                    )
         return self
 
     @model_validator(mode="after")

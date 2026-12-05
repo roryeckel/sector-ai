@@ -1,6 +1,7 @@
 """Tests for the streaming message updater."""
 
 import asyncio
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -51,6 +52,40 @@ async def test_single_flush_when_thresholds_not_reached(make_context, recording_
 
     assert response == "alpha beta"
     assert message.texts("edit_text") == ["alpha beta"]
+
+
+async def test_stream_trace_separates_first_chunk_from_visible_text(
+    make_context,
+    recording_message,
+    quiet_settings,
+    monkeypatch,
+    caplog,
+):
+    context = make_context(settings=quiet_settings)
+    ticks = iter([100.0, 100.5, 102.0, 103.0])
+    monkeypatch.setattr("sector_ai.streaming_handler.monotonic", lambda: next(ticks))
+    items = [
+        AIMessageChunk(content=""),
+        AIMessageChunk(
+            content="private reply",
+            response_metadata={"finish_reason": "stop"},
+            usage_metadata={
+                "input_tokens": 30,
+                "output_tokens": 20,
+                "total_tokens": 50,
+                "output_token_details": {"reasoning": 15},
+            },
+        ),
+    ]
+
+    with caplog.at_level(logging.DEBUG, logger="sector_ai.streaming_handler"):
+        await handle_streaming_response(context, recording_message(), aiter_chunks(items), "Chat")
+
+    trace = next(line for line in caplog.messages if line.startswith("Chat stream finished:"))
+    assert "elapsed_ms=3000 first_chunk_ms=500 first_text_ms=2000" in trace
+    assert "finish_reason=stop visible_chars=13" in trace
+    assert "'reasoning_tokens': 15" in trace
+    assert "private reply" not in trace
 
 
 async def test_cursor_present_during_updates_absent_at_end(make_context, recording_message, fast_settings):

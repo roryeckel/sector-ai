@@ -68,14 +68,17 @@ CHARACTERIZER_SYSTEM_PROMPT = (
 )
 
 CODE_SYSTEM_PROMPT = (
-    "You are a software developer. Respond ONLY with code inside of a markdown code block. The language can be "
-    "specified inside the markdown code block to improve rendering. Any notes must be in comments, but they are not "
-    "required. You must respond with valid markdown. Your reply is limited to {MAX_LEN} characters. Write an "
+    "You are a software developer. On the first line give a short, descriptive filename with the correct source "
+    "extension, in the form [[filename: example.py]]. Use a basename, not a path. Then return only the code in "
+    "a Markdown code block with the language tag. Put any notes in comments. The source is limited to "
+    "{MAX_LEN} characters. Write an "
     "accurate snippet of code following this specification: {input}"
 )
 
 HTML_SYSTEM_PROMPT = (
-    "You are a software developer. Respond ONLY with HTML code and no markdown or other text. CSS styling must be "
+    "You are a software developer. On the first line give a short, descriptive filename in the form "
+    "[[filename: example.html]]. Use a basename ending in .html, not a path. Then return only HTML code "
+    "and no Markdown or commentary. CSS styling must be "
     "inline. Any notes must be in comments, but they are not required. You must respond with valid HTML. Your reply "
     "is limited to {MAX_LEN} characters. Write an accurate snippet of a website HTML following this specification: "
     "{input}"
