@@ -201,6 +201,36 @@ def test_prompt_log_scrubs_a_credential_containing_quotes_in_prose(caplog, make_
     assert json.loads(caplog.records[-1].getMessage().removeprefix("Speech prompt: ")) == "Say <redacted>."
 
 
+@pytest.mark.parametrize(
+    "secret",
+    [
+        "key-before[123]key-after",
+        "key-before[123]",
+        "[123]key-after",
+        'key-before{"scope":"example"}key-after',
+        '{"session":"example-cookie"}',
+        '"example-cookie"',
+    ],
+)
+def test_prompt_logs_redact_credentials_spanning_json_fragments(caplog, make_settings, secret):
+    log = logging.getLogger(__name__)
+    settings = make_settings(openai_api_key=secret)
+    with caplog.at_level(logging.INFO, logger=log.name):
+        log_prompt(log, settings, "Speech", f"Say {secret}. Then note [456].")
+
+    record = TokenRedactingFormatter(secrets=[secret]).format(caplog.records[-1])
+    assert json.loads(record.removeprefix("Speech prompt: ")) == "Say <redacted>. Then note [456]."
+
+
+def test_prompt_logs_redact_a_credential_that_is_the_entire_json_string(caplog, make_settings):
+    log = logging.getLogger(__name__)
+    secret = '"example-cookie"'
+    with caplog.at_level(logging.INFO, logger=log.name):
+        log_prompt(log, make_settings(openai_api_key=secret), "Speech", secret)
+
+    assert json.loads(caplog.records[-1].getMessage().removeprefix("Speech prompt: ")) == "<redacted>"
+
+
 def test_prompt_log_omits_clipped_source_fragments_but_keeps_receipts(caplog, make_settings):
     log = logging.getLogger(__name__)
     secret = "long-registered-credential"

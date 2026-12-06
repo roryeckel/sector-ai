@@ -119,6 +119,16 @@ _OMITTED_EXCERPT = "[truncated excerpt omitted from log]"
 _SANITIZED_PROMPT_LOG = "sector_ai_sanitized_prompt_log"
 
 
+def _secret_crosses(text: str, boundary: int, secrets: set[str]) -> bool:
+    for secret in secrets:
+        reach = len(secret) - 1
+        # A match must start before the boundary and end after it. Search
+        # only that window, without replacing any JSON syntax.
+        if reach > 0 and text.find(secret, max(0, boundary - reach), boundary + reach) != -1:
+            return True
+    return False
+
+
 def _scrub_prompt_text(text: str, secrets: set[str], depth: int) -> str:
     """Scrub JSON embedded in a string, including receipts wrapped in prose."""
     stripped = text.lstrip()
@@ -131,6 +141,8 @@ def _scrub_prompt_text(text: str, secrets: set[str], depth: int) -> str:
             pass
         else:
             if not stripped[end:].strip():
+                if stripped[:end] in secrets:
+                    return redact_secrets(text, secrets)
                 scrubbed = _scrub_prompt_value(value, secrets, depth + 1)
                 if scrubbed != value:
                     return text[: len(text) - len(stripped)] + json.dumps(scrubbed, ensure_ascii=False) + stripped[end:]
@@ -142,14 +154,19 @@ def _scrub_prompt_text(text: str, secrets: set[str], depth: int) -> str:
         start = _JSON_START.search(text, cursor)
         if start is None:
             break
+        beginning = start.start()
         try:
-            value, cursor = _JSON_DECODER.raw_decode(text, start.start())
+            value, cursor = _JSON_DECODER.raw_decode(text, beginning)
         except (ValueError, RecursionError):
             cursor = start.end()
             continue
-        pieces.append(redact_secrets(text[tail : start.start()], secrets))
+        original = text[beginning:cursor]
+        if original in secrets or _secret_crosses(text, beginning, secrets) or _secret_crosses(text, cursor, secrets):
+            # Leave this fragment in the contiguous text so the normal scrub
+            # masks the whole credential instead of redacting its pieces.
+            continue
+        pieces.append(redact_secrets(text[tail:beginning], secrets))
         scrubbed = _scrub_prompt_value(value, secrets, depth + 1)
-        original = text[start.start() : cursor]
         pieces.append(original if scrubbed == value else json.dumps(scrubbed, ensure_ascii=False))
         tail = cursor
     pieces.append(_redact_log(text[tail:], set(secrets)))
