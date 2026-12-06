@@ -1,0 +1,8 @@
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.6  # Keep in sync with the Ruff pin in pyproject.toml.
+    hooks:
+      - id: ruff-format
+        args: [--check]
+        files: ^(src|tests|scripts)/
+        types_or: [python, pyi]

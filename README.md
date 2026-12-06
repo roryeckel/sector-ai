@@ -482,3 +482,22 @@ Context length is detected from the server when possible; see [Context length](#
 The flags worth changing per run are also on the command line: `--model`, `--vision-model`, `--provider`, `--ollama-url`, `--openai-url`, `--admin` and `--admin-id` (both repeatable), `--log-level` and `--version`. Secrets are intentionally environment-only, so a bot token or API key never lands in shell history or `ps` output.
 
 ## Contributions Welcome
+
+### Optional formatting hook
+
+If you use [uv](https://docs.astral.sh/uv/), install `pre-commit` once, then
+enable the hook from your checkout:
+
+```sh
+uv tool install pre-commit
+pre-commit install --allow-missing-config
+```
+
+The install flag lets linked worktrees on older branches commit before those
+branches have the hook config.
+
+The hook checks staged Python files under `src/`, `tests/`, and `scripts/`
+without rewriting or re-staging them. If it fails, run `ruff format` on the
+reported files and stage the formatting changes you want to commit. To run
+the hook across the checkout, use `pre-commit run --all-files`. CI checks
+formatting whether or not you install the hook.
