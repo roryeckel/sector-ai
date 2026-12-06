@@ -1514,11 +1514,7 @@ class SectorContext(CallbackContext):
             # messages exceed it, though, dropping older history is what makes
             # the turn fit, so fall through. The real window and the exact count
             # are resolved past this point.
-            if (
-                not message_pressure
-                and self._estimate_token_count(messages) < trigger * 0.5
-                and estimate <= trigger
-            ):
+            if not message_pressure and self._estimate_token_count(messages) < trigger * 0.5 and estimate <= trigger:
                 return False
 
             # A one-token counting probe is itself an inference request. Do
@@ -1644,7 +1640,9 @@ class SectorContext(CallbackContext):
                         raise
                     splits += 1
                     retry_capacity = max(1, min(capacity - 1, size // 2))
-                    logger.debug("Retrying compaction trace=%s with chunk estimate capped at %d", trace_id, retry_capacity)
+                    logger.debug(
+                        "Retrying compaction trace=%s with chunk estimate capped at %d", trace_id, retry_capacity
+                    )
                 else:
                     remaining = tail
         return summary, chunk_number
@@ -1724,7 +1722,9 @@ class SectorContext(CallbackContext):
     def _chunk_capacity(self, budget: int, summary: str, max_chars: int) -> int:
         """Tokens available for one summarization transcript."""
         instructions = _estimate_text_tokens(self._compaction_system_prompt(max_chars))
-        output = self.settings.generation_for("compaction").max_output_tokens or min(max_chars // 4, max(1, budget // 4))
+        output = self.settings.generation_for("compaction").max_output_tokens or min(
+            max_chars // 4, max(1, budget // 4)
+        )
         capacity = budget - instructions - _estimate_text_tokens(summary) - output - 64
         if capacity < 128:
             raise RuntimeError("no room to summarize inside the context window")

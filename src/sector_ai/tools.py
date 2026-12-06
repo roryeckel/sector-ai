@@ -134,5 +134,14 @@ ARTIFACT_SOURCE_KEYS = {"html": "html", "svg": "svg", "sticker": "source"}
 
 #: Receipt fields that survive truncation of a long tool result.
 RECEIPT_KEYS = (
-    "kind", "telegram", "note", "error", "filename", "source_truncated", "source_chars", "target", "emoji", "message_id"
+    "kind",
+    "telegram",
+    "note",
+    "error",
+    "filename",
+    "source_truncated",
+    "source_chars",
+    "target",
+    "emoji",
+    "message_id",
 )

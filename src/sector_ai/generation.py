@@ -36,8 +36,15 @@ def _rejects_completion_token_parameter(error: Exception) -> bool:
         return True
     text = str(details.get("message") or error).lower()
     return "max_completion_tokens" in text and any(
-        marker in text for marker in (
-            "unsupported", "unknown", "unrecognized", "unexpected", "not supported", "not allowed", "use max_tokens",
+        marker in text
+        for marker in (
+            "unsupported",
+            "unknown",
+            "unrecognized",
+            "unexpected",
+            "not supported",
+            "not allowed",
+            "use max_tokens",
         )
     )
 

@@ -276,11 +276,15 @@ async def test_a_single_message_cannot_be_compacted(make_context):
 
 
 async def test_output_capped_chunk_is_retried_without_committing_a_partial_summary(make_context, make_settings):
-    model = GenericFakeChatModel(messages=iter([
-        AIMessage(content="incomplete", response_metadata={"finish_reason": "length"}),
-        AIMessage(content="first complete summary", response_metadata={"finish_reason": "stop"}),
-        AIMessage(content="second complete summary", response_metadata={"finish_reason": "stop"}),
-    ]))
+    model = GenericFakeChatModel(
+        messages=iter(
+            [
+                AIMessage(content="incomplete", response_metadata={"finish_reason": "length"}),
+                AIMessage(content="first complete summary", response_metadata={"finish_reason": "stop"}),
+                AIMessage(content="second complete summary", response_metadata={"finish_reason": "stop"}),
+            ]
+        )
+    )
     context = make_context(model=model, settings=make_settings(context_length=8192, compaction_keep_messages=1))
     _fill(context, 3, size=200)
     latest = context.chat_message_history[-1]
@@ -296,7 +300,9 @@ async def test_output_capped_chunk_is_retried_without_committing_a_partial_summa
 async def test_failed_manual_compaction_leaves_transcript_and_previous_summary_untouched(
     make_context, make_settings, make_update, monkeypatch
 ):
-    model = GenericFakeChatModel(messages=repeat(AIMessage(content="partial", response_metadata={"finish_reason": "length"})))
+    model = GenericFakeChatModel(
+        messages=repeat(AIMessage(content="partial", response_metadata={"finish_reason": "length"}))
+    )
     settings = make_settings(context_length=8192, compaction_keep_messages=1, admin_usernames=["ex0dus"])
     context = make_context(model=model, settings=settings)
     _fill(context, 6, size=400)

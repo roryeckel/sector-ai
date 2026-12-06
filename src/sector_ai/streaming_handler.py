@@ -553,7 +553,9 @@ async def handle_streaming_response(
                 if first_chunk_ms is None:
                     first_chunk_ms = round((monotonic() - stream_started) * 1000)
                 metadata = getattr(chunk, "response_metadata", None) or {}
-                finish_reason = metadata.get("normalized_finish_reason") or metadata.get("finish_reason") or finish_reason
+                finish_reason = (
+                    metadata.get("normalized_finish_reason") or metadata.get("finish_reason") or finish_reason
+                )
                 if details := usage_details(chunk):
                     usage_chunk = chunk
                     stream_usage = details

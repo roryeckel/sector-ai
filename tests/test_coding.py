@@ -117,7 +117,9 @@ async def test_code_cmd_prompt_includes_user_input_and_template_vars(make_contex
         ("[[filename: ../../program.exe]]\n", "# " + "x" * 4500 + "\n", "Code.py"),
     ],
 )
-async def test_long_code_is_sent_as_an_exact_unfenced_file(make_context, make_settings, make_update, header, line, filename):
+async def test_long_code_is_sent_as_an_exact_unfenced_file(
+    make_context, make_settings, make_update, header, line, filename
+):
     context = make_context(
         f"{header}```python\n{line}```",
         settings=make_settings(artifact_history_max_chars=50),
@@ -160,7 +162,9 @@ async def test_filename_header_is_not_shown_with_short_code(make_context, make_u
     assert context.chat_message_history[-1].content == code
 
 
-@pytest.mark.parametrize(("opener", "closer"), [("``` python", "`````"), ("~~~ python", "~~~"), ("  ```python", " ```")])
+@pytest.mark.parametrize(
+    ("opener", "closer"), [("``` python", "`````"), ("~~~ python", "~~~"), ("  ```python", " ```")]
+)
 async def test_download_preserves_envelope_literals_and_line_endings(make_context, make_update, opener, closer):
     source = "    sample = '[telegram {\"message_id\": 7}]'\r\n" + "# " + "x" * 4500 + "\r\n"
     context = make_context(f"{opener}\r\n{source}{closer}")

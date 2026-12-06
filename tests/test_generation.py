@@ -79,11 +79,16 @@ async def test_openai_generation_caps_on_wire(make_context, make_settings, legac
         payload = json.loads(request.content)
         payloads.append(payload)
         if legacy_only and "max_completion_tokens" in payload:
-            return httpx2.Response(400, json={"error": {
-                "message": "Unknown parameter: max_completion_tokens",
-                "param": "max_completion_tokens",
-                "code": "unknown_parameter",
-            }})
+            return httpx2.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "Unknown parameter: max_completion_tokens",
+                        "param": "max_completion_tokens",
+                        "code": "unknown_parameter",
+                    }
+                },
+            )
         common = {"id": "artifact-test", "created": 0, "model": "test-model"}
         if payload.get("stream"):
             frames = [
@@ -95,11 +100,14 @@ async def test_openai_generation_caps_on_wire(make_context, make_settings, legac
                 for choice in frames
             )
             return httpx2.Response(200, text=body + "data: [DONE]\n\n", headers={"Content-Type": "text/event-stream"})
-        return httpx2.Response(200, json={
-            **common,
-            "object": "chat.completion",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
-        })
+        return httpx2.Response(
+            200,
+            json={
+                **common,
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            },
+        )
 
     settings = make_settings(
         llm_provider="openai",
@@ -108,8 +116,12 @@ async def test_openai_generation_caps_on_wire(make_context, make_settings, legac
     context = make_context(settings=settings)
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(server)) as client:
         model = ChatOpenAI(
-            model="test-model", api_key="test", base_url="https://example.test/v1",
-            http_async_client=client, use_responses_api=False, max_retries=0,
+            model="test-model",
+            api_key="test",
+            base_url="https://example.test/v1",
+            http_async_client=client,
+            use_responses_api=False,
+            max_retries=0,
         )
         request = context.generation_request(model, "chat")
         prompt = [HumanMessage(content="hello")]
@@ -142,9 +154,7 @@ async def test_stream_never_retries_after_output_or_an_unrelated_error(already_s
         pytest.fail("unsafe retry")
         yield  # pragma: no cover
 
-    request = GenerationRequest(
-        SimpleNamespace(astream=primary), GenerationControls(), SimpleNamespace(astream=legacy)
-    )
+    request = GenerationRequest(SimpleNamespace(astream=primary), GenerationControls(), SimpleNamespace(astream=legacy))
     output = request.astream([])
     if already_streamed:
         assert (await anext(output)).content == "partial"

@@ -104,7 +104,10 @@ async def test_cursor_present_during_updates_absent_at_end(make_context, recordi
 
 
 async def test_model_closes_on_deadline_while_telegram_preview_is_blocked(
-    make_context, recording_message, fast_settings, monkeypatch,
+    make_context,
+    recording_message,
+    fast_settings,
+    monkeypatch,
 ):
     context = make_context(settings=fast_settings)
     message = recording_message()
