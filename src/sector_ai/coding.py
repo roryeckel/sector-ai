@@ -6,15 +6,22 @@ import pypdfium2 as pdfium
 from langchain_core.prompts import PromptTemplate
 from reportlab.graphics import renderPDF
 from svglib.svglib import svg2rlg
-from telegram import Update
+from telegram import MessageEntity, Update
 from telegram.error import BadRequest, NetworkError
 
-from .artifacts import code_filename, source_excerpt, split_filename_header, unfence_code
-from .chat_metadata import instruction_messages, with_context
+from .artifacts import (
+    code_filename,
+    reply_artifact,
+    retain_artifact,
+    source_excerpt,
+    split_filename_header,
+    unfence_code,
+)
+from .chat_metadata import CODE_ARTIFACT_KIND, instruction_messages, with_context
 from .documents import PDFIUM_LOCK
 from .errors import UserFacingError
 from .history import record_content_command
-from .logging_utils import redact_for_user
+from .logging_utils import log_prompt
 from .message_text import message_refused, message_text, output_was_truncated
 from .sector_context import SectorContext
 from .telegram_format import MESSAGE_LIMIT, utf16_len
@@ -72,7 +79,7 @@ async def code_cmd(update: Update, context: SectorContext) -> None:
         await update.message.reply_text("No prompt provided.")
         return
     code_prompt = code_prompt[-1]
-    logger.info(f"Code Prompt: {code_prompt}")
+    log_prompt(logger, context.settings, "Code", code_prompt)
     messages = with_context(
         instruction_messages(
             template,
@@ -88,16 +95,19 @@ async def code_cmd(update: Update, context: SectorContext) -> None:
 
 async def _reply_with_code(update: Update, context: SectorContext, messages) -> None:
     request = context.generation_request(context.bot_llm, "code")
-    if request.controls.max_output_tokens:
+    artifact = reply_artifact(context.chat_message_history, update.effective_message)
+    if request.controls.max_output_tokens or artifact is not None:
         window = await context.get_context_budget()
         try:
             budget = context.generation_input_budget("code", window)
         except UserFacingError as error:
             await update.message.reply_text(str(error))
             return
-        if context.generation_prompt_tokens("code", messages) > min(window * 0.9, budget):
+        limit = min(window * 0.9, budget)
+        if context.generation_prompt_tokens("code", messages) > limit:
             await update.message.reply_text("The code request is too large for the model's context window.")
             return
+        messages = context.add_reply_artifact(messages, artifact, "code", limit=limit)
     for _ in range(3):
         try:
             message = await request.ainvoke(messages)
@@ -126,26 +136,33 @@ async def _reply_with_code(update: Update, context: SectorContext, messages) -> 
             await _send_code_file(update, context, source, filename)
             return
         try:
-            sent = await update.message.reply_markdown_v2(code)
-            _remember_code(context, sent, code)
-            return
+            entity = MessageEntity(MessageEntity.PRE, 0, utf16_len(source), language=language or None)
+            sent = await update.message.reply_text(source, parse_mode=None, entities=[entity])
         except BadRequest as e:
             if "message is too long" in str(e).lower():
                 await _send_code_file(update, context, source, filename)
                 return
             logger.warning("Telegram rejected inline code; retrying", exc_info=True)
             continue
+        await _remember_code(context, sent, source)
+        return
     await update.message.reply_text("Failed to generate valid code snippet.")
 
 
-def _remember_code(context: SectorContext, sent, source: str, *, filename: str | None = None) -> None:
+async def _remember_code(context: SectorContext, sent, source: str, *, filename: str | None = None) -> None:
+    artifact = retain_artifact("code", source, context.settings, sent)
     excerpt, truncated = source_excerpt(source, context.settings)
-    notes = [f"Delivered as {redact_for_user(filename, context.settings)}."] if filename else []
-    if truncated:
-        notes.append(f"Only a source excerpt was retained ({len(source):,} characters before truncation).")
+    notes = [f"Delivered as {filename}."] if filename else []
+    if artifact is None and not notes:
+        notes.append("Code was delivered in this chat.")
+    if artifact is not None and truncated:
+        notes.append(f"Source excerpt ({len(source):,} characters in the full source).")
     if notes:
         excerpt = "\n\n".join(filter(None, [" ".join(notes), excerpt]))
-    context.save_assistant_message(excerpt, sent)
+    context.save_assistant_message(
+        excerpt, sent, artifact=artifact, kind=CODE_ARTIFACT_KIND, source_truncated=truncated
+    )
+    await context.maybe_compact(for_chat=False)
 
 
 async def _send_code_file(update: Update, context: SectorContext, source: str, filename: str) -> None:
@@ -159,7 +176,7 @@ async def _send_code_file(update: Update, context: SectorContext, source: str, f
         await update.message.reply_text("Telegram did not confirm code file delivery. Check the chat before retrying.")
     else:
         context.remember_sent(sent)
-        _remember_code(context, sent, source, filename=filename)
+        await _remember_code(context, sent, source, filename=filename)
 
 
 async def html_cmd(update: Update, context: SectorContext) -> None:

@@ -7,7 +7,16 @@ from hashlib import sha256
 from langchain_core.messages import HumanMessage
 from telegram.ext import filters
 
-from .chat_metadata import actor_metadata, chat_metadata, message_metadata, text_value, utc_now, utc_timestamp
+from .chat_metadata import (
+    actor_metadata,
+    chat_metadata,
+    message_excerpt,
+    message_metadata,
+    text_value,
+    transcript_excerpt,
+    utc_now,
+    utc_timestamp,
+)
 from .debounce import leave, register, supersede, turn_for_message, unstored_turn_for_message
 from .documents import document_record, load_documents
 from .history import scoped_control
@@ -73,7 +82,7 @@ async def handle_chat_event(update, context):
         event = {"event": "chat_title_changed", "title": title}
     elif pinned:
         target = message_metadata(pinned, include_reply=False)
-        excerpt = text_value(getattr(pinned, "text", None), 600) or text_value(getattr(pinned, "caption", None), 600)
+        excerpt = message_excerpt(pinned, 600)
         if excerpt:
             target["excerpt"] = excerpt
         event = {"event": "message_pinned", "message": target}
@@ -627,8 +636,7 @@ def reaction_target(context, message_id: int) -> dict:
         sent_at = metadata.get("sent_at")
         if sent_at:
             target["sent_at"] = sent_at
-        content = item.content if isinstance(item.content, str) else ""
-        excerpt = text_value(content, MAX_REACTION_TARGET_EXCERPT)
+        excerpt = transcript_excerpt(item, MAX_REACTION_TARGET_EXCERPT)
         if excerpt:
             target["excerpt"] = excerpt
         if metadata.get("message_id") != message_id:

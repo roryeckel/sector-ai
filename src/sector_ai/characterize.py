@@ -7,6 +7,7 @@ from telegram import Update
 from .admin import admin_only
 from .chat_metadata import instruction_messages, strip_internal_envelope
 from .history import scoped_control
+from .logging_utils import log_prompt
 from .message_text import message_refused, message_text
 from .sector_context import SectorContext
 from .telegram_format import MESSAGE_LIMIT, utf16_len
@@ -49,7 +50,7 @@ async def characterize_cmd(update: Update, context: SectorContext) -> None:
         await update.message.reply_text("No prompt provided.")
         return
     characterization_prompt = characterization_prompt[-1]
-    logger.info(f"Characterization Prompt: {characterization_prompt}")
+    log_prompt(logger, context.settings, "Characterization", characterization_prompt)
     # No chat context here. The task is "write a system prompt", and a model
     # shown the internal trust note and the chat snapshot copies them into the
     # prompt it writes.
@@ -76,6 +77,6 @@ async def characterize_cmd(update: Update, context: SectorContext) -> None:
             )
             return
         await _send_characterization(update, characterization)
-    logger.info(f"Characterization: {characterization}")
+    log_prompt(logger, context.settings, "Generated system", characterization)
     context.clear_history()
     context.chat_system_prompt = characterization

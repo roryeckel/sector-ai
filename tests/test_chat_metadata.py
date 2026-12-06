@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-from telegram import Update
+from telegram import MessageEntity, Update
 
 from sector_ai.autoreply import should_respond
 from sector_ai.chat_events import CHAT_EVENT_FILTER, handle_chat_event
@@ -500,6 +500,46 @@ async def test_service_events_are_context_only_and_deduplicated(fields, event_na
     assert context.bot_llm.call_count == 0
     if event_name == "chat_title_changed":
         assert '"title":"New title"' in context.context_metadata_message().content
+
+
+@pytest.mark.parametrize("bot_origin", [True, False])
+def test_cross_topic_reply_does_not_copy_bot_or_preformatted_quotes(bot_origin):
+    source = "print('forgotten')"
+    external = SimpleNamespace(
+        message_id=77,
+        chat=SimpleNamespace(id=1, type="supergroup"),
+        origin=SimpleNamespace(sender_user=SimpleNamespace(id=42, is_bot=True) if bot_origin else None),
+    )
+    quote = SimpleNamespace(
+        text=source, entities=[] if bot_origin else [MessageEntity(MessageEntity.PRE, 0, len(source))]
+    )
+    target = message_metadata(SimpleNamespace(external_reply=external, quote=quote))["reply_to"]
+
+    assert target["message_id"] == 77
+    assert "quote" not in target
+
+
+async def test_pin_does_not_restore_a_bot_code_message(make_context):
+    context = make_context()
+    source = "print('forgotten')"
+    await handle_chat_event(
+        service_update(
+            {
+                "pinned_message": {
+                    "message_id": 80,
+                    "date": 1795348700,
+                    "chat": {"id": 1, "type": "supergroup"},
+                    "from": {"id": context.bot.id, "first_name": "Bot", "is_bot": True},
+                    "text": source,
+                    "entities": [{"type": "pre", "offset": 0, "length": len(source)}],
+                }
+            }
+        ),
+        context,
+    )
+    (event,) = context.chat_message_history
+    assert '"message_id": 80' in event.content
+    assert source not in event.content
 
 
 async def test_observed_topic_label_is_retained_and_isolated(make_context, make_update):

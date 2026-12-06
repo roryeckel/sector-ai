@@ -1,4 +1,4 @@
-"""Keep credentials out of the logs and user-facing errors.
+"""Keep credentials out of the logs and report unexpected errors generically.
 
 The Telegram token is part of every Telegram URL, and ``httpx`` logs those URLs
 at INFO:
@@ -24,6 +24,7 @@ from collections.abc import Iterable
 from urllib.parse import quote
 
 from .settings import Settings
+from .tools import ARTIFACT_SOURCE_KEYS
 
 LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 
@@ -41,7 +42,7 @@ CREDENTIAL_HEADER_WORDS = ("auth", "key", "token", "secret", "cookie")
 
 
 def settings_secrets(settings: Settings | None) -> set[str]:
-    """Every credential in ``settings`` that must not reach a log or a reply."""
+    """Every credential in ``settings`` that must not reach a log."""
     if settings is None:
         return set()
 
@@ -99,21 +100,140 @@ def redact_token(text: str, token: str) -> str:
     return redact_secrets(text, [token])
 
 
-def redact_for_user(text: str, settings: Settings | None, *, json_escaped: bool = False) -> str:
-    """Redact configured secrets before showing an error to a chat participant."""
-    secrets = settings_secrets(settings) | _REGISTERED_SECRETS
-    if json_escaped:
-        # MCP text blocks may already contain serialized JSON, including JSON
-        # nested in another JSON string. Scrub those representations before
-        # outer result encoding. Bound expansion by the actual input length.
-        pending = set(secrets)
-        while pending:
-            variants = {
-                json.dumps(secret, ensure_ascii=ascii_only)[1:-1] for secret in pending for ascii_only in (True, False)
-            }
-            pending = {value for value in variants if value not in secrets and len(value) <= len(text)}
-            secrets.update(pending)
+def _redact_log(text: str, secrets: set[str]) -> str:
+    # Unstructured log records can contain nested serialized JSON.
+    # Bound expansion by the actual record length.
+    pending = set(secrets)
+    while pending:
+        variants = {
+            json.dumps(secret, ensure_ascii=ascii_only)[1:-1] for secret in pending for ascii_only in (True, False)
+        }
+        pending = {value for value in variants if value not in secrets and len(value) <= len(text)}
+        secrets.update(pending)
     return redact_secrets(text, secrets)
+
+
+_JSON_START = re.compile(r"[\[{]")
+_JSON_DECODER = json.JSONDecoder()
+_OMITTED_EXCERPT = "[truncated excerpt omitted from log]"
+_SANITIZED_PROMPT_LOG = "sector_ai_sanitized_prompt_log"
+
+
+def _secret_crosses(text: str, boundary: int, secrets: set[str]) -> bool:
+    for secret in secrets:
+        reach = len(secret) - 1
+        # A match must start before the boundary and end after it. Search
+        # only that window, without replacing any JSON syntax.
+        if reach > 0 and text.find(secret, max(0, boundary - reach), boundary + reach) != -1:
+            return True
+    return False
+
+
+def _scrub_prompt_text(text: str, secrets: set[str], depth: int) -> str:
+    """Scrub JSON embedded in a string, including receipts wrapped in prose."""
+    stripped = text.lstrip()
+    if stripped.startswith('"'):
+        # A nested payload may be a JSON string itself. Don't interpret
+        # arbitrary quoted spans in prose as JSON: a credential can span them.
+        try:
+            value, end = _JSON_DECODER.raw_decode(stripped)
+        except ValueError:
+            pass
+        else:
+            if not stripped[end:].strip():
+                if stripped[:end] in secrets:
+                    return redact_secrets(text, secrets)
+                scrubbed = _scrub_prompt_value(value, secrets, depth + 1)
+                if scrubbed != value:
+                    return text[: len(text) - len(stripped)] + json.dumps(scrubbed, ensure_ascii=False) + stripped[end:]
+                return text
+    pieces = []
+    cursor = tail = 0
+    # Bound work on arbitrary text with many invalid JSON-looking starts.
+    for _ in range(512):
+        start = _JSON_START.search(text, cursor)
+        if start is None:
+            break
+        beginning = start.start()
+        try:
+            value, cursor = _JSON_DECODER.raw_decode(text, beginning)
+        except (ValueError, RecursionError):
+            cursor = start.end()
+            continue
+        original = text[beginning:cursor]
+        if original in secrets or _secret_crosses(text, beginning, secrets) or _secret_crosses(text, cursor, secrets):
+            # Leave this fragment in the contiguous text so the normal scrub
+            # masks the whole credential instead of redacting its pieces.
+            continue
+        pieces.append(redact_secrets(text[tail:beginning], secrets))
+        scrubbed = _scrub_prompt_value(value, secrets, depth + 1)
+        pieces.append(original if scrubbed == value else json.dumps(scrubbed, ensure_ascii=False))
+        tail = cursor
+    pieces.append(_redact_log(text[tail:], set(secrets)))
+    return "".join(pieces)
+
+
+def _scrub_prompt_value(value, secrets: set[str], depth: int = 0):
+    if depth >= 24:
+        return "[deeply nested log value omitted]"
+    if isinstance(value, str):
+        return _scrub_prompt_text(value, secrets, depth)
+    if isinstance(value, dict):
+        # A clipped value may include only the start of a registered secret.
+        # Its full text is not part of the prompt, so don't log that fragment.
+        kind = value.get("kind")
+        source_key = ARTIFACT_SOURCE_KEYS.get(kind) if isinstance(kind, str) else None
+        omitted = set()
+        if source_key is not None and value.get("source_truncated") is True:
+            omitted.add(source_key)
+        if value.get("truncated") is True:
+            omitted.add("result")
+        return {
+            redact_secrets(str(key), secrets): (
+                _OMITTED_EXCERPT if key in omitted else _scrub_prompt_value(item, secrets, depth + 1)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_scrub_prompt_value(item, secrets, depth + 1) for item in value]
+    if value is None or isinstance(value, (bool, int, float)):
+        return "<redacted>" if str(value) in secrets else value
+    return "[non-JSON value]"
+
+
+def log_prompt(log: logging.Logger, settings: Settings, label: str, prompt) -> None:
+    """Log prompt content without Python repr or media bytes, when enabled."""
+    if not settings.log_prompts or not log.isEnabledFor(logging.INFO):
+        return
+    payload = prompt
+    if not isinstance(prompt, str):
+        payload = []
+        for message in prompt:
+            content = message.content
+            if (
+                message.type == "ai"
+                and (message.additional_kwargs.get("telegram") or {}).get("source_truncated")
+                and isinstance(content, str)
+                and "\n\n" in content
+            ):
+                content = content.split("\n\n", 1)[0] + "\n\n" + _OMITTED_EXCERPT
+            if isinstance(content, list):
+                content = [
+                    {"type": block["type"], "omitted": "media payload"}
+                    if isinstance(block, dict) and block.get("type") in {"image", "image_url"}
+                    else block
+                    for block in content
+                ]
+            entry = {"role": message.type, "content": content}
+            for name in ("name", "tool_calls", "tool_call_id"):
+                if value := getattr(message, name, None):
+                    entry[name] = value
+            payload.append(entry)
+    # Redact only the log projection, before serialization. The formatter must
+    # not run string replacement on JSON punctuation a second time.
+    secrets = settings_secrets(settings) | _REGISTERED_SECRETS
+    serialized = json.dumps(_scrub_prompt_value(payload, secrets), ensure_ascii=False)
+    log.info("%s prompt: %s", label, serialized, extra={_SANITIZED_PROMPT_LOG: True})
 
 
 logger = logging.getLogger(__name__)
@@ -122,11 +242,11 @@ logger = logging.getLogger(__name__)
 GENERIC_ERROR = "Something went wrong"
 
 
-def user_error_text(error: BaseException, settings: Settings | None, *, log_traceback: bool = True) -> str:
+def user_error_text(error: BaseException, *, log_traceback: bool = True) -> str:
     """What a chat participant sees for ``error``.
 
     Only :class:`UserFacingError` is written for a chat participant, so its text
-    is shown, redacted. Anything else, including a plain ``ValueError`` from a
+    is shown verbatim. Anything else, including a plain ``ValueError`` from a
     library, can name internal hosts, URLs or file paths, so the chat gets a
     short reference and the full error is logged under it.
     """
@@ -135,7 +255,7 @@ def user_error_text(error: BaseException, settings: Settings | None, *, log_trac
     if isinstance(error, TimeoutError):
         return "The request timed out."
     if isinstance(error, UserFacingError) and str(error).strip():
-        return redact_for_user(str(error), settings)
+        return str(error)
     reference = secrets_module.token_hex(3)
     logger.error(
         "Error reference %s: %s: %s",
@@ -161,7 +281,10 @@ class TokenRedactingFormatter(logging.Formatter):
         self._secrets = {token, *secrets}
 
     def format(self, record: logging.LogRecord) -> str:
-        return redact_secrets(super().format(record), self._secrets | _REGISTERED_SECRETS)
+        text = super().format(record)
+        if getattr(record, _SANITIZED_PROMPT_LOG, False):
+            return text
+        return _redact_log(text, self._secrets | _REGISTERED_SECRETS)
 
 
 def configure_logging(settings: Settings) -> None:

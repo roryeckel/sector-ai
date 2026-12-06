@@ -134,6 +134,26 @@ async def test_synthesize_posts_the_openai_request_and_returns_audio(make_settin
     }
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_speech_logs_prompt_content_with_the_shared_setting(make_settings, monkeypatch, caplog, enabled):
+    settings = make_settings(**ENABLED, log_prompts=enabled)
+    requests = []
+    use_transport(monkeypatch, canned([audio_response()], requests))
+    text = "Hello... there.\nSpeak secret-key exactly."
+
+    with caplog.at_level(logging.INFO, logger="sector_ai.speech"):
+        await synthesize(text, settings)
+
+    assert json.loads(requests[0].content)["input"] == text
+    logs = [record.getMessage() for record in caplog.records if record.name == "sector_ai.speech"]
+    assert not any("characters" in record for record in logs)
+    if enabled:
+        (prompt,) = [record.removeprefix("Speech prompt: ") for record in logs if record.startswith("Speech prompt: ")]
+        assert json.loads(prompt) == "Hello... there.\nSpeak <redacted> exactly."
+    else:
+        assert not any("Speech prompt: " in record for record in logs)
+
+
 async def test_instructions_are_omitted_unless_configured(make_settings, monkeypatch):
     settings = make_settings(**ENABLED)
     requests = []
@@ -556,7 +576,7 @@ async def test_a_bad_request_fails_without_uncertainty(voice_context, make_updat
     result = await tool.invoke({"text": "Hello"})
 
     assert result["status"] == "delivery_failed"
-    assert "VOICE_MESSAGES_FORBIDDEN" in result["error"]
+    assert "does not allow voice messages" in result["error"]
 
 
 async def test_a_synthesis_failure_changes_nothing_in_telegram(voice_context, make_update, monkeypatch):
@@ -711,7 +731,7 @@ async def test_speak_reports_a_telegram_delivery_failure(voice_context, make_upd
 
     await speak_cmd(update, context)
 
-    assert "VOICE_MESSAGES_FORBIDDEN" in update.message.last_text()
+    assert "does not allow voice messages" in update.message.last_text()
 
 
 # --- Redaction -------------------------------------------------------------

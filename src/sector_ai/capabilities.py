@@ -18,7 +18,16 @@ from telegram import Poll
 from telegram.constants import PollLimit
 from telegram.error import BadRequest, NetworkError
 
-from .artifacts import artifact_source_fields, html_filename, split_filename_header, unfence_code
+from .artifacts import (
+    ARTIFACT_SOURCE,
+    ArtifactSource,
+    artifact_source_fields,
+    html_filename,
+    reply_artifact,
+    retain_artifact,
+    split_filename_header,
+    unfence_code,
+)
 from .chat_events import record_poll_closed
 from .chat_metadata import (
     instruction_messages,
@@ -34,7 +43,6 @@ from .history import plain_history
 from .images import image_mode
 from .interactions import reply_delivered, request_attach_to_delivered
 from .interactions import set_pending_actions as stage_pending_actions
-from .logging_utils import redact_for_user
 from .message_text import message_refused, message_text, output_was_truncated
 from .poll_tracking import find_open_poll, track_delivered_poll
 from .prompts import STICKER_ART_DIRECTION
@@ -374,6 +382,7 @@ async def generate_output(
     poll_controls=None,
     svg_size=None,
     svg_transparent=False,
+    artifact: ArtifactSource | None = None,
 ) -> GeneratedOutput:
     if kind == "poll" and poll_controls:
         if topic:
@@ -470,7 +479,12 @@ async def generate_output(
                 raise UserFacingError(
                     "The requested close time has already passed while generating; ask for a later close_date."
                 )
-        response = await generator.ainvoke(messages)
+        projection = (
+            context.add_reply_artifact(messages, artifact, kind, limit=request_limit)
+            if artifact is not None
+            else messages
+        )
+        response = await generator.ainvoke(projection)
         record_usage(context, workload, response)
         if message_refused(response):
             raise UserFacingError(message_text(response) or "The model refused the request.")
@@ -673,14 +687,13 @@ async def deliver_output(output: GeneratedOutput, update, context) -> dict:
         }
         raise
     except BadRequest as error:
-        message = redact_for_user(str(error), context.settings)
-        logger.warning("Telegram %s delivery failed: %s", output.kind, message)
-        result.update(status="delivery_failed", error=message)
+        logger.warning("Telegram %s delivery failed: %s", output.kind, error)
+        result.update(status="delivery_failed", error=f"Telegram rejected the generated {kind.upper()}.")
     except NetworkError as error:
         logger.warning(
             "Telegram %s delivery was uncertain: %s",
             output.kind,
-            redact_for_user(str(error), context.settings),
+            error,
         )
         result.update(status="delivery_uncertain", error="Telegram delivery is uncertain; do not automatically resend.")
     except ValidationError as error:
@@ -688,10 +701,11 @@ async def deliver_output(output: GeneratedOutput, update, context) -> dict:
         # says nothing the model or user can act on.
         logger.warning("Telegram %s failed validation: %s", output.kind, error)
         result.update(status="delivery_failed", error="The generated content is invalid and could not be delivered.")
+    except UserFacingError as error:
+        result.update(status="delivery_failed", error=str(error))
     except Exception as error:
-        message = redact_for_user(str(error), context.settings)
-        logger.warning("Telegram %s delivery failed: %s", output.kind, message)
-        result.update(status="delivery_failed", error=message)
+        logger.warning("Telegram %s delivery failed: %s", output.kind, error)
+        result.update(status="delivery_failed", error=f"Could not deliver the generated {kind.upper()}.")
     else:
         # Telegram accepted it. Bookkeeping must never turn that into a
         # reported failure, which could make the model send it again.
@@ -709,6 +723,10 @@ async def deliver_output(output: GeneratedOutput, update, context) -> dict:
         note = delivery_note(output.kind, content)
         result.update(status="delivered", note=note)
         try:
+            if kind in {"svg", "html"}:
+                artifact = retain_artifact(kind, content[kind], context.settings, sent)
+                if artifact is not None:
+                    result[ARTIFACT_SOURCE] = artifact
             if output.kind == "poll":
                 track_delivered_poll(sent, update, context)
             context.remember_sent(sent)
@@ -804,19 +822,17 @@ async def deliver_file(filename: str, mime_type: str, content: str, update, cont
         }
         raise
     except BadRequest as error:
-        message = redact_for_user(str(error), context.settings)
-        logger.warning("Telegram file delivery failed: %s", message)
-        result.update(status="delivery_failed", error=message)
+        logger.warning("Telegram file delivery failed: %s", error)
+        result.update(status="delivery_failed", error="Telegram rejected the generated file.")
     except NetworkError as error:
         logger.warning(
             "Telegram file delivery was uncertain: %s",
-            redact_for_user(str(error), context.settings),
+            error,
         )
         result.update(status="delivery_uncertain", error="Telegram delivery is uncertain; do not automatically resend.")
     except Exception as error:
-        message = redact_for_user(str(error), context.settings)
-        logger.warning("Telegram file delivery failed: %s", message)
-        result.update(status="delivery_failed", error=message)
+        logger.warning("Telegram file delivery failed: %s", error)
+        result.update(status="delivery_failed", error="Could not deliver the generated file.")
     else:
         # Telegram accepted it. Bookkeeping must never turn that into a
         # reported failure, which could make the model send it again.
@@ -993,20 +1009,23 @@ async def deliver_voice(
         }
         raise
     except BadRequest as error:
-        message = redact_for_user(str(error), context.settings)
-        logger.warning("Telegram %s delivery failed: %s", result["kind"], message)
-        result.update(status="delivery_failed", error=message)
+        logger.warning("Telegram %s delivery failed: %s", result["kind"], error)
+        reason = (
+            "Telegram does not allow voice messages in this chat."
+            if str(error).casefold() == "voice_messages_forbidden"
+            else "Telegram rejected the generated speech."
+        )
+        result.update(status="delivery_failed", error=reason)
     except NetworkError as error:
         logger.warning(
             "Telegram %s delivery was uncertain: %s",
             result["kind"],
-            redact_for_user(str(error), context.settings),
+            error,
         )
         result.update(status="delivery_uncertain", error="Telegram delivery is uncertain; do not automatically resend.")
     except Exception as error:
-        message = redact_for_user(str(error), context.settings)
-        logger.warning("Telegram %s delivery failed: %s", result["kind"], message)
-        result.update(status="delivery_failed", error=message)
+        logger.warning("Telegram %s delivery failed: %s", result["kind"], error)
+        result.update(status="delivery_failed", error="Could not deliver the generated speech.")
     else:
         # Telegram accepted it. Bookkeeping must never turn that into a
         # reported failure, which could make the model send it again.
@@ -1141,22 +1160,22 @@ async def stop_tracked_poll(context, message_id=None, *, defer=False) -> dict:
         }
         raise
     except BadRequest as error:
-        message = redact_for_user(str(error), context.settings)
-        logger.warning("Telegram stopPoll failed: %s", message)
+        logger.warning("Telegram stopPoll failed: %s", error)
         known_closings = ("already been closed", "already closed")
-        if any(phrase in message.lower() for phrase in known_closings):
+        if any(phrase in str(error).lower() for phrase in known_closings):
             # Telegram says this poll can no longer be closed; keep selecting
             # later polls instead of re-targeting this one. No final_signature
             # is set, so Telegram's own closed update can still record it.
             origin["is_closed"] = True
-        result.update(status="delivery_failed", error=message)
+            result.update(status="delivery_failed", error="The poll is already closed.")
+        else:
+            result.update(status="delivery_failed", error="Telegram refused to close the poll.")
     except NetworkError as error:
-        logger.warning("Telegram stopPoll was uncertain: %s", redact_for_user(str(error), context.settings))
+        logger.warning("Telegram stopPoll was uncertain: %s", error)
         result.update(status="delivery_uncertain", error="Closing the poll is uncertain; do not automatically retry.")
     except Exception as error:
-        message = redact_for_user(str(error), context.settings)
-        logger.warning("Telegram stopPoll failed: %s", message)
-        result.update(status="delivery_failed", error=message)
+        logger.warning("Telegram stopPoll failed: %s", error)
+        result.update(status="delivery_failed", error="Could not close the poll.")
     else:
         if not getattr(poll, "is_closed", False):
             result.update(status="delivery_failed", error="Telegram did not confirm that the poll was closed.")
@@ -1339,19 +1358,17 @@ async def deliver_sticker(
         }
         raise
     except BadRequest as error:
-        message = redact_for_user(str(error), context.settings)
-        logger.warning("Telegram sticker delivery failed: %s", message)
-        result.update(status="delivery_failed", error=message)
+        logger.warning("Telegram sticker delivery failed: %s", error)
+        result.update(status="delivery_failed", error="Telegram rejected the sticker.")
     except NetworkError as error:
         logger.warning(
             "Telegram sticker delivery was uncertain: %s",
-            redact_for_user(str(error), context.settings),
+            error,
         )
         result.update(status="delivery_uncertain", error="Sticker delivery is uncertain; do not automatically resend.")
     except Exception as error:
-        message = redact_for_user(str(error), context.settings)
-        logger.warning("Telegram sticker delivery failed: %s", message)
-        result.update(status="delivery_failed", error=message)
+        logger.warning("Telegram sticker delivery failed: %s", error)
+        result.update(status="delivery_failed", error="Could not deliver the sticker.")
     else:
         # Telegram accepted it. Bookkeeping must never turn that into a
         # reported failure, which could make the model send it again.
@@ -1440,14 +1457,14 @@ def generate_sticker_tool(update, context, model) -> AgentTool:
         except UserFacingError as error:
             return {"status": "error", "error": str(error)}
         except Exception as error:
-            logger.warning("Sticker generation failed: %s", redact_for_user(str(error), context.settings))
+            logger.warning("Sticker generation failed: %s", error)
             return {"status": "error", "error": "Sticker generation failed; nothing was sent."}
         try:
             rendered = await asyncio.to_thread(sticker_image, output.png)
         except Exception as error:
             # Validation happened before any send: a bad render or encoding is
             # an ordinary error, not an uncertain delivery.
-            logger.warning("Could not render a sticker: %s", redact_for_user(str(error), context.settings))
+            logger.warning("Could not render a sticker: %s", error)
             return {
                 "status": "error",
                 "error": "The sticker could not be rendered as a 512 px image under 512 KB; nothing was sent.",
@@ -1589,19 +1606,22 @@ def offer_actions_tool(update, context) -> AgentTool:
 
 def builtin_tools(update, context, model, *, topic=False) -> list[AgentTool]:
     tools = []
+    artifact = reply_artifact(context.chat_message_history, update.effective_message)
     for name, kind, description, parameters in [
         (
             "generate_svg",
             "svg",
             "Generate an SVG illustration and send its rendered PNG to this chat. The image is delivered, so do not "
-            "repeat or restate it in your reply. Include relevant prior SVG source in the prompt when revising.",
+            "repeat or restate it in your reply. For a direct reply to an artifact, describe the edits; the generator "
+            "can use the retained source without you copying it into the tool call.",
             PROMPT_ONLY_PARAMETERS,
         ),
         (
             "generate_html",
             "html",
             "Generate an HTML page and send it as a document to this chat. The page is delivered, so do not repeat "
-            "or restate its contents in your reply. Include relevant prior HTML when revising.",
+            "or restate its contents in your reply. For a direct reply to an artifact, describe the edits; the "
+            "generator can use the retained source without you copying it into the tool call.",
             PROMPT_ONLY_PARAMETERS,
         ),
         (
@@ -1634,6 +1654,7 @@ def builtin_tools(update, context, model, *, topic=False) -> list[AgentTool]:
                 model,
                 topic=topic and output_kind == "poll",
                 poll_controls=controls,
+                artifact=artifact if output_kind != "poll" else None,
             )
             return await deliver_output(output, update, context)
 

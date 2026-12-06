@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -11,10 +12,12 @@ import pytest
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
+from telegram import MessageEntity
 from telegram.error import NetworkError
 
 from sector_ai.agent import run_agent
-from sector_ai.coding import html_cmd, svg_cmd
+from sector_ai.artifacts import ARTIFACT_SOURCE, ArtifactSource
+from sector_ai.coding import code_cmd, html_cmd, svg_cmd
 from sector_ai.poll import poll_cmd
 from sector_ai.sector_context import SectorContext
 from sector_ai.tools import AgentTool
@@ -136,6 +139,157 @@ async def test_autonomous_html_preserves_the_generated_filename(agent_context, m
     receipt = json.loads(context.chat_message_history[-1].content)
     assert receipt["filename"] == "yard-sale.html"
     assert "yard-sale.html document" in receipt["note"]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_tool_enabled_chat_uses_the_shared_prompt_log_setting(agent_context, make_update, caplog, enabled):
+    context = agent_context(AIMessage(content="Done"), log_prompts=enabled)
+    marker = "agent-prompt-marker"
+    with caplog.at_level(logging.INFO, logger="sector_ai.agent"):
+        await run_agent(make_update(text=marker), context, force=True)
+
+    assert any(marker in message.content for message in context.bot_llm.received[0])
+    logs = [record.getMessage() for record in caplog.records if record.name == "sector_ai.agent"]
+    assert any(entry.startswith("Agent prompt: ") and marker in entry for entry in logs) is enabled
+
+
+async def test_autonomous_artifact_revision_uses_full_source_without_copying_tool_arguments(agent_context, make_update):
+    source = "<p>" + "x" * 1600 + "</p><!-- keep-this-tail -->"
+    context = agent_context(
+        tool_call("generate_html"),
+        AIMessage(content=source),
+        AIMessage(content=""),
+        tool_call("generate_html", prompt="Change the title only"),
+        AIMessage(content="<h1>New title</h1>"),
+        AIMessage(content=""),
+        artifact_history_max_chars=64,
+        compaction_enabled=False,
+    )
+    original = make_update(text="Make a page", message_id=1)
+    delivered = make_update(text=None, message_id=2).message
+    original.message.reply_document = AsyncMock(return_value=delivered)
+    await run_agent(original, context, force=True)
+    stored = context.chat_message_history[-1]
+    assert stored.additional_kwargs[ARTIFACT_SOURCE].source == source
+    assert all("keep-this-tail" not in message.content for message in context.bot_llm.received[-1])
+    assert all(ARTIFACT_SOURCE not in message.additional_kwargs for message in context.bot_llm.received[-1])
+
+    update = make_update(text="Change just the title", message_id=3, reply_to_message=delivered)
+    await run_agent(update, context, force=True)
+    chat, generator, _ = context.bot_llm.received[-3:]
+    assert any(message.content.endswith("\n\n" + source) for message in chat)
+    assert any(message.content.endswith("\n\n" + source) for message in generator)
+    call = context.chat_message_history[-2].tool_calls[0]
+    assert call["args"] == {"prompt": "Change the title only"}
+
+
+async def test_terminal_tool_checks_compaction_after_recording_the_receipt(agent_context, make_update, monkeypatch):
+    context = agent_context(AIMessage(content="<p>Hi</p>"))
+    observed = []
+
+    async def compact(*, for_chat=True):
+        observed.append([type(entry) for entry in context.chat_message_history])
+
+    monkeypatch.setattr(context, "maybe_compact", compact)
+    await html_cmd(make_update(text="/html generate"), context)
+
+    assert observed == [[HumanMessage], [HumanMessage, AIMessage, ToolMessage]]
+
+
+async def test_artifact_cap_holds_between_tools_but_compaction_waits_for_the_batch(
+    agent_context, make_update, monkeypatch
+):
+    monkeypatch.setattr("sector_ai.sector_context.MAX_RETAINED_ARTIFACT_CHARS", 100)
+    first = tool_call("generate_html", identifier="html-1")
+    first.tool_calls.extend(tool_call("inspect", identifier="inspect-1").tool_calls)
+    context = agent_context(first, AIMessage(content=""))
+    context.append_history_message(
+        AIMessage(content="old excerpt", additional_kwargs={ARTIFACT_SOURCE: ArtifactSource("html", 1, "x" * 75)})
+    )
+    checks = []
+
+    async def inspect_receipts(_):
+        history = context.chat_message_history
+        # This runs before the second result, while the first receipt was
+        # already committed. Keep both the old excerpt and the new receipt.
+        checks.append((history[0].content, ARTIFACT_SOURCE in history[0].additional_kwargs))
+        assert history[-1].tool_call_id == "html-1"
+        assert context.conversation_data.get("artifact_compaction_pending") is True
+        return {"status": "success"}
+
+    async def compact():
+        checks.append([entry.tool_call_id for entry in context.chat_message_history if isinstance(entry, ToolMessage)])
+        return {"compacted": True}
+
+    generated = AsyncMock(return_value={"status": "delivered", ARTIFACT_SOURCE: ArtifactSource("html", 2, "y" * 75)})
+    tools = [
+        AgentTool("generate_html", "Page", {"type": "object"}, generated, 1),
+        AgentTool("inspect", "Check", {"type": "object"}, inspect_receipts, 1),
+    ]
+    monkeypatch.setattr("sector_ai.agent.builtin_tools", lambda *args, **kwargs: tools)
+    monkeypatch.setattr(context, "compact", compact)
+    await run_agent(make_update(text="Make a page and check it", message_id=3), context, force=True)
+
+    assert checks == [("old excerpt", False), ["html-1", "inspect-1"]]
+    assert "artifact_compaction_pending" not in context.conversation_data
+
+
+async def test_terminal_compaction_respects_turn_deadline_and_still_enforces_cap(
+    agent_context, make_update, monkeypatch
+):
+    monkeypatch.setattr("sector_ai.sector_context.MAX_RETAINED_ARTIFACT_CHARS", 100)
+    context = agent_context(AIMessage(content="<p>" + "x" * 70 + "</p>"), agent_timeout=0.25)
+    context.chat_message_history.append(
+        AIMessage(content="old excerpt", additional_kwargs={ARTIFACT_SOURCE: ArtifactSource("html", 1, "x" * 75)})
+    )
+    cancelled = asyncio.Event()
+
+    async def compact(*, for_chat=True):
+        if isinstance(context.chat_message_history[-1], ToolMessage):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+    monkeypatch.setattr(context, "maybe_compact", compact)
+    update = make_update(text="/html generate", message_id=2)
+    await asyncio.wait_for(html_cmd(update, context), timeout=2)
+
+    assert cancelled.is_set()
+    assert update.message.calls_to("reply_document")
+    assert not update.message.shown()  # Optional timeout must not report a failed delivery.
+    assert context.chat_message_history[0].content == "old excerpt"
+    assert ARTIFACT_SOURCE not in context.chat_message_history[0].additional_kwargs
+    assert json.loads(context.chat_message_history[-1].content)["status"] == "delivered"
+    assert ARTIFACT_SOURCE in context.chat_message_history[-1].additional_kwargs
+
+
+@pytest.mark.parametrize("clear", [True, False])
+async def test_reply_reaction_does_not_restore_discarded_bot_code(agent_context, make_update, clear):
+    source = "print('forgotten')"
+    context = agent_context(
+        AIMessage(content=source),
+        tool_call("react_to_message", emoji="👍", target="reply_to"),
+        AIMessage(content=""),
+        artifact_history_max_chars=64 if clear else 0,
+    )
+    original = make_update(text="/code generate", message_id=1)
+    delivered = make_update(text=source, message_id=2).message
+    delivered.from_user = SimpleNamespace(id=context.bot.id, is_bot=True)
+    delivered.entities = (MessageEntity(MessageEntity.PRE, 0, len(source)),)
+    original.message.reply_text = AsyncMock(return_value=delivered)
+    await code_cmd(original, context)
+    if clear:
+        context.clear_history()
+
+    update = make_update(text="React to this", message_id=3, reply_to_message=delivered)
+    await run_agent(update, context, force=True)
+
+    receipt = json.loads(context.chat_message_history[-1].content)
+    assert receipt["status"] == "delivered"
+    assert receipt["reaction"]["message_id"] == 2
+    assert "excerpt" not in receipt["target"]
+    assert all(source not in message.content for message in context.bot_llm.received[-1])
 
 
 @pytest.mark.parametrize("tools_enabled", [True, False])

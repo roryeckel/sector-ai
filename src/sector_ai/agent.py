@@ -20,6 +20,7 @@ from referencing import Registry
 from telegram.error import NetworkError, TelegramError
 
 from . import debounce as debounce_turns
+from .artifacts import ARTIFACT_SOURCE, reply_artifact
 from .audio import load_audios
 from .autoreply import should_respond
 from .capabilities import builtin_tools
@@ -39,7 +40,7 @@ from .interactions import (
     reset_reply_delivery,
     take_attach_to_delivered,
 )
-from .logging_utils import user_error_text
+from .logging_utils import log_prompt, user_error_text
 from .mcp_tools import MCPRegistry
 from .prompts import agent_system_prompt
 from .stickers import sticker_record
@@ -238,6 +239,7 @@ async def _run_turn(
         unsupported = context.bot_data.setdefault("non_tool_models", set())
         answered_extra: set[int] = set()
         reply_target = None if command else getattr(turn, "reply_target", None)
+        needs_post_tool_check = False
         if reply_target is not None:
             answered_extra.add(getattr(reply_target, "message_id", None))
         context.conversation_data.pop("reply_target", None)
@@ -273,15 +275,6 @@ async def _run_turn(
                     message_id=interaction.message_id,
                 )
             if accepted and ingest:
-                if reply and getattr(getattr(reply, "from_user", None), "id", None) == context.bot.id:
-                    text = getattr(reply, "text", None)
-                    if isinstance(text, str) and text and not context.message_exists(AIMessage(content=text)):
-                        context.chat_message_history.append(
-                            AIMessage(
-                                content=text,
-                                additional_kwargs={"telegram": message_metadata(reply)},
-                            )
-                        )
                 include_command = bool(command) or bool(system_prompt)
                 images = []
                 audios_records = []
@@ -474,6 +467,7 @@ async def _run_turn(
 
         async def model_node(state):
             nonlocal bound_model, placeholder, pending_message, delivered_any, text_reply, press_answered
+            nonlocal needs_post_tool_check
             reset_reply_delivery(context)
             text_reply = None
             if interaction is not None and press_answered:
@@ -519,6 +513,7 @@ async def _run_turn(
                 # an empty final reply is a finished turn, not a model failure.
                 # An uncertain side effect is different: it gets its own notice
                 # below rather than the generic "empty response" one.
+                needs_post_tool_check = False  # stream_chat checks before sending.
                 chat_delivered = await stream_chat(
                     update,
                     context,
@@ -535,7 +530,9 @@ async def _run_turn(
                 delivered_any = delivered_any or bool(chat_delivered)
                 return {"finished": True}
 
+            artifact = reply_artifact(context.chat_message_history, update.effective_message)
             await context.maybe_compact()
+            needs_post_tool_check = False
             await context.ensure_reply_target()
             await describe_pending_images(context)
             budget = await context.get_context_budget()
@@ -555,6 +552,10 @@ async def _run_turn(
                 raise UserFacingError(
                     "Conversation and enabled tools exceed the model's context window. Reduce the tool allowlist or clear context."
                 )
+            messages = context.add_reply_artifact(
+                messages, artifact, "chat", limit=context.chat_input_limit(budget), include_tools=True
+            )
+            log_prompt(logger, context.settings, "Agent", messages)
             aggregate = None
             complete = False
             stream_error = None
@@ -663,6 +664,7 @@ async def _run_turn(
 
         async def tool_node(state):
             nonlocal pending_message, delivered_any, text_reply, press_answered
+            nonlocal needs_post_tool_check
             calls = state.get("calls", 0)
             delivered = state.get("delivered", False)
             blocked = state.get("tools_blocked", False)
@@ -676,6 +678,7 @@ async def _run_turn(
                 and all(call.get("name") == "offer_actions" for call in pending)
             )
             for call in pending:
+                artifact = None
                 signature = json.dumps([call["name"], call["args"]], sort_keys=True, ensure_ascii=False)
                 tool = tools.get(call["name"])
                 # A tool that reads mutable state (stop_poll targets "the
@@ -708,6 +711,8 @@ async def _run_turn(
                         try:
                             async with asyncio.timeout(tool.timeout):
                                 result = await tool.invoke(call["args"])
+                                if call["name"] in {"generate_svg", "generate_html"}:
+                                    artifact = result.pop(ARTIFACT_SOURCE, None)
                         finally:
                             if context.conversation_data.get("active_tool_call_id") == call["id"]:
                                 context.conversation_data.pop("active_tool_call_id", None)
@@ -731,7 +736,7 @@ async def _run_turn(
                                 "error": "Tool execution timed out; a side effect may have occurred. Do not automatically retry.",
                             }
                     except Exception as error:
-                        result = {"status": "error", "error": user_error_text(error, context.settings)}
+                        result = {"status": "error", "error": user_error_text(error)}
                     if cacheable:
                         executions[signature] = result
                 if take_attach_to_delivered(context):
@@ -775,18 +780,22 @@ async def _run_turn(
                 if result.get("status") == "delivered" and call["name"] not in PRESS_NEUTRAL_TOOLS:
                     press_answered = True
                 blocked = blocked or result.get("status") in {"execution_uncertain", "delivery_uncertain"}
-                context.chat_message_history.append(
+                kwargs = {"telegram": {"kind": "tool_result", "at": utc_now()}}
+                if artifact is not None:
+                    kwargs[ARTIFACT_SOURCE] = artifact
+                context.append_history_message(
                     ToolMessage(
                         name=call["name"],
                         tool_call_id=call["id"],
                         content=result_content(result, context.settings),
                         status="success" if result.get("status") in {"success", "delivered"} else "error",
-                        additional_kwargs={"telegram": {"kind": "tool_result", "at": utc_now()}},
+                        additional_kwargs=kwargs,
                     )
                 )
             # A tool may have staged a poll-closed event; it belongs after the
             # whole batch's tool results, never between a call and its result.
             flush_deferred_poll_events(context)
+            needs_post_tool_check = bool(pending)
             pending_message = None
             text_reply = None
             if command:
@@ -832,11 +841,23 @@ async def _run_turn(
         graph = builder.compile()
 
         async def run_graph():
-            async with asyncio.timeout(context.settings.agent_timeout):
-                return await graph.ainvoke(
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + context.settings.agent_timeout
+            async with asyncio.timeout_at(deadline):
+                result = await graph.ainvoke(
                     {"conversation": context.conversation_data},
                     {"recursion_limit": context.settings.agent_max_iterations * 3 + 12},
                 )
+            # Normally the next model call checks the completed batch. A
+            # terminal batch uses only the remaining turn budget. If optional
+            # compaction times out, the completed delivery still succeeded.
+            if needs_post_tool_check and loop.time() < deadline:
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        await context.maybe_compact(for_chat=False)
+                except TimeoutError:
+                    logger.warning("Terminal compaction reached the agent deadline")
+            return result
 
         # A separate task, so a newer relevant message can cancel the work
         # without cancelling the handler that owns this turn.
@@ -876,11 +897,7 @@ async def _run_turn(
                 _close_pending(context, pending_message)
             if isinstance(error, NetworkError) and placeholder is not None:
                 raise
-            text = (
-                "Agent execution timed out."
-                if isinstance(error, TimeoutError)
-                else user_error_text(error, context.settings)
-            )
+            text = "Agent execution timed out." if isinstance(error, TimeoutError) else user_error_text(error)
             if placeholder is not None:
                 # Posted separately when an answer is already on screen.
                 await placeholder.notify(f"Error processing chat response: {text}")
@@ -898,6 +915,7 @@ async def _run_turn(
                 graph_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await graph_task
+            context._enforce_artifact_history_cap()
             if placeholder is not None and placeholder.delivered:
                 delivered_any = True
             if delivered_any:

@@ -199,7 +199,7 @@ async def test_a_generic_send_failure_is_reported(make_context, make_update):
     result = await deliver_output(GeneratedOutput("svg", {"svg": "<svg/>"}, "", None), update, context)
 
     assert result["status"] == "delivery_failed"
-    assert "boom" in result["error"]
+    assert result["error"] == "Could not deliver the generated SVG."
 
 
 async def test_a_bookkeeping_failure_still_reports_the_artifact_as_delivered(make_context, make_update):

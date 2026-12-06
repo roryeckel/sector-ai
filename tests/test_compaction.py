@@ -9,11 +9,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.language_models import BaseChatModel, GenericFakeChatModel
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from telegram.error import NetworkError
 
 from sector_ai.admin import compact_cmd
+from sector_ai.artifacts import ARTIFACT_SOURCE, ArtifactSource
 from sector_ai.chat import chat_cmd, handle_chat
 
 
@@ -50,6 +51,34 @@ async def test_short_history_is_not_compacted(make_context, monkeypatch):
 
     assert await context.maybe_compact() is False
     count.assert_not_awaited()
+
+
+async def test_artifact_cap_preserves_all_receipts_in_an_oversized_batch(make_context, make_settings, monkeypatch):
+    monkeypatch.setattr("sector_ai.sector_context.MAX_RETAINED_ARTIFACT_CHARS", 100)
+    context = make_context(settings=make_settings(compaction_enabled=False))
+    entries = [
+        HumanMessage(content="Make two pages"),
+        AIMessage(
+            content="",
+            tool_calls=[{"name": "generate_html", "args": {}, "id": identifier} for identifier in ("a", "b")],
+        ),
+        *[
+            ToolMessage(
+                content=f"excerpt-{i}",
+                tool_call_id=identifier,
+                additional_kwargs={ARTIFACT_SOURCE: ArtifactSource("html", i, str(i) * 75)},
+            )
+            for i, identifier in enumerate(("a", "b"), start=1)
+        ],
+    ]
+    context.chat_message_history = list(entries)
+
+    assert await context.maybe_compact() is False
+    history = context.chat_message_history
+    assert [entry.content for entry in history] == [entry.content for entry in entries]
+    assert [entry.tool_call_id for entry in history[2:]] == ["a", "b"]
+    assert ARTIFACT_SOURCE not in history[2].additional_kwargs
+    assert len(history[3].additional_kwargs[ARTIFACT_SOURCE].source) == 75
 
 
 async def test_a_small_history_still_resolves_the_window(make_context, monkeypatch):

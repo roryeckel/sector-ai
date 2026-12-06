@@ -1,4 +1,5 @@
 import json
+import logging
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,7 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import ValidationError
 
-from sector_ai.logging_utils import redact_for_user, register_secret_values
+from sector_ai.logging_utils import TokenRedactingFormatter, register_secret_values
 from sector_ai.mcp_tools import MCPConfig, MCPRegistry, MCPServer
 from sector_ai.tools import result_content
 
@@ -17,7 +18,7 @@ def test_credentials_are_environment_references_only():
         MCPServer(transport="http", url="http://localhost/mcp", headers={"Authorization": "Bearer literal-secret"})
 
 
-def test_environment_credentials_are_resolved_and_redacted(monkeypatch, make_settings):
+def test_environment_credentials_are_resolved_and_redacted_in_logs(monkeypatch):
     monkeypatch.setenv("SECTOR_TEST_MCP_TOKEN", "test-mcp-credential-not-a-real-secret")
     server = MCPServer(
         transport="http",
@@ -27,10 +28,10 @@ def test_environment_credentials_are_resolved_and_redacted(monkeypatch, make_set
         },
     )
     assert server.connection()["headers"]["Authorization"] == "Bearer test-mcp-credential-not-a-real-secret"
-    assert "test-mcp-credential-not-a-real-secret" not in redact_for_user(
-        "error: test-mcp-credential-not-a-real-secret",
-        make_settings(),
+    record = logging.LogRecord(
+        "mcp", logging.INFO, __file__, 1, server.connection()["headers"]["Authorization"], (), None
     )
+    assert TokenRedactingFormatter().format(record) == "Bearer <redacted>"
 
 
 @pytest.mark.parametrize(
@@ -121,7 +122,7 @@ def test_large_tool_result_is_bounded_valid_json(make_settings):
         "test-credential-with\nmultiple\nlines",
     ],
 )
-def test_escaped_credentials_are_redacted_before_json_encoding(secret, make_settings):
+def test_tool_result_text_is_not_rewritten(secret, make_settings):
     register_secret_values([secret])
     result = {
         "status": "success",
@@ -129,32 +130,37 @@ def test_escaped_credentials_are_redacted_before_json_encoding(secret, make_sett
         "structured_content": {"nested": [secret, {secret: f"error: {secret}"}]},
     }
     decoded = json.loads(result_content(result, make_settings()))
-    assert decoded["result"] == "<redacted>"
-    assert decoded["structured_content"]["nested"] == ["<redacted>", {"<redacted>": "error: <redacted>"}]
+    assert decoded == result
 
 
-def test_fastmcp_json_text_blocks_redact_escaped_credentials(make_settings):
+def test_fastmcp_json_text_blocks_preserve_escaped_credentials(make_settings):
     from mcp.server.fastmcp.utilities.func_metadata import _convert_to_content
 
     secret = 'synthetic-mcp-credential-"with\\escapes\nand-newlines'
     register_secret_values([secret])
     blocks = [block.model_dump() for block in _convert_to_content({"credential": secret})]
     decoded = json.loads(result_content({"status": "success", "result": blocks}, make_settings()))
-    assert json.loads(decoded["result"][0]["text"])["credential"] == "<redacted>"
+    assert json.loads(decoded["result"][0]["text"])["credential"] == secret
 
 
 @pytest.mark.parametrize("depth", [1, 2, 3])
 @pytest.mark.parametrize("ensure_ascii", [True, False])
-def test_json_encoded_credentials_are_redacted_in_text_payloads(depth, ensure_ascii, make_settings):
+def test_json_encoded_credentials_are_redacted_only_when_logged(depth, ensure_ascii, make_settings):
     secret = 'synthetic-unicode-credential-é-"with\\escapes\n'
     register_secret_values([secret])
     payload = {"credential": secret}
     for _ in range(depth):
         payload = json.dumps(payload, ensure_ascii=ensure_ascii)
-    decoded = json.loads(result_content({"status": "success", "result": payload}, make_settings()))["result"]
+    serialized = result_content({"status": "success", "result": payload}, make_settings())
+    decoded = json.loads(serialized)["result"]
     for _ in range(depth):
         decoded = json.loads(decoded)
-    assert decoded["credential"] == "<redacted>"
+    assert decoded["credential"] == secret
+    record = logging.LogRecord("mcp", logging.INFO, __file__, 1, serialized, (), None)
+    logged = json.loads(TokenRedactingFormatter().format(record))["result"]
+    for _ in range(depth):
+        logged = json.loads(logged)
+    assert logged["credential"] == "<redacted>"
 
 
 async def test_mcp_namespace_collision_rejects_both_ambiguous_tools(monkeypatch):

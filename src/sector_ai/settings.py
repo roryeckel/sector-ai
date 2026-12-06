@@ -265,10 +265,11 @@ class Settings(BaseSettings):
     agent_timeout: float = Field(default=240.0, gt=0)
     tool_timeout: float = Field(default=90.0, gt=0)
     tool_result_max_chars: int = Field(default=16000, ge=1024, le=100000)
-    # Artifact delivery is bounded separately from the excerpt retained in history.
+    # Artifact delivery is bounded separately from the ordinary prompt excerpt.
     code_max_source_chars: int = Field(default=64000, ge=1, le=100000)
     svg_max_source_chars: int = Field(default=32000, ge=1, le=100000)
     html_max_source_chars: int = Field(default=64000, ge=1, le=100000)
+    # Zero disables source retention altogether; positive values cap only the excerpt.
     artifact_history_max_chars: int = Field(default=4096, ge=0, le=16000)
     # The send_file tool delivers generated CSV/TSV/JSON/Markdown/text; this
     # caps the content one call may carry, in characters.
@@ -293,6 +294,7 @@ class Settings(BaseSettings):
     system_prompts: SystemPrompts = Field(default_factory=SystemPrompts)
 
     log_level: str = "INFO"
+    log_prompts: bool = True
 
     def generation_for(self, surface: GenerationSurface) -> GenerationControls:
         controls = getattr(self.generation, surface)

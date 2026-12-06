@@ -2,15 +2,18 @@
 
 import json
 from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.language_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 from PIL import Image
+from telegram import MessageEntity
 from telegram.error import NetworkError
 
-from sector_ai.artifacts import code_filename, html_filename, source_excerpt
+from sector_ai.agent import run_agent
+from sector_ai.artifacts import ARTIFACT_SOURCE, code_filename, html_filename, source_excerpt
 from sector_ai.coding import code_cmd, html_cmd, svg_cmd
 
 VALID_SVG = (
@@ -25,13 +28,20 @@ def local_context_budget(monkeypatch):
     monkeypatch.setattr("sector_ai.sector_context.SectorContext.get_context_budget", AsyncMock(return_value=8192))
 
 
-async def test_code_cmd_sends_markdown(make_context, make_update):
+def inline_code_calls(update):
+    return [(args, kwargs) for args, kwargs in update.message.calls_to("reply_text") if kwargs.get("entities")]
+
+
+async def test_code_cmd_sends_a_preformatted_entity(make_context, make_update):
     context = make_context("print(1)")
     update = make_update(text="/code print one")
 
     await code_cmd(update, context)
 
-    assert update.message.calls_to("reply_markdown_v2")[0][0] == ("print(1)",)
+    [((text,), kwargs)] = inline_code_calls(update)
+    assert text == "print(1)"
+    assert kwargs["parse_mode"] is None
+    assert kwargs["entities"][0].type == MessageEntity.PRE
 
 
 async def test_code_cmd_reports_a_refusal(make_context, make_update):
@@ -44,13 +54,13 @@ async def test_code_cmd_reports_a_refusal(make_context, make_update):
     await code_cmd(update, context)
 
     assert update.message.texts("reply_text")[0] == "I cannot write that."
-    assert update.message.calls_to("reply_markdown_v2") == []
+    assert not inline_code_calls(update)
 
 
 @pytest.mark.parametrize(
     ("kind", "command", "content", "cap", "send"),
     [
-        ("code", code_cmd, "print(1)", 512, "reply_markdown_v2"),
+        ("code", code_cmd, "print(1)", 512, "reply_text"),
         ("svg", svg_cmd, VALID_SVG, 1024, "reply_photo"),
         ("html", html_cmd, "<html><body>hi</body></html>", 2048, "reply_document"),
     ],
@@ -79,7 +89,7 @@ async def test_each_generator_uses_its_own_profile(
 
 @pytest.mark.parametrize(
     ("kind", "command", "send"),
-    [("code", code_cmd, "reply_markdown_v2"), ("svg", svg_cmd, "reply_photo"), ("html", html_cmd, "reply_document")],
+    [("code", code_cmd, "reply_text"), ("svg", svg_cmd, "reply_photo"), ("html", html_cmd, "reply_document")],
 )
 @pytest.mark.parametrize("output_cap", [0, 30])
 async def test_generators_do_not_send_truncated_artifacts(
@@ -94,7 +104,7 @@ async def test_generators_do_not_send_truncated_artifacts(
 
     await command(update, context)
 
-    assert update.message.calls_to(send) == []
+    assert not (inline_code_calls(update) if kind == "code" else update.message.calls_to(send))
     assert "output limit" in update.message.texts("reply_text")[-1]
 
 
@@ -128,13 +138,14 @@ async def test_long_code_is_sent_as_an_exact_unfenced_file(
 
     await code_cmd(update, context)
 
-    assert update.message.calls_to("reply_markdown_v2") == []
+    assert not inline_code_calls(update)
     [(_, kwargs)] = update.message.calls_to("reply_document")
     assert kwargs["filename"] == filename
     assert kwargs["document"].getvalue().decode("utf-8") == line
-    stored = context.chat_message_history[-1].content
-    assert stored.startswith(f"Delivered as {filename}. Only a source excerpt was retained")
-    assert stored.split("\n\n", 1)[1] == line[:50]
+    stored = context.chat_message_history[-1]
+    assert stored.content.startswith(f"Delivered as {filename}. Source excerpt")
+    assert stored.content.split("\n\n", 1)[1] == line[:50]
+    assert stored.additional_kwargs[ARTIFACT_SOURCE].source == line
 
 
 async def test_code_file_network_error_does_not_resend_or_record_success(make_context, make_update):
@@ -151,15 +162,20 @@ async def test_code_file_network_error_does_not_resend_or_record_success(make_co
 
 
 async def test_filename_header_is_not_shown_with_short_code(make_context, make_update):
-    code = "```python\nprint(1)\n```"
+    source = 'sample = "`backticks` and \\\\ 🦙"\n'
+    code = f"```python\n{source}```"
     context = make_context(f"[[filename: print-one.py]]\n{code}")
     update = make_update(text="/code print one")
 
     await code_cmd(update, context)
 
-    assert update.message.calls_to("reply_markdown_v2")[0][0] == (code,)
+    [((text,), kwargs)] = inline_code_calls(update)
+    assert text == source
+    assert kwargs["entities"][0].language == "python"
+    assert kwargs["entities"][0].length == len(source) + 1  # Emoji occupies two Telegram UTF-16 units.
     assert update.message.calls_to("reply_document") == []
-    assert context.chat_message_history[-1].content == code
+    assert context.chat_message_history[-1].content == source
+    assert context.chat_message_history[-1].additional_kwargs[ARTIFACT_SOURCE].source == source
 
 
 @pytest.mark.parametrize(
@@ -220,11 +236,11 @@ def test_html_names_use_html_extension_and_safe_basename(suggestion, expected):
     assert html_filename(suggestion) == expected
 
 
-def test_source_excerpt_redacts_values_before_cutting(make_settings):
+def test_source_excerpt_keeps_exact_text_before_cutting(make_settings):
     settings = make_settings(openai_api_key="example-secret", artifact_history_max_chars=9)
     excerpt, truncated = source_excerpt("xyz example-secret tail", settings)
     assert truncated
-    assert excerpt == "xyz <reda"
+    assert excerpt == "xyz examp"
 
 
 async def test_code_cmd_retries_before_succeeding(make_context, make_update):
@@ -233,7 +249,7 @@ async def test_code_cmd_retries_before_succeeding(make_context, make_update):
 
     await code_cmd(update, context)
 
-    assert len(update.message.calls_to("reply_markdown_v2")) == 3
+    assert len(inline_code_calls(update)) == 3
     assert context.bot_llm.call_count == 3
     assert "Failed" not in update.message.texts("reply_text")
 
@@ -276,7 +292,7 @@ async def test_html_cmd_sends_html_document(make_context, make_update, header, f
         ("svg", svg_cmd, VALID_SVG, "reply_photo"),
     ],
 )
-async def test_large_artifacts_are_delivered_with_only_an_excerpt_in_history(
+async def test_large_artifacts_keep_full_source_beside_the_bounded_receipt(
     make_context, make_settings, make_update, kind, command, short_source, send
 ):
     source = short_source.replace(">", "><!-- " + "x" * 9000 + " -->", 1)
@@ -291,13 +307,133 @@ async def test_large_artifacts_are_delivered_with_only_an_excerpt_in_history(
         assert kwargs["document"].getvalue().decode("utf-8") == source
     else:
         assert kwargs["photo"].getvalue().startswith(b"\x89PNG")
-    receipt = json.loads(context.chat_message_history[-1].content)
+    stored = context.chat_message_history[-1]
+    receipt = json.loads(stored.content)
     assert receipt["status"] == "delivered"
     assert receipt[kind] == source[:64]
     assert receipt["source_truncated"] is True
     assert receipt["source_chars"] == len(source)
+    assert stored.additional_kwargs[ARTIFACT_SOURCE].source == source
     prompt = "\n".join(message.content for message in context.bot_llm.received[0])
     assert str(getattr(settings, f"{kind}_max_source_chars")) in prompt
+
+
+@pytest.mark.parametrize(
+    ("command", "source"),
+    [
+        (code_cmd, "# " + "x" * 5000 + "\n# keep-this-tail\n"),
+        (html_cmd, "<p>" + "x" * 5000 + "</p><!-- keep-this-tail -->"),
+        (svg_cmd, VALID_SVG.replace("</svg>", "<!-- " + "x" * 5000 + " keep-this-tail --></svg>")),
+    ],
+)
+async def test_full_source_is_used_for_direct_replies_not_ordinary_prompts(
+    make_context, make_settings, make_update, command, source
+):
+    settings = make_settings(artifact_history_max_chars=64, agent_tools_enabled=False, compaction_enabled=False)
+    context = make_context(source, "I can revise it.", "Here is what I would change.", source, settings=settings)
+    kind = command.__name__.removesuffix("_cmd")
+    original = make_update(text=f"/{kind} generate", message_id=1)
+    delivered = make_update(text=None, message_id=2).message
+    delivered.from_user.id = context.bot.id
+    for method in ("reply_photo", "reply_document"):
+        setattr(original.message, method, AsyncMock(return_value=delivered))
+    await command(original, context)
+
+    await run_agent(make_update(text="What did you make?", message_id=3), context, force=True)
+    ordinary = context.bot_llm.received[-1]
+    assert all("keep-this-tail" not in message.content for message in ordinary)
+    assert all(ARTIFACT_SOURCE not in message.additional_kwargs for message in ordinary)
+
+    reply = make_update(text="Which part needs revision?", message_id=4, reply_to_message=delivered)
+    await run_agent(reply, context, force=True)
+    request = context.bot_llm.received[-1]
+    assert any(message.content.endswith("\n\n" + source) for message in request)
+    assert all(ARTIFACT_SOURCE not in message.additional_kwargs for message in request)
+
+    revision = make_update(text=f"/{kind} revise this", message_id=5, reply_to_message=delivered)
+    await command(revision, context)
+    assert any(message.content.endswith("\n\n" + source) for message in context.bot_llm.received[-1])
+
+
+async def test_full_source_that_does_not_fit_is_not_sent_to_the_model(make_context, make_settings, make_update):
+    source = "<p>" + "123" * 8667 + "</p><!-- keep-this-tail -->"
+    settings = make_settings(artifact_history_max_chars=64, agent_tools_enabled=False, compaction_enabled=False)
+    context = make_context(source, "Please point me to the part you want to change.", settings=settings)
+    original = make_update(text="/html generate", message_id=1)
+    delivered = make_update(text=None, message_id=2).message
+    original.message.reply_document = AsyncMock(return_value=delivered)
+    await html_cmd(original, context)
+    assert context.chat_message_history[-1].additional_kwargs[ARTIFACT_SOURCE].source == source
+
+    update = make_update(text="Revise this page", message_id=3, reply_to_message=delivered)
+    await run_agent(update, context, force=True)
+
+    request = context.bot_llm.received[-1]
+    assert all("keep-this-tail" not in message.content for message in request)
+    assert any("does not fit this request" in message.content for message in request)
+    assert "Please point me" in "".join(update.message.shown())
+
+
+async def test_full_source_budget_accounts_for_dense_non_ascii_code(make_context, make_settings, make_update):
+    source = "# " + "龘" * 4500 + "\n# keep-this-tail"
+    context = make_context(source, "pass", settings=make_settings(artifact_history_max_chars=64))
+    original = make_update(text="/code document", message_id=1)
+    delivered = make_update(text=None, message_id=2).message
+    original.message.reply_document = AsyncMock(return_value=delivered)
+    await code_cmd(original, context)
+
+    await code_cmd(make_update(text="/code revise", message_id=3, reply_to_message=delivered), context)
+
+    request = context.bot_llm.received[-1]
+    assert all("keep-this-tail" not in message.content for message in request)
+    assert any("does not fit this request" in message.content for message in request)
+    assert any(
+        entry.additional_kwargs.get(ARTIFACT_SOURCE).source == source
+        for entry in context.chat_message_history
+        if ARTIFACT_SOURCE in entry.additional_kwargs
+    )
+
+
+@pytest.mark.parametrize("excerpt_limit", [0, 12])
+async def test_retained_source_is_verbatim_and_can_be_disabled_or_cleared(
+    make_context, make_settings, make_update, excerpt_limit
+):
+    secret = "example-secret"
+    settings = make_settings(openai_api_key=secret, artifact_history_max_chars=excerpt_limit)
+    source = f"<p>{'x' * 1000}</p><!-- {secret} -->"
+    context = make_context(source, settings=settings)
+    update = make_update(text="/html generate", message_id=1)
+    await html_cmd(update, context)
+    stored = context.chat_message_history[-1]
+    if excerpt_limit:
+        assert stored.additional_kwargs[ARTIFACT_SOURCE].source == source
+    else:
+        assert ARTIFACT_SOURCE not in stored.additional_kwargs
+        assert "html" not in json.loads(stored.content)
+
+    context.clear_history()
+    assert context.chat_message_history == []
+
+
+@pytest.mark.parametrize("clear", [True, False])
+async def test_inline_code_reply_does_not_restore_discarded_source(make_context, make_settings, make_update, clear):
+    source = "print('discarded-code-marker')"
+    settings = make_settings(artifact_history_max_chars=64 if clear else 0, agent_tools_enabled=False)
+    context = make_context(source, "I need the source.", "What else?", settings=settings)
+    original = make_update(text="/code test", message_id=1)
+    delivered = make_update(text=source, message_id=2).message
+    delivered.from_user = SimpleNamespace(id=context.bot.id, is_bot=True)
+    delivered.entities = (MessageEntity(MessageEntity.PRE, 0, len(source)),)
+    original.message.reply_text = AsyncMock(return_value=delivered)
+    await code_cmd(original, context)
+    if clear:
+        context.clear_history()
+    update = make_update(text="Revise this", message_id=3, reply_to_message=delivered)
+    update.message.quote = SimpleNamespace(text=source)
+    await run_agent(update, context, force=True)
+    assert all("discarded-code-marker" not in message.content for message in context.bot_llm.received[-1])
+    await run_agent(make_update(text="Another question", message_id=4), context, force=True)
+    assert all("discarded-code-marker" not in message.content for message in context.bot_llm.received[-1])
 
 
 @pytest.mark.parametrize("command", [code_cmd, svg_cmd, html_cmd])
@@ -309,7 +445,8 @@ async def test_configured_source_caps_reject_oversized_artifacts(make_context, m
 
     await command(update, context)
 
-    assert not any(update.message.calls_to(method) for method in ("reply_markdown_v2", "reply_document", "reply_photo"))
+    assert not inline_code_calls(update)
+    assert not any(update.message.calls_to(method) for method in ("reply_document", "reply_photo"))
     assert "31-character source limit" in update.message.texts("reply_text")[-1]
 
 
@@ -336,6 +473,40 @@ async def test_svg_repairs_are_checked_against_the_remaining_input_budget(make_c
     assert "SVG repair no longer fits" in update.message.texts("reply_text")[-1]
 
 
+async def test_svg_repair_drops_optional_source_before_giving_up(make_context, make_settings, make_update, monkeypatch):
+    monkeypatch.setattr("sector_ai.sector_context.SectorContext.get_context_budget", AsyncMock(return_value=4096))
+    source = VALID_SVG.replace("</svg>", "<!-- " + "x" * 2000 + " keep-this-tail --></svg>")
+    settings = make_settings(artifact_history_max_chars=64, compaction_enabled=False)
+    context = make_context(source, "x" * 5000, VALID_SVG, settings=settings)
+    original = make_update(text="/svg draw", message_id=1)
+    delivered = make_update(text=None, message_id=2).message
+    original.message.reply_photo = AsyncMock(return_value=delivered)
+    await svg_cmd(original, context)
+
+    update = make_update(text="/svg revise", message_id=3, reply_to_message=delivered)
+    await svg_cmd(update, context)
+    first, repair = context.bot_llm.received[-2:]
+    assert any(message.content.endswith(source) for message in first)
+    assert all("keep-this-tail" not in message.content for message in repair)
+    assert len(update.message.calls_to("reply_photo")) == 1
+
+
+async def test_code_delivery_triggers_compaction_for_full_source_pressure(
+    make_context, make_settings, make_update, monkeypatch
+):
+    monkeypatch.setattr("sector_ai.sector_context.MAX_RETAINED_ARTIFACT_CHARS", 6000)
+    settings = make_settings(artifact_history_max_chars=16, compaction_max_messages=0, compaction_keep_messages=1)
+    first = "# " + "x" * 5000
+    second = "# " + "y" * 5000
+    context = make_context(first, second, "Two code files generated.", settings=settings)
+    await code_cmd(make_update(text="/code first", message_id=1), context)
+    await code_cmd(make_update(text="/code second", message_id=2), context)
+
+    assert context.context_summary == "Two code files generated."
+    retained = [message.additional_kwargs[ARTIFACT_SOURCE].source for message in context.chat_message_history]
+    assert retained == [second]
+
+
 async def test_html_cmd_does_not_regenerate_a_rejected_delivery(make_context, make_update):
     context = make_context("first page", "second page")
     update = make_update(text="/html a page", fail_times=1)
@@ -355,7 +526,7 @@ async def test_html_cmd_records_generated_source_when_delivery_fails(make_contex
 
     assert len(update.message.calls_to("reply_document")) == 1
     assert json.loads(context.chat_message_history[-1].content)["html"] == "a"
-    assert "reply_document failed" in update.message.texts("reply_text")[-1]
+    assert "Telegram rejected" in update.message.texts("reply_text")[-1]
 
 
 async def test_svg_cmd_sends_png_photo(make_context, make_update):

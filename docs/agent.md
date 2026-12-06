@@ -36,11 +36,20 @@ could not be confirmed, plus Telegram identifiers where available. Only a
 confirmed delivery carries the "already visible, do not repeat" note. Text-only
 models receive an attributed textual projection of those events.
 
-The retained SVG source excerpt is context, not a claim that a model visually
-inspected the PNG. There is no artifact database: follow-ups depend on recent
-history or its compacted summary. To revise a long HTML or code file exactly,
-attach the original rather than relying on its excerpt. Compaction and history limits keep tool
-call/result groups together. Large external results are explicitly truncated.
+The SVG source excerpt is context, not a claim that a model visually inspected
+the PNG. Confirmed SVG, HTML, and `/code` deliveries keep full source verbatim
+on the recent transcript entry. A direct reply to
+the delivered Telegram message includes that source in the model request if it
+fits alongside the rest of the prompt. Ordinary prompts use bounded excerpts.
+There is no artifact database: when history is cleared, compacted past the
+entry, or lost on restart, the bot no longer has the full source. Compaction and
+history limits keep tool call/result groups together. Completed tool batches
+and `/code` deliveries can trigger compaction. Full source also counts toward a
+one-million-character cap per conversation, enforced as each artifact is
+recorded. The oldest full-source copies are removed without dropping their
+receipts or excerpts, and compaction can run after the batch finishes. This is
+a storage limit, not a model context limit. Large external results are
+explicitly truncated.
 Tool schemas and arguments count toward the context budget.
 
 A turn may make several model requests, for example one that calls a tool and a
@@ -871,7 +880,9 @@ Example Streamable HTTP server:
 `WEATHER_TOKEN` is read from the process environment or `.env`. Header and
 subprocess environment values must be `${ENV_NAME}` references, optionally with
 a `Bearer ` prefix; literal credentials are rejected. Resolved values are
-registered for redaction and never sent as model tool arguments.
+registered for log redaction and never sent as model tool arguments. Tool
+results are not redacted before becoming model context; only configure servers
+you trust not to return credentials or other data that should stay private.
 
 Example stdio server:
 
@@ -929,7 +940,9 @@ Successful discovery is cached until restart. Restart after editing the file.
   `SECTOR_AI_ARTIFACT_HISTORY_MAX_CHARS` of source, further bounded by half the
   tool result budget. If JSON escaping would still make the receipt too long,
   the excerpt itself is shortened while its source length and truncation flag
-  stay in the structured receipt.
+  stay in the structured receipt. Neither limit truncates the full source on
+  the transcript entry; `SECTOR_AI_ARTIFACT_HISTORY_MAX_CHARS=0` opts out of both
+  the excerpt and full source.
 
 The bot serializes work within a conversation and deduplicates the most recent
 512 identifiable updates. Repeated identical tool calls in one run reuse their

@@ -1,19 +1,22 @@
 """Tests for keeping the bot token out of log output."""
 
 import io
+import json
 import logging
 import sys
 
 import pytest
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from sector_ai.logging_utils import (
     LOG_FORMAT,
     TokenRedactingFormatter,
     configure_logging,
-    redact_for_user,
+    log_prompt,
     redact_secrets,
     redact_token,
     register_secrets,
+    settings_secrets,
 )
 from sector_ai.settings import Settings
 
@@ -130,7 +133,127 @@ def test_formatter_redacts_configured_api_secrets():
     assert "Authorization: Bearer <redacted>" in output
 
 
-def test_redact_for_user_removes_api_keys_and_bearer_headers():
+def test_chat_prompt_log_keeps_text_and_tool_ids_but_omits_image_payloads(caplog, make_settings):
+    log = logging.getLogger(__name__)
+    messages = [
+        HumanMessage(
+            name="alice",
+            content=[
+                {"type": "text", "text": "Look at this."},
+                {"type": "image", "base64": "picture-payload", "mime_type": "image/jpeg"},
+            ],
+        ),
+        AIMessage(content="", tool_calls=[{"name": "describe", "id": "call-1", "args": {"format": "brief"}}]),
+        ToolMessage(content="A drawing.", name="describe", tool_call_id="call-1"),
+    ]
+    with caplog.at_level(logging.INFO, logger=log.name):
+        log_prompt(log, make_settings(), "Agent", messages)
+
+    payload = caplog.records[-1].getMessage().removeprefix("Agent prompt: ")
+    human, call, receipt = json.loads(payload)
+    assert human["name"] == "alice"
+    assert human["content"] == [
+        {"type": "text", "text": "Look at this."},
+        {"type": "image", "omitted": "media payload"},
+    ]
+    assert call["tool_calls"][0]["args"] == {"format": "brief"}
+    assert receipt["tool_call_id"] == "call-1"
+    assert receipt["content"] == "A drawing."
+    assert messages[0].content[-1]["base64"] == "picture-payload"
+
+
+def test_prompt_logs_scrub_escaped_credentials_inside_wrapped_mcp_json(caplog, make_settings):
+    log = logging.getLogger(__name__)
+    secret = "test-mcp/credential"
+    nested = '{"key": "test-mcp\\/credential", "note": "Keep this."}'
+    receipt = json.dumps({"status": "success", "result": [{"type": "text", "text": nested}]})
+    prefix = 'Tool mcp_example__read (success): [telegram {"kind":"tool_result"}]\n'
+    message = AIMessage(content=prefix + receipt)
+
+    with caplog.at_level(logging.INFO, logger=log.name):
+        log_prompt(log, make_settings(openai_api_key=secret), "Respond", [message])
+
+    record = TokenRedactingFormatter(secrets=[secret]).format(caplog.records[-1])
+    (logged,) = json.loads(record.removeprefix("Respond prompt: "))
+    assert logged["content"].startswith(prefix)
+    result = json.loads(logged["content"].removeprefix(prefix))["result"]
+    assert json.loads(result[0]["text"]) == {"key": "<redacted>", "note": "Keep this."}
+    assert message.content == prefix + receipt
+
+
+def test_short_credential_does_not_corrupt_prompt_json(caplog, make_settings):
+    log = logging.getLogger(__name__)
+    settings = make_settings(openai_api_key='"')
+    with caplog.at_level(logging.INFO, logger=log.name):
+        log_prompt(log, settings, "Respond", [HumanMessage(content='A single " mark.')])
+
+    record = TokenRedactingFormatter(secrets=['"']).format(caplog.records[-1])
+    (logged,) = json.loads(record.removeprefix("Respond prompt: "))
+    assert logged["content"] == "A single <redacted> mark."
+
+
+def test_prompt_log_scrubs_a_credential_containing_quotes_in_prose(caplog, make_settings):
+    log = logging.getLogger(__name__)
+    secret = 'key-before"quoted"key-after'
+    with caplog.at_level(logging.INFO, logger=log.name):
+        log_prompt(log, make_settings(openai_api_key=secret), "Speech", f"Say {secret}.")
+
+    assert json.loads(caplog.records[-1].getMessage().removeprefix("Speech prompt: ")) == "Say <redacted>."
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [
+        "key-before[123]key-after",
+        "key-before[123]",
+        "[123]key-after",
+        'key-before{"scope":"example"}key-after',
+        '{"session":"example-cookie"}',
+        '"example-cookie"',
+    ],
+)
+def test_prompt_logs_redact_credentials_spanning_json_fragments(caplog, make_settings, secret):
+    log = logging.getLogger(__name__)
+    settings = make_settings(openai_api_key=secret)
+    with caplog.at_level(logging.INFO, logger=log.name):
+        log_prompt(log, settings, "Speech", f"Say {secret}. Then note [456].")
+
+    record = TokenRedactingFormatter(secrets=[secret]).format(caplog.records[-1])
+    assert json.loads(record.removeprefix("Speech prompt: ")) == "Say <redacted>. Then note [456]."
+
+
+def test_prompt_logs_redact_a_credential_that_is_the_entire_json_string(caplog, make_settings):
+    log = logging.getLogger(__name__)
+    secret = '"example-cookie"'
+    with caplog.at_level(logging.INFO, logger=log.name):
+        log_prompt(log, make_settings(openai_api_key=secret), "Speech", secret)
+
+    assert json.loads(caplog.records[-1].getMessage().removeprefix("Speech prompt: ")) == "<redacted>"
+
+
+def test_prompt_log_omits_clipped_source_fragments_but_keeps_receipts(caplog, make_settings):
+    log = logging.getLogger(__name__)
+    secret = "long-registered-credential"
+    prefix = "long-registered-"
+    html = json.dumps({"kind": "html", "status": "delivered", "html": prefix, "source_truncated": True})
+    code = "Delivered as Example.py. Source excerpt (100 characters in the full source).\n\n" + prefix
+    messages = [
+        ToolMessage(content=html, name="generate_html", tool_call_id="html-1"),
+        AIMessage(content=code, additional_kwargs={"telegram": {"source_truncated": True}}),
+    ]
+    with caplog.at_level(logging.INFO, logger=log.name):
+        log_prompt(log, make_settings(openai_api_key=secret), "Agent", messages)
+
+    record = caplog.records[-1].getMessage()
+    html_log, code_log = json.loads(record.removeprefix("Agent prompt: "))
+    assert json.loads(html_log["content"])["status"] == "delivered"
+    assert "Example.py" in code_log["content"]
+    assert all("truncated excerpt omitted" in entry["content"] for entry in (html_log, code_log))
+    assert prefix not in record
+    assert [message.content for message in messages] == [html, code]
+
+
+def test_formatter_removes_api_keys_and_bearer_headers():
     api_key = "sk-live-abcdefghijklmnop"
     settings = Settings(
         telegram_bot_token=TOKEN,
@@ -139,7 +262,9 @@ def test_redact_for_user_removes_api_keys_and_bearer_headers():
         _env_file=None,
     )
 
-    text = redact_for_user(f"{api_key} and Bearer header-secret-value", settings)
+    text = TokenRedactingFormatter(secrets=settings_secrets(settings)).format(
+        make_record(f"{api_key} and Bearer header-secret-value")
+    )
 
     assert api_key not in text
     assert "header-secret-value" not in text
@@ -154,7 +279,7 @@ def test_short_and_cookie_credentials_are_redacted():
         _env_file=None,
     )
 
-    text = redact_for_user("abc and session=shh", settings)
+    text = TokenRedactingFormatter(secrets=settings_secrets(settings)).format(make_record("abc and session=shh"))
 
     assert "abc" not in text
     assert "session=shh" not in text
@@ -224,10 +349,8 @@ def test_only_user_facing_errors_are_shown_verbatim():
     from sector_ai.errors import UserFacingError
     from sector_ai.logging_utils import user_error_text
 
-    shown = user_error_text(ValueError("Invalid URL 'http://10.0.0.5:11434/v1' from a library"), None)
+    shown = user_error_text(ValueError("Invalid URL 'http://10.0.0.5:11434/v1' from a library"))
 
     assert shown.startswith("Something went wrong (reference ")
     assert "10.0.0.5" not in shown
-    assert user_error_text(UserFacingError("Conversation exceeds the window."), None) == (
-        "Conversation exceeds the window."
-    )
+    assert user_error_text(UserFacingError("Conversation exceeds the window.")) == ("Conversation exceeds the window.")
