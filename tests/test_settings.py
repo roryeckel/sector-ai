@@ -44,6 +44,7 @@ def test_defaults_match_the_shipped_configuration(make_settings):
     assert settings.llm_headers == {}
     assert settings.llm_disallowed_models == []
     assert settings.log_level == "INFO"
+    assert settings.log_prompts is True
     assert settings.speech_base_url == ""
     assert settings.speech_api_key.get_secret_value() == ""
     assert settings.speech_model == ""
@@ -338,6 +339,12 @@ def test_log_level_is_upper_cased(monkeypatch):
     monkeypatch.setenv("SECTOR_AI_LOG_LEVEL", "debug")
 
     assert env_only().log_level == "DEBUG"
+
+
+@pytest.mark.parametrize(("value", "expected"), [("true", True), ("false", False)])
+def test_log_prompts_reads_the_environment(monkeypatch, value, expected):
+    monkeypatch.setenv("SECTOR_AI_LOG_PROMPTS", value)
+    assert env_only().log_prompts is expected
 
 
 def test_invalid_log_level_is_rejected(monkeypatch):

@@ -1,14 +1,21 @@
 """Integration tests for /chat and the shared handle_chat path."""
 
+import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from telegram.error import NetworkError
 
+from sector_ai.characterize import characterize_cmd
 from sector_ai.chat import chat_cmd, handle_chat
+from sector_ai.coding import code_cmd
+from sector_ai.decision import decide_cmd
+from sector_ai.emoji import emoji_cmd
+from sector_ai.logging_utils import TokenRedactingFormatter
 
 
 @pytest.fixture
@@ -91,6 +98,67 @@ async def test_prompt_sent_to_model_has_expected_shape(make_context, make_update
     assert sent[2].name == "alice"
     assert sent[2].content == "alice: earlier message"
     assert "current_time_utc" in sent[3].content
+
+
+async def test_chat_prompt_log_preserves_text_and_redacts_nested_tool_content(
+    make_context, make_update, make_settings, caplog
+):
+    secret = "mcp-fixture-don't-log\nthis"
+    payload = json.dumps({"status": "success", "result": secret, "summary": "Keep this detail."})
+    settings = make_settings(agent_tools_enabled=False, openai_api_key=secret)
+    context = make_context("hi", settings=settings)
+    context.chat_message_history.extend(
+        [
+            AIMessage(content="", tool_calls=[{"name": "mcp_example__read", "id": "read-1", "args": {}}]),
+            ToolMessage(content=payload, tool_call_id="read-1", name="mcp_example__read"),
+        ]
+    )
+    with caplog.at_level(logging.INFO, logger="sector_ai.chat"):
+        await chat_cmd(make_update(text="/chat hello"), context)
+
+    assert any(payload in message.content for message in context.bot_llm.received[-1])
+    formatter = TokenRedactingFormatter(secrets=[secret])
+    (logged,) = [
+        formatter.format(record).removeprefix("Respond prompt: ")
+        for record in caplog.records
+        if record.name == "sector_ai.chat" and record.getMessage().startswith("Respond prompt: ")
+    ]
+    entries = json.loads(logged)
+    assert any(entry["content"].endswith("testuser: hello") for entry in entries if entry["role"] == "human")
+    assert any("mcp_example__read" in entry["content"] for entry in entries if entry["role"] == "ai")
+    expected = json.dumps({"status": "success", "result": "<redacted>", "summary": "Keep this detail."})
+    assert any(expected in entry["content"] for entry in entries)
+    assert "mcp-fixture" not in logged
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize(
+    ("command", "response", "label"),
+    [
+        (chat_cmd, "Hello", "Respond"),
+        (code_cmd, "print(1)", "Code"),
+        (decide_cmd, '{"result": true}', "Decide"),
+        (emoji_cmd, "👍", "Emoji"),
+        (characterize_cmd, "Be brief.", "Characterization"),
+    ],
+)
+async def test_config_controls_prompt_logs_without_changing_the_request(
+    make_context, make_update, make_settings, caplog, command, response, label, enabled
+):
+    marker = "show-the-prompt-when-enabled"
+    settings = make_settings(log_prompts=enabled, agent_tools_enabled=False, admin_user_ids=[99])
+    context = make_context(response, settings=settings)
+    update = make_update(text=f"/{command.__name__.removesuffix('_cmd')} {marker}")
+    with caplog.at_level(logging.INFO):
+        await command(update, context)
+
+    assert any(marker in message.content for message in context.bot_llm.received[-1])
+    logs = [record.getMessage() for record in caplog.records]
+    assert any(entry.startswith(f"{label} prompt: ") and marker in entry for entry in logs) is enabled
+    if command is code_cmd:
+        assert any("Generated code source_chars=" in entry for entry in logs)
+    if command is characterize_cmd:
+        assert any(entry.startswith("Generated system prompt: ") for entry in logs) is enabled
 
 
 async def test_handle_chat_reports_setup_failure(make_context, make_update, monkeypatch):

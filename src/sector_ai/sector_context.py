@@ -19,6 +19,7 @@ from telegram.constants import MessageLimit
 from telegram.error import BadRequest, NetworkError
 from telegram.ext import Application, CallbackContext
 
+from .artifacts import ARTIFACT_SOURCE, ArtifactSource, with_reply_artifact
 from .audio import audio_record, duration_text
 from .chat_metadata import (
     actor_metadata,
@@ -71,6 +72,9 @@ MAX_ABANDONED_PLACEHOLDERS = 16
 # which conversation saw a message so the event lands in the right topic.
 MAX_MESSAGE_ROUTES = 2048
 MAX_COMPACTION_SPLITS = 3
+# Full artifact sources are not in normal prompts, so token pressure cannot
+# bound their memory use.
+MAX_RETAINED_ARTIFACT_CHARS = 1_000_000
 
 
 class _SummaryOutputLimit(RuntimeError):
@@ -108,7 +112,7 @@ def _escape_prompt_braces(template: str) -> str:
     return escaped
 
 
-def _character_tokens(character: str) -> float:
+def _character_tokens(character: str, *, dense: bool = False) -> float:
     """A cautious per-character token cost, by script.
 
     ASCII prose runs near four characters per token. Alphabetic scripts such as
@@ -119,6 +123,10 @@ def _character_tokens(character: str) -> float:
     high, but not by the fourfold that would fail ordinary non-English chats.
     """
     code = ord(character)
+    if dense:
+        # Reserve one token per UTF-8 code unit for optional source. Common
+        # tokenizers can fall back to individual bytes, including for CJK.
+        return 1 if code < 0x80 else 2 if code < 0x800 else 3 if code < 0x10000 else 4
     if code < 128:
         return 0.25
     if code > 0xFFFF or 0x2600 <= code <= 0x27BF:
@@ -145,7 +153,7 @@ def _character_tokens(character: str) -> float:
     return 2.5
 
 
-def _estimate_text_tokens(text: str) -> int:
+def _estimate_text_tokens(text: str, *, dense: bool = False) -> int:
     """A cautious character-based bound; see ``_character_tokens``.
 
     Overestimating only costs an exact count; underestimating would let an
@@ -153,7 +161,15 @@ def _estimate_text_tokens(text: str) -> int:
     """
     if not text:
         return 0
-    return max(1, math.ceil(sum(_character_tokens(character) for character in text)))
+    return max(1, math.ceil(sum(_character_tokens(character, dense=dense) for character in text)))
+
+
+def _retained_source_chars(messages) -> int:
+    return sum(
+        len(artifact.source)
+        for message in messages
+        if isinstance(artifact := message.additional_kwargs.get(ARTIFACT_SOURCE), ArtifactSource)
+    )
 
 
 def _split_text(text: str, limit: int) -> list[str]:
@@ -513,13 +529,36 @@ class SectorContext(CallbackContext):
             additional_kwargs=additional_kwargs,
         )
 
-    def save_assistant_message(self, content: str, message=None) -> None:
+    def save_assistant_message(
+        self,
+        content: str,
+        message=None,
+        *,
+        artifact: ArtifactSource | None = None,
+        kind: str | None = None,
+        source_truncated: bool = False,
+    ) -> None:
         metadata = message_metadata(message) if message is not None else {}
         metadata.setdefault("sent_at", utc_now())
         metadata["sender"] = {"is_bot": True}
+        if kind is not None:
+            metadata["kind"] = kind
+        if source_truncated:
+            metadata["source_truncated"] = True
         if message is not None:
             self.remember_message_route(getattr(message, "message_id", None))
-        self.chat_message_history.append(AIMessage(content=content, additional_kwargs={"telegram": metadata}))
+        kwargs = {"telegram": metadata}
+        if artifact is not None:
+            kwargs[ARTIFACT_SOURCE] = artifact
+        self.append_history_message(AIMessage(content=content, additional_kwargs=kwargs))
+
+    def append_history_message(self, message: BaseMessage) -> None:
+        """Retain a new entry without exceeding the full-source cap between tools."""
+        self.chat_message_history.append(message)
+        if ARTIFACT_SOURCE in message.additional_kwargs and self._enforce_artifact_history_cap():
+            # Receipts remain in place, so compaction can wait until the
+            # complete call/result group is available for summarization.
+            self.conversation_data["artifact_compaction_pending"] = True
 
     def save_interaction_event(
         self,
@@ -730,6 +769,7 @@ class SectorContext(CallbackContext):
             "message_history",
             "context_summary",
             "context_compaction",
+            "artifact_compaction_pending",
             "token_count",
             "tool_schemas",
             "active_tool_call_id",
@@ -1017,6 +1057,34 @@ class SectorContext(CallbackContext):
             # different conversation projection when the caller overrides it.
             return estimate > min(window * 0.9, budget)
         return await self.prompt_exceeds(estimate, window)
+
+    def add_reply_artifact(
+        self,
+        messages: list[BaseMessage],
+        artifact: ArtifactSource | None,
+        surface: GenerationSurface,
+        *,
+        limit: float,
+        include_tools: bool = False,
+    ) -> list[BaseMessage]:
+        if artifact is None:
+            return messages
+        # The standard count already includes the new message as prose. Add
+        # the difference for dense source, which can tokenize poorly.
+        # The existing exact-count probe measures normal history, not this
+        # one-off projection.
+        extra = _estimate_text_tokens(artifact.source, dense=True) - _estimate_text_tokens(artifact.source)
+        return with_reply_artifact(
+            messages,
+            artifact,
+            fits=lambda prompt, full: (
+                self.generation_prompt_tokens(surface, prompt, include_tools=include_tools) + (extra if full else 0)
+                <= limit
+            ),
+        )
+
+    def chat_input_limit(self, window: int) -> float:
+        return min(window * 0.9, self.generation_input_budget("chat", window))
 
     def usage_summary(self) -> list[dict]:
         stats = self.bot_data.get("usage_stats")
@@ -1485,14 +1553,15 @@ class SectorContext(CallbackContext):
         only), so the estimate and the next request see the final text.
         """
         try:
-            await describe_pending_images(self)
-        except Exception:
-            logger.warning("Describing pending photos failed", exc_info=True)
-        try:
+            try:
+                await describe_pending_images(self)
+            except Exception:
+                logger.warning("Describing pending photos failed", exc_info=True)
             # Restored media, edits and passive ingestion can leave history over
             # the request cap without going through save_user_message().
             self._enforce_image_cap()
             if not self.settings.compaction_enabled:
+                self.conversation_data.pop("artifact_compaction_pending", None)
                 self._enforce_history_cap()
                 return False
             if not self.chat_message_history:
@@ -1503,6 +1572,10 @@ class SectorContext(CallbackContext):
             reply_limit = min(int(budget * 0.9), self.generation_input_budget("chat", budget)) if for_chat else budget
             trigger = min(budget * threshold, reply_limit)
             message_pressure = self._message_pressure()
+            artifact_pressure = self.conversation_data.get("artifact_compaction_pending") or (
+                _retained_source_chars(self.chat_message_history) > MAX_RETAINED_ARTIFACT_CHARS
+            )
+            history_pressure = message_pressure or artifact_pressure
             messages = await self._current_context_messages()
             estimate = (
                 self.generation_prompt_tokens("chat", messages, include_tools=True)
@@ -1516,7 +1589,7 @@ class SectorContext(CallbackContext):
             # messages exceed it, though, dropping older history is what makes
             # the turn fit, so fall through. The real window and the exact count
             # are resolved past this point.
-            if not message_pressure and self._estimate_token_count(messages) < trigger * 0.5 and estimate <= trigger:
+            if not history_pressure and self._estimate_token_count(messages) < trigger * 0.5 and estimate <= trigger:
                 return False
 
             # A one-token counting probe is itself an inference request. Do
@@ -1524,21 +1597,23 @@ class SectorContext(CallbackContext):
             # exact size; compact using the conservative estimate instead.
             # Message pressure also skips the probe: the point is to summarize
             # before the cap, not to prove that a small transcript is small.
-            if message_pressure or estimate > reply_limit:
+            if history_pressure or estimate > reply_limit:
                 tokens = estimate
             else:
                 tokens = await self.count_context_tokens()
             token_pressure = tokens > trigger
-            if not message_pressure and not token_pressure:
+            if not history_pressure and not token_pressure:
                 return False
 
             logger.debug(
-                "Automatic compaction triggered: tokens=%d estimate=%d budget=%d threshold=%.2f message_pressure=%s",
+                "Automatic compaction triggered: tokens=%d estimate=%d budget=%d threshold=%.2f "
+                "message_pressure=%s artifact_pressure=%s",
                 tokens,
                 estimate,
                 budget,
                 threshold,
                 message_pressure,
+                artifact_pressure,
             )
             compacted = False
             started = monotonic()
@@ -1552,6 +1627,7 @@ class SectorContext(CallbackContext):
                     type(error).__name__,
                     exc_info=True,
                 )
+            self.conversation_data.pop("artifact_compaction_pending", None)
             # Recheck the smaller prompt after success. On failure, crossing
             # the advisory threshold is not a reason to discard usable history.
             if for_chat:
@@ -1566,6 +1642,10 @@ class SectorContext(CallbackContext):
             logger.warning("Context compaction check failed; keeping the transcript", exc_info=True)
             self._enforce_history_cap()
             return False
+        finally:
+            # The hard cap must hold if summarization is skipped, fails, or is
+            # cancelled by the turn deadline.
+            self._enforce_artifact_history_cap()
 
     async def compact(self) -> dict:
         """Fold the oldest messages into the running summary.
@@ -1817,6 +1897,32 @@ class SectorContext(CallbackContext):
             self.chat_message_history = history[safe_cut(history, len(history) - cap) :]
             self.conversation_data.pop("token_count", None)
             logger.warning("History exceeded %s messages; dropped the oldest ones", cap)
+
+    def _enforce_artifact_history_cap(self) -> bool:
+        """Drop the oldest full-source copies without removing transcript entries."""
+        history = self.chat_message_history
+        total = _retained_source_chars(history)
+        if total <= MAX_RETAINED_ARTIFACT_CHARS:
+            return False
+        evicted = 0
+        # Excerpts and receipts stay intact, even when a single batch contains
+        # more full source than the cap allows.
+        for index, entry in enumerate(history):
+            if total <= MAX_RETAINED_ARTIFACT_CHARS:
+                break
+            artifact = entry.additional_kwargs.get(ARTIFACT_SOURCE)
+            if not isinstance(artifact, ArtifactSource):
+                continue
+            kwargs = {key: value for key, value in entry.additional_kwargs.items() if key != ARTIFACT_SOURCE}
+            history[index] = entry.model_copy(update={"additional_kwargs": kwargs})
+            total -= len(artifact.source)
+            evicted += 1
+        logger.warning(
+            "Retained artifact source exceeded %d characters; evicted %d full-source copies",
+            MAX_RETAINED_ARTIFACT_CHARS,
+            evicted,
+        )
+        return True
 
     async def _current_context_messages(self) -> list:
         has_tools = bool(self.conversation_data.get("tool_schemas"))
@@ -2092,7 +2198,6 @@ class SectorContext(CallbackContext):
         }
 
     def get_templated_messages(self, system_prompt=None, num_history=None, *, tool_history=False) -> ChatPromptTemplate:
-        # logger.info(f"System Prompt: {system_prompt or self.chat_system_prompt}")
         system_prompt = system_prompt or self.chat_system_prompt
         included_history = (
             self.chat_message_history

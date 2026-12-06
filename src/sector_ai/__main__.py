@@ -160,7 +160,7 @@ async def error_handler(update: Update, context: SectorContext) -> None:
     logger.exception("An error occurred", exc_info=context.error)
     # Details stay in the log: an exception can name internal hosts, URLs or
     # paths. The chat sees a deliberate refusal's text, or a reference.
-    error_str = user_error_text(context.error, context.bot_data.get("settings"), log_traceback=False)
+    error_str = user_error_text(context.error, log_traceback=False)
     message = getattr(update, "message", None) if update else None
     try:
         if message is not None and _authored(message):

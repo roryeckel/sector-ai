@@ -4,8 +4,6 @@ import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
-from .logging_utils import redact_for_user
-
 
 def canonical_schema(value):
     """Sort object keys so discovery order cannot churn the tool prefix."""
@@ -50,33 +48,26 @@ class AgentTool:
 
 
 def result_content(result: dict, settings) -> str:
-    """Bound external output without leaving invalid JSON or leaking credentials."""
+    """Bound external output without leaving invalid JSON or rewriting its text."""
 
-    def redact_text(value):
-        return redact_for_user(value, settings, json_escaped=True)
-
-    def redact_value(value):
-        # Redact before JSON escaping: a quote, backslash or newline in a
-        # credential otherwise prevents matching its registered plaintext.
-        if isinstance(value, str):
-            return redact_text(value)
+    def json_value(value):
         if isinstance(value, dict):
-            return {redact_text(str(key)): redact_value(item) for key, item in value.items()}
+            return {str(key): json_value(item) for key, item in value.items()}
         if isinstance(value, (list, tuple, set, frozenset)):
-            return [redact_value(item) for item in value]
-        if value is None or isinstance(value, (int, float, bool)):
+            return [json_value(item) for item in value]
+        if value is None or isinstance(value, (str, int, float, bool)):
             return value
-        return redact_text(str(value))
+        return str(value)
 
-    redacted = redact_value(result)
-    text = json.dumps(redacted, ensure_ascii=False)
+    value = json_value(result)
+    text = json.dumps(value, ensure_ascii=False)
     limit = settings.tool_result_max_chars
     if len(text) <= limit:
         return text
-    kind = redacted.get("kind")
+    kind = value.get("kind")
     key = ARTIFACT_SOURCE_KEYS.get(kind) if isinstance(kind, str) else None
-    if key is not None and isinstance(redacted.get(key), str):
-        return _fit_artifact_receipt(redacted, key, result.get("source_chars", len(result[key])), limit)
+    if key is not None and isinstance(value.get(key), str):
+        return _fit_artifact_receipt(value, key, value.get("source_chars", len(value[key])), limit)
     # Keep the short fields that say what happened (the delivery note, the
     # Telegram IDs, the error) intact, and cut only the bulky rest. They are
     # added in priority order and each one only if the budget allows, so a
@@ -84,15 +75,15 @@ def result_content(result: dict, settings) -> str:
     budget = limit // 2
     kept = {}
     for key in RECEIPT_KEYS:
-        if not isinstance(redacted, dict) or key not in redacted or key == "status":
+        if key not in value or key == "status":
             continue
-        value = redacted[key]
-        if key == "telegram" and isinstance(value, dict):
-            value = {name: text[:120] if isinstance(text, str) else text for name, text in value.items()}
-        if len(json.dumps({**kept, key: value}, ensure_ascii=False)) > budget:
+        field = value[key]
+        if key == "telegram" and isinstance(field, dict):
+            field = {name: text[:120] if isinstance(text, str) else text for name, text in field.items()}
+        if len(json.dumps({**kept, key: field}, ensure_ascii=False)) > budget:
             continue
-        kept[key] = value
-    content = {"status": redacted.get("status", "success"), "truncated": True, **kept, "result": text[:budget]}
+        kept[key] = field
+    content = {"status": value.get("status", "success"), "truncated": True, **kept, "result": text[:budget]}
     text = json.dumps(content, ensure_ascii=False)
     # Escaping can expand arbitrary external strings to six characters each.
     while len(text) > limit and content["result"]:
@@ -102,7 +93,7 @@ def result_content(result: dict, settings) -> str:
 
 
 def _fit_artifact_receipt(receipt: dict, key: str, source_chars: int, limit: int) -> str:
-    """Fit a redacted source excerpt against the actual JSON size."""
+    """Fit a source excerpt against the actual JSON size."""
     excerpt = receipt[key]
     content = {name: value for name, value in receipt.items() if name != key}
     content.update(truncated=True, source_truncated=True, source_chars=source_chars)

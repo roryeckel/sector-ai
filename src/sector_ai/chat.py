@@ -5,9 +5,10 @@ from telegram import Update
 from telegram.error import NetworkError
 
 from .agent import run_agent
+from .artifacts import reply_artifact
 from .errors import UserFacingError
 from .images import describe_pending_images
-from .logging_utils import user_error_text
+from .logging_utils import log_prompt, user_error_text
 from .sector_context import SectorContext
 from .streaming_handler import LazyReply, handle_streaming_response
 from .typing_indicator import typing
@@ -41,6 +42,7 @@ async def stream_chat(
             )
 
     delivered = False
+    artifact = reply_artifact(context.chat_message_history, update.effective_message)
     try:
         for attempt in range(3):
             try:
@@ -63,7 +65,8 @@ async def stream_chat(
         budget = await context.get_context_budget()
         if await context.chat_prompt_exceeds(messages, budget):
             raise UserFacingError("Conversation exceeds the model's context window. Compact or clear context.")
-        logger.info("Respond Prompt: %s", messages)
+        messages = context.add_reply_artifact(messages, artifact, "chat", limit=context.chat_input_limit(budget))
+        log_prompt(logger, context.settings, "Respond", messages)
         stream_generator = context.generation_request(context.bot_llm, "chat").astream(messages)
         # Delivery failures are handled inside and never re-run the model.
         response = await handle_streaming_response(
@@ -80,7 +83,7 @@ async def stream_chat(
     except NetworkError:
         raise
     except Exception as e:
-        await response_message.notify(f"Error processing chat response: {user_error_text(e, context.settings)}")
+        await response_message.notify(f"Error processing chat response: {user_error_text(e)}")
         delivered = getattr(response_message, "delivered", False)
     finally:
         context.finish_placeholder()

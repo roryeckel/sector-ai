@@ -126,18 +126,22 @@ async def test_help_shows_admin_commands_and_refreshes_menu_once(make_context, m
     assert context.bot.set_my_commands.await_args.kwargs["scope"].chat_id == 99
 
 
-async def test_handle_message_records_reply_to_bot(make_context, make_update, monkeypatch):
+async def test_handle_message_records_bounded_reply_metadata_without_restoring_bot_text(
+    make_context, make_update, monkeypatch
+):
     handled = AsyncMock()
     monkeypatch.setattr("sector_ai.chat.stream_chat", handled)
     context = make_context("unused")
-    reply_to_bot = SimpleNamespace(from_user=SimpleNamespace(id=context.bot.id), text="earlier bot reply")
+    reply_to_bot = SimpleNamespace(from_user=SimpleNamespace(id=context.bot.id), text="earlier bot reply " * 100)
     update = make_update(text="hello again", reply_to_message=reply_to_bot)
 
     await handle_message(update, context)
 
-    assert isinstance(context.chat_message_history[0], AIMessage)
-    assert context.chat_message_history[0].content == "earlier bot reply"
-    assert isinstance(context.chat_message_history[1], HumanMessage)
+    (entry,) = context.chat_message_history
+    assert isinstance(entry, HumanMessage)
+    excerpt = entry.additional_kwargs["telegram"]["reply_to"]["excerpt"]
+    assert len(excerpt) <= 600
+    assert excerpt.startswith("earlier bot reply ")
     handled.assert_awaited_once()
 
 

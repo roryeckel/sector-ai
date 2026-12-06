@@ -570,7 +570,7 @@ async def test_an_unexpected_sticker_send_failure_is_not_uncertain(make_context,
     result = await deliver_sticker(context, update, "file-sticker-1")
 
     assert result["status"] == "delivery_failed"
-    assert "unexpected" in result["error"]
+    assert result["error"] == "Could not deliver the sticker."
 
 
 async def test_delivery_bookkeeping_failure_never_turns_success_into_failure(make_context, make_update, monkeypatch):

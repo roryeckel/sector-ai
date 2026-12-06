@@ -647,7 +647,7 @@ async def handle_streaming_response(
             first_text_ms,
             type(e).__name__,
         )
-        error_message = f"Error processing {log_prefix.lower()}: {user_error_text(e, context.settings)}"
+        error_message = f"Error processing {log_prefix.lower()}: {user_error_text(e)}"
         logger.error(error_message)
         if update_task and not update_task.done():
             # A stale preview edit must not land after the final text.

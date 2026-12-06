@@ -11,6 +11,7 @@ from telegram import Update
 
 from .chat_metadata import instruction_messages, strip_internal_envelope, with_context
 from .history import record_content_command
+from .logging_utils import log_prompt
 from .message_text import message_text
 from .sector_context import SectorContext
 from .typing_indicator import typing
@@ -57,7 +58,7 @@ async def make_decision(prompt: str, context: SectorContext, partial_variables=N
         input_variables=["input", *system_template_dict.keys(), *partial_variables.keys()],
         partial_variables={"format_instructions": parser.get_format_instructions(), **partial_variables},
     )
-    logger.info(f"Decide Prompt: {prompt}")
+    log_prompt(logger, context.settings, "Decide", prompt)
     values = {"input": prompt, **system_template_dict, **partial_variables}
     if update is not None:
         from .engagement import engagement_messages
@@ -110,7 +111,9 @@ async def make_decision(prompt: str, context: SectorContext, partial_variables=N
         logger.info(f"Decision: {decision.result}")
         return decision.result
     except OutputParserException as e:
-        logger.error("Decision Error: model did not return a valid JSON decision: %r", (e.llm_output or "")[:300])
+        logger.error(
+            "Decision Error: model did not return a valid JSON decision (%d characters)", len(e.llm_output or "")
+        )
         return e.llm_output
 
 

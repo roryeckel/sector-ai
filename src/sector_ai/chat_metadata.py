@@ -5,7 +5,9 @@ from datetime import UTC, datetime
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.prompts import ChatPromptTemplate, SystemMessagePromptTemplate
+from telegram import MessageEntity
 
+from .artifacts import ARTIFACT_SOURCE
 from .audio import audio_markers, message_audio_records
 from .documents import document_markers, document_text_blocks, has_document, message_document_records
 from .gifs import message_animation
@@ -34,6 +36,7 @@ TRUST_NOTE = (
 )
 
 INPUT_SENTINEL = "\x00SECTOR_AI_INPUT\x00"
+CODE_ARTIFACT_KIND = "code_artifact"
 
 
 def utc_now() -> str:
@@ -57,6 +60,30 @@ def utc_timestamp(value) -> str | None:
 
 def text_value(value, limit=256) -> str | None:
     return value[:limit] if isinstance(value, str) and value else None
+
+
+def _is_preformatted(message) -> bool:
+    entities = getattr(message, "entities", None)
+    return isinstance(entities, (list, tuple)) and any(
+        getattr(entity, "type", None) == MessageEntity.PRE for entity in entities
+    )
+
+
+def _is_bot_code(message) -> bool:
+    return getattr(getattr(message, "from_user", None), "is_bot", False) is True and _is_preformatted(message)
+
+
+def message_excerpt(message, limit: int) -> str | None:
+    """Copy ordinary Telegram text, never re-import a bot's inline code."""
+    if _is_bot_code(message):
+        return None
+    return text_value(getattr(message, "text", None), limit) or text_value(getattr(message, "caption", None), limit)
+
+
+def transcript_excerpt(entry, limit: int) -> str | None:
+    """Do not create a second copy of retained code in an observed event."""
+    metadata = entry.additional_kwargs.get("telegram") or {}
+    return None if metadata.get("kind") == CODE_ARTIFACT_KIND else text_value(entry.content, limit)
 
 
 def actor_metadata(user) -> dict:
@@ -183,10 +210,13 @@ def reply_metadata(message) -> dict:
     recorded, because the excerpt starts at the beginning of the target's text.
     """
     reply = getattr(message, "reply_to_message", None)
-    external = None
+    quote = getattr(message, "quote", None)
     if reply is not None:
         target = message_metadata(reply, include_reply=False)
-        excerpt = text_value(getattr(reply, "text", None), 600) or text_value(getattr(reply, "caption", None), 600)
+        include_quote = not _is_bot_code(reply)
+        # Source comes from the retained transcript entry, not Telegram's
+        # copy. A reply must not restore code after /clear or with retention off.
+        excerpt = message_excerpt(reply, 600)
         if excerpt:
             target["excerpt"] = excerpt
         if has_photo(reply):
@@ -201,9 +231,10 @@ def reply_metadata(message) -> dict:
         if external is None:
             return {}
         target = external_reply_metadata(external)
-    quote = getattr(message, "quote", None)
-    quoted = text_value(getattr(quote, "text", None), 600)
-    if quoted:
+        # ExternalReplyInfo cannot tell us whether the original had a PRE
+        # entity, and Telegram may omit entities from partial quotes.
+        include_quote = not (target.get("sender", {}).get("is_bot") or _is_preformatted(quote))
+    if include_quote and (quoted := text_value(getattr(quote, "text", None), 600)):
         target["quote"] = quoted
     return target
 
@@ -280,6 +311,9 @@ def render_prompt_message(message):
     internal envelope on the model's own messages teaches it to imitate the
     envelope in its next reply.
     """
+    if ARTIFACT_SOURCE in message.additional_kwargs:
+        kwargs = {key: value for key, value in message.additional_kwargs.items() if key != ARTIFACT_SOURCE}
+        message = message.model_copy(update={"additional_kwargs": kwargs})
     if isinstance(message, AIMessage):
         return message
     return render_metadata(message)

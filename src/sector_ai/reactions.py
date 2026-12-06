@@ -6,10 +6,9 @@ import logging
 from langchain_core.messages import AIMessage
 from telegram import ReactionTypeEmoji
 from telegram.constants import ReactionEmoji
-from telegram.error import BadRequest, NetworkError, TelegramError
+from telegram.error import BadRequest, NetworkError
 
-from .chat_metadata import actor_metadata, text_value
-from .logging_utils import redact_for_user
+from .chat_metadata import actor_metadata, message_excerpt, transcript_excerpt
 from .tools import AgentTool
 
 logger = logging.getLogger(__name__)
@@ -89,15 +88,12 @@ def target_details(context, update, message_id: int) -> dict:
         sender = actor_metadata(getattr(candidate, "from_user", None))
         if not sender:
             sender = actor_metadata(getattr(candidate, "sender_chat", None))
-        excerpt = text_value(getattr(candidate, "text", None), 200) or text_value(
-            getattr(candidate, "caption", None), 200
-        )
-        return _target(sender, excerpt)
+        return _target(sender, message_excerpt(candidate, 200))
     for item in reversed(context.chat_message_history):
         metadata = item.additional_kwargs.get("telegram") or {}
         if metadata.get("message_id") != message_id:
             continue
-        return _target(metadata.get("sender") or {}, text_value(item.content, 200))
+        return _target(metadata.get("sender") or {}, transcript_excerpt(item, 200))
     return {}
 
 
@@ -231,12 +227,15 @@ async def deliver_reaction(context, message_id: int, emoji: str, target: dict | 
         }
         raise
     except BadRequest as error:
-        message = redact_for_user(str(error), context.settings)
-        logger.warning("Telegram reaction failed: %s", message)
-        return _receipt("delivery_failed", {**reaction, "status": "delivery_failed", "error": message}, target)
+        logger.warning("Telegram reaction failed: %s", error)
+        reason = (
+            "Telegram says reactions are disabled."
+            if str(error).casefold() == "reactions are disabled"
+            else "Telegram rejected the reaction."
+        )
+        return _receipt("delivery_failed", {**reaction, "status": "delivery_failed", "error": reason}, target)
     except NetworkError as error:
-        message = redact_for_user(str(error), context.settings)
-        logger.warning("Telegram reaction delivery was uncertain: %s", message)
+        logger.warning("Telegram reaction delivery was uncertain: %s", error)
         return _receipt(
             "delivery_uncertain",
             {
@@ -246,14 +245,11 @@ async def deliver_reaction(context, message_id: int, emoji: str, target: dict | 
             },
             target,
         )
-    except TelegramError as error:
-        message = redact_for_user(str(error), context.settings)
-        logger.warning("Telegram reaction failed: %s", message)
-        return _receipt("delivery_failed", {**reaction, "status": "delivery_failed", "error": message}, target)
     except Exception as error:
-        message = redact_for_user(str(error), context.settings)
-        logger.warning("Telegram reaction failed: %s", message)
-        return _receipt("delivery_failed", {**reaction, "status": "delivery_failed", "error": message}, target)
+        logger.warning("Telegram reaction failed: %s", error)
+        return _receipt(
+            "delivery_failed", {**reaction, "status": "delivery_failed", "error": "Could not set the reaction."}, target
+        )
 
 
 def reaction_tool(update, context) -> AgentTool:

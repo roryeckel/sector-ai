@@ -16,6 +16,7 @@ from .chat_metadata import (
 )
 from .errors import UserFacingError
 from .history import plain_history, record_content_command
+from .logging_utils import log_prompt
 from .message_text import message_text
 from .sector_context import SectorContext
 from .telegram_format import clip_utf16
@@ -110,7 +111,7 @@ async def emoji_cmd(update: Update, context: SectorContext) -> None:
         if messages is None:
             await update.message.reply_text("Please enter some text to turn into emojis")
             return
-    logger.info("Emoji Prompt: %s", prompt or "[recent conversation]")
+    log_prompt(logger, context.settings, "Emoji", prompt or "[recent conversation]")
     async with typing(update.message):
         await _reply_with_emojis(update, context, messages)
 
