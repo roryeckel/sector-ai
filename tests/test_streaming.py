@@ -1,6 +1,7 @@
 """Tests for the streaming message updater."""
 
 import asyncio
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -8,6 +9,8 @@ import pytest
 from langchain_core.messages import AIMessageChunk
 from telegram.error import BadRequest, InvalidToken, NetworkError, RetryAfter
 
+from sector_ai.generation import GenerationRequest
+from sector_ai.settings import GenerationControls
 from sector_ai.streaming_handler import LazyReply, handle_streaming_response
 
 
@@ -53,6 +56,40 @@ async def test_single_flush_when_thresholds_not_reached(make_context, recording_
     assert message.texts("edit_text") == ["alpha beta"]
 
 
+async def test_stream_trace_separates_first_chunk_from_visible_text(
+    make_context,
+    recording_message,
+    quiet_settings,
+    monkeypatch,
+    caplog,
+):
+    context = make_context(settings=quiet_settings)
+    ticks = iter([100.0, 100.5, 102.0, 103.0])
+    monkeypatch.setattr("sector_ai.streaming_handler.monotonic", lambda: next(ticks))
+    items = [
+        AIMessageChunk(content=""),
+        AIMessageChunk(
+            content="private reply",
+            response_metadata={"finish_reason": "stop"},
+            usage_metadata={
+                "input_tokens": 30,
+                "output_tokens": 20,
+                "total_tokens": 50,
+                "output_token_details": {"reasoning": 15},
+            },
+        ),
+    ]
+
+    with caplog.at_level(logging.DEBUG, logger="sector_ai.streaming_handler"):
+        await handle_streaming_response(context, recording_message(), aiter_chunks(items), "Chat")
+
+    trace = next(line for line in caplog.messages if line.startswith("Chat stream finished:"))
+    assert "elapsed_ms=3000 first_chunk_ms=500 first_text_ms=2000" in trace
+    assert "finish_reason=stop visible_chars=13" in trace
+    assert "'reasoning_tokens': 15" in trace
+    assert "private reply" not in trace
+
+
 async def test_cursor_present_during_updates_absent_at_end(make_context, recording_message, fast_settings):
     context = make_context(settings=fast_settings)
     message = recording_message()
@@ -64,6 +101,45 @@ async def test_cursor_present_during_updates_absent_at_end(make_context, recordi
     assert len(edits) > 1
     assert all(text.endswith(cursor) for text in edits[:-1])
     assert edits[-1] == "alpha beta"
+
+
+async def test_model_closes_on_deadline_while_telegram_preview_is_blocked(
+    make_context,
+    recording_message,
+    fast_settings,
+    monkeypatch,
+):
+    context = make_context(settings=fast_settings)
+    message = recording_message()
+    preview_started = asyncio.Event()
+    model_closed = asyncio.Event()
+    monkeypatch.setattr("sector_ai.streaming_handler._preview_interval", lambda *_args, **_kwargs: 0)
+
+    async def blocked_edit(text, **_kwargs):
+        if text.endswith(context.settings.streaming_cursor):
+            preview_started.set()
+            await asyncio.Future()
+        return message
+
+    async def model_stream(_):
+        try:
+            yield AIMessageChunk(content="first")
+            await preview_started.wait()
+            yield AIMessageChunk(content="second")
+            await asyncio.Future()
+        finally:
+            model_closed.set()
+
+    message.edit_text = blocked_edit
+    request = GenerationRequest(SimpleNamespace(astream=model_stream), GenerationControls(timeout=0.1))
+    task = asyncio.create_task(handle_streaming_response(context, message, request.astream([]), "Chat"))
+    try:
+        await asyncio.wait_for(preview_started.wait(), timeout=1)
+        await asyncio.wait_for(model_closed.wait(), timeout=1)
+        assert not task.done()  # The model deadline did not cancel Telegram I/O.
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_no_duplicate_consecutive_edits(make_context, recording_message, fast_settings):

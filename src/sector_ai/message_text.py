@@ -30,3 +30,8 @@ def message_text(message: BaseMessage) -> str:
 
 def message_refused(message: BaseMessage) -> bool:
     return any(isinstance(block, dict) and block.get("type") == "refusal" for block in _content_blocks(message))
+
+
+def output_was_truncated(message: BaseMessage) -> bool:
+    metadata = message.response_metadata
+    return any(metadata.get(key) == "length" for key in ("normalized_finish_reason", "finish_reason", "done_reason"))

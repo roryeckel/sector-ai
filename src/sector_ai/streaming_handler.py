@@ -3,12 +3,14 @@ import contextlib
 import itertools
 import logging
 from collections.abc import AsyncIterator
+from time import monotonic
 
 from telegram import Message, MessageEntity
 from telegram.error import BadRequest, Forbidden, InvalidToken, NetworkError, RetryAfter, TelegramError
 
 from .chat_metadata import strip_internal_envelope, strip_leaked_tool_calls
 from .debounce import commit_or_stop
+from .generation import closing_stream
 from .interactions import (
     PENDING_ACTIONS_KEY,
     mark_reply_delivered,
@@ -20,7 +22,7 @@ from .message_text import message_text
 from .retry import MAX_FINAL_RETRY_AFTER, MAX_RETRY_AFTER, retry_after_seconds, retry_on_network_error
 from .sector_context import SectorContext
 from .telegram_format import render_chunks, render_preview, telegram_entities
-from .usage import record_usage, usage_details
+from .usage import record_usage, trace_finish_reason, usage_details
 
 logger = logging.getLogger(__name__)
 
@@ -536,43 +538,68 @@ async def handle_streaming_response(
         if await edit(text, telegram_entities(entities) if entities_ok else None, final=True):
             final_edit_ok = True
 
+    stream_started = monotonic()
+    first_chunk_ms = first_text_ms = None
+    output_chars = 0
+    stream_usage = {}
     try:
-        async for chunk in stream_generator:
-            if not chunk:
-                ended_with_falsy = True
-                break
+        async with closing_stream(stream_generator) as chunks:
+            async for chunk in chunks:
+                if not chunk:
+                    ended_with_falsy = True
+                    break
 
-            saw_chunk = True
-            metadata = getattr(chunk, "response_metadata", None) or {}
-            finish_reason = metadata.get("normalized_finish_reason") or metadata.get("finish_reason") or finish_reason
-            if usage_details(chunk):
-                usage_chunk = chunk
-            async with buffer_lock:
-                buffer += message_text(chunk)
+                saw_chunk = True
+                if first_chunk_ms is None:
+                    first_chunk_ms = round((monotonic() - stream_started) * 1000)
+                metadata = getattr(chunk, "response_metadata", None) or {}
+                finish_reason = (
+                    metadata.get("normalized_finish_reason") or metadata.get("finish_reason") or finish_reason
+                )
+                if details := usage_details(chunk):
+                    usage_chunk = chunk
+                    stream_usage = details
+                text = message_text(chunk)
+                if first_text_ms is None and text.strip():
+                    first_text_ms = round((monotonic() - stream_started) * 1000)
+                output_chars += len(text)
+                async with buffer_lock:
+                    buffer += text
 
-            current_time = asyncio.get_running_loop().time()
-            first_preview = (
-                not saw_preview
-                and context.settings.streaming_chunk_size
-                and len(buffer) >= context.settings.streaming_chunk_size
-            )
-            due = current_time - last_update >= preview_interval
-            if not paused and current_time >= preview_paused_until and (due or first_preview):
-                if update_task and not await update_task:
-                    if preview_skipped:
-                        # A flood pause is not a failed stream. Drop the stale
-                        # task and try again when the window expires.
+                current_time = asyncio.get_running_loop().time()
+                first_preview = (
+                    not saw_preview
+                    and context.settings.streaming_chunk_size
+                    and len(buffer) >= context.settings.streaming_chunk_size
+                )
+                due = current_time - last_update >= preview_interval
+                if not paused and current_time >= preview_paused_until and (due or first_preview):
+                    if update_task and not await update_task:
+                        if preview_skipped:
+                            # A flood pause is not a failed stream. Drop the stale
+                            # task and try again when the window expires.
+                            preview_skipped = False
+                            update_task = None
+                        else:
+                            # Keep consuming the model stream so the final flush can
+                            # still deliver the whole answer.
+                            paused = True
+                    if not paused and asyncio.get_running_loop().time() >= preview_paused_until:
                         preview_skipped = False
-                        update_task = None
-                    else:
-                        # Keep consuming the model stream so the final flush can
-                        # still deliver the whole answer.
-                        paused = True
-                if not paused and asyncio.get_running_loop().time() >= preview_paused_until:
-                    preview_skipped = False
-                    saw_preview = True
-                    update_task = asyncio.create_task(update_message())
+                        saw_preview = True
+                        update_task = asyncio.create_task(update_message())
 
+        logger.debug(
+            "%s stream finished: elapsed_ms=%.0f first_chunk_ms=%s first_text_ms=%s "
+            "finish_reason=%s visible_chars=%d usage=%s",
+            log_prefix,
+            (monotonic() - stream_started) * 1000,
+            first_chunk_ms,
+            first_text_ms,
+            trace_finish_reason(finish_reason),
+            output_chars,
+            stream_usage,
+        )
         if update_task:
             await update_task
 
@@ -612,6 +639,14 @@ async def handle_streaming_response(
         return "\n".join(delivered_parts)
     except Exception as e:
         reply.failed = True
+        logger.debug(
+            "%s response failed: elapsed_ms=%.0f first_chunk_ms=%s first_text_ms=%s error_type=%s",
+            log_prefix,
+            (monotonic() - stream_started) * 1000,
+            first_chunk_ms,
+            first_text_ms,
+            type(e).__name__,
+        )
         error_message = f"Error processing {log_prefix.lower()}: {user_error_text(e, context.settings)}"
         logger.error(error_message)
         if update_task and not update_task.done():

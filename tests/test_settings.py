@@ -39,6 +39,7 @@ def test_defaults_match_the_shipped_configuration(make_settings):
     assert settings.llm_provider == "ollama"
     assert settings.openai_base_url == "http://localhost:11434/v1"
     assert settings.openai_api_key.get_secret_value() == ""
+    assert settings.openai_output_token_parameter == "max_completion_tokens"
     assert settings.llm_timeout == 200.0
     assert settings.llm_headers == {}
     assert settings.llm_disallowed_models == []
@@ -81,6 +82,62 @@ def test_streaming_transport_can_be_configured(monkeypatch):
     assert settings.streaming_private_min_interval_sec == 2.5
     assert settings.streaming_group_min_interval_sec == 6.0
     assert settings.streaming_draft_interval_sec == 3.0
+
+
+def test_generation_overrides_load_from_nested_environment_variables(monkeypatch):
+    monkeypatch.setenv("SECTOR_AI_LLM_PROVIDER", "openai")
+    monkeypatch.setenv("SECTOR_AI_GENERATION__CHAT__REASONING", "low")
+    monkeypatch.setenv("SECTOR_AI_GENERATION__CHAT__TIMEOUT", "12.5")
+    monkeypatch.setenv("SECTOR_AI_GENERATION__SVG__REASONING", "xhigh")
+    monkeypatch.setenv("SECTOR_AI_GENERATION__SVG__MAX_OUTPUT_TOKENS", "4096")
+
+    settings = env_only()
+
+    assert settings.generation_for("chat").reasoning == "low"
+    assert settings.generation_for("chat").timeout == 12.5
+    assert settings.generation_for("chat").max_output_tokens is None
+    assert settings.generation_for("svg").max_output_tokens == 4096
+    assert settings.generation_for("svg").reasoning == "xhigh"
+    assert settings.generation_for("html").timeout is None
+
+
+def test_compaction_profiles_override_legacy_values_per_field(monkeypatch):
+    monkeypatch.setenv("SECTOR_AI_COMPACTION_DISABLE_REASONING", "true")
+    monkeypatch.setenv("SECTOR_AI_COMPACTION_MAX_OUTPUT_TOKENS", "1536")
+    monkeypatch.setenv("SECTOR_AI_GENERATION__COMPACTION__REASONING", "default")
+    monkeypatch.setenv("SECTOR_AI_GENERATION__COMPACTION__TIMEOUT", "45")
+
+    controls = env_only().generation_for("compaction")
+    assert (controls.reasoning, controls.max_output_tokens, controls.timeout) == ("default", 1536, 45)
+
+    monkeypatch.setenv("SECTOR_AI_GENERATION__COMPACTION__MAX_OUTPUT_TOKENS", "0")
+    assert env_only().generation_for("compaction").max_output_tokens == 0
+
+
+def test_openai_output_token_parameter_loads_from_environment(monkeypatch):
+    monkeypatch.setenv("SECTOR_AI_OPENAI_OUTPUT_TOKEN_PARAMETER", "max_tokens")
+
+    assert env_only().openai_output_token_parameter == "max_tokens"
+
+
+@pytest.mark.parametrize(
+    "generation",
+    [
+        {"poll": {"timeout": 2}},
+        {"svg": {"max_output_tokens": -1}},
+        {"chat": {"reasoning": "maybe"}},
+        {"code": {"timeout": 0}},
+        {"compaction": {"timeout": float("inf")}},
+    ],
+)
+def test_invalid_generation_settings_are_rejected(generation):
+    with pytest.raises(ValidationError):
+        env_only(generation=generation)
+
+
+def test_native_ollama_rejects_reasoning_levels_outside_its_protocol():
+    with pytest.raises(ValidationError, match="SECTOR_AI_GENERATION__SVG__REASONING=xhigh"):
+        env_only(llm_provider="ollama", generation={"svg": {"reasoning": "xhigh"}})
 
 
 def test_token_is_secret_and_hidden_from_repr(make_settings):

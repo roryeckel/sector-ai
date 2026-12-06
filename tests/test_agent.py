@@ -102,6 +102,57 @@ async def test_autonomous_poll_uses_shared_capability_and_records_exact_history(
     assert "say you cannot verify it" in instruction
 
 
+@pytest.mark.parametrize("tools_enabled", [True, False])
+async def test_chat_profile_applies_with_or_without_tools(agent_context, make_update, tools_enabled):
+    context = agent_context(
+        AIMessage(content="done"),
+        agent_tools_enabled=tools_enabled,
+        llm_provider="openai",
+        generation={"chat": {"reasoning": "low", "max_output_tokens": 768}},
+    )
+    update = make_update(text="/chat hello")
+
+    await run_agent(update, context, force=True)
+
+    assert update.message.shown() == ["done"]
+    (request,) = context.bot_llm.received_kwargs
+    assert request["extra_body"] == {"reasoning_effort": "low", "max_completion_tokens": 768}
+    assert bool(request.get("tools")) is tools_enabled
+
+
+async def test_autonomous_html_preserves_the_generated_filename(agent_context, make_update):
+    context = agent_context(
+        tool_call("generate_html", prompt="make a small site"),
+        AIMessage(content="[[filename: yard-sale.html]]\n<h1>Yard sale</h1>"),
+        AIMessage(content=""),
+    )
+    update = make_update(text="make a small site")
+
+    await run_agent(update, context, force=True)
+
+    [(_, kwargs)] = update.message.calls_to("reply_document")
+    assert kwargs["filename"] == "yard-sale.html"
+    assert kwargs["document"].getvalue() == b"<h1>Yard sale</h1>"
+    receipt = json.loads(context.chat_message_history[-1].content)
+    assert receipt["filename"] == "yard-sale.html"
+    assert "yard-sale.html document" in receipt["note"]
+
+
+@pytest.mark.parametrize("tools_enabled", [True, False])
+async def test_chat_reserves_output_space_before_invoking(agent_context, make_update, tools_enabled):
+    context = agent_context(
+        AIMessage(content="unused"),
+        agent_tools_enabled=tools_enabled,
+        generation={"chat": {"max_output_tokens": 7500}},
+    )
+    update = make_update(text="/chat " + "x" * 3800)
+
+    await run_agent(update, context, force=True)
+
+    assert not context.bot_llm.received
+    assert any("context window" in text for text in update.message.shown())
+
+
 async def test_new_turn_removes_an_abandoned_placeholder(agent_context, make_update):
     context = agent_context(AIMessage(content="done"))
     context.conversation_data["pending_placeholder"] = {"chat_id": 1, "message_id": 42}
@@ -656,6 +707,35 @@ async def test_incomplete_or_aborted_tool_stream_never_executes(arguments, finis
     update = make_update(text="write something")
     await run_agent(update, context, force=True)
     invocation.assert_not_awaited()
+    assert not any(isinstance(item, AIMessage) and item.tool_calls for item in context.chat_message_history)
+
+
+async def test_chat_deadline_does_not_execute_tool_calls_from_a_stalled_stream(agent_context, make_update):
+    class StalledToolModel(ChunkedToolModel):
+        async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+            async for chunk in super()._astream(messages, stop, run_manager, **kwargs):
+                yield chunk
+            await asyncio.Future()
+
+    invocation = AsyncMock(return_value={"status": "success"})
+    spec = AgentTool("mcp_demo__write", "Write", {"type": "object"}, invocation, 1)
+    context = agent_context(mcp_config="unused", generation={"chat": {"timeout": 0.1}})
+    context.bot_data["mcp_registry"] = SimpleNamespace(tools_for_chat=AsyncMock(return_value=[spec]))
+    context.bot_data["llm"] = StalledToolModel(
+        responses=[],
+        chunks=[
+            AIMessageChunk(
+                content="",
+                tool_call_chunks=[{"name": spec.name, "args": "{}", "id": "stalled", "index": 0}],
+            ),
+        ],
+    )
+    update = make_update(text="write something")
+
+    await run_agent(update, context, force=True)
+
+    invocation.assert_not_awaited()
+    assert any("timed out" in text for text in update.message.shown())
     assert not any(isinstance(item, AIMessage) and item.tool_calls for item in context.chat_message_history)
 
 
