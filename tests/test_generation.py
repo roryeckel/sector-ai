@@ -50,35 +50,36 @@ async def test_generation_timeout_closes_a_stalled_stream_after_delivering_a_chu
     assert closed.is_set()
 
 
-async def test_stream_deadline_does_not_cancel_the_consumer_or_reset_between_chunks():
+async def test_stream_deadline_closes_a_blocked_producer_but_preserves_its_buffer():
     closed = asyncio.Event()
 
     async def stream(_messages):
         try:
-            for _ in range(3):
-                yield AIMessageChunk(content="chunk")
+            for part in ("first", "buffered", "blocked"):
+                yield AIMessageChunk(content=part)
         finally:
             closed.set()
 
     request = GenerationRequest(SimpleNamespace(astream=stream), GenerationControls(timeout=0.1))
     output = request.astream([])
 
-    assert (await anext(output)).content == "chunk"
-    # Consumer never pulls again; the full queue must not keep the reader open.
+    assert (await anext(output)).content == "first"
+    # The consumer stalls; the full queue must not keep the reader open.
     await asyncio.wait_for(closed.wait(), timeout=1)
+    assert (await anext(output)).content == "buffered"
     with pytest.raises(TimeoutError):
         await anext(output)
 
 
-@pytest.mark.parametrize("legacy_only", [False, True])
+@pytest.mark.parametrize("backend", ["modern", "rejects_modern", "ignores_modern"])
 @pytest.mark.parametrize("stream", [False, True])
-async def test_openai_generation_caps_on_wire(make_context, make_settings, legacy_only, stream):
+async def test_openai_generation_caps_on_wire(make_context, make_settings, backend, stream):
     payloads = []
 
     async def server(request):
         payload = json.loads(request.content)
         payloads.append(payload)
-        if legacy_only and "max_completion_tokens" in payload:
+        if backend == "rejects_modern" and "max_completion_tokens" in payload:
             return httpx2.Response(
                 400,
                 json={
@@ -89,10 +90,14 @@ async def test_openai_generation_caps_on_wire(make_context, make_settings, legac
                     }
                 },
             )
+        # Ollama's compatible endpoint accepts the modern parameter but only
+        # enforces the cap when the request used max_tokens.
+        cap = "max_completion_tokens" if backend == "modern" else "max_tokens"
+        content = "ok" if payload.get(cap) == 512 else "uncapped"
         common = {"id": "artifact-test", "created": 0, "model": "test-model"}
         if payload.get("stream"):
             frames = [
-                {"index": 0, "delta": {"role": "assistant", "content": "ok"}, "finish_reason": None},
+                {"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": None},
                 {"index": 0, "delta": {}, "finish_reason": "stop"},
             ]
             body = "".join(
@@ -105,12 +110,15 @@ async def test_openai_generation_caps_on_wire(make_context, make_settings, legac
             json={
                 **common,
                 "object": "chat.completion",
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
+                ],
             },
         )
 
     settings = make_settings(
         llm_provider="openai",
+        openai_output_token_parameter="max_tokens" if backend == "ignores_modern" else "max_completion_tokens",
         generation={"chat": {"reasoning": "low", "max_output_tokens": 512}},
     )
     context = make_context(settings=settings)
@@ -130,12 +138,15 @@ async def test_openai_generation_caps_on_wire(make_context, make_settings, legac
         else:
             assert (await request.ainvoke(prompt)).content == "ok"
 
-    assert len(payloads) == 1 + legacy_only
-    assert payloads[0]["max_completion_tokens"] == 512
-    assert "max_tokens" not in payloads[0]
-    if legacy_only:
-        assert payloads[1]["max_tokens"] == 512
-        assert "max_completion_tokens" not in payloads[1]
+    expected = {
+        "modern": [{"max_completion_tokens": 512}],
+        "rejects_modern": [{"max_completion_tokens": 512}, {"max_tokens": 512}],
+        "ignores_modern": [{"max_tokens": 512}],
+    }
+    assert [
+        {key: value for key, value in payload.items() if key in {"max_tokens", "max_completion_tokens"}}
+        for payload in payloads
+    ] == expected[backend]
     assert all(payload["reasoning_effort"] == "low" for payload in payloads)
 
 

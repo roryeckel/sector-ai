@@ -980,8 +980,10 @@ class SectorContext(CallbackContext):
             if reasoning is not None:
                 extra["reasoning_effort"] = {"on": "medium", "off": "none"}.get(reasoning, reasoning)
             if cap:
-                legacy_options = {**options, "extra_body": {**extra, "max_tokens": cap}}
-                extra["max_completion_tokens"] = cap
+                parameter = self.settings.openai_output_token_parameter
+                if parameter == "max_completion_tokens":
+                    legacy_options = {**options, "extra_body": {**extra, "max_tokens": cap}}
+                extra[parameter] = cap
         if tool_schemas is not None:
             model = model.bind_tools(tool_schemas)
         return GenerationRequest(

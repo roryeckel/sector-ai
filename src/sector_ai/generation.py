@@ -101,12 +101,13 @@ async def _stream_with_deadline(
     reader.add_done_callback(lambda _: ready.set())
     try:
         while True:
-            if reader.done():
-                await reader
-                if queue.empty():
-                    return
             if not queue.empty():
+                # Keep chunks received before the deadline even if the
+                # producer timed out while the consumer was busy.
                 yield queue.get_nowait()
+            elif reader.done():
+                await reader
+                return
             else:
                 ready.clear()
                 await ready.wait()

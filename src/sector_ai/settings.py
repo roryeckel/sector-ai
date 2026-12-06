@@ -229,6 +229,8 @@ class Settings(BaseSettings):
     llm_provider: str = "ollama"
     openai_base_url: str = "http://localhost:11434/v1"
     openai_api_key: SecretStr = SecretStr("")
+    # Some compatible endpoints silently ignore max_completion_tokens.
+    openai_output_token_parameter: Literal["max_completion_tokens", "max_tokens"] = "max_completion_tokens"
 
     llm_timeout: float = Field(
         default=200.0,

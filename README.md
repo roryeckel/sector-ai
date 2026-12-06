@@ -89,9 +89,12 @@ SECTOR_AI_GENERATION__SVG__MAX_OUTPUT_TOKENS=0
   your endpoint and model support; an unsupported option can be rejected.
 - `MAX_OUTPUT_TOKENS`: a positive per-request cap; `0` leaves the backend's limit
   unchanged. The bot reserves space for an explicit cap in the model's context
-  window. It sends `num_predict` to native Ollama or `max_completion_tokens` to Chat
-  Completions, retrying with legacy `max_tokens` only if the endpoint rejects the
-  parameter before producing output. Reasoning may count against the same cap, leaving no room
+  window. It sends `num_predict` to native Ollama. For Chat Completions, the
+  default is `max_completion_tokens`, with a retry using `max_tokens` if the
+  endpoint rejects the parameter before producing output. For endpoints that
+  silently ignore it, including Ollama's `/v1` endpoint, set
+  `SECTOR_AI_OPENAI_OUTPUT_TOKEN_PARAMETER=max_tokens` to use `max_tokens` on the
+  first request. Reasoning may count against the same cap, leaving no room
   for visible text. Code, SVG, and HTML generators do not send a result if the backend
   reports that it hit its output limit, whether the limit was configured in the bot or inherited.
 - `TIMEOUT`: an optional wall-clock deadline in seconds for one model request,
@@ -391,6 +394,7 @@ Bot settings come from environment variables, an optional `.env` file in the wor
 | `OLLAMA_URL` | `http://localhost:11434` | Ollama endpoint, used by the `ollama` provider. `SECTOR_AI_OLLAMA_URL` is also accepted. |
 | `SECTOR_AI_OPENAI_BASE_URL` | `http://localhost:11434/v1` | Base URL for the `openai` provider; must include `/v1`. |
 | `SECTOR_AI_OPENAI_API_KEY` | *empty* | Key for the `openai` provider. Empty sends `dummy`, which local servers ignore. |
+| `SECTOR_AI_OPENAI_OUTPUT_TOKEN_PARAMETER` | `max_completion_tokens` | Parameter used for explicit generation caps by the `openai` provider. Set to `max_tokens` for endpoints that silently ignore the default, such as Ollama `/v1`. |
 | `SECTOR_AI_DEFAULT_MODEL` | `llama3.2-vision:11b-instruct-fp16` | Chat model at start-up. Set it to a model the backend serves. |
 | `SECTOR_AI_DEFAULT_MODEL_VISION` | `true` | The default model reads images, so photos are sent inline. Set `false` for a text-only model. |
 | `SECTOR_AI_VISION_MODEL` | *empty* | Only when `SECTOR_AI_DEFAULT_MODEL_VISION=false`: model that describes photos. Empty records a placeholder instead. |

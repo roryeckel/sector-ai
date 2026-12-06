@@ -710,6 +710,35 @@ async def test_incomplete_or_aborted_tool_stream_never_executes(arguments, finis
     assert not any(isinstance(item, AIMessage) and item.tool_calls for item in context.chat_message_history)
 
 
+async def test_chat_deadline_does_not_execute_tool_calls_from_a_stalled_stream(agent_context, make_update):
+    class StalledToolModel(ChunkedToolModel):
+        async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+            async for chunk in super()._astream(messages, stop, run_manager, **kwargs):
+                yield chunk
+            await asyncio.Future()
+
+    invocation = AsyncMock(return_value={"status": "success"})
+    spec = AgentTool("mcp_demo__write", "Write", {"type": "object"}, invocation, 1)
+    context = agent_context(mcp_config="unused", generation={"chat": {"timeout": 0.1}})
+    context.bot_data["mcp_registry"] = SimpleNamespace(tools_for_chat=AsyncMock(return_value=[spec]))
+    context.bot_data["llm"] = StalledToolModel(
+        responses=[],
+        chunks=[
+            AIMessageChunk(
+                content="",
+                tool_call_chunks=[{"name": spec.name, "args": "{}", "id": "stalled", "index": 0}],
+            ),
+        ],
+    )
+    update = make_update(text="write something")
+
+    await run_agent(update, context, force=True)
+
+    invocation.assert_not_awaited()
+    assert any("timed out" in text for text in update.message.shown())
+    assert not any(isinstance(item, AIMessage) and item.tool_calls for item in context.chat_message_history)
+
+
 async def test_complete_split_tool_stream_executes_exact_arguments(agent_context, make_update):
     invocation = AsyncMock(return_value={"status": "success"})
     spec = AgentTool("mcp_demo__write", "Write", {"type": "object"}, invocation, 1)

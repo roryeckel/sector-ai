@@ -39,6 +39,7 @@ def test_defaults_match_the_shipped_configuration(make_settings):
     assert settings.llm_provider == "ollama"
     assert settings.openai_base_url == "http://localhost:11434/v1"
     assert settings.openai_api_key.get_secret_value() == ""
+    assert settings.openai_output_token_parameter == "max_completion_tokens"
     assert settings.llm_timeout == 200.0
     assert settings.llm_headers == {}
     assert settings.llm_disallowed_models == []
@@ -111,6 +112,12 @@ def test_compaction_profiles_override_legacy_values_per_field(monkeypatch):
 
     monkeypatch.setenv("SECTOR_AI_GENERATION__COMPACTION__MAX_OUTPUT_TOKENS", "0")
     assert env_only().generation_for("compaction").max_output_tokens == 0
+
+
+def test_openai_output_token_parameter_loads_from_environment(monkeypatch):
+    monkeypatch.setenv("SECTOR_AI_OPENAI_OUTPUT_TOKEN_PARAMETER", "max_tokens")
+
+    assert env_only().openai_output_token_parameter == "max_tokens"
 
 
 @pytest.mark.parametrize(
