@@ -74,7 +74,7 @@ async def test_each_generator_uses_its_own_profile(
 
     assert len(update.message.calls_to(send)) == 1
     (request,) = context.bot_llm.received_kwargs
-    assert request["extra_body"] == {"reasoning_effort": "xhigh", "max_tokens": cap}
+    assert request["extra_body"] == {"reasoning_effort": "xhigh", "max_completion_tokens": cap}
 
 
 @pytest.mark.parametrize(
@@ -158,6 +158,30 @@ async def test_filename_header_is_not_shown_with_short_code(make_context, make_u
     assert update.message.calls_to("reply_markdown_v2")[0][0] == (code,)
     assert update.message.calls_to("reply_document") == []
     assert context.chat_message_history[-1].content == code
+
+
+@pytest.mark.parametrize(("opener", "closer"), [("``` python", "`````"), ("~~~ python", "~~~"), ("  ```python", " ```")])
+async def test_download_preserves_envelope_literals_and_line_endings(make_context, make_update, opener, closer):
+    source = "    sample = '[telegram {\"message_id\": 7}]'\r\n" + "# " + "x" * 4500 + "\r\n"
+    context = make_context(f"{opener}\r\n{source}{closer}")
+    update = make_update(text="/code generate")
+
+    await code_cmd(update, context)
+
+    [(_, kwargs)] = update.message.calls_to("reply_document")
+    assert kwargs["filename"] == "Code.py"
+    assert kwargs["document"].getvalue() == source.encode("utf-8")
+
+
+async def test_html_preserves_source_literals_after_removing_the_filename(make_context, make_update):
+    source = '<!doctype html>\r\n<p>[telegram {"message_id": 7}]</p>\r\n'
+    context = make_context(f"[[filename: source.html]]\r\n{source}")
+    update = make_update(text="/html generate")
+
+    await html_cmd(update, context)
+
+    [(_, kwargs)] = update.message.calls_to("reply_document")
+    assert kwargs["document"].getvalue() == source.encode("utf-8")
 
 
 @pytest.mark.parametrize(
@@ -283,6 +307,29 @@ async def test_configured_source_caps_reject_oversized_artifacts(make_context, m
 
     assert not any(update.message.calls_to(method) for method in ("reply_markdown_v2", "reply_document", "reply_photo"))
     assert "31-character source limit" in update.message.texts("reply_text")[-1]
+
+
+@pytest.mark.parametrize("command", [code_cmd, svg_cmd, html_cmd])
+async def test_generator_reserves_output_space_before_invoking(make_context, make_settings, make_update, command):
+    kind = command.__name__.removesuffix("_cmd")
+    context = make_context("unused", settings=make_settings(generation={kind: {"max_output_tokens": 7500}}))
+    update = make_update(text=f"/{kind} " + "a" * 3800)
+
+    await command(update, context)
+
+    assert context.bot_llm.call_count == 0
+    assert "context window" in update.message.texts("reply_text")[-1]
+
+
+async def test_svg_repairs_are_checked_against_the_remaining_input_budget(make_context, make_settings, make_update):
+    settings = make_settings(generation={"svg": {"max_output_tokens": 7500}})
+    context = make_context("x" * 3100, VALID_SVG, settings=settings)
+    update = make_update(text="/svg a small square")
+
+    await svg_cmd(update, context)
+
+    assert context.bot_llm.call_count == 1
+    assert "SVG repair no longer fits" in update.message.texts("reply_text")[-1]
 
 
 async def test_html_cmd_does_not_regenerate_a_rejected_delivery(make_context, make_update):

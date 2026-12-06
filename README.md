@@ -57,11 +57,13 @@ The bot reads the window the server advertises, so `/tokens` can show a percenta
 
 ### Context compaction
 
-Instead of dropping the oldest messages at a fixed count, the bot keeps a running summary. When the next request would pass `SECTOR_AI_COMPACTION_THRESHOLD` of the context window, the oldest messages are folded into the summary and only the most recent `SECTOR_AI_COMPACTION_KEEP_MESSAGES` stay verbatim. The summary is sent as a second system message, so a custom system prompt keeps working.
+Instead of dropping the oldest messages at a fixed count, the bot keeps a short handoff: open commitments, decisions still in force, standing preferences, and actions not to repeat. When the next request would pass `SECTOR_AI_COMPACTION_THRESHOLD` of the context window, the oldest messages are folded into the handoff and only the most recent `SECTOR_AI_COMPACTION_KEEP_MESSAGES` stay verbatim. The handoff is sent as a second system message, so a custom system prompt keeps working.
 
 Compaction uses the model server itself, so it works the same on every backend. OpenAI's native Responses compaction is not used: it returns an opaque item that is only valid on that API, and most compatible servers, including Ollama and most self-hosted ones, do not implement it.
 
-If summarization fails, the oldest messages are dropped to fit the window instead and the bot keeps chatting; `SECTOR_AI_COMPACTION_MAX_MESSAGES` still bounds the history as a safety net. With a positive cap, the next answering turn compacts at 80% of it so messages are summarized before the cap can drop them. Set the cap to `0` to disable the message limit entirely and let the context window and compaction be the only guardrail; this requires compaction to stay enabled. A chat where the bot never answers does not run compaction, so with `0` its history grows until the next reply, and with a positive cap the safety cap remains the only passive bound. `/compact` (admin only) forces a compaction and reports the token change.
+If a summary hits its output limit, the bot retries with a smaller transcript chunk. All chunks must finish within the compaction deadline before the running summary and old messages are replaced. `/compact` (admin only) leaves history intact if that attempt fails. Automatic compaction can fall back to dropping old messages, but only if the next reply otherwise cannot fit.
+
+`SECTOR_AI_COMPACTION_MAX_MESSAGES` still bounds history as a safety net. With a positive cap, the next answering turn compacts at 80% of it so messages are summarized before the cap can drop them. Set the cap to `0` to disable the message limit entirely and let the context window and compaction be the only guardrail; this requires compaction to stay enabled. A chat where the bot never answers does not run compaction, so with `0` its history grows until the next reply, and with a positive cap the safety cap remains the only passive bound.
 
 ### Per-surface generation settings
 
@@ -75,7 +77,7 @@ internal token probes are unchanged.
 ```dotenv
 # Example for a reasoning-capable compatible backend:
 SECTOR_AI_GENERATION__COMPACTION__REASONING=off
-SECTOR_AI_GENERATION__COMPACTION__MAX_OUTPUT_TOKENS=2048
+SECTOR_AI_GENERATION__COMPACTION__MAX_OUTPUT_TOKENS=4096
 SECTOR_AI_GENERATION__COMPACTION__TIMEOUT=45
 SECTOR_AI_GENERATION__CHAT__TIMEOUT=90
 SECTOR_AI_GENERATION__SVG__MAX_OUTPUT_TOKENS=0
@@ -86,13 +88,17 @@ SECTOR_AI_GENERATION__SVG__MAX_OUTPUT_TOKENS=0
   sends `think` as a boolean or as `low`, `medium`, or `high`. Use only levels
   your endpoint and model support; an unsupported option can be rejected.
 - `MAX_OUTPUT_TOKENS`: a positive per-request cap; `0` leaves the backend's limit
-  unchanged. This sends `num_predict` to native Ollama or `max_tokens` to a compatible
-  Chat Completions endpoint. Reasoning may count against the same cap, leaving no room
+  unchanged. The bot reserves space for an explicit cap in the model's context
+  window. It sends `num_predict` to native Ollama or `max_completion_tokens` to Chat
+  Completions, retrying with legacy `max_tokens` only if the endpoint rejects the
+  parameter before producing output. Reasoning may count against the same cap, leaving no room
   for visible text. Code, SVG, and HTML generators do not send a result if the backend
   reports that it hit its output limit, whether the limit was configured in the bot or inherited.
 - `TIMEOUT`: an optional wall-clock deadline in seconds for one model request,
-  including a streamed reply. Each compaction chunk or generator retry has its own
-  deadline. It does not replace the shared `SECTOR_AI_LLM_TIMEOUT` transport timeout
+  including a streamed reply. A compaction attempt shares a single deadline across
+  its chunks and retries; without an override it uses `SECTOR_AI_LLM_TIMEOUT`.
+  Other generator retries have independent request deadlines.
+  This setting does not replace the shared transport timeout
   or extend the overall agent and tool timeouts.
 
 Omitted settings preserve current behavior. The older
@@ -103,7 +109,8 @@ History thresholds and retained-message counts remain compaction-only.
 
 Custom code and HTML prompts can request an optional first line of the form
 `[[filename: example.ext]]`. The bot removes it before delivery and still accepts
-source without a filename.
+source without a filename. It removes a complete outer Markdown fence without
+rewriting its source, including text that resembles Telegram metadata.
 
 ### Message formatting
 

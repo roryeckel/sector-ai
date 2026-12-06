@@ -18,7 +18,7 @@ from telegram import Poll
 from telegram.constants import PollLimit
 from telegram.error import BadRequest, NetworkError
 
-from .artifacts import artifact_source_fields, html_filename, split_filename_header
+from .artifacts import artifact_source_fields, html_filename, split_filename_header, unfence_code
 from .chat_events import record_poll_closed
 from .chat_metadata import (
     instruction_messages,
@@ -433,11 +433,22 @@ async def generate_output(
     if dynamic is not None:
         suffix.insert(0, dynamic)
     budget = await context.get_context_budget()
+    input_budget = context.generation_input_budget(kind, budget) if kind in {"svg", "html"} else budget
+    trim_limit = min(budget * 0.65, input_budget)
+    request_limit = min(budget * 0.8, input_budget)
+
+    def estimate(messages):
+        if kind == "poll":
+            return context._estimate_token_count(messages)
+        return context.generation_prompt_tokens(kind, messages)
+
     # Keep the task instructions, drop the oldest conversation context first.
-    while len(retained) > 1 and context._estimate_token_count([*prefix, *retained, *shared, *suffix]) > budget * 0.65:
+    while retained and estimate([*prefix, *retained, *shared, *suffix]) > trim_limit:
+        if len(retained) == 1 and input_budget == budget:
+            break  # Keep the existing history policy when no cap was configured.
         retained.pop(0)
     messages = [*prefix, *retained, *shared, *suffix]
-    if context._estimate_token_count(messages) > budget * 0.8:
+    if estimate(messages) > request_limit:
         raise UserFacingError("The generation request is too large for the model's context window.")
     workload = f"generate_{kind}" + ("_topic" if topic else "")
     request = context.generation_request(model, kind, workload=workload) if kind in {"svg", "html"} else None
@@ -448,6 +459,8 @@ async def generate_output(
     # attempt shows the model what failed. Topic generation keeps one attempt.
     attempts = 3 if kind == "svg" else 2 if kind == "poll" and not topic else 1
     for attempt in range(attempts):
+        if attempt and kind == "svg" and estimate(messages) > request_limit:
+            raise UserFacingError("The SVG repair no longer fits the model's context window.")
         # An expired control close date is the caller's problem, not the
         # generator's: it cannot be fixed by a repair attempt. Checked outside
         # the parse try, because UserFacingError is a ValueError subclass.
@@ -463,14 +476,19 @@ async def generate_output(
             raise UserFacingError(message_text(response) or "The model refused the request.")
         if request and output_was_truncated(response):
             raise UserFacingError(f"The generated {kind.upper()} hit its output limit. Try a smaller request.")
-        text = strip_internal_envelope(message_text(response))
+        text = message_text(response)
         filename = None
         if kind == "html":
             suggestion, text = split_filename_header(text)
             filename = html_filename(suggestion)
         # The poll parser handles its own fences (```json included).
-        source = text.strip() if kind == "poll" else strip_fence(text)
-        if not source:
+        if kind == "poll":
+            source = strip_internal_envelope(text).strip()
+        else:
+            source, _ = unfence_code(text)
+            if kind == "svg":
+                source = source.strip()
+        if not source.strip():
             raise UserFacingError("The model returned an empty response.")
         if len(source) > source_limit:
             if kind == "poll":

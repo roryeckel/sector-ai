@@ -116,7 +116,7 @@ async def test_chat_profile_applies_with_or_without_tools(agent_context, make_up
 
     assert update.message.shown() == ["done"]
     (request,) = context.bot_llm.received_kwargs
-    assert request["extra_body"] == {"reasoning_effort": "low", "max_tokens": 768}
+    assert request["extra_body"] == {"reasoning_effort": "low", "max_completion_tokens": 768}
     assert bool(request.get("tools")) is tools_enabled
 
 
@@ -136,6 +136,21 @@ async def test_autonomous_html_preserves_the_generated_filename(agent_context, m
     receipt = json.loads(context.chat_message_history[-1].content)
     assert receipt["filename"] == "yard-sale.html"
     assert "yard-sale.html document" in receipt["note"]
+
+
+@pytest.mark.parametrize("tools_enabled", [True, False])
+async def test_chat_reserves_output_space_before_invoking(agent_context, make_update, tools_enabled):
+    context = agent_context(
+        AIMessage(content="unused"),
+        agent_tools_enabled=tools_enabled,
+        generation={"chat": {"max_output_tokens": 7500}},
+    )
+    update = make_update(text="/chat " + "x" * 3800)
+
+    await run_agent(update, context, force=True)
+
+    assert not context.bot_llm.received
+    assert any("context window" in text for text in update.message.shown())
 
 
 async def test_new_turn_removes_an_abandoned_placeholder(agent_context, make_update):

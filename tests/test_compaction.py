@@ -3,15 +3,17 @@
 import logging
 import re
 from datetime import UTC, datetime
+from itertools import repeat
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from langchain_core.language_models import BaseChatModel
+from langchain_core.language_models import BaseChatModel, GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from telegram.error import NetworkError
 
+from sector_ai.admin import compact_cmd
 from sector_ai.chat import chat_cmd, handle_chat
 
 
@@ -123,7 +125,7 @@ async def test_tool_schemas_that_overflow_the_window_still_trim_history(make_con
 
     assert await context.maybe_compact() is True
     compact.assert_awaited_once()
-    trim.assert_awaited_once_with(8000)
+    trim.assert_awaited_once_with(7200)
 
 
 async def test_old_messages_are_folded_into_the_summary(make_context, monkeypatch):
@@ -169,7 +171,7 @@ async def test_compaction_merges_the_previous_summary(make_context, make_setting
     [
         ("openai", False, 0, {}),
         ("openai", True, 0, {"extra_body": {"reasoning_effort": "none"}}),
-        ("openai", False, 1536, {"extra_body": {"max_tokens": 1536}}),
+        ("openai", False, 1536, {"extra_body": {"max_completion_tokens": 1536}}),
         ("ollama", False, 0, {}),
         ("ollama", True, 1536, {"reasoning": False, "options": {"num_predict": 1536}}),
     ],
@@ -213,14 +215,17 @@ async def test_compaction_generation_settings_keep_request_cache_fields(make_con
     assert context.bot_llm.received_kwargs[0]["extra_body"] == {
         **extra_body,
         "reasoning_effort": "none",
-        "max_tokens": 2048,
+        "max_completion_tokens": 2048,
     }
 
 
 def test_compaction_reserves_space_for_the_configured_output_cap(make_context, make_settings):
     default = make_context("unused")
     capped = make_context("unused", settings=make_settings(generation={"compaction": {"max_output_tokens": 1536}}))
-    assert default._chunk_capacity(8192, "", 4000) - capped._chunk_capacity(8192, "", 4000) == 536
+    # Besides the output reserve, the capped version needs room for its
+    # instructions to produce a digest that stops before the actual cap.
+    assert default._chunk_capacity(8192, "", 4000) - capped._chunk_capacity(8192, "", 4000) >= 536
+    assert "at most 768 tokens" in capped._compaction_system_prompt(4000)
 
 
 async def test_an_oversized_transcript_is_summarized_in_chunks(make_context, make_settings, fake_model, monkeypatch):
@@ -270,6 +275,44 @@ async def test_a_single_message_cannot_be_compacted(make_context):
     assert context.bot_llm.call_count == 0
 
 
+async def test_output_capped_chunk_is_retried_without_committing_a_partial_summary(make_context, make_settings):
+    model = GenericFakeChatModel(messages=iter([
+        AIMessage(content="incomplete", response_metadata={"finish_reason": "length"}),
+        AIMessage(content="first complete summary", response_metadata={"finish_reason": "stop"}),
+        AIMessage(content="second complete summary", response_metadata={"finish_reason": "stop"}),
+    ]))
+    context = make_context(model=model, settings=make_settings(context_length=8192, compaction_keep_messages=1))
+    _fill(context, 3, size=200)
+    latest = context.chat_message_history[-1]
+
+    result = await context.compact()
+
+    assert result["summary"] == "second complete summary"
+    assert result["evicted"] == 2
+    assert context.chat_message_history == [latest]
+    assert context.context_summary == "second complete summary"
+
+
+async def test_failed_manual_compaction_leaves_transcript_and_previous_summary_untouched(
+    make_context, make_settings, make_update, monkeypatch
+):
+    model = GenericFakeChatModel(messages=repeat(AIMessage(content="partial", response_metadata={"finish_reason": "length"})))
+    settings = make_settings(context_length=8192, compaction_keep_messages=1, admin_usernames=["ex0dus"])
+    context = make_context(model=model, settings=settings)
+    _fill(context, 6, size=400)
+    before = list(context.chat_message_history)
+    context.context_summary = "Previous complete summary."
+    monkeypatch.setattr(context, "count_context_tokens", AsyncMock(return_value=900))
+    update = make_update(text="/compact", username="ex0dus")
+
+    await compact_cmd(update, context)
+
+    assert "history was left unchanged" in update.message.shown()[0]
+    assert context.chat_message_history == before
+    assert context.context_summary == "Previous complete summary."
+    assert "context_compaction" not in context.conversation_data
+
+
 async def test_summary_failure_keeps_the_transcript_when_it_fits(make_context, monkeypatch):
     context = make_context(model=ExplodingModel())
     _fill(context, 12, size=250)
@@ -290,6 +333,18 @@ async def test_summary_failure_drops_messages_when_the_request_cannot_fit(make_c
     assert await context.maybe_compact() is False
     assert len(context.chat_message_history) < 12
     assert context.context_summary == ""
+
+
+async def test_trimming_keeps_history_if_even_the_newest_message_does_not_fit(make_context):
+    context = make_context("unused")
+    _fill(context, 3, size=3000)
+    history = list(context.chat_message_history)
+    context.context_summary = "Previous summary."
+
+    await context._trim_to_budget(200)
+
+    assert context.chat_message_history == history
+    assert context.context_summary == "Previous summary."
 
 
 async def test_a_long_summary_is_truncated(make_context, make_settings, monkeypatch):
@@ -445,7 +500,7 @@ async def test_clear_history_drops_the_summary(make_context):
 
 
 async def test_a_tail_that_still_does_not_fit_is_trimmed(make_context, make_settings, fake_model, monkeypatch):
-    settings = make_settings(compaction_keep_messages=4)
+    settings = make_settings(compaction_keep_messages=4, generation={"chat": {"max_output_tokens": 1200}})
     context = make_context(model=fake_model("first", "second"), settings=settings)
     for _ in range(10):
         context.chat_message_history.append(HumanMessage(content="x" * 3000))

@@ -73,6 +73,10 @@ def result_content(result: dict, settings) -> str:
     limit = settings.tool_result_max_chars
     if len(text) <= limit:
         return text
+    kind = redacted.get("kind")
+    key = ARTIFACT_SOURCE_KEYS.get(kind) if isinstance(kind, str) else None
+    if key is not None and isinstance(redacted.get(key), str):
+        return _fit_artifact_receipt(redacted, key, result.get("source_chars", len(result[key])), limit)
     # Keep the short fields that say what happened (the delivery note, the
     # Telegram IDs, the error) intact, and cut only the bulky rest. They are
     # added in priority order and each one only if the budget allows, so a
@@ -95,6 +99,37 @@ def result_content(result: dict, settings) -> str:
         content["result"] = content["result"][: len(content["result"]) // 2]
         text = json.dumps(content, ensure_ascii=False)
     return text
+
+
+def _fit_artifact_receipt(receipt: dict, key: str, source_chars: int, limit: int) -> str:
+    """Fit a redacted source excerpt against the actual JSON size."""
+    excerpt = receipt[key]
+    content = {name: value for name, value in receipt.items() if name != key}
+    content.update(truncated=True, source_truncated=True, source_chars=source_chars)
+    if len(json.dumps(content, ensure_ascii=False)) > limit:
+        content = {
+            "status": receipt.get("status", "success"),
+            "truncated": True,
+            "source_truncated": True,
+            "source_chars": source_chars,
+        }
+        for name in ("kind", "filename", "telegram", "note", "error"):
+            if name in receipt and len(json.dumps({**content, name: receipt[name]}, ensure_ascii=False)) <= limit:
+                content[name] = receipt[name]
+    fitted = json.dumps(content, ensure_ascii=False)
+    low, high = 1, len(excerpt)
+    while low <= high:
+        size = (low + high) // 2
+        candidate = json.dumps({**content, key: excerpt[:size]}, ensure_ascii=False)
+        if len(candidate) <= limit:
+            fitted = candidate
+            low = size + 1
+        else:
+            high = size - 1
+    return fitted
+
+
+ARTIFACT_SOURCE_KEYS = {"html": "html", "svg": "svg", "sticker": "source"}
 
 
 #: Receipt fields that survive truncation of a long tool result.

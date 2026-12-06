@@ -32,6 +32,7 @@ from .chat_metadata import (
     utc_now,
 )
 from .documents import document_record, document_summary
+from .errors import UserFacingError
 from .generation import GenerationRequest
 from .gifs import animation_record, is_gif, record_data
 from .history import history_groups, history_text, plain_history, prompt_history_text, safe_cut
@@ -49,7 +50,7 @@ from .images import (
     with_images,
 )
 from .logging_utils import register_secrets
-from .message_text import message_refused, message_text
+from .message_text import message_refused, message_text, output_was_truncated
 from .prompts import agent_system_prompt
 from .settings import GenerationSurface, Settings
 from .stickers import message_sticker_records, sticker_marker, sticker_record
@@ -69,6 +70,11 @@ MAX_ABANDONED_PLACEHOLDERS = 16
 # Reaction updates carry no forum-topic ID; this bounded chat-wide map remembers
 # which conversation saw a message so the event lands in the right topic.
 MAX_MESSAGE_ROUTES = 2048
+MAX_COMPACTION_SPLITS = 3
+
+
+class _SummaryOutputLimit(RuntimeError):
+    """The model did not finish a compaction chunk."""
 
 
 def _positive_int(value: object) -> Optional[int]:
@@ -956,6 +962,7 @@ class SectorContext(CallbackContext):
         """Apply a surface profile without changing the shared model or cache key."""
         controls = self.settings.generation_for(surface)
         options = self.cache_request_options(workload or surface)
+        legacy_options = None
         reasoning = None if controls.reasoning == "default" else controls.reasoning
         cap = controls.max_output_tokens
         if self.settings.llm_provider == "ollama":
@@ -973,12 +980,41 @@ class SectorContext(CallbackContext):
             if reasoning is not None:
                 extra["reasoning_effort"] = {"on": "medium", "off": "none"}.get(reasoning, reasoning)
             if cap:
-                # Send max_tokens directly; LangChain otherwise renames it to
-                # max_completion_tokens, which some compatible servers ignore.
-                extra["max_tokens"] = cap
+                legacy_options = {**options, "extra_body": {**extra, "max_tokens": cap}}
+                extra["max_completion_tokens"] = cap
         if tool_schemas is not None:
             model = model.bind_tools(tool_schemas)
-        return GenerationRequest(model.bind(**options) if options else model, controls)
+        return GenerationRequest(
+            model.bind(**options) if options else model,
+            controls,
+            model.bind(**legacy_options) if legacy_options is not None else None,
+        )
+
+    def generation_input_budget(self, surface: GenerationSurface, window: int) -> int:
+        """Leave room in the context window for an explicit generation cap."""
+        cap = self.settings.generation_for(surface).max_output_tokens or 0
+        if cap >= window:
+            raise UserFacingError(f"The {surface} output-token cap leaves no room in the model's context window.")
+        return window - cap
+
+    def generation_prompt_tokens(
+        self, surface: GenerationSurface, messages: list[BaseMessage], *, include_tools: bool = False
+    ) -> int:
+        estimate = self._estimate_token_count(messages, include_tools=include_tools)
+        if self.settings.generation_for(surface).max_output_tokens:
+            # Approximate message delimiters and the assistant prefix in
+            # addition to the content, images, and optional tool schemas.
+            estimate += 4 * len(messages) + 16
+        return estimate
+
+    async def chat_prompt_exceeds(self, messages: list[BaseMessage], window: int, *, include_tools=False) -> bool:
+        estimate = self.generation_prompt_tokens("chat", messages, include_tools=include_tools)
+        budget = self.generation_input_budget("chat", window)
+        if budget != window:
+            # Check the actual rendered prompt rather than count a potentially
+            # different conversation projection when the caller overrides it.
+            return estimate > min(window * 0.9, budget)
+        return await self.prompt_exceeds(estimate, window)
 
     def usage_summary(self) -> list[dict]:
         stats = self.bot_data.get("usage_stats")
@@ -1436,7 +1472,7 @@ class SectorContext(CallbackContext):
         cap = self.settings.compaction_max_messages
         return cap > 0 and len(self.chat_message_history) >= max(1, math.ceil(cap * 0.8))
 
-    async def maybe_compact(self) -> bool:
+    async def maybe_compact(self, *, for_chat: bool = True) -> bool:
         """Compact the history when the next request would approach the budget.
 
         Returns True when a compaction happened. Any failure leaves the
@@ -1462,9 +1498,15 @@ class SectorContext(CallbackContext):
 
             budget = await self.get_context_budget()
             threshold = self.settings.compaction_threshold
+            reply_limit = min(int(budget * 0.9), self.generation_input_budget("chat", budget)) if for_chat else budget
+            trigger = min(budget * threshold, reply_limit)
             message_pressure = self._message_pressure()
             messages = await self._current_context_messages()
-            estimate = self._estimate_token_count(messages, include_tools=True)
+            estimate = (
+                self.generation_prompt_tokens("chat", messages, include_tools=True)
+                if for_chat
+                else self._estimate_token_count(messages, include_tools=True)
+            )
             # A cheap preflight that scales with the configured threshold. Fixed
             # tool-schema overhead alone must not buy a counting probe while the
             # whole prompt still fits under the threshold: no conversation turn
@@ -1474,8 +1516,8 @@ class SectorContext(CallbackContext):
             # are resolved past this point.
             if (
                 not message_pressure
-                and self._estimate_token_count(messages) < budget * threshold * 0.5
-                and estimate <= budget * threshold
+                and self._estimate_token_count(messages) < trigger * 0.5
+                and estimate <= trigger
             ):
                 return False
 
@@ -1484,11 +1526,11 @@ class SectorContext(CallbackContext):
             # exact size; compact using the conservative estimate instead.
             # Message pressure also skips the probe: the point is to summarize
             # before the cap, not to prove that a small transcript is small.
-            if message_pressure or estimate > budget * 0.9:
+            if message_pressure or estimate > reply_limit:
                 tokens = estimate
             else:
                 tokens = await self.count_context_tokens()
-            token_pressure = tokens > budget * threshold
+            token_pressure = tokens > trigger
             if not message_pressure and not token_pressure:
                 return False
 
@@ -1512,11 +1554,15 @@ class SectorContext(CallbackContext):
                     type(error).__name__,
                     exc_info=True,
                 )
-            # Count pressure alone only asks for a summary. Trimming is for a
-            # prompt that actually risks the token window, not a failed summary
-            # on a transcript that still fits.
-            if token_pressure:
-                await self._trim_to_budget(budget)
+            # Recheck the smaller prompt after success. On failure, crossing
+            # the advisory threshold is not a reason to discard usable history.
+            if for_chat:
+                if compacted:
+                    tokens = self.generation_prompt_tokens(
+                        "chat", await self._current_context_messages(), include_tools=True
+                    )
+                if tokens > reply_limit:
+                    await self._trim_to_budget(reply_limit)
             return compacted
         except Exception:
             logger.warning("Context compaction check failed; keeping the transcript", exc_info=True)
@@ -1543,18 +1589,9 @@ class SectorContext(CallbackContext):
         evicted = history[:cut]
         max_chars = self.settings.compaction_summary_max_chars
         budget = await self.get_context_budget()
-        summary = self.context_summary
-        remaining = list(evicted)
         trace_id = uuid4().hex[:12]
         started = monotonic()
-        chunk_number = 0
-        while remaining:
-            # The summary grows between requests, so size each chunk against
-            # the space left after it and the reply allowance.
-            capacity = self._chunk_capacity(budget, summary, max_chars)
-            chunk, remaining = self._take_summary_chunk(remaining, capacity)
-            chunk_number += 1
-            summary = await self._summarize_chunk(summary, chunk, max_chars, trace_id=f"{trace_id}/{chunk_number}")
+        summary, chunk_number = await self._compact_chunks(evicted, budget, max_chars, trace_id)
 
         # The prompt prefix changes here anyway, so this is where older photos
         # are detached without costing an extra cache miss.
@@ -1585,8 +1622,35 @@ class SectorContext(CallbackContext):
         )
         return {"compacted": True, "evicted": len(evicted), "kept": len(history) - len(evicted), "summary": summary}
 
+    async def _compact_chunks(self, remaining: list, budget: int, max_chars: int, trace_id: str) -> tuple[str, int]:
+        summary = self.context_summary
+        chunk_number = 0
+        splits = 0
+        retry_capacity = budget
+        deadline = self.settings.generation_for("compaction").timeout or self.settings.llm_timeout
+        # Keep the whole transaction, including retries, inside one deadline.
+        async with asyncio.timeout(deadline):
+            while remaining:
+                capacity = min(self._chunk_capacity(budget, summary, max_chars), retry_capacity)
+                chunk, tail = self._take_summary_chunk(remaining, capacity)
+                chunk_number += 1
+                try:
+                    summary = await self._summarize_chunk(
+                        summary, chunk, max_chars, trace_id=f"{trace_id}/{chunk_number}"
+                    )
+                except _SummaryOutputLimit:
+                    size = sum(_estimate_text_tokens(history_text(message)) for message in chunk)
+                    if splits >= MAX_COMPACTION_SPLITS or size < 2 or capacity <= 1:
+                        raise
+                    splits += 1
+                    retry_capacity = max(1, min(capacity - 1, size // 2))
+                    logger.debug("Retrying compaction trace=%s with chunk estimate capped at %d", trace_id, retry_capacity)
+                else:
+                    remaining = tail
+        return summary, chunk_number
+
     async def _summarize_chunk(self, previous: str, messages: list, max_chars: int, *, trace_id: str) -> str:
-        system_prompt = self.settings.system_prompts.compaction.replace("{MAX_CHARS}", str(max_chars))
+        system_prompt = self._compaction_system_prompt(max_chars)
         transcript = "\n".join(f"[{message.type}] {history_text(message)}" for message in messages)
         user_prompt = (
             f"Previous summary:\n{previous or '(none yet)'}\n\nTranscript to merge into the summary:\n{transcript}"
@@ -1641,14 +1705,25 @@ class SectorContext(CallbackContext):
         )
         if message_refused(response):
             raise RuntimeError("the model refused to summarize the transcript")
+        if output_was_truncated(response):
+            raise _SummaryOutputLimit("the model reached its output limit before finishing the summary")
         summary = strip_internal_envelope(text).strip()
         if not summary:
             raise RuntimeError("the model returned an empty summary")
         return summary[:max_chars]
 
+    def _compaction_system_prompt(self, max_chars: int) -> str:
+        prompt = self.settings.system_prompts.compaction.replace("{MAX_CHARS}", str(max_chars))
+        if cap := self.settings.generation_for("compaction").max_output_tokens:
+            # Leave room for the model to end naturally instead of hitting the
+            # hard cap. An exhaustive digest of a long transcript cannot fit.
+            target = max(1, min(max_chars // 4, cap // 2))
+            prompt += f" Finish the handoff in at most {target} tokens; do not fill the output budget."
+        return prompt
+
     def _chunk_capacity(self, budget: int, summary: str, max_chars: int) -> int:
         """Tokens available for one summarization transcript."""
-        instructions = _estimate_text_tokens(self.settings.system_prompts.compaction)
+        instructions = _estimate_text_tokens(self._compaction_system_prompt(max_chars))
         output = self.settings.generation_for("compaction").max_output_tokens or min(max_chars // 4, max(1, budget // 4))
         capacity = budget - instructions - _estimate_text_tokens(summary) - output - 64
         if capacity < 128:
@@ -1678,7 +1753,7 @@ class SectorContext(CallbackContext):
             tokens += size
         return chunk, []
 
-    async def _trim_to_budget(self, budget: int) -> None:
+    async def _trim_to_budget(self, limit: int) -> None:
         """Drop context until the complete rendered prompt fits the window.
 
         The summary is shrunk first because it is the cheapest thing to lose.
@@ -1686,37 +1761,47 @@ class SectorContext(CallbackContext):
         or a summarizer that failed: it trades old context for a request the
         server can still accept.
         """
-        limit = budget * self.settings.compaction_threshold * 0.9
         history = self.chat_message_history
+        original_summary = self.context_summary
 
         def estimate(messages) -> int:
             # Count history as it is sent, attached photos included.
-            return self._estimate_token_count(self._prompt_projection(messages))
+            return self.generation_prompt_tokens("chat", self._prompt_projection(messages))
 
         async def overhead() -> int:
-            full = self._estimate_token_count(await self._current_context_messages(), include_tools=True)
+            full = self.generation_prompt_tokens("chat", await self._current_context_messages(), include_tools=True)
             return max(0, full - estimate(history))
 
         # The newest message stays whatever happens, so the summary must leave
         # room for it as well as for the system prompt.
         groups = history_groups(history)
         newest = estimate(groups[-1]) if groups else 0
-        while self.context_summary and await overhead() + newest > limit:
-            summary = self.context_summary
-            self.context_summary = summary[: len(summary) // 2]
-
-        base = await overhead()
         keep_from = 0
-        while len(groups) > 1 and base + estimate(history[keep_from:]) > limit:
-            keep_from += len(groups.pop(0))
-        if keep_from:
-            self.chat_message_history = history[keep_from:]
-            self.conversation_data.pop("token_count", None)
-            logger.warning("Dropped %s messages to fit the context window", keep_from)
+        fits = False
+        try:
+            while self.context_summary and await overhead() + newest > limit:
+                summary = self.context_summary
+                self.context_summary = summary[: len(summary) // 2]
 
-        final = self._estimate_token_count(await self._current_context_messages(), include_tools=True)
-        if final > limit:
-            logger.warning("The context still estimates %s tokens over the window", final - limit)
+            base = await overhead()
+            if base + newest > limit:
+                return  # Irreducible prompt: discarding any older messages would not help.
+            while len(groups) > 1 and base + estimate(history[keep_from:]) > limit:
+                keep_from += len(groups.pop(0))
+            if keep_from:
+                self.chat_message_history = history[keep_from:]
+            final = self.generation_prompt_tokens("chat", await self._current_context_messages(), include_tools=True)
+            fits = final <= limit
+            if not fits:
+                logger.warning("The context still estimates %s tokens over the window", final - limit)
+        finally:
+            if not fits:
+                self.chat_message_history = history
+                self.context_summary = original_summary
+        if fits and (keep_from or self.context_summary != original_summary):
+            self.conversation_data.pop("token_count", None)
+        if fits and keep_from:
+            logger.warning("Dropped %s messages to fit the context window", keep_from)
 
     def _enforce_history_cap(self) -> None:
         """Bound memory when compaction is off or failed.

@@ -116,6 +116,10 @@ def test_a_truncated_receipt_keeps_its_note_and_ids(make_settings):
     assert content["telegram"] == {"message_id": 5}
     assert content["filename"] == "Website.html"
     assert content["note"] == result["note"]
+    assert content["source_truncated"] is True
+    assert content["source_chars"] == len(result["html"])
+    assert content["html"] and result["html"].startswith(content["html"])
+    assert "result" not in content
 
 
 def test_svg_validation_allows_comments_and_cdata_but_not_declarations():

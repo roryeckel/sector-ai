@@ -27,6 +27,7 @@ from .chat_events import flush_deferred_poll_events
 from .chat_metadata import is_message_edit, message_metadata, utc_now
 from .documents import document_record, load_documents
 from .errors import UserFacingError
+from .generation import closing_stream
 from .gifs import load_animations, message_animation
 from .images import describe_pending_images, image_mode, load_photos
 from .interactions import (
@@ -440,7 +441,7 @@ async def _run_turn(
                 else []
             )
             if command:
-                await context.maybe_compact()
+                await context.maybe_compact(for_chat=False)
                 name = {
                     "svg": "generate_svg",
                     "html": "generate_html",
@@ -538,14 +539,6 @@ async def _run_turn(
             await context.ensure_reply_target()
             await describe_pending_images(context)
             budget = await context.get_context_budget()
-            # Compaction cannot make an oversized tool schema or the newest
-            # atomic tool transaction smaller. Fail clearly rather than send
-            # an invalid request or let the backend silently truncate it.
-            estimate = context._estimate_token_count(await context._current_context_messages(), include_tools=True)
-            if await context.prompt_exceeds(estimate, budget):
-                raise UserFacingError(
-                    "Conversation and enabled tools exceed the model's context window. Reduce the tool allowlist or clear context."
-                )
             messages = context.get_templated_messages(tool_history=True).format_messages(
                 **await context.get_system_template_dict()
             )
@@ -558,6 +551,10 @@ async def _run_turn(
                     )
                 ),
             )
+            if await context.chat_prompt_exceeds(messages, budget, include_tools=True):
+                raise UserFacingError(
+                    "Conversation and enabled tools exceed the model's context window. Reduce the tool allowlist or clear context."
+                )
             aggregate = None
             complete = False
             stream_error = None
@@ -566,10 +563,11 @@ async def _run_turn(
             async def stream():
                 nonlocal aggregate, complete, stream_error, termination_error
                 try:
-                    async for chunk in bound_model.astream(messages):
-                        termination_error = termination_error or _tool_termination_error(chunk)
-                        aggregate = chunk if aggregate is None else aggregate + chunk
-                        yield chunk
+                    async with closing_stream(bound_model.astream(messages)) as chunks:
+                        async for chunk in chunks:
+                            termination_error = termination_error or _tool_termination_error(chunk)
+                            aggregate = chunk if aggregate is None else aggregate + chunk
+                            yield chunk
                     complete = True
                 except Exception as error:
                     stream_error = error

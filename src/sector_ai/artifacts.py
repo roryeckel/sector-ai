@@ -28,7 +28,7 @@ DEFAULT_HTML_FILENAME = "Website.html"
 _FILENAME_HEADER = re.compile(r"\[\[filename:[ \t]*(.*?)\]\]", re.IGNORECASE)
 _SAFE_FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,95}")
 _WINDOWS_DEVICE = re.compile(r"CON|PRN|AUX|NUL|(?:COM|LPT)[0-9]", re.IGNORECASE)
-_CODE_FENCE = re.compile(r"[ \t]*(`{3,})([\w.+#-]*)[ \t]*\r?")
+_CODE_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})[ \t]*(.*)")
 
 _CODE_LANGUAGE_EXTENSIONS = {
     language: extension
@@ -96,10 +96,22 @@ def html_filename(suggestion: str | None) -> str:
 
 
 def unfence_code(text: str) -> tuple[str, str]:
-    """Return source and language without stripping code indentation."""
-    head, opening, body = text.strip("\r\n").partition("\n")
-    match = _CODE_FENCE.fullmatch(head)
-    if not opening or not match:
+    """Unwrap exactly one outer Markdown fence, keeping source bytes intact."""
+    lines = text.splitlines(keepends=True)
+    start = next((i for i, line in enumerate(lines) if line.strip()), len(lines))
+    if start == len(lines):
         return text, ""
-    source, newline, tail = body.rpartition("\n")
-    return (source + newline, match[2]) if tail.strip() == match[1] else (text, "")
+    match = _CODE_FENCE.fullmatch(lines[start].rstrip("\r\n"))
+    if not match:
+        return text, ""
+    fence, info = match.groups()
+    if fence.startswith("`") and "`" in info:
+        return text, ""
+    closer = re.compile(rf" {{0,3}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*")
+    for end in range(start + 1, len(lines)):
+        if closer.fullmatch(lines[end].rstrip("\r\n")):
+            if any(line.strip() for line in lines[end + 1 :]):
+                return text, ""
+            language = info.split(maxsplit=1)
+            return "".join(lines[start + 1 : end]), language[0] if language else ""
+    return text, ""

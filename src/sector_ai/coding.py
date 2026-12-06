@@ -10,8 +10,9 @@ from telegram import Update
 from telegram.error import BadRequest, NetworkError
 
 from .artifacts import code_filename, source_excerpt, split_filename_header, unfence_code
-from .chat_metadata import instruction_messages, strip_internal_envelope, with_context
+from .chat_metadata import instruction_messages, with_context
 from .documents import PDFIUM_LOCK
+from .errors import UserFacingError
 from .history import record_content_command
 from .logging_utils import redact_for_user
 from .message_text import message_refused, message_text, output_was_truncated
@@ -87,6 +88,16 @@ async def code_cmd(update: Update, context: SectorContext) -> None:
 
 async def _reply_with_code(update: Update, context: SectorContext, messages) -> None:
     request = context.generation_request(context.bot_llm, "code")
+    if request.controls.max_output_tokens:
+        window = await context.get_context_budget()
+        try:
+            budget = context.generation_input_budget("code", window)
+        except UserFacingError as error:
+            await update.message.reply_text(str(error))
+            return
+        if context.generation_prompt_tokens("code", messages) > min(window * 0.9, budget):
+            await update.message.reply_text("The code request is too large for the model's context window.")
+            return
     for _ in range(3):
         try:
             message = await request.ainvoke(messages)
@@ -100,11 +111,7 @@ async def _reply_with_code(update: Update, context: SectorContext, messages) -> 
         if output_was_truncated(message):
             await update.message.reply_text("The generated code hit its output limit. Try a smaller request.")
             return
-        raw = message_text(message)
-        code = strip_internal_envelope(raw)
-        if code == raw.lstrip():
-            code = raw  # Preserve leading indentation in unfenced code.
-        suggestion, code = split_filename_header(code)
+        suggestion, code = split_filename_header(message_text(message))
         source, language = unfence_code(code)
         filename = code_filename(suggestion, language)
         if not source.strip():

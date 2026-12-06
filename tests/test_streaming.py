@@ -9,6 +9,8 @@ import pytest
 from langchain_core.messages import AIMessageChunk
 from telegram.error import BadRequest, InvalidToken, NetworkError, RetryAfter
 
+from sector_ai.generation import GenerationRequest
+from sector_ai.settings import GenerationControls
 from sector_ai.streaming_handler import LazyReply, handle_streaming_response
 
 
@@ -99,6 +101,42 @@ async def test_cursor_present_during_updates_absent_at_end(make_context, recordi
     assert len(edits) > 1
     assert all(text.endswith(cursor) for text in edits[:-1])
     assert edits[-1] == "alpha beta"
+
+
+async def test_model_closes_on_deadline_while_telegram_preview_is_blocked(
+    make_context, recording_message, fast_settings, monkeypatch,
+):
+    context = make_context(settings=fast_settings)
+    message = recording_message()
+    preview_started = asyncio.Event()
+    model_closed = asyncio.Event()
+    monkeypatch.setattr("sector_ai.streaming_handler._preview_interval", lambda *_args, **_kwargs: 0)
+
+    async def blocked_edit(text, **_kwargs):
+        if text.endswith(context.settings.streaming_cursor):
+            preview_started.set()
+            await asyncio.Future()
+        return message
+
+    async def model_stream(_):
+        try:
+            yield AIMessageChunk(content="first")
+            await preview_started.wait()
+            yield AIMessageChunk(content="second")
+            await asyncio.Future()
+        finally:
+            model_closed.set()
+
+    message.edit_text = blocked_edit
+    request = GenerationRequest(SimpleNamespace(astream=model_stream), GenerationControls(timeout=0.1))
+    task = asyncio.create_task(handle_streaming_response(context, message, request.astream([]), "Chat"))
+    try:
+        await asyncio.wait_for(preview_started.wait(), timeout=1)
+        await asyncio.wait_for(model_closed.wait(), timeout=1)
+        assert not task.done()  # The model deadline did not cancel Telegram I/O.
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_no_duplicate_consecutive_edits(make_context, recording_message, fast_settings):

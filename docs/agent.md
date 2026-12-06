@@ -927,8 +927,9 @@ Successful discovery is cached until restart. Restart after editing the file.
 - `SECTOR_AI_TOOL_RESULT_MAX_CHARS` defaults to 16000. Delivered SVG and HTML
   have independent source limits. Their receipts retain up to
   `SECTOR_AI_ARTIFACT_HISTORY_MAX_CHARS` of source, further bounded by half the
-  tool result budget to leave room for JSON escaping and metadata. Receipts mark
-  shortened source explicitly.
+  tool result budget. If JSON escaping would still make the receipt too long,
+  the excerpt itself is shortened while its source length and truncation flag
+  stay in the structured receipt.
 
 The bot serializes work within a conversation and deduplicates the most recent
 512 identifiable updates. Repeated identical tool calls in one run reuse their
