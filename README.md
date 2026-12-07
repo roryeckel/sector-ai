@@ -338,9 +338,9 @@ sector-ai
 `sector-ai` reads `.env` from the current directory. `python -m sector_ai` is equivalent.
 
 SVG photos and generated stickers need `resvg` and `usvg` (0.49 or later). The Docker image includes both.
-For a local or PyPI install, use your own binaries or run the
-[SVG tools installer](https://github.com/roryeckel/sector-ai/blob/master/scripts/install_svg_tools.py)
-with the bot's Python interpreter. It installs verified downloads beside that interpreter's scripts.
+After installing or upgrading Sector AI locally or from PyPI, run `sector-ai-install-svg-tools` in the
+bot's Python environment (or `python -m sector_ai.install_svg_tools`). The installer ships with the package
+and downloads its pinned, checksum-verified helper versions. You can also supply your own binaries.
 SVG text uses system fonts and falls back when a requested family is unavailable. Docker includes DejaVu;
 on a minimal local installation, install a system font package if you want SVG text. Drawings without text
 don't need fonts. The agent can use `search_svg_fonts` to check local families and styles when typography matters.
@@ -355,7 +355,7 @@ don't need fonts. The agent can use `search_svg_fonts` to check local families a
     pip install .
     ```
 3. **Configure**: copy `.env.example` to `.env`, then set `TELEGRAM_BOT_TOKEN` and the backend and model values you need.
-4. **Install SVG tools** (for `/svg` and generated stickers): `python scripts/install_svg_tools.py`
+4. **Install SVG tools** (for `/svg` and generated stickers): `sector-ai-install-svg-tools`
 5. **Run**: `sector-ai`
 
 Upgrading from 1.3.x: the `--config` flag and `config.json` are gone. Move the values you had changed into `.env`; `.env.example` lists every setting and its default.

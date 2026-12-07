@@ -155,6 +155,70 @@ def test_render_svg_png_rejects_blank_art():
         render_svg_png(framed_svg('width="100" height="100"', '<circle r="10" opacity="0"/>'), size=250)
 
 
+@pytest.mark.parametrize(
+    ("paint", "definitions"),
+    [
+        ('fill="blue" fill-opacity="0"', ""),
+        ('fill="transparent"', ""),
+        ('fill="none" stroke="blue" stroke-opacity="0"', ""),
+        (
+            'fill="url(#clear)"',
+            '<defs><linearGradient id="clear"><stop offset="0" stop-opacity="0"/>'
+            '<stop offset="1" stop-opacity="0"/></linearGradient></defs>',
+        ),
+    ],
+)
+def test_distant_transparent_paint_does_not_expand_the_frame(paint, definitions):
+    svg = framed_svg(
+        'width="100" height="100"',
+        f'{definitions}<rect width="10" height="10" fill="red"/><rect x="99999" width="10" height="10" {paint}/>',
+    )
+    with Image.open(render_svg_png(svg, size=250, transparent=True)) as png:
+        assert png.size == (500, 500)
+        assert png.getextrema() == ((255, 255), (0, 0), (0, 0), (255, 255))
+
+
+def test_visible_stroke_and_filter_are_kept_on_transparent_geometry():
+    svg = framed_svg(
+        'width="50" height="20"',
+        '<defs><filter id="flood"><feFlood flood-color="lime"/></filter></defs>'
+        '<rect x="5" y="5" width="10" height="10" fill-opacity="0" stroke="blue" stroke-width="2"/>'
+        '<rect x="35" y="5" width="10" height="10" fill="transparent" filter="url(#flood)"/>',
+    )
+    with Image.open(render_svg_png(svg, size=100, transparent=True)) as png:
+        colors = set(png.get_flattened_data())
+        assert (0, 0, 255, 255) in colors
+        assert (0, 255, 0, 255) in colors
+
+
+def test_root_selector_preserves_paint_specificity_and_visibility():
+    svg = framed_svg(
+        'width="100" height="100" data-sector-ai-root="existing"',
+        "<style>svg .ordinary { fill: red } :root > rect { fill: blue }"
+        ":root .secondary { display: none }"
+        "svg .visible { fill: lime }</style>"
+        '<rect width="20" height="10" class="ordinary"/>'
+        '<rect x="50" width="10" height="10" class="secondary"/>'
+        '<rect x="10" width="10" height="10" class="visible"/>',
+    )
+    with Image.open(render_svg_png(svg, size=100)) as png:
+        assert png.size == (200, 100)
+        assert png.getpixel((50, 50)) == (0, 0, 255)
+        assert png.getpixel((150, 50)) == (0, 255, 0)
+
+
+def test_frame_keeps_thin_paint_visible_at_requested_resolution():
+    svg = framed_svg(
+        'width="152" height="5"',
+        '<rect width="0.01" height="5" fill="red"/><rect x="150" width="2" height="5" fill="blue"/>',
+    )
+    with Image.open(render_svg_png(svg, size=2048, transparent=True)) as png:
+        assert png.size == (4096, 135)
+        r, g, b, a = png.getpixel((0, 50))
+        assert (r, g, b) == (255, 0, 0) and a > 0
+        assert png.getpixel((4090, 50)) == (0, 0, 255, 255)
+
+
 def test_render_svg_png_bounds_coordinate_range():
     svg = framed_svg('width="100" height="100"', '<rect x="2000000" width="20" height="20"/>')
     with pytest.raises(ValueError, match="too far outside"):

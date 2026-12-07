@@ -18,7 +18,6 @@ from PIL import Image
 
 _SVG_NS = "http://www.w3.org/2000/svg"
 _MAX_COORDINATE = 1_000_000
-_PROBE_SIDE = 1024
 _NORMALIZED_LIMIT = 8_000_000
 _RENDER_SLOTS = BoundedSemaphore(2)
 _FONT_PROBE = b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'
@@ -121,6 +120,54 @@ def _clips_viewport(root: ET.Element) -> bool:
     )
 
 
+def _replace_root_selector(tokens, marker):
+    result = []
+    changed = False
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if (
+            token == ":"
+            and index + 1 < len(tokens)
+            and tokens[index + 1].type == "ident"
+            and tokens[index + 1].lower_value == "root"
+        ):
+            result.append(marker)
+            changed = True
+            index += 2
+            continue
+        if token.type == "function":
+            token.arguments, replaced = _replace_root_selector(token.arguments, marker)
+            changed |= replaced
+        result.append(token)
+        index += 1
+    return result, changed
+
+
+def _usvg_source(source: str, document: ET.Element) -> bytes:
+    # usvg 0.49 ignores :root. A private attribute selector matches just the
+    # outer SVG with the same specificity, unlike a type or ID selector.
+    attribute = "data-sector-ai-root"
+    while attribute in source:
+        attribute += "_"
+    (marker,) = tinycss2.parse_component_value_list(f"[{attribute}]")
+    changed = False
+    for style in document.iter(f"{{{_SVG_NS}}}style"):
+        rules = tinycss2.parse_stylesheet(style.text or "")
+        replaced = False
+        for rule in rules:
+            if rule.type == "qualified-rule":
+                rule.prelude, found = _replace_root_selector(rule.prelude, marker)
+                replaced |= found
+        if replaced:
+            style.text = tinycss2.serialize([rule for rule in rules if rule.type != "error"])
+            changed = True
+    if changed:
+        document.set(attribute, "")
+        return _serialize(document)
+    return source.encode("utf-8")
+
+
 def _tool(name: str, configured: str = "") -> Path:
     if configured := configured.strip():
         if found := shutil.which(configured):
@@ -132,7 +179,7 @@ def _tool(name: str, configured: str = "") -> Path:
         return local
     if found := shutil.which(name):
         return Path(found).resolve()
-    raise SvgRendererUnavailable(f"SVG tools are not installed ({name} is missing). Run scripts/install_svg_tools.py.")
+    raise SvgRendererUnavailable(f"SVG tools are not installed ({name} is missing). Run sector-ai-install-svg-tools.")
 
 
 def resolve_svg_tools(*, usvg_path: str = "", resvg_path: str = "") -> _SvgTools:
@@ -225,21 +272,30 @@ def _serialize(root: ET.Element) -> bytes:
     return ET.tostring(root, encoding="utf-8")
 
 
-def _remove_invisible_nodes(parent: ET.Element) -> None:
-    # usvg expands <use> and writes resolved numeric opacity. A faraway
-    # zero-opacity group otherwise widens its drawing bbox and can make all
-    # visible art smaller than a probe pixel. Do not edit paint definitions.
+def _remove_invisible_nodes(parent: ET.Element, transparent_paints: set[str]) -> None:
+    # usvg expands <use> and normalizes colors, paint servers and numeric
+    # opacity. Do not let definitively invisible geometry widen the bbox.
     for child in list(parent):
         kind = child.tag.rsplit("}", 1)[-1]
         if kind in {"g", "path"}:
             if child.get("opacity") == "0" or child.get("visibility") in {"hidden", "collapse"}:
                 parent.remove(child)
                 continue
+            # A filter such as feFlood can paint even with a transparent
+            # input, and can depend on the original geometry for its region.
+            if "filter" in child.attrib:
+                continue
             if kind == "g":
-                _remove_invisible_nodes(child)
+                _remove_invisible_nodes(child, transparent_paints)
+            elif all(
+                child.get(f"{paint}-opacity") == "0" or child.get(paint, default) in transparent_paints
+                for paint, default in (("fill", "#000000"), ("stroke", "none"))
+            ):
+                parent.remove(child)
 
 
 def _normalize(usvg: Path, source: str, document: ET.Element) -> ET.Element:
+    clip_viewport = _clips_viewport(document)
     options = ["--quiet"]
     if any(element.tag.rsplit("}", 1)[-1] == "text" for element in document.iter()):
         defaults = _font_defaults(_installed_fonts(usvg))
@@ -253,17 +309,22 @@ def _normalize(usvg: Path, source: str, document: ET.Element) -> ET.Element:
     data = _run(
         usvg,
         [*options, "-", "-c"],
-        source.encode("utf-8"),
+        _usvg_source(source, document),
         error="Unable to parse SVG",
     )
     if len(data) > _NORMALIZED_LIMIT:
         raise ValueError("SVG is too complex to render")
     root = ET.fromstring(data)
-    _remove_invisible_nodes(root)
+    transparent_paints = {"none"}
+    for kind in ("linearGradient", "radialGradient"):
+        for gradient in root.iter(f"{{{_SVG_NS}}}{kind}"):
+            if all(stop.get("stop-opacity") == "0" for stop in gradient):
+                transparent_paints.add(f"url(#{gradient.attrib['id']})")
+    _remove_invisible_nodes(root, transparent_paints)
     width, height = float(root.attrib["width"]), float(root.attrib["height"])
     if any(not math.isfinite(edge) or not 0 < edge <= 100_000 for edge in (width, height)):
         raise ValueError("Invalid SVG dimensions")
-    if _clips_viewport(document):
+    if clip_viewport:
         ids = {element.get("id") for element in root.iter()}
         clip_id = "sector-ai-viewport"
         while clip_id in ids:
@@ -322,10 +383,12 @@ def _alpha_bounds(image: Image.Image) -> tuple[int, int, int, int]:
 
 def _frame_artwork(resvg: Path, root: ET.Element, pixels: int) -> Image.Image:
     x, y, w, h = bounds = _drawing_bounds(resvg, root)
-    probe, (px, py, pw, ph) = _raster(resvg, root, bounds, min(_PROBE_SIDE, pixels))
+    # Look for paint at the final output scale. A smaller probe can miss a
+    # thin feature that is visible at this size, then crop it out entirely.
+    probe, (px, py, pw, ph) = _raster(resvg, root, bounds, pixels)
     with probe:
         x0, y0, x1, y1 = _alpha_bounds(probe)
-        if max(probe.size) == pixels and (x0, y0, x1, y1) == (0, 0, *probe.size):
+        if (x0, y0, x1, y1) == (0, 0, *probe.size):
             return probe.copy()
         # Keep exact vector edges when the probe paints to its boundary. Use
         # probe pixels only to contract conservative filter and mask bounds.

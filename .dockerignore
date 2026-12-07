@@ -7,8 +7,7 @@ venv
 config.json
 tests
 docs
-scripts/*
-!scripts/install_svg_tools.py
+scripts
 dist
 build
 *.egg-info

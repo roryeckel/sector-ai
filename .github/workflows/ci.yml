@@ -37,7 +37,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends fonts-dejavu
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
-          python scripts/install_svg_tools.py
+          sector-ai-install-svg-tools
 
       - name: Lint
         run: ruff check src tests scripts

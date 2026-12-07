@@ -52,6 +52,7 @@ dependencies = [
 
 [project.scripts]
 sector-ai = "sector_ai.__main__:main"
+sector-ai-install-svg-tools = "sector_ai.install_svg_tools:main"
 
 [project.optional-dependencies]
 dev = [

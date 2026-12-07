@@ -19,12 +19,11 @@ RUN apt-get update \
 # the BuildKit mount below.
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
-COPY scripts/install_svg_tools.py ./scripts/install_svg_tools.py
 
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install . \
-    && python scripts/install_svg_tools.py \
-    && rm -rf build src scripts
+    && sector-ai-install-svg-tools \
+    && rm -rf build src
 
 RUN useradd --system --uid 10001 --create-home sector
 

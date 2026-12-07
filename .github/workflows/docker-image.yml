@@ -106,3 +106,6 @@ jobs:
             exit 1
           fi
           echo "$IMAGE:$TAG reports $ACTUAL"
+          if [ -f scripts/smoke_svg_render.py ]; then
+            docker run --rm --network none -i --entrypoint python "$IMAGE:$TAG" - < scripts/smoke_svg_render.py
+          fi

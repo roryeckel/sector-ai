@@ -974,7 +974,7 @@ uniformly to the longest edge. If a PNG cannot be sent as a photo, it is sent
 as a document instead, with the upload mode chosen before the single send.
 The renderer uses `usvg` to resolve styles, text and the original viewport
 before `resvg` renders the reframed artwork. The SVG source is retained
-unchanged. `scripts/install_svg_tools.py` can install the pinned helpers; Docker
+unchanged. `sector-ai-install-svg-tools` installs the pinned helpers; Docker
 ships them and the DejaVu system fonts. The renderer checks for both helpers
 before generation, uses installed fonts with explicit generic fallbacks, and
 skips font loading for artwork without text. `search_svg_fonts` is an optional
