@@ -11,6 +11,7 @@ on:
       - Dockerfile
       - .dockerignore
       - pyproject.toml
+      - scripts/install_svg_tools.py
       - src/**
       - .github/workflows/docker-image*.yml
 

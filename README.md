@@ -151,7 +151,7 @@ Sampling requires ffmpeg (`SECTOR_AI_FFMPEG_PATH`, or `ffmpeg` on `PATH`). Witho
 
 Stickers join the conversation as cheap metadata, not as downloaded artwork. A sticker-only message goes through the same autoreply decision and agent turn as text, and its marker stays in history and compaction, for example `[sticker: 😹, set "CatPack", static, 512x512, #a1b2c3d4]`. Static, animated and video stickers are named, along with whatever emoji, set and dimensions Telegram reported; missing fields are omitted rather than invented. The trailing tag is a short hash of Telegram's unique file ID: many packs give every sticker the same emoji and size, so only the tag tells two stickers apart. A replied sticker is marked in the reply metadata with its emoji and set, and the internal record retains its file ID, so a follow-up can send or describe that exact sticker. No artwork is downloaded unless the model explicitly asks for a description.
 
-`send_sticker` re-sends a sticker this conversation already saw, selected by its Telegram message ID. It takes no file ID from the model, refuses a sticker from another chat, and records a receipt with the source message, file ID, emoji, set and format. `generate_sticker` asks the existing SVG generator for one centered subject with thick outlines, flat colors, a transparent background and no text, then encodes the result as a 512 px static sticker under 512 KB and sends it. Rendering or encoding failures happen before any Telegram send, so nothing is delivered. A delivered sticker receipt says it is already visible and must not be repeated; an uncertain send is never retried automatically.
+`send_sticker` re-sends a sticker this conversation already saw, selected by its Telegram message ID. It takes no file ID from the model, refuses a sticker from another chat, and records a receipt with the source message, file ID, emoji, set and format. `generate_sticker` asks the SVG generator for one centered subject with thick outlines, flat colors, a transparent background and no text. It fits the artwork without square padding and sends a static WebP with a 512 px longest edge, under 512 KB. Rendering or encoding failures happen before any Telegram send, so nothing is delivered. A delivered sticker receipt says it is already visible and must not be repeated; an uncertain send is never retried automatically.
 
 When the configured model can read images (native vision, or `SECTOR_AI_VISION_MODEL` in describe mode), the model can call `describe_sticker(message_id)` to inspect a sticker already seen here. Only the requested sticker is downloaded. Static stickers become a 512 px JPEG; video stickers are sampled into evenly spaced frames exactly like GIFs, using the `SECTOR_AI_GIF_*` caps and ffmpeg; animated TGS stickers are Lottie JSON, not video, so the bot uses Telegram's still preview and says the motion was not decoded. The result is a description from the vision path, not direct pixels in the main conversation. The tool is not offered when image input is off, and static/still downloads are capped at 2 MB. The sticker prompt is configurable with `SECTOR_AI_SYSTEM_PROMPTS__STICKER_VISION`.
 
@@ -279,6 +279,7 @@ Below is a summary of each command:
 ### Generate Horrible SVG Image Based on Description (`/svg`)
 - **Description**: Creates an SVG graphic according to detailed descriptions provided by users, often with humorous or nonsensical results.
 - **Usage**: `/svg [description]` (where `[description]` can be anything from a simple shape to a complex scene)
+- **Output**: The PNG is fitted to the painted artwork, including artwork outside the declared canvas unless it was explicitly clipped. The longest edge is twice the configured base size; the proportions stay intact. If the PNG doesn't fit Telegram's photo limits, it's sent as a PNG document instead.
 
 ### Speak a Reply as a Voice Note (`/speak`)
 - **Description**: Synthesizes the given text through the separate speech endpoint and sends it as a Telegram voice note. Works without a model call, even when agent tools are disabled or autoreply is off. If ffmpeg is unavailable for a non-native format, the audio is sent as an audio file instead. Requires `SECTOR_AI_SPEECH_BASE_URL` and `SECTOR_AI_SPEECH_MODEL`.
@@ -336,6 +337,14 @@ sector-ai
 
 `sector-ai` reads `.env` from the current directory. `python -m sector_ai` is equivalent.
 
+SVG photos and generated stickers need `resvg` and `usvg` (0.49 or later). The Docker image includes both.
+For a local or PyPI install, use your own binaries or run the
+[SVG tools installer](https://github.com/roryeckel/sector-ai/blob/master/scripts/install_svg_tools.py)
+with the bot's Python interpreter. It installs verified downloads beside that interpreter's scripts.
+SVG text uses system fonts and falls back when a requested family is unavailable. Docker includes DejaVu;
+on a minimal local installation, install a system font package if you want SVG text. Drawings without text
+don't need fonts. The agent can use `search_svg_fonts` to check local families and styles when typography matters.
+
 ### From a clone
 
 1. **Prerequisites**: Python 3.11 or newer and one reachable [backend](#backends) — Ollama or any OpenAI-compatible server.
@@ -346,7 +355,8 @@ sector-ai
     pip install .
     ```
 3. **Configure**: copy `.env.example` to `.env`, then set `TELEGRAM_BOT_TOKEN` and the backend and model values you need.
-4. **Run**: `sector-ai`
+4. **Install SVG tools** (for `/svg` and generated stickers): `python scripts/install_svg_tools.py`
+5. **Run**: `sector-ai`
 
 Upgrading from 1.3.x: the `--config` flag and `config.json` are gone. Move the values you had changed into `.env`; `.env.example` lists every setting and its default.
 
@@ -431,7 +441,9 @@ Bot settings come from environment variables, an optional `.env` file in the wor
 | `SECTOR_AI_OBSERVE_REACTION_COUNTS` | `true` | Record anonymous reaction-count snapshots as evolving per-message totals. Identical snapshots are ignored while retained; a trimmed totals event is restored. |
 | `SECTOR_AI_ADMIN_USERNAMES` | `ex0dus` | Comma separated usernames (without `@`) allowed to use admin commands. A username-only admin gets the admin menu after their first private `/start` or `/help`; set `SECTOR_AI_ADMIN_USER_IDS` to try at startup too. |
 | `SECTOR_AI_ADMIN_USER_IDS` | *empty* | Comma separated Telegram user IDs allowed to use admin commands, checked alongside the usernames. Use this for an admin whose account has no username, and to try giving an admin the menu at startup. Telegram only accepts the scope once that private chat is known, so an admin can still get it on their first private `/start` or `/help`. Removing an admin does not clear a menu Telegram has already stored. |
-| `SECTOR_AI_DEFAULT_SVG_SIZE` | `250` | Base size for `/svg`; the rendered PNG is twice this. |
+| `SECTOR_AI_DEFAULT_SVG_SIZE` | `250` | Base size for `/svg`; the PNG's longest edge is twice this. |
+| `SECTOR_AI_USVG_PATH` | *empty* | `usvg` executable or path; by default checks Python's scripts directory and `PATH`. |
+| `SECTOR_AI_RESVG_PATH` | *empty* | `resvg` executable or path; by default checks Python's scripts directory and `PATH`. |
 | `SECTOR_AI_STREAMING_CURSOR` | `🦙` | Cursor shown while a reply streams. |
 | `SECTOR_AI_STREAMING_INTERVAL_SEC` | `0.7` | Preferred seconds between preview updates; the chat-type floor wins when larger. |
 | `SECTOR_AI_STREAMING_CHUNK_SIZE` | `150` | Characters buffered before the first preview; later previews follow the interval. |

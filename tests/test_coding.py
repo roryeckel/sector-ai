@@ -541,15 +541,51 @@ async def test_svg_cmd_sends_png_photo(make_context, make_update):
     assert photo.getvalue().startswith(b"\x89PNG\r\n\x1a\n")
 
 
-async def test_svg_cmd_scales_to_configured_size(make_context, make_update):
-    context = make_context(VALID_SVG)
+async def test_svg_checks_for_external_tools_before_generation(make_context, make_settings, make_update):
+    context = make_context(VALID_SVG, settings=make_settings(resvg_path="missing-svg-test-tool"))
     update = make_update(text="/svg a red square")
 
     await svg_cmd(update, context)
 
+    assert context.bot_llm.call_count == 0
+    assert not update.message.calls_to("reply_photo")
+    assert "SVG renderer is not available" in update.message.texts("reply_text")[-1]
+
+
+async def test_svg_cmd_scales_longest_edge_to_configured_size(make_context, make_settings, make_update):
+    svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400"><rect width="400" height="100"/></svg>'
+    context = make_context(svg, settings=make_settings(default_svg_size=300))
+    update = make_update(text="/svg a horizontal bar")
+
+    await svg_cmd(update, context)
+
     _, kwargs = update.message.calls_to("reply_photo")[0]
-    with Image.open(BytesIO(kwargs["photo"].getvalue())) as image:
-        assert image.size == (context.chat_svg_size * 2, context.chat_svg_size * 2)
+    with Image.open(kwargs["photo"]) as image:
+        assert image.size == pytest.approx((600, 150), abs=1)
+
+
+@pytest.mark.parametrize(("width", "height", "expected"), [(2000, 40, (500, 10)), (40, 2000, (10, 500))])
+async def test_svg_cmd_sends_extreme_aspect_ratios_as_png_documents(make_context, make_update, width, height, expected):
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 60">'
+        f'<rect x="-25" y="-30" width="{width}" height="{height}" fill="red"/></svg>'
+    )
+    context = make_context(svg)
+    update = make_update(text="/svg a very thin bar")
+
+    await svg_cmd(update, context)
+
+    assert not update.message.calls_to("reply_photo")
+    [(_, kwargs)] = update.message.calls_to("reply_document")
+    assert kwargs["filename"] == "Drawing.png"
+    with Image.open(kwargs["document"]) as image:
+        assert image.format == "PNG"
+        assert image.size == pytest.approx(expected, abs=1)
+    entry = context.chat_message_history[-1]
+    assert entry.additional_kwargs[ARTIFACT_SOURCE].source == svg
+    receipt = json.loads(entry.content)
+    assert receipt["status"] == "delivered"
+    assert "Drawing.png" in receipt["note"]
 
 
 async def test_svg_cmd_retries_invalid_output(make_context, make_update):

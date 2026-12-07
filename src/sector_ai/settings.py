@@ -192,6 +192,9 @@ class Settings(BaseSettings):
     observe_reactions: bool = True
     observe_reaction_counts: bool = True
     default_svg_size: int = Field(default=250, ge=16, le=2048)
+    # External SVG tools. Empty uses the current Python environment or PATH.
+    usvg_path: str = ""
+    resvg_path: str = ""
 
     admin_usernames: Annotated[list[str], NoDecode] = ["ex0dus"]
     # Telegram user IDs, for admins whose account has no username and to keep

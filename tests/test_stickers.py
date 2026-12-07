@@ -754,6 +754,33 @@ async def test_generate_sticker_delivers_a_512px_webp_and_a_bounded_source(
     assert "a red ball" in prompt
 
 
+@pytest.mark.parametrize(("width", "height", "expected"), [(240, 60, (512, 128)), (60, 240, (128, 512))])
+async def test_generate_sticker_fits_non_square_artwork_without_padding(
+    make_context, make_update, fake_model, width, height, expected
+):
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">'
+        f'<rect x="-20" y="-20" width="{width}" height="{height}" rx="12" fill="red"/></svg>'
+    )
+    model = fake_model(svg)
+    context = make_context(model=model)
+    update = make_update(text="make a sticker")
+    tool = generation_tool(update, context, model)
+
+    result = await tool.invoke({"prompt": "a rounded bar"})
+
+    assert result["status"] == "delivered"
+    assert result["source"] == svg
+    [(_, kwargs)] = update.message.calls_to("reply_sticker")
+    with Image.open(kwargs["sticker"]) as image:
+        assert image.format == "WEBP"
+        assert max(image.size) == 512
+        assert image.size == pytest.approx(expected, abs=1)
+        assert image.getpixel((0, 0))[3] == 0
+        assert image.getpixel((image.width // 2, image.height // 2))[3] == 255
+        assert image.getbbox() == (0, 0, *image.size)
+
+
 async def test_generate_sticker_rejects_invalid_svg_without_sending(
     make_context, make_settings, make_update, fake_model
 ):

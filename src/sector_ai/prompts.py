@@ -124,7 +124,7 @@ STICKER_VISION_SYSTEM_PROMPT = (
 #: stickers need, not a scene or a poster.
 STICKER_ART_DIRECTION = (
     "Create one static Telegram sticker image. Show a single centered subject with thick bold outlines and flat "
-    "solid colors on a transparent background. Keep the whole subject inside the canvas with a small margin. "
+    "solid colors on a transparent background. Keep the whole subject inside the canvas. "
     "Do not add text, letters, numbers, captions, borders, frames or a watermark. The subject is: "
 )
 

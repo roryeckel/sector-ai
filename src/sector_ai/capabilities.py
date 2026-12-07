@@ -7,15 +7,15 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from io import BytesIO
-from xml.etree import ElementTree
 
 from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.output_parsers import PydanticOutputParser
 from langchain_core.prompts import PromptTemplate
+from PIL import Image
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from telegram import Poll
-from telegram.constants import PollLimit
+from telegram.constants import FileSizeLimit, PollLimit
 from telegram.error import BadRequest, NetworkError
 
 from .artifacts import (
@@ -58,6 +58,8 @@ from .speech import (
     synthesize,
 )
 from .stickers import MAX_STICKER_SIDE, describe_sticker, resolve_sticker, sticker_image, sticker_media_record
+from .svg_render import SvgRendererUnavailable, render_svg_png, resolve_svg_tools, search_svg_fonts
+from .svg_render import validate_svg as validate_svg
 from .tools import AgentTool
 from .usage import record_usage
 
@@ -187,6 +189,7 @@ class GeneratedOutput:
 #: itself: in the agent path that is written by the model and may hold raw HTML
 #: or instructions.
 HTML_CAPTION = ""
+SVG_PNG_FILENAME = "Drawing.png"
 
 DELIVERY_NOTES = {
     "svg": "Delivered as an image in this chat; the user can already see it. Do not repeat or restate its content.",
@@ -209,30 +212,6 @@ def strip_fence(text: str) -> str:
     """Remove one Markdown code fence around the whole output, any language tag."""
     match = re.fullmatch(r"```[\w+-]*[^\S\n]*\n?(.*?)\n?```", text.strip(), re.DOTALL)
     return match.group(1).strip() if match else text.strip()
-
-
-def validate_svg(source: str) -> None:
-    """Do not let the renderer fetch local files, external images or styles.
-
-    Comments and CDATA sections are ordinary in generated SVG and harmless;
-    document type and entity declarations are what could pull in files.
-    """
-    if re.search(r"<!\s*(DOCTYPE|ENTITY)", source, re.IGNORECASE):
-        raise ValueError("DOCTYPE and ENTITY declarations are not allowed in SVG.")
-    if "@import" in source.lower():
-        raise ValueError("External styles (@import) are not allowed in SVG.")
-    root = ElementTree.fromstring(source)
-    if root.tag.split("}")[-1] != "svg":
-        raise ValueError("Expected an SVG root element.")
-    for element in root.iter():
-        if element.tag.split("}")[-1] in {"image", "script", "foreignObject"}:
-            raise ValueError("Embedded images, scripts and foreign objects are not allowed.")
-        for name, value in element.attrib.items():
-            if name.split("}")[-1] in {"href", "src"} and not value.startswith("#"):
-                raise ValueError("External SVG references are not allowed.")
-    for reference in re.findall(r"url\s*\((.*?)\)", source, flags=re.IGNORECASE | re.DOTALL):
-        if not reference.strip(" \t\r\n'\"").startswith("#"):
-            raise ValueError("External SVG URLs are not allowed.")
 
 
 #: Optional create_poll controls. ``False`` is a meaningful override ("force
@@ -384,6 +363,13 @@ async def generate_output(
     svg_transparent=False,
     artifact: ArtifactSource | None = None,
 ) -> GeneratedOutput:
+    svg_tools = None
+    if kind == "svg":
+        try:
+            svg_tools = resolve_svg_tools(usvg_path=context.settings.usvg_path, resvg_path=context.settings.resvg_path)
+        except SvgRendererUnavailable as error:
+            logger.error("Local SVG renderer is unavailable: %s", error)
+            raise UserFacingError("The SVG renderer is not available on this bot.") from error
     if kind == "poll" and poll_controls:
         if topic:
             # Topic polls have no controls; refusing is clearer than silently
@@ -560,16 +546,17 @@ async def generate_output(
         if kind == "html":
             return GeneratedOutput(kind, {"html": source, "filename": filename}, HTML_CAPTION)
         try:
-            validate_svg(source)
-            from .coding import render_svg_png
-
             png = await asyncio.to_thread(
                 render_svg_png,
                 source,
                 svg_size or context.chat_svg_size,
                 transparent=svg_transparent,
+                tools=svg_tools,
             )
             return GeneratedOutput(kind, {"svg": source}, prompt, png)
+        except SvgRendererUnavailable as error:
+            logger.error("Local SVG renderer is unavailable: %s", error)
+            raise UserFacingError("The SVG renderer is not available on this bot.") from error
         except Exception as error:
             if attempt == 2:
                 raise UserFacingError("Failed to generate valid SVG snippet.") from error
@@ -617,6 +604,15 @@ def delivery_note(kind: str, content: dict) -> str:
     return DELIVERY_NOTES[kind]
 
 
+def _svg_fits_photo(png: BytesIO) -> bool:
+    if png.getbuffer().nbytes > FileSizeLimit.PHOTOSIZE_UPLOAD:
+        return False
+    with Image.open(png) as image:
+        width, height = image.size
+    png.seek(0)
+    return width + height <= 10_000 and max(width, height) <= 20 * min(width, height)
+
+
 async def deliver_output(output: GeneratedOutput, update, context) -> dict:
     """One send attempt. A network error can mean Telegram accepted the send."""
     kind = output.kind
@@ -631,13 +627,21 @@ async def deliver_output(output: GeneratedOutput, update, context) -> dict:
     # The poll content that actually reached Telegram, for the receipt: the
     # validated model, not the caller's raw dict.
     validated_poll = None
-    # From here a timeout may mean Telegram got it; before, nothing was sent.
-    # The call ID is stored explicitly: the active one can be cleared first.
-    context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
     try:
         message = update.effective_message
+        as_png_document = kind == "svg" and output.png is not None and not _svg_fits_photo(output.png)
+        # Pick the upload before the send. Never retry as a document after a
+        # photo could already have been accepted.
+        # The call ID is stored explicitly: the active one can be cleared first.
+        context.conversation_data["side_effect_started"] = {
+            "call_id": context.conversation_data.get("active_tool_call_id")
+        }
         if output.kind == "svg":
-            sent = await message.reply_photo(photo=output.png)
+            if as_png_document:
+                result["filename"] = SVG_PNG_FILENAME
+                sent = await message.reply_document(document=output.png, filename=SVG_PNG_FILENAME)
+            else:
+                sent = await message.reply_photo(photo=output.png)
         elif output.kind == "html":
             sent = await message.reply_document(
                 filename=result["filename"],
@@ -721,6 +725,8 @@ async def deliver_output(output: GeneratedOutput, update, context) -> dict:
         else:
             content = output.content
         note = delivery_note(output.kind, content)
+        if as_png_document:
+            note = f"Delivered as the {SVG_PNG_FILENAME} document in this chat. Do not repeat or restate its content."
         result.update(status="delivered", note=note)
         try:
             if kind in {"svg", "html"}:
@@ -1533,6 +1539,33 @@ def describe_sticker_tool(update, context, model) -> AgentTool:
     )
 
 
+def search_svg_fonts_tool(context) -> AgentTool:
+    """Read the font families and styles available to the local SVG renderer."""
+
+    async def invoke(arguments):
+        query = arguments.get("query", "")
+        if not isinstance(query, str) or len(query) > 100:
+            return {"status": "error", "error": "query must be text of at most 100 characters."}
+        try:
+            return await asyncio.to_thread(search_svg_fonts, query, usvg_path=context.settings.usvg_path)
+        except SvgRendererUnavailable as error:
+            logger.warning("Local SVG font inventory is unavailable: %s", error)
+            return {"status": "error", "error": "The SVG font inventory is not available on this bot."}
+
+    return AgentTool(
+        "search_svg_fonts",
+        "Find usable local SVG font families and styles by name, when typography matters. "
+        "Pass a chosen family name in the generate_svg prompt. No lookup is needed for ordinary drawings.",
+        {
+            "type": "object",
+            "properties": {"query": {"type": "string", "maxLength": 100, "description": "Family name or fragment."}},
+            "additionalProperties": False,
+        },
+        invoke,
+        context.settings.tool_timeout,
+    )
+
+
 def offer_actions_tool(update, context) -> AgentTool:
     """Stage an inline keyboard for the reply the model is about to write."""
 
@@ -1673,6 +1706,7 @@ def builtin_tools(update, context, model, *, topic=False) -> list[AgentTool]:
     tools.append(send_file_tool(update, context))
     tools.append(send_sticker_tool(update, context))
     tools.append(generate_sticker_tool(update, context, model))
+    tools.append(search_svg_fonts_tool(context))
     if image_mode(context.settings) != "off":
         tools.append(describe_sticker_tool(update, context, model))
     if speech_enabled(context.settings):
