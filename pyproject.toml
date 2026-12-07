@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sector-ai"
-version = "2.3.0"
+version = "2.4.0"
 description = "Python Telegram Bot powered by LangChain, Ollama or any OpenAI-compatible endpoint"
 authors = [
     { name = "Rory Eckel" }
