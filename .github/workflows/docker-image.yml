@@ -3,7 +3,7 @@ name: Docker image
 # Builds ghcr.io/<owner>/<repo> for every master push (edge) and for every
 # published release (version tags plus latest). Multi-arch because this bot is
 # the sort of thing that runs on a Pi or an ARM NAS, and no dependency needs a
-# compiler there: pypdfium2, pillow and reportlab all ship aarch64 wheels.
+# compiler there: pypdfium2 and Pillow ship aarch64 wheels, and resvg has a prebuilt binary.
 
 on:
   push:
@@ -106,3 +106,6 @@ jobs:
             exit 1
           fi
           echo "$IMAGE:$TAG reports $ACTUAL"
+          if [ -f scripts/smoke_svg_render.py ]; then
+            docker run --rm --network none -i --entrypoint python "$IMAGE:$TAG" - < scripts/smoke_svg_render.py
+          fi

@@ -9,10 +9,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# GIFs are decoded into still frames; without ffmpeg the bot keeps the still
-# thumbnail and its markers say motion was not sampled.
+# Use ffmpeg for GIF frames and explicitly provide fallback fonts for SVG text.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg \
+    && apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core fonts-dejavu-mono \
     && rm -rf /var/lib/apt/lists/*
 
 # pyproject.toml, README.md and LICENSE are the packaging inputs; src holds the
@@ -23,6 +22,7 @@ COPY src ./src
 
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install . \
+    && sector-ai-install-svg-tools \
     && rm -rf build src
 
 RUN useradd --system --uid 10001 --create-home sector

@@ -11,6 +11,7 @@ on:
       - Dockerfile
       - .dockerignore
       - pyproject.toml
+      - scripts/smoke_svg_render.py
       - src/**
       - .github/workflows/docker-image*.yml
 
@@ -50,3 +51,6 @@ jobs:
             echo "expected a TELEGRAM_BOT_TOKEN message" >&2
             exit 1
           fi
+
+      - name: Render SVG without network access
+        run: docker run --rm --network none -i --entrypoint python sector-ai:pr - < scripts/smoke_svg_render.py

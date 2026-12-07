@@ -81,8 +81,11 @@ jobs:
       # matches pyproject.toml, so an install from before the bump would fail it.
       - name: Install
         run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-dejavu
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
+          sector-ai-install-svg-tools
 
       - name: Lint, format and test the bumped tree
         run: |

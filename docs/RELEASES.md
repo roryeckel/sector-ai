@@ -39,15 +39,15 @@ nothing public, which is the reason the publish step is separate from the merge.
   `pytest --cov --cov-fail-under=95`.
 - Draft: re-runs the same suite at the merge commit, and asserts
   `pyproject.toml` matches the version in the branch name.
-- Publish: asserts the tag matches `pyproject.toml`, runs `twine check`, then
-  installs `sector-ai==X.Y.Z` from PyPI into a clean venv and requires
-  `sector-ai --version` to print `sector-ai X.Y.Z`.
+- Publish: asserts the tag matches `pyproject.toml`, runs `twine check`, and
+  renders an SVG from a clean wheel install before uploading. Afterward, it
+  installs `sector-ai==X.Y.Z` from PyPI in another clean venv, checks the
+  version, and repeats the render.
 - Docker: pulls the pushed manifest (not the local build cache) and runs
-  `--version` inside the image, so a broken `ENTRYPOINT` or a missing wheel
-  fails the workflow.
+  `--version` and an offline SVG render inside the image.
 
 Pull requests that touch `src/**`, `pyproject.toml` or the Dockerfile also build
-the image and start it, including a check that a missing token produces the
+the image, render an SVG offline, and check that a missing token produces a
 readable message rather than a traceback.
 
 ## Recovery

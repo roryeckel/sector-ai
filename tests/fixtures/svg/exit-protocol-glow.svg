@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="ex0dus logo">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="42%" r="75%">
+      <stop offset="0%" stop-color="#16161f"/>
+      <stop offset="55%" stop-color="#0d0d14"/>
+      <stop offset="100%" stop-color="#0a0a0f"/>
+    </radialGradient>
+    <linearGradient id="cyan" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7dfcff"/>
+      <stop offset="50%" stop-color="#00e5ff"/>
+      <stop offset="100%" stop-color="#0090c8"/>
+    </linearGradient>
+    <linearGradient id="white" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#c9d2dc"/>
+    </linearGradient>
+    <filter id="glowCyan" x="-80%" y="-80%" width="260%" height="260%">
+      <feGaussianBlur stdDeviation="6" result="b"/>
+      <feMerge>
+        <feMergeNode in="b"/>
+        <feMergeNode in="b"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="glowSoft" x="-100%" y="-100%" width="300%" height="300%">
+      <feGaussianBlur stdDeviation="14"/>
+    </filter>
+    <filter id="glowText" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="2.2" result="b"/>
+      <feMerge>
+        <feMergeNode in="b"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- background -->
+  <rect width="512" height="512" fill="url(#bg)"/>
+  <rect width="512" height="512" fill="none" stroke="#1d2230" stroke-width="1"/>
+
+  <!-- magenta accent glow behind emblem -->
+  <g filter="url(#glowSoft)" opacity="0.55">
+    <path d="M256 118 L300 196 L212 196 Z" fill="#ff2e88"/>
+    <circle cx="256" cy="176" r="34" fill="#ff2e88" opacity="0.5"/>
+  </g>
+
+  <!-- emblem: ascending arrow / winged door -->
+  <g filter="url(#glowCyan)" fill="none" stroke="url(#cyan)" stroke-width="9" stroke-linecap="butt" stroke-linejoin="miter">
+    <!-- central ascending arrow -->
+    <path d="M256 108 L292 152"/>
+    <path d="M256 108 L220 152"/>
+    <path d="M256 108 L256 196"/>
+    <!-- left wing stroke -->
+    <path d="M214 150 L176 196 L214 196"/>
+    <!-- right wing stroke -->
+    <path d="M298 150 L336 196 L298 196"/>
+  </g>
+  <!-- door frame hint -->
+  <g filter="url(#glowCyan)" fill="none" stroke="#00e5ff" stroke-width="3" opacity="0.75">
+    <path d="M232 196 L232 214 L280 214 L280 196"/>
+  </g>
+
+  <!-- wordmark: ex + slashed zero + dus -->
+  <g font-family="'Helvetica Neue', 'Arial Black', Arial, sans-serif" font-weight="700" font-size="70" fill="url(#white)" text-anchor="middle" filter="url(#glowText)">
+    <text x="168" y="300" letter-spacing="1">ex</text>
+    <text x="326" y="300" letter-spacing="1">dus</text>
+  </g>
+
+  <!-- the "0" glyph: glowing cyan circle with diagonal slash -->
+  <g filter="url(#glowCyan)">
+    <circle cx="238" cy="283" r="25" fill="none" stroke="url(#cyan)" stroke-width="6"/>
+    <line x1="220" y1="265" x2="256" y2="301" stroke="#eafcff" stroke-width="5"/>
+  </g>
+
+  <!-- divider + tagline -->
+  <g>
+    <line x1="150" y1="352" x2="362" y2="352" stroke="#3a4152" stroke-width="1.5"/>
+    <rect x="248" y="349" width="16" height="6" fill="#00e5ff" opacity="0.85"/>
+    <text x="256" y="384" text-anchor="middle"
+          font-family="'Helvetica Neue', Arial, sans-serif" font-weight="500"
+          font-size="14" letter-spacing="7" fill="#8a93a3">EXIT PROTOCOL</text>
+  </g>
+
+  <!-- corner brackets -->
+  <g stroke="#2a3140" stroke-width="2" fill="none">
+    <path d="M28 48 L28 28 L48 28"/>
+    <path d="M484 48 L484 28 L464 28"/>
+    <path d="M28 464 L28 484 L48 484"/>
+    <path d="M484 464 L484 484 L464 484"/>
+  </g>
+</svg>

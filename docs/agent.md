@@ -7,7 +7,8 @@ agents, durable checkpoints, or separate long-term memory database.
 ## Commands and conversation history
 
 The model may select `generate_svg`, `generate_html`, `create_poll`, `stop_poll`,
-`react_to_message`, `send_file`, `send_sticker`, `generate_sticker`, `describe_sticker`, `send_voice`, or `offer_actions`
+`react_to_message`, `send_file`, `send_sticker`, `generate_sticker`, `describe_sticker`, `search_svg_fonts`,
+`send_voice`, or `offer_actions`
 without a slash command. The generation capabilities produce **and deliver** their outputs; `stop_poll` closes an open
 poll this bot posted in the conversation (the newest open one, or a specific poll message ID) and reports the final
 totals; `react_to_message` sets one standard Telegram reaction and never sends text; `send_file` delivers generated
@@ -967,7 +968,18 @@ SVG generation may repair invalid markup up to three times **before** delivery,
 and each retry shows the model the SVG that failed. External files, images and
 styles are not permitted in SVG rendering: `DOCTYPE`/`ENTITY` declarations,
 `@import`, external `href`/`src` and external `url()` are rejected, while
-comments and CDATA style blocks are fine.
+comments and CDATA style blocks are fine. Photos and generated stickers share
+artwork framing: trim unpainted space, preserve explicit clipping, and scale
+uniformly to the longest edge. If a PNG cannot be sent as a photo, it is sent
+as a document instead, with the upload mode chosen before the single send.
+The renderer uses `usvg` to resolve styles, text and the original viewport
+before `resvg` renders the reframed artwork. The SVG source is retained
+unchanged. `sector-ai-install-svg-tools` installs the pinned helpers; Docker
+ships them and the DejaVu system fonts. The renderer checks for both helpers
+before generation, uses installed fonts with explicit generic fallbacks, and
+skips font loading for artwork without text. `search_svg_fonts` is an optional
+read-only lookup: it exposes local family names and styles, never file paths
+or remote fonts. The inventory is cached until the bot restarts.
 Reactions are also sent once per execution. Re-setting the same reaction is
 idempotent, so a network failure is retried once; a reaction that cannot be
 confirmed is reported as uncertain rather than delivered.

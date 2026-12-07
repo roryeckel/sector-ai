@@ -1,11 +1,7 @@
 import logging
-import math
 from io import BytesIO
 
-import pypdfium2 as pdfium
 from langchain_core.prompts import PromptTemplate
-from reportlab.graphics import renderPDF
-from svglib.svglib import svg2rlg
 from telegram import MessageEntity, Update
 from telegram.error import BadRequest, NetworkError
 
@@ -18,7 +14,6 @@ from .artifacts import (
     unfence_code,
 )
 from .chat_metadata import CODE_ARTIFACT_KIND, instruction_messages, with_context
-from .documents import PDFIUM_LOCK
 from .errors import UserFacingError
 from .history import record_content_command
 from .logging_utils import log_prompt
@@ -29,40 +24,6 @@ from .typing_indicator import typing
 from .usage import record_usage
 
 logger = logging.getLogger(__name__)
-
-
-def render_svg_png(svg: str, size: int, *, transparent: bool = False) -> BytesIO:
-    """Rasterise SVG markup into a PNG buffer, scaled to roughly ``size`` pixels."""
-    drawing = svg2rlg(BytesIO(svg.encode("utf-8")))
-    if not drawing:
-        raise ValueError("Unable to parse SVG")
-    if any(not math.isfinite(value) or value <= 0 or value > 100000 for value in (drawing.width, drawing.height)):
-        raise ValueError("Invalid SVG dimensions")
-
-    scale_factor = size / max(drawing.width, drawing.height)
-    drawing.scale(scale_factor, scale_factor)
-    drawing.width = size
-    drawing.height = size
-
-    # reportlab 5 dropped its built-in bitmap backend, and svglib's gradient support
-    # relies on the PDF canvas, so render to PDF and rasterise that instead.
-    pdf_buffer = BytesIO()
-    renderPDF.drawToFile(drawing, pdf_buffer)
-    pdf_buffer.seek(0)
-
-    png_buffer = BytesIO()
-    # PDFium is not thread-safe; document extraction may run in another
-    # thread right now, so rasterising takes the shared lock.
-    with PDFIUM_LOCK:
-        pdf = pdfium.PdfDocument(pdf_buffer)
-        try:
-            fill = (0, 0, 0, 0) if transparent else (255, 255, 255, 255)
-            pdf[0].render(scale=2, fill_color=fill).to_pil().save(png_buffer, format="PNG")
-        finally:
-            pdf.close()
-
-    png_buffer.seek(0)
-    return png_buffer
 
 
 @record_content_command
