@@ -1,0 +1,46 @@
+---
+name: pr-creator
+description: Write and open GitHub pull requests for Sector AI, or finish preparing a PR by checking its release-note label. Use when asked to open, create, or draft a PR, write its title or description, or categorize a PR for the changelog.
+---
+
+# PR creator
+
+Open a reviewable PR and make sure GitHub can put it in the right release-note section. GitHub uses PR **labels**, not titles like `feat:` or `fix:`.
+
+## Inspect the change
+
+1. Confirm the destination repository, base branch (normally `master`), source repository, and head branch. For new work, check `git status --short --branch`, fetch the destination base, and inspect `git diff <base-ref>...<head-ref>` using the fetched base and the exact local head to be pushed. Use the whole diff, not just the latest commit. Account for any intended uncommitted changes before opening the PR; don't stage unrelated work. Ask if the scope is unclear.
+2. Check for an existing open PR with `gh pr list --repo OWNER/REPO --state open --base <base> --head <head> --json number,baseRefName,headRefName,headRepository,headRepositoryOwner,isDraft,url`. Use the bare head branch name for `list`, which does not accept `OWNER:BRANCH`. Match the source repository using `headRepositoryOwner.login` and `headRepository.name` as well as the branch names. Reuse an exact match; only edit what the user asked to change. For work on a specific existing PR, read that PR's diff and metadata directly.
+3. Write a title that states the main outcome. In the body, summarize what changed and why, then list the checks actually run and their results. Call out config changes, upgrade steps, or compatibility impact when relevant. Do not claim unrun checks passed.
+
+Treat “draft a PR,” wording requests, and preview requests as requests for the proposed title, body, and label in chat unless the user explicitly asks to create a PR on GitHub. For a preview, don't push or edit anything on GitHub; `gh pr create --dry-run` can still push. If the user asks to open a draft on GitHub, use `gh pr create --draft`. If an exact matching PR already exists in a different draft state, report that state without changing it unless asked.
+
+## Choose a release-note label
+
+Read `.github/release.yml` from the destination repository's base branch and check the labels that exist there (`gh label list --repo OWNER/REPO --limit 100 --json name`). Choose one existing, non-excluded label that matches the primary user-facing effect:
+
+- `breaking` for an incompatible change, even if it also adds a feature.
+- `enhancement` (or `feature` if configured and present) for new functionality.
+- `bug` (or `fix` if configured and present) for a correction to existing behavior.
+- `dependencies` for a dependency-only change.
+- `documentation` for documentation-only changes.
+
+Classify the behavior, not the type of files touched. New functionality with docs is still a feature; restoring documented behavior is a fix. Explain that a PR will appear under **Other changes** only if the wildcard category applies and no configured category or exclusion takes precedence. If a category fits but its label is missing, report the missing label instead of creating one without authorization.
+
+Reserve `release` for the version-bump workflow; use the release skill for those PRs. Don't add `skip-changelog` unless the user explicitly wants the PR excluded. Both labels exclude a PR from generated notes.
+
+## Open and verify
+
+When authorized to open a PR, verify before pushing that the source remote's push URL points to the intended source repository, the destination of the push is a branch distinct from the PR base, and the committed PR diff is nonempty. In the same repository, head and base branch names must differ. If the current branch is the base, put the intended changes on a separate head branch first; never push the base to prepare a PR. If `git diff --quiet <base-ref>...<head-ref> --` exits `0`, stop because there is no PR diff; exit `1` means differences, and any other result is an error to resolve.
+
+Choose the `create --head` value before pushing. A bare branch name targets the destination repository; for a user-owned fork, use `USER:BRANCH`. GitHub CLI does not support an organization as the owner in this syntax. If the verified source cannot be expressed, report the limitation instead of pushing or falling back to a bare branch name.
+
+Push only the verified head branch with an explicit refspec (`git push <source-remote> refs/heads/<head>:refs/heads/<head>`). Create the PR with explicit destination, base, and head, a reviewed title and body, and `--label` for the selected label when one is available:
+
+```sh
+gh pr create --repo roryeckel/sector-ai --base master --head my-branch --title "Describe the outcome" --body-file pr-body.md --label enhancement
+```
+
+For an existing PR, inspect its labels first. If the user authorized a category correction, use `gh pr edit <number> --repo OWNER/REPO --add-label <new-label> --remove-label <superseded-labels>`, omitting flags for changes that aren't needed. Remove only superseded release-category labels and preserve unrelated labels. If a `release` or `skip-changelog` exclusion is present, report that the PR is excluded and leave the exclusion in place unless the user explicitly authorizes removing it.
+
+Read the PR back with `gh pr view <number> --repo OWNER/REPO --json url,baseRefName,headRefName,headRepository,headRepositoryOwner,isDraft,labels` to verify the source repository, branches, draft state, and resulting category or exclusion. If creation reports an error, look up the exact PR before retrying. If a label change failed, report the verified state. Link the PR to the active session if the harness supports it. Return the PR URL, its verified category or exclusion, and any outstanding checks. Stop at the PR; do not merge it or publish a release as part of this workflow.
