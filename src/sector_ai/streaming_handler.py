@@ -263,6 +263,7 @@ class LazyReply:
         entities: list[MessageEntity] | None = None,
         *,
         delivered: bool = True,
+        preview_cursor: str = "",
     ):
         # Claimed before the request goes out: a newer message can never cancel a
         # turn while its first send is in flight, and a write queued by a turn
@@ -271,7 +272,9 @@ class LazyReply:
         if not text.strip():
             return None
         if self.draft and self.message is None:
-            if await self._write_draft(text, entities):
+            # Telegram animates drafts itself. Keep the appended cursor on the
+            # original payload so it is ready if we fall back to message edits.
+            if await self._write_draft(text.removesuffix(preview_cursor), entities):
                 return True
         return await self._write_real(text, entities, delivered=delivered)
 
@@ -387,7 +390,7 @@ async def handle_streaming_response(
             return True
         try:
             delivered = await retry_on_network_error(
-                lambda: reply.write(text, entities or None),
+                lambda: reply.write(text, entities or None, preview_cursor="" if final else cursor),
                 what="Telegram edit",
                 delays=(2.0, 5.0),
                 retry_after_waits=final,

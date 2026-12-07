@@ -703,6 +703,7 @@ async def test_a_draft_that_fails_after_a_successful_draft_falls_back_to_edits(
     response = await handle_streaming_response(context, reply, stream(), "Chat")
 
     assert response == "alpha beta"
+    assert [call.kwargs["text"] for call in context.bot.send_message_draft.await_args_list] == ["alpha", "alpha beta"]
     assert source.texts("reply_text") == ["alpha beta" + context.settings.streaming_cursor]
     assert source.texts("edit_text")[-1] == "alpha beta"
     assert reply.draft is False
@@ -853,6 +854,8 @@ async def test_a_private_chat_streams_through_native_drafts(make_context, record
     assert drafts
     assert all(call.kwargs["chat_id"] == 1 for call in drafts)
     assert all(call.kwargs["draft_id"] != 0 for call in drafts)
+    assert drafts[0].kwargs["text"] == "alpha"
+    assert all(context.settings.streaming_cursor not in call.kwargs["text"] for call in drafts)
     # The final answer is a real message; the draft is ephemeral.
     assert source.texts("reply_text") == ["alpha beta"]
     assert source.texts("edit_text") == []

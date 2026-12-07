@@ -444,7 +444,7 @@ Bot settings come from environment variables, an optional `.env` file in the wor
 | `SECTOR_AI_DEFAULT_SVG_SIZE` | `250` | Base size for `/svg`; the PNG's longest edge is twice this. |
 | `SECTOR_AI_USVG_PATH` | *empty* | `usvg` executable or path; by default checks Python's scripts directory and `PATH`. |
 | `SECTOR_AI_RESVG_PATH` | *empty* | `resvg` executable or path; by default checks Python's scripts directory and `PATH`. |
-| `SECTOR_AI_STREAMING_CURSOR` | `🦙` | Cursor shown while a reply streams. |
+| `SECTOR_AI_STREAMING_CURSOR` | `🦙` | Cursor shown when streaming through message edits; native private-chat drafts use Telegram's animation. |
 | `SECTOR_AI_STREAMING_INTERVAL_SEC` | `0.7` | Preferred seconds between preview updates; the chat-type floor wins when larger. |
 | `SECTOR_AI_STREAMING_CHUNK_SIZE` | `150` | Characters buffered before the first preview; later previews follow the interval. |
 | `SECTOR_AI_STREAMING_DRAFTS` | `true` | Use Telegram live drafts for private-chat previews; `false` edits a normal message instead. |
