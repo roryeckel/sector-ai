@@ -1,6 +1,6 @@
 """Durability boundaries shared by updates with and without a LangGraph turn."""
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 
 
 async def load_topic(context, topic):
@@ -22,10 +22,11 @@ async def persist(context, *, buttons_only=False):
 
 
 @asynccontextmanager
-async def changing(context):
-    async with context.conversation_lock:
-        store = context.bot_data.get("chat_store")
-        if store is not None:
-            store.check()
-        yield
-        await persist(context)
+async def changing(context, *, incoming=None):
+    with context.pending_message_routes([incoming]) if incoming is not None else nullcontext():
+        async with context.conversation_lock:
+            store = context.bot_data.get("chat_store")
+            if store is not None:
+                store.check()
+            yield
+            await persist(context)

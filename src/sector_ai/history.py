@@ -94,7 +94,7 @@ def record_content_command(function):
             await handle_message_edit(update, context)
             return
         await bind_update(context, update)
-        async with changing(context):
+        async with changing(context, incoming=update):
             if not context.accept_update(update):
                 return
             context.save_user_message(update.effective_message, include_command=True)
@@ -110,7 +110,7 @@ def scoped_control(function):
     @wraps(function)
     async def wrapped(update, context, *args, **kwargs):
         await bind_update(context, update)
-        async with changing(context):
+        async with changing(context, incoming=update):
             return await function(update, context, *args, **kwargs)
 
     return wrapped

@@ -49,6 +49,7 @@ EXPIRED_TEXT = "These buttons expired. Ask again."
 INVALID_TEXT = "These buttons are not valid in this conversation."
 DELETED_TEXT = "Deleted."
 DELETE_FAILED_TEXT = "Could not delete that message."
+DELETE_PARTIAL_TEXT = "Some parts could not be deleted. Press Delete to retry the remaining parts."
 
 _TOKEN = re.compile(r"^[A-Za-z0-9_-]{8,32}$")
 _INDEX = re.compile(r"^[0-3]$")
@@ -83,6 +84,8 @@ class InteractionState:
     # None until Delete is claimed. An ID is removed before sending the
     # request and put back only if Telegram definitively rejected it.
     delete_remaining_ids: list[int] | None = None
+    delete_update_ids: list[int] = field(default_factory=list)
+    delete_unconfirmed_ids: list[int] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -422,7 +425,7 @@ class InteractionRegistry:
         if state is not None and state.used:
             return False
         key = (token, index)
-        if key in self._in_flight:
+        if any(active_token == token for active_token, _ in self._in_flight):
             return False
         self._in_flight.add(key)
         return True
@@ -600,51 +603,84 @@ async def _answer(query, text: str | None = None, *, alert: bool = False) -> Non
         logger.debug("Could not answer interaction callback: %s", error)
 
 
+def record_delete_receipt(context, receipt_id):
+    """Move a confirmed Delete into history under its topic lock, or discard it after a clear."""
+    receipt = context.bot_data["delete_receipts"].pop(receipt_id, None)
+    if receipt and receipt["generation"] == context.conversation_data.get("interaction_generation", 0):
+        context.save_message_deleted(receipt["message_ids"])
+
+
 async def _delete_message(update, context, registry, state) -> None:
     query = update.callback_query
-    deleted_ids = []
-    async with changing(context):
-        # A clear, expiry or another action may have won while we waited.
-        if registry.get(state.token) is not state or state.used:
-            await _answer(query, EXPIRED_TEXT, alert=True)
+    update_id = getattr(update, "update_id", None)
+    if type(update_id) is int:
+        if update_id in state.delete_update_ids or context.is_processed(update):
+            await _answer(query)
             return
-        if type(getattr(update, "update_id", None)) is int:
-            if not context.accept_update(update):
-                await _answer(query)
-                return
-        else:
-            context.observe_update(update)
-        if state.delete_remaining_ids is None:
-            identifiers = list(state.message_ids)
-            if not identifiers:
-                identifier = getattr(_query_message(query), "message_id", None)
-                identifiers = [identifier] if type(identifier) is int else []
-            state.delete_remaining_ids = identifiers
-        remaining = state.delete_remaining_ids
-        for message_id in remaining.copy():
+        state.delete_update_ids.append(update_id)
+        del state.delete_update_ids[:-512]
+    keyboard = getattr(_query_message(query), "message_id", None)
+    if state.delete_remaining_ids is None:
+        state.delete_remaining_ids = list(state.message_ids)
+        if not state.delete_remaining_ids and type(keyboard) is int:
+            state.delete_remaining_ids.append(keyboard)
+    remaining = state.delete_remaining_ids
+    receipt_id = new_token()
+    deleted_ids = []
+    receipts = context.bot_data.setdefault("delete_receipts", {})
+    try:
+        for message_id in sorted(remaining, key=lambda identifier: identifier == keyboard):
+            if registry.get(state.token) is not state or (message_id == keyboard and len(remaining) > 1):
+                break
             remaining.remove(message_id)
-            # Commit both the click and this part's claim before contacting Telegram.
-            await persist(context)
+            state.delete_unconfirmed_ids.append(message_id)
+            # A claim lives on the keyboard, independently of any ongoing model turn.
+            await persist(context, buttons_only=True)
+            if registry.get(state.token) is not state:
+                break
             try:
                 await context.bot.delete_message(chat_id=state.chat_id, message_id=message_id)
             except BadRequest as error:
+                state.delete_unconfirmed_ids.remove(message_id)
                 remaining.append(message_id)
                 logger.info("Interaction message %s could not be deleted: %s", message_id, error)
             except NetworkError as error:
                 logger.warning("Deleting interaction message %s was uncertain: %s", message_id, error)
             except TelegramError as error:
+                state.delete_unconfirmed_ids.remove(message_id)
                 remaining.append(message_id)
                 logger.warning("Interaction message %s deletion failed: %s", message_id, error)
             else:
+                state.delete_unconfirmed_ids.remove(message_id)
                 deleted_ids.append(message_id)
-                context.save_message_deleted(deleted_ids, replace_last=len(deleted_ids) > 1)
-            await persist(context)
+                if state.generation == context.conversation_data.get("interaction_generation", 0):
+                    receipts[receipt_id] = {
+                        "chat_id": state.chat_id,
+                        "thread_id": state.message_thread_id or 0,
+                        "generation": state.generation,
+                        "message_ids": deleted_ids,
+                    }
+            await persist(context, buttons_only=True)
         if not remaining and deleted_ids:
             registry.discard(state.token)
         elif set(remaining) == set(state.message_ids or [state.message_id]):
             # Every request definitely failed: the original buttons remain usable.
             state.delete_remaining_ids = None
-    await _answer(query, DELETED_TEXT if deleted_ids else DELETE_FAILED_TEXT, alert=not deleted_ids)
+        await persist(context, buttons_only=True)
+        if remaining and registry.get(state.token) is not state:
+            await _answer(query, EXPIRED_TEXT, alert=True)
+        elif remaining and deleted_ids:
+            await _answer(query, DELETE_PARTIAL_TEXT, alert=True)
+        elif deleted_ids and state.delete_unconfirmed_ids:
+            await _answer(query, "Some parts were deleted; Telegram did not confirm the rest.", alert=True)
+        elif deleted_ids:
+            await _answer(query, DELETED_TEXT)
+        else:
+            await _answer(query, DELETE_FAILED_TEXT, alert=True)
+    finally:
+        if receipt_id in receipts:
+            async with changing(context):
+                record_delete_receipt(context, receipt_id)
 
 
 async def _remove_keyboard(query) -> None:
@@ -707,6 +743,9 @@ async def handle_interaction_callback(update, context) -> None:
     """Dispatch one ``sector:`` keyboard click, answering before any slow work."""
     query = getattr(update, "callback_query", None)
     if query is None:
+        return
+    if not context.settings.reply_buttons:
+        await _answer(query, EXPIRED_TEXT, alert=True)
         return
     # The topic-specific conversation data (including its /clear generation)
     # only exists after the update is bound.

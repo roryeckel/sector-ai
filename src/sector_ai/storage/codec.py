@@ -5,6 +5,8 @@ import json
 from langchain_core.messages import messages_from_dict
 
 from ..artifacts import ARTIFACT_SOURCE, ArtifactSource
+from ..chat_metadata import CODE_ARTIFACT_KIND
+from ..tools import ARTIFACT_SOURCE_KEYS
 
 CHAT_FIELDS = ("chat_metadata", "bot_membership", "chat_event_sequence", "svg_size")
 TOPIC_FIELDS = (
@@ -47,6 +49,28 @@ def decode_message(record):
     if ARTIFACT_SOURCE in kwargs:
         kwargs[ARTIFACT_SOURCE] = ArtifactSource(**kwargs[ARTIFACT_SOURCE])
     return messages_from_dict([record])[0]
+
+
+def remove_artifact_source(message):
+    """Apply the source opt-out to both copies, including receipts whose attachment was evicted."""
+    extra = message.additional_kwargs
+    changed = extra.pop(ARTIFACT_SOURCE, None) is not None
+    if extra.get("telegram", {}).get("kind") == CODE_ARTIFACT_KIND:
+        receipt = "Code was delivered in this chat."
+        if message.content != receipt:
+            message.content = receipt
+            extra["telegram"]["source_truncated"] = True
+            changed = True
+    elif message.type == "tool" and message.name in {"generate_svg", "generate_html", "generate_sticker"}:
+        receipt = json.loads(message.content)
+        key = ARTIFACT_SOURCE_KEYS[message.name.removeprefix("generate_")]
+        if key in receipt:
+            excerpt = receipt.pop(key)
+            receipt.setdefault("source_chars", len(excerpt))
+            receipt["source_truncated"] = True
+            message.content = json.dumps(receipt, ensure_ascii=False)
+            changed = True
+    return changed
 
 
 def encode_chat(data):

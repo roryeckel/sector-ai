@@ -80,7 +80,11 @@ async def characterize_cmd(update: Update, context: SectorContext) -> None:
             )
             return
         log_prompt(logger, context.settings, "Generated system", characterization)
+        durable = context.bot_data.get("chat_store") is not None
+        if not durable:
+            await _send_characterization(update, characterization)
         context.clear_history()
         context.chat_system_prompt = characterization
-        await persist(context)
-        await _send_characterization(update, characterization)
+        if durable:
+            await persist(context)
+            await _send_characterization(update, characterization)

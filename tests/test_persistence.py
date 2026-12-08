@@ -6,7 +6,7 @@ import logging
 import os
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 from uuid import uuid4
 
 import pytest
@@ -27,7 +27,14 @@ from sector_ai.chat_events import (
 )
 from sector_ai.coding import code_cmd, html_cmd, svg_cmd
 from sector_ai.images import handle_photo
-from sector_ai.interactions import InteractionAction, encode_callback, handle_interaction_callback, interaction_registry
+from sector_ai.interactions import (
+    DELETE_PARTIAL_TEXT,
+    EXPIRED_TEXT,
+    InteractionAction,
+    encode_callback,
+    handle_interaction_callback,
+    interaction_registry,
+)
 from sector_ai.poll import stop_poll_cmd
 from sector_ai.poll_tracking import find_open_poll
 from sector_ai.sector_context import SectorContext
@@ -170,6 +177,92 @@ async def test_cold_and_warm_commands_cannot_pass_each_other(boot, make_update):
     fresh.bind_topic(7)
     assert fresh.chat_system_prompt == "newer"
     assert fresh.conversation_data["processed_updates"] == [("message", 22), ("message", 23)]
+
+
+async def test_cold_edit_cannot_pass_a_later_clear(boot, make_update):
+    first = await boot()
+    await run_agent(text_update(thread=7), first, engage=False)
+    second = await boot()
+    edit = text_update("corrected before clear", thread=7, edited=True, update_id=503)
+    clear = make_update(text="/clear", thread_id=7, message_id=30)
+    async with second.bot_data["chat_store"].topic_admission[1, 7]:
+        editing = asyncio.create_task(handle_edited_message(edit, second))
+        clearing = asyncio.create_task(clear_cmd(clear, SectorContext(second.application, chat_id=1)))
+        await asyncio.sleep(0)
+    await asyncio.wait_for(asyncio.gather(editing, clearing), 5)
+    third = await boot()
+    await handle_edited_message(edit, third)
+    assert third.chat_message_history == []
+    assert third.message_route(10) is None
+
+
+async def test_queued_edit_is_checkpointed_only_with_its_text(boot):
+    first = await boot()
+    first.settings.debounce_max_restarts = 2
+    original = text_update(thread=7)
+    edit = text_update("corrected while queued", edited=True, thread=7, update_id=503)
+    await bind_update(first, original)
+    async with first.conversation_lock:
+        queued = asyncio.create_task(run_agent(original, first, engage=False, debounce=True))
+        await asyncio.sleep(0)
+        await handle_edited_message(edit, SectorContext(first.application, chat_id=1))
+        # The previous turn checkpoints its own history, then the process stops.
+        await persist(first)
+        queued.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await queued
+    second = await boot()
+    await run_agent(original, second, engage=False)
+    assert not second.is_processed(edit)
+    await handle_edited_message(edit, second)
+    third = await boot()
+    await handle_edited_message(edit, third)
+    assert third.is_processed(edit)
+    assert third.chat_message_history[0].content == "alice: corrected while queued"
+    assert len(third.chat_message_history) == 2
+
+
+async def test_multiple_queued_edits_commit_with_the_winning_version(boot):
+    ctx = await boot()
+    ctx.settings.debounce_max_restarts = 2
+    original = text_update(thread=7)
+    older = text_update("first correction", edited=True, thread=7, update_id=502)
+    newer = text_update("latest correction", edited=True, thread=7, update_id=503)
+    await bind_update(ctx, original)
+    async with ctx.conversation_lock:
+        storing = asyncio.create_task(run_agent(original, ctx, engage=False, debounce=True))
+        await asyncio.sleep(0)
+        for edit in (older, newer, older):
+            await handle_edited_message(edit, SectorContext(ctx.application, chat_id=1))
+    await storing
+    fresh = await boot()
+    for edit in (older, newer):
+        await handle_edited_message(edit, fresh)
+        assert fresh.is_processed(edit)
+    assert [m.content for m in fresh.chat_message_history] == ["alice: latest correction"]
+    assert fresh.conversation_data["message_edits"][10]["sequence"] == 503
+
+
+async def test_reaction_to_a_queued_topic_message_survives_restart(boot, monkeypatch):
+    ctx = await boot()
+    original = text_update(thread=7)
+    await load_topic(ctx, 0)
+    await bind_update(ctx, original)
+    # With a cold route miss, no retained entry is available to SQL yet.
+    monkeypatch.setattr(ctx.bot_data["chat_store"], "route", AsyncMock(return_value=None))
+    async with ctx.conversation_lock:
+        queued = asyncio.create_task(run_agent(original, ctx, engage=False))
+        await asyncio.sleep(0)
+        reaction = asyncio.create_task(
+            handle_message_reaction(reaction_count_update(message_id=10, reactions=[("👍", 1)]), ctx)
+        )
+        await asyncio.sleep(0)
+    await asyncio.wait_for(asyncio.gather(queued, reaction), 5)
+    fresh = await boot()
+    await bind_update(fresh, original)
+    assert [m.content for m in fresh.chat_message_history[:1]] == ["alice: original"]
+    assert event_payload(fresh.chat_message_history[1])["total_count"] == 1
+    assert not fresh.chat_data.get("message_history")
 
 
 async def test_replayed_message_and_expired_callback_cannot_revive_cleared_routes(boot, make_update, recording_message):
@@ -326,6 +419,51 @@ async def test_reply_to_retained_source_after_restart(boot, make_update, command
     reply = make_update(text="Revise this", message_id=33, thread_id=7, reply_to_message=delivered)
     await run_agent(reply, second, force=True)
     assert any(isinstance(m.content, str) and m.content.endswith("\n\n" + source) for m in second.bot_llm.received[-1])
+
+
+@pytest.mark.parametrize(("command", "method"), [(code_cmd, "reply_text"), (html_cmd, "reply_document")])
+async def test_artifact_opt_out_applies_before_first_reply_and_is_durable(boot, make_update, command, method):
+    source = "<html>retained-source-canary</html>"
+    first = await boot(source)
+    kind = command.__name__.removesuffix("_cmd")
+    request = make_update(text=f"/{kind} generate", message_id=31, thread_id=7)
+    delivered = make_update(text=None, message_id=32, thread_id=7).message
+    delivered.from_user.id = first.bot.id
+    setattr(request.message, method, AsyncMock(return_value=delivered))
+    await command(request, first)
+    assert any(ARTIFACT_SOURCE in m.additional_kwargs for m in first.chat_message_history)
+    first.settings.artifact_history_max_chars = 0
+    second = await boot("What's next?")
+    reply = make_update(text="Revise this", message_id=33, thread_id=7, reply_to_message=delivered)
+    await run_agent(reply, second, force=True)
+    assert source not in str(second.bot_llm.received[-1])
+    second.settings.artifact_history_max_chars = 8000
+    third = await boot()
+    await bind_update(third, reply)
+    assert source not in str([encode_message(m) for m in third.chat_message_history])
+
+
+async def test_cancelled_html_generation_retains_known_not_sent_outcome(boot, make_update, monkeypatch):
+    first = await boot()
+    generating = asyncio.Event()
+
+    async def wait_for_cancel(*args):
+        generating.set()
+        await asyncio.Future()
+
+    monkeypatch.setattr("sector_ai.generation.GenerationRequest.ainvoke", wait_for_cancel)
+    request = make_update(text="/html generate", message_id=31, thread_id=7)
+    request.message.reply_document = AsyncMock()
+    generating_html = asyncio.create_task(html_cmd(request, first))
+    await asyncio.wait_for(generating.wait(), 5)
+    generating_html.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await generating_html
+    second = await boot()
+    await html_cmd(request, second)
+    receipt = next(m for m in second.chat_message_history if isinstance(m, ToolMessage))
+    assert json.loads(receipt.content)["status"] == "not_executed"
+    request.message.reply_document.assert_not_awaited()
 
 
 async def test_real_media_ingestion_is_not_repeated(
@@ -652,6 +790,125 @@ async def test_characterize_is_durable_before_telegram_confirmation(boot, make_u
     assert second.chat_message_history == []
     assert second.bot_llm.call_count == 0
     command.message.reply_text.assert_awaited_once()
+
+
+async def test_memory_only_characterize_preserves_history_on_confirmation_rejection(make_context, make_update):
+    ctx = make_context("Use short answers.")
+    ctx.settings.admin_user_ids = [99]
+    ctx.chat_system_prompt = "Old persona"
+    await run_agent(text_update(), ctx, engage=False)
+    command = make_update(text="/characterize concise", message_id=52)
+    command.message.reply_text = AsyncMock(side_effect=BadRequest("definitely rejected"))
+    with pytest.raises(BadRequest):
+        await characterize_cmd(command, ctx)
+    assert ctx.chat_system_prompt == "Old persona"
+    assert [m.content for m in ctx.chat_message_history] == ["alice: original"]
+
+
+async def test_disabling_reply_buttons_expires_old_bindings(boot, recording_message):
+    first = await boot()
+    await bind_update(first, text_update(thread=7))
+    state = interaction_registry(first).add(
+        state_for(thread_id=7, actions=(InteractionAction("Delete", "delete"),), created_at=time.time())
+    )
+    await persist(first)
+    click = callback_update(callback_message(recording_message, thread_id=7), encode_callback(state.token, 0))
+    first.settings.reply_buttons = False
+    await handle_interaction_callback(click, first)
+    first.bot.delete_message.assert_not_awaited()
+    second = await boot()
+    await handle_interaction_callback(click, second)
+    second.bot.delete_message.assert_not_awaited()
+    second.settings.reply_buttons = True
+    third = await boot()
+    await handle_interaction_callback(click, third)
+    third.bot.delete_message.assert_not_awaited()
+    assert click.callback_query.answer.await_args_list == [call(EXPIRED_TEXT, show_alert=True)] * 3
+
+
+async def test_partial_delete_preserves_keyboard_and_retries_only_rejected_parts(boot, recording_message):
+    first = await boot()
+    await bind_update(first, text_update(thread=7))
+    state = interaction_registry(first).add(
+        state_for(
+            thread_id=7,
+            message_ids=[48, 49, 50],
+            actions=(InteractionAction("Delete", "delete"),),
+            created_at=time.time(),
+        )
+    )
+    await persist(first)
+    click = callback_update(callback_message(recording_message, thread_id=7), encode_callback(state.token, 0))
+    click.update_id = 45
+    first.bot.delete_message.side_effect = [BadRequest("rejected"), True]
+    await handle_interaction_callback(click, first)
+    assert first.bot.delete_message.await_args_list == [call(chat_id=1, message_id=i) for i in (48, 49)]
+    click.callback_query.answer.assert_awaited_once_with(DELETE_PARTIAL_TEXT, show_alert=True)
+    second = await boot()
+    await handle_interaction_callback(click, second)
+    second.bot.delete_message.assert_not_awaited()
+    click.update_id += 1
+    await handle_interaction_callback(click, second)
+    assert second.bot.delete_message.await_args_list == [call(chat_id=1, message_id=i) for i in (48, 50)]
+    assert [event_payload(m)["message_ids"] for m in second.chat_message_history] == [[49], [48, 50]]
+
+
+async def test_delete_answers_while_turn_is_busy_and_recovers_confirmation(boot, recording_message):
+    first = await boot()
+    await bind_update(first, text_update(thread=7))
+    state = interaction_registry(first).add(
+        state_for(thread_id=7, actions=(InteractionAction("Delete", "delete"),), created_at=time.time())
+    )
+    await persist(first)
+    click = callback_update(callback_message(recording_message, thread_id=7), encode_callback(state.token, 0))
+    answered = asyncio.Event()
+    click.callback_query.answer.side_effect = lambda *args, **kwargs: answered.set()
+    async with first.conversation_lock:
+        deleting = asyncio.create_task(handle_interaction_callback(click, first))
+        await asyncio.wait_for(answered.wait(), 5)
+        first.bot.delete_message.assert_awaited_once_with(chat_id=1, message_id=50)
+        assert not first.chat_message_history
+        # Interrupt while waiting to record the event, after confirmation and the toast.
+        deleting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await deleting
+    for _ in range(2):
+        fresh = await boot()
+        await handle_interaction_callback(click, fresh)
+        fresh.bot.delete_message.assert_not_awaited()
+        assert [event_payload(m)["message_ids"] for m in fresh.chat_message_history] == [[50]]
+
+
+async def test_clear_during_delete_removes_receipt_and_stops_before_next_part(boot, make_update, recording_message):
+    first = await boot()
+    await bind_update(first, text_update(thread=7))
+    state = interaction_registry(first).add(
+        state_for(
+            thread_id=7, message_ids=[49, 50], actions=(InteractionAction("Delete", "delete"),), created_at=time.time()
+        )
+    )
+    await persist(first)
+    click = callback_update(callback_message(recording_message, thread_id=7), encode_callback(state.token, 0))
+    sending, release = asyncio.Event(), asyncio.Event()
+
+    async def delete(**kwargs):
+        sending.set()
+        await release.wait()
+        return True
+
+    first.bot.delete_message.side_effect = delete
+    deleting = asyncio.create_task(handle_interaction_callback(click, first))
+    try:
+        await asyncio.wait_for(sending.wait(), 5)
+        await clear_cmd(make_update(text="/clear", thread_id=7), SectorContext(first.application, chat_id=1))
+    finally:
+        release.set()
+        await deleting
+    first.bot.delete_message.assert_awaited_once_with(chat_id=1, message_id=49)
+    fresh = await boot()
+    await handle_interaction_callback(click, fresh)
+    assert not fresh.chat_message_history
+    assert not fresh.bot_data["delete_receipts"]
 
 
 async def test_debug_logging_does_not_emit_sqlite_parameters_or_rows(tmp_path, caplog, make_context):

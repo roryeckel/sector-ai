@@ -26,6 +26,7 @@ import asyncio
 import base64
 import logging
 import math
+from contextlib import ExitStack
 from time import time
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -698,6 +699,7 @@ async def handle_photo(update, context) -> None:
             getattr(item.effective_message, "message_id", None) != message.message_id for item in album["updates"]
         ):
             album["updates"].append(update)
+            album["routes"].enter_context(context.pending_message_routes([update]))
         album["last"] = loop.time()
         if album["turn"] is not None and type(getattr(message, "message_id", None)) is int:
             album["turn"].message_ids.add(message.message_id)
@@ -723,7 +725,9 @@ async def handle_photo(update, context) -> None:
     turn = None
     if context.settings.debounce_max_restarts > 0:
         turn = debounce.register(update, context, photos=[message])
-    album = {"updates": [update], "first": loop.time(), "last": loop.time(), "turn": turn}
+    routes = ExitStack()
+    routes.enter_context(context.pending_message_routes([update]))
+    album = {"updates": [update], "first": loop.time(), "last": loop.time(), "turn": turn, "routes": routes}
     pending[key] = album
 
     async def flush():
@@ -757,6 +761,7 @@ async def handle_photo(update, context) -> None:
                 turn=turn,
             )
         finally:
+            routes.close()
             if not started:
                 pending.pop(key, None)
                 if turn is not None:

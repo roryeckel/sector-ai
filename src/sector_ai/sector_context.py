@@ -3,6 +3,7 @@ import json
 import logging
 import math
 import re
+from contextlib import contextmanager
 from time import monotonic, time
 from typing import Optional
 from urllib.parse import urlsplit
@@ -240,6 +241,28 @@ class SectorContext(CallbackContext):
             if value:
                 metadata[key] = value
 
+    @contextmanager
+    def pending_message_routes(self, updates):
+        """Let reactions wait for queued messages without checkpointing unaccepted routes."""
+        pending = self.chat_data.setdefault("pending_message_routes", {})
+        routed_or_done = asyncio.Event()
+        claimed = []
+        try:
+            for update in updates:
+                message_id = getattr(update.effective_message, "message_id", None)
+                if type(message_id) is int and message_id not in pending and not self.is_processed(update):
+                    pending[message_id] = (
+                        self._message_thread_id,
+                        self.conversation_data.get("clear_epoch", 0),
+                        routed_or_done,
+                    )
+                    claimed.append(message_id)
+            yield
+        finally:
+            for message_id in claimed:
+                del pending[message_id]
+            routed_or_done.set()
+
     def remember_message_route(self, message_id) -> None:
         """Remember which conversation saw a message, for reaction updates.
 
@@ -251,6 +274,9 @@ class SectorContext(CallbackContext):
         if not (self.settings.observe_reactions or self.settings.observe_reaction_counts):
             return
         self._store_message_route(message_id, self._message_thread_id)
+        pending = self.chat_data.get("pending_message_routes", {}).get(message_id)
+        if pending is not None:
+            pending[2].set()
 
     def _store_message_route(self, message_id: int, thread_id: int) -> None:
         routes = self.chat_data.setdefault("message_routes", {})
@@ -610,7 +636,7 @@ class SectorContext(CallbackContext):
         )
         self._enforce_history_cap()
 
-    def save_message_deleted(self, message_ids, *, replace_last=False) -> None:
+    def save_message_deleted(self, message_ids) -> None:
         """Record that the bot's own messages were deleted by a button press."""
         identifiers = [value for value in message_ids if type(value) is int]
         if not identifiers:
@@ -621,11 +647,7 @@ class SectorContext(CallbackContext):
             + json.dumps({"event": "message_deleted", "message_ids": identifiers}, ensure_ascii=False),
             additional_kwargs={"telegram": {"kind": "chat_event", "at": utc_now()}},
         )
-        if replace_last:
-            # The delete handler holds the topic lock for the whole split reply.
-            self.chat_message_history[-1] = event
-        else:
-            self.chat_message_history.append(event)
+        self.chat_message_history.append(event)
         self._enforce_history_cap()
 
     def mark_media_answered(self, message_ids) -> None:
@@ -815,10 +837,11 @@ class SectorContext(CallbackContext):
         # detect it after waiting for the conversation lock. Ordinary history
         # trimming does not bump it.
         self.conversation_data["clear_epoch"] = self.conversation_data.get("clear_epoch", 0) + 1
-        polls = self.bot_data.get("tracked_polls", {})
-        for poll_id, origin in list(polls.items()):
-            if origin["chat_id"] == self._chat_id and origin["thread_id"] == self._message_thread_id:
-                polls.pop(poll_id, None)
+        for registry_key in ("tracked_polls", "delete_receipts"):
+            records = self.bot_data.get(registry_key, {})
+            for identifier, origin in list(records.items()):
+                if origin["chat_id"] == self._chat_id and origin["thread_id"] == self._message_thread_id:
+                    del records[identifier]
         routes = self.chat_data.get("message_routes")
         if isinstance(routes, dict):
             for message_id, thread_id in list(routes.items()):

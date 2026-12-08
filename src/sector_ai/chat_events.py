@@ -146,7 +146,7 @@ def _edit_version(update) -> dict | None:
     }
 
 
-def edit_changes_message(update, context) -> bool:
+def edit_changes_message(update, context, *, previous=None) -> bool:
     """Whether this edit is new, not stale, and not a redelivery. Never awaits."""
     version = _edit_version(update)
     if version is None or context.is_processed(update):
@@ -157,7 +157,8 @@ def edit_changes_message(update, context) -> bool:
         # sticker, an inline keyboard) changes nothing the transcript holds.
         # A stored message that lost its caption still counts.
         return False
-    previous = context.conversation_data.get("message_edits", {}).get(update.effective_message.message_id)
+    if previous is None:
+        previous = context.conversation_data.get("message_edits", {}).get(message.message_id)
     if previous:
         at, sequence = version["at"], version["sequence"]
         if at < previous["at"] or (at == previous["at"] and sequence < previous["sequence"]):
@@ -219,22 +220,26 @@ async def handle_edited_message(update, context):
     message_id = getattr(message, "message_id", None)
     limit = context.settings.debounce_max_restarts
     if type(message_id) is not int or limit <= 0:
-        await handle_message_edit(update, context)
+        await _apply_bound_edit(update, context)
         return
     waiting = unstored_turn_for_message(context, message_id)
     if waiting is not None:
         # Its turn has not stored the message yet, so it stores this version
         # instead. Nothing to correct in history and nothing to restart.
-        if edit_changes_message(update, context) and context.accept_update(update):
-            _record_edit_version(context, message_id, _edit_version(update))
+        if update not in waiting.edit_updates and edit_changes_message(
+            update, context, previous=waiting.edit_versions.get(message_id)
+        ):
             waiting.edits[message_id] = message
+            waiting.edit_versions[message_id] = _edit_version(update)
+            waiting.edit_updates.append(update)
+            del waiting.edit_updates[:-512]
             logger.info("Edit of message %s will be stored before its turn answers", message_id)
         return
     turn = turn_for_message(context, message_id)
     # Only a real change restarts a turn: a redelivered, stale or unchanged
     # edit must not cost a restart or a model call.
     if turn is None or turn.task is None or turn.restarts >= limit or not edit_changes_message(update, context):
-        await handle_message_edit(update, context)
+        await _apply_bound_edit(update, context)
         return
     engage = True if turn.engaged else None
     supersede([turn])
@@ -244,11 +249,15 @@ async def handle_edited_message(update, context):
         replacement.reply_target = turn.reply_target
     logger.info("Edit of message %s restarted its unanswered turn", message_id)
     try:
-        await handle_message_edit(update, context)
+        applied = await _apply_bound_edit(update, context)
     except BaseException:
         if replacement is not None:
             leave(context, replacement)
         raise
+    if not applied:
+        if replacement is not None:
+            leave(context, replacement)
+        return
     from .agent import run_agent
 
     await run_agent(
@@ -263,8 +272,27 @@ async def handle_edited_message(update, context):
     )
 
 
-@scoped_control
 async def handle_message_edit(update, context) -> bool:
+    """Apply a passive correction without starting or restarting a turn."""
+    await bind_update(context, update)
+    return await _apply_bound_edit(update, context)
+
+
+async def _apply_bound_edit(update, context):
+    async with changing(context):
+        return await _apply_edit(update, context)
+
+
+def accept_queued_edits(context, turn):
+    """Publish edit receipts only alongside the version actually stored by ingestion."""
+    if turn is not None:
+        for update in turn.edit_updates:
+            context.accept_update(update)
+        for message_id, version in turn.edit_versions.items():
+            _record_edit_version(context, message_id, version)
+
+
+async def _apply_edit(update, context) -> bool:
     """Update retained text and append a correction, never rerun the command.
 
     Returns whether the edit was applied.
@@ -828,6 +856,14 @@ async def handle_message_reaction(update, context):
     await load_topic(target, 0)
     target.bind_chat(chat)
     route = target.message_route(message_id)
+    pending = target.chat_data.get("pending_message_routes", {}).get(message_id)
+    if route is None and pending is not None:
+        topic, admitted_epoch, done = pending
+        await done.wait()
+        target.bind_topic(topic)
+        if target.conversation_data.get("clear_epoch", 0) != admitted_epoch:
+            return
+        route = target.message_route(message_id)
     store = target.bot_data.get("chat_store")
     if route is None and store is not None:
         route = await store.route(chat_id, message_id)

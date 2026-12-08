@@ -47,12 +47,15 @@ class Turn:
     #: It stores its own message. An edit restart does not: the edit handler
     #: has already written the edited text into history.
     ingests: bool = True
+    clear_epoch: int = 0
     task: asyncio.Task | None = field(default=None, repr=False)
     #: Older turns this one took over.
     replaced: list["Turn"] = field(default_factory=list, repr=False)
     #: Edits that arrived before the message was stored, by message ID. The
     #: turn stores these versions instead of the originals.
     edits: dict = field(default_factory=dict, repr=False)
+    edit_versions: dict = field(default_factory=dict, repr=False)
+    edit_updates: list = field(default_factory=list, repr=False)
     #: The media message this turn's user replied to, if any. Carried across
     #: takeovers and edit restarts so compaction cannot lose it.
     reply_target: object | None = field(default=None, repr=False)
@@ -153,6 +156,7 @@ def register(update, context, *, photos=None, restarts: int = 0, edited: bool = 
         sequence=sequence,
         restarts=restarts,
         ingests=not edited,
+        clear_epoch=data.get("clear_epoch", 0),
     )
     turns.append(turn)
     return turn

@@ -24,7 +24,7 @@ from .artifacts import ARTIFACT_SOURCE, reply_artifact
 from .audio import load_audios
 from .autoreply import should_respond
 from .capabilities import builtin_tools
-from .chat_events import flush_deferred_poll_events
+from .chat_events import accept_queued_edits, flush_deferred_poll_events
 from .chat_metadata import is_message_edit, message_metadata, utc_now
 from .documents import document_record, load_documents
 from .errors import UserFacingError
@@ -135,18 +135,19 @@ async def run_agent(
         return
     await bind_update(context, update)
     if turn is None and debounce and context.settings.debounce_max_restarts > 0 and not command:
-        # Synchronous, so the finally below always unregisters it. A caller
-        # may register earlier to claim its place in arrival order.
+        # A caller may register earlier to claim its place in arrival order.
         turn = debounce_turns.register(update, context, photos=photos, restarts=restarts, edited=edited)
-    try:
+        if turn is None:
+            return
+    with contextlib.ExitStack() as cleanup:
         if turn is not None:
-            # ``engage=False`` means "store this, stay silent" (an album
-            # straggler): it keeps its place in arrival order but never takes
-            # over a turn that would otherwise answer.
+            cleanup.callback(debounce_turns.leave, context, turn)
+        if ingest:
+            cleanup.enter_context(context.pending_message_routes(album_updates or [update]))
+        if turn is not None:
+            # A silent straggler keeps its place without taking over a turn that would answer.
             if engage is not False and await debounce_turns.take_over(update, context, turn):
                 engage = True
-            # Every earlier message is stored first, so history keeps arrival
-            # order and the answer reads everything it supersedes.
             await debounce_turns.wait_for_earlier(context, turn)
         await _run_turn(
             update,
@@ -167,9 +168,6 @@ async def run_agent(
             engage=engage,
             interaction=interaction,
         )
-    finally:
-        if turn is not None:
-            debounce_turns.leave(context, turn)
 
 
 async def _run_turn(
@@ -193,6 +191,13 @@ async def _run_turn(
     interaction,
 ) -> None:
     async with changing(context):
+        if (
+            turn is not None
+            and not turn.ingests
+            and turn.clear_epoch != context.conversation_data.get("clear_epoch", 0)
+        ):
+            # The edit was applied but /clear ran before the replacement could answer it.
+            return
         if ingest and context.is_processed(update):
             return
         if ingest and photos and getattr(update.effective_message, "media_group_id", None):
@@ -384,6 +389,7 @@ async def _run_turn(
                 )
                 if photos:
                     remember_ingested_album(context, message)
+                accept_queued_edits(context, turn)
             debounce_turns.mark_stored(turn)
             await persist(context)
             return {"accepted": accepted}
@@ -933,6 +939,7 @@ async def _run_turn(
         except asyncio.CancelledError:
             if pending_message is not None:
                 _close_pending(context, pending_message)
+                await persist(context)
             raise
         finally:
             if not graph_task.done():

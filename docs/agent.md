@@ -153,7 +153,8 @@ and action list. `SECTOR_AI_INTERACTION_TTL_SEC` (default 86400, capped at
 172800 because Telegram hides callbacks older than about 48 hours) expires an
 entry and `SECTOR_AI_INTERACTION_MAX` (default 512) evicts the oldest entry at
 the cap. Without SQL, restarting expires old buttons; with SQL, the original
-expiry still applies. A callback cannot choose
+expiry still applies. Starting with `SECTOR_AI_REPLY_BUTTONS=false` expires
+previously delivered buttons, including Delete. A callback cannot choose
 a different action index or prompt; it is rejected if its message's chat,
 forum topic, message ID or `/clear` generation differs from the stored state.
 The interaction handler is registered before the `/models` callback, so the
@@ -166,10 +167,11 @@ does not run a follow-up twice. Presses share a per-user, per-chat cooldown
 Every follow-up action removes the clicked keyboard before running, so one
 button press cannot chain indefinitely. `delete` is allowed only for the user
 who asked for the reply that carries the buttons, removes every recorded part
-of a split reply, and records the confirmed message IDs before answering the
-click. With SQL enabled, each part is claimed before the delete request, so
-a restart cannot repeat a deletion whose outcome is unknown. A new click can
-retry parts Telegram definitively rejected or that the bot never attempted.
+of a split reply, and answers the click without waiting for the model turn's
+lock. With SQL enabled, each part is claimed before the delete request and
+confirmed IDs are saved before the click is answered. If an earlier part is
+definitively rejected, the keyboard stays on the last part so a new click can
+retry. A restart never retries a deletion whose outcome is unknown.
 
 `more` and `again` run a real follow-up agent turn through the normal graph,
 with the conversation lock, retained chat/topic history, tools, streaming and
@@ -945,7 +947,9 @@ Successful discovery is cached until restart. Restart after editing the file.
   the excerpt itself is shortened while its source length and truncation flag
   stay in the structured receipt. Neither limit truncates the full source on
   the transcript entry; `SECTOR_AI_ARTIFACT_HISTORY_MAX_CHARS=0` opts out of both
-  the excerpt and full source.
+  the excerpt and full source. With SQL enabled, loading a topic with this
+  setting at zero also removes its previously retained artifact copies and
+  excerpts before the first request uses them.
 
 The bot serializes work within a conversation and deduplicates the most recent
 512 identifiable updates. Repeated identical tool calls in one run reuse their

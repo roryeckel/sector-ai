@@ -12,9 +12,25 @@ import sqlalchemy as sa
 
 from ..chat_events import flush_deferred_poll_events
 from ..history import history_groups
-from ..interactions import INTERACTION_REGISTRY_KEY, InteractionAction, InteractionRegistry, InteractionState
+from ..interactions import (
+    INTERACTION_REGISTRY_KEY,
+    InteractionAction,
+    InteractionRegistry,
+    InteractionState,
+    record_delete_receipt,
+)
 from . import schema
-from .codec import decode_chat, decode_message, decode_topic, encode_chat, encode_message, encode_topic, pack, unpack
+from .codec import (
+    decode_chat,
+    decode_message,
+    decode_topic,
+    encode_chat,
+    encode_message,
+    encode_topic,
+    pack,
+    remove_artifact_source,
+    unpack,
+)
 from .migrate import check_schema, engine_for
 
 logger = logging.getLogger(__name__)
@@ -33,6 +49,11 @@ def _binding_snapshot(bot_data, scope=None, buttons_only=False):
     """Snapshot before yielding: another topic may clear or evict records during SQL."""
     present = set()
     owned = {}
+    for identifier, receipt in bot_data["delete_receipts"].items():
+        key = ("deletion", identifier)
+        present.add(key)
+        if scope is None or scope == (receipt["chat_id"], receipt["thread_id"]):
+            owned[key] = pack(receipt)
     if not buttons_only:
         for identifier, value in bot_data["tracked_polls"].items():
             key = ("poll", identifier)
@@ -89,6 +110,7 @@ class ChatStore:
             ttl_sec=settings.interaction_ttl_sec, max_entries=settings.interaction_max, clock=time.time
         )
         polls = {}
+        receipts = {}
         async with self.engine.begin() as conn:
             await conn.run_sync(check_schema)
             rows = await conn.execute(
@@ -98,13 +120,16 @@ class ChatStore:
                 value = unpack(row.body)
                 if row.kind == "poll":
                     polls[row.identifier] = value
-                else:
+                elif row.kind == "deletion":
+                    receipts[row.identifier] = value
+                elif settings.reply_buttons:
                     value["actions"] = tuple(InteractionAction(**action) for action in value["actions"])
                     state = InteractionState(**value)
                     registry.add(state)
                 self.binding_rows[row.kind, row.identifier] = row.body
             bot_data[INTERACTION_REGISTRY_KEY] = registry
             bot_data["tracked_polls"] = polls
+            bot_data["delete_receipts"] = receipts
             self.binding_rows = await self._save_bindings(conn, _binding_snapshot(bot_data))
 
     def check(self):
@@ -129,6 +154,7 @@ class ChatStore:
         key = chat, topic
         scope = dict(bot_id=self.bot_id, chat_id=chat)
         topic_scope = {**scope, "topic_id": topic}
+        sources_removed = False
         async with self.engine.connect() as conn:
             if chat not in self.chats:
                 body = await conn.scalar(sa.select(schema.chats.c.body).where(_where(schema.chats, scope)))
@@ -150,6 +176,8 @@ class ChatStore:
                     message = decode_message(unpack(row.body))
                     object.__setattr__(message, "_sector_entry_id", row.entry_id)
                     snapshot.entries[row.entry_id] = (row.position, encode_message(message))
+                    if not context.settings.artifact_history_max_chars and remove_artifact_source(message):
+                        sources_removed = True
                     history.append(message)
                 snapshot.addresses = _addresses(history)
                 data.update(restored, message_history=history)
@@ -158,7 +186,18 @@ class ChatStore:
             completed = {result.tool_call_id for result in results}
             if any(call["id"] not in completed for call in getattr(request, "tool_calls", ())):
                 unfinished.append(request)
-        if unfinished or data.get("started_tool_call_ids") or data.get("deferred_poll_events"):
+        receipts = [
+            identifier
+            for identifier, receipt in context.bot_data["delete_receipts"].items()
+            if (receipt["chat_id"], receipt["thread_id"]) == key
+        ]
+        if (
+            sources_removed
+            or receipts
+            or unfinished
+            or data.get("started_tool_call_ids")
+            or data.get("deferred_poll_events")
+        ):
             from ..agent import _close_pending
             from ..sector_context import SectorContext
 
@@ -170,6 +209,8 @@ class ChatStore:
                     _close_pending(target, message)
                 data.pop("started_tool_call_ids", None)
                 flush_deferred_poll_events(target)
+                for identifier in receipts:
+                    record_delete_receipt(target, identifier)
                 await self._save(
                     target, snapshot, encode_chat(context.chat_data), _binding_snapshot(context.bot_data, key)
                 )
@@ -271,18 +312,23 @@ class ChatStore:
                 await conn.execute(
                     schema.addresses.insert(), [{**topic_scope, "message_id": identifier} for identifier in added]
                 )
-            rows = await self._save_bindings(conn, bindings)
+            rows = await self._save_bindings(conn, bindings, scope=(chat, topic))
         self.binding_rows = rows
         self.chats[chat] = chat_body
         self.topics[chat, topic] = current
 
-    async def _save_bindings(self, conn, snapshot, *, buttons_only=False):
+    async def _save_bindings(self, conn, snapshot, *, buttons_only=False, scope=None):
         """Write the owning topic's changes and actual bot-wide evictions/expiries."""
         present, owned = snapshot
         rows = self.binding_rows.copy()
         for key in rows.keys() - present:
             if buttons_only and key[0] != "button":
                 continue
+            if key[0] == "deletion" and scope is not None:
+                # Remove a confirmation only in the transaction that saves its topic's history.
+                receipt = unpack(rows[key])
+                if (receipt["chat_id"], receipt["thread_id"]) != scope:
+                    continue
             selector = dict(bot_id=self.bot_id, kind=key[0], identifier=key[1])
             await conn.execute(schema.bindings.delete().where(_where(schema.bindings, selector)))
             del rows[key]
