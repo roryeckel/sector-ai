@@ -9,6 +9,7 @@ from .history import scoped_control
 from .retry import retry_on_network_error
 from .sector_context import SectorContext
 from .stickers import message_sticker
+from .storage.hooks import persist
 
 logger = logging.getLogger(__name__)
 
@@ -60,8 +61,11 @@ async def should_respond(update: Update, context: SectorContext) -> bool | str:
 @scoped_control
 async def autoreply_cmd(update: Update, context: SectorContext) -> None:
     """Toggle autoreply for this conversation (this forum topic only)."""
+    if not context.accept_update(update):
+        return
     current_mode = context.chat_autoreply_mode
     context.chat_autoreply_mode = not current_mode
+    await persist(context)
     await update.message.reply_text(
         f"Autoreply mode is now {'enabled' if context.chat_autoreply_mode else 'disabled'}."
     )

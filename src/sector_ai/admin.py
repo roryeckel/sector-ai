@@ -8,6 +8,7 @@ from telegram.error import BadRequest
 from .history import scoped_control
 from .sector_context import SectorContext
 from .settings import Settings
+from .storage.hooks import persist
 from .typing_indicator import typing
 
 logger = logging.getLogger(__name__)
@@ -54,14 +55,19 @@ def admin_only(func):
 
 @scoped_control
 async def clear_cmd(update: Update, context: SectorContext) -> None:
+    if not context.accept_update(update):
+        return
     context.clear_history()
     context.chat_system_prompt = context.settings.system_prompts.default
+    await persist(context)
     await update.message.reply_text("Cleared context and set the default system prompt.")
 
 
 @admin_only
 @scoped_control
 async def usage_cmd(update: Update, context: SectorContext) -> None:
+    if not context.accept_update(update):
+        return
     header = (
         f"Usage for {context.get_model()} via {context.settings.llm_provider} at {context.endpoint_host} "
         f"(cache {context.cache_backend()}, stream usage {context.settings.stream_usage})"
@@ -84,6 +90,8 @@ async def usage_cmd(update: Update, context: SectorContext) -> None:
 @admin_only
 @scoped_control
 async def compact_cmd(update: Update, context: SectorContext) -> None:
+    if not context.accept_update(update):
+        return
     # The count and the summary are both model/HTTP calls; show that a reply is coming.
     async with typing(update.message):
         before = await context.count_context_tokens()
@@ -97,6 +105,7 @@ async def compact_cmd(update: Update, context: SectorContext) -> None:
             await update.message.reply_text("Not enough history to compact yet.")
             return
 
+        await persist(context)
         after = await context.count_context_tokens()
         await update.message.reply_text(
             f"Compacted {result['evicted']} messages into a summary: {before} → {after} tokens."
@@ -271,10 +280,14 @@ async def temperature_cmd(update: Update, context: SectorContext) -> None:
 @admin_only
 @scoped_control
 async def system_prompt_cmd(update: Update, context: SectorContext) -> None:
+    if not context.accept_update(update):
+        return
     new_system_prompt = update.message.text.split(maxsplit=1)
     if len(new_system_prompt) > 1:
         context.chat_system_prompt = new_system_prompt[-1]
+        await persist(context)
         await update.message.reply_text("Updated the system prompt.")
     else:
         context.chat_system_prompt = context.settings.system_prompts.default
+        await persist(context)
         await update.message.reply_text("Reset the system prompt to default.")

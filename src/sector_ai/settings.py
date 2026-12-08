@@ -117,6 +117,7 @@ class Settings(BaseSettings):
         default=SecretStr(""),
         validation_alias=AliasChoices("TELEGRAM_BOT_TOKEN", "SECTOR_AI_TELEGRAM_BOT_TOKEN"),
     )
+    database_url: SecretStr = SecretStr("")
     default_model: str = "llama3.2-vision:11b-instruct-fp16"
     # Photos join the normal transcript. When the default model reads images
     # they are sent inline; otherwise an optional vision model describes them,

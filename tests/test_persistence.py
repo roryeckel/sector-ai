@@ -1,0 +1,771 @@
+"""Restart contracts. Each boot uses a separate application, registry, SQL engine and cache."""
+
+import asyncio
+import json
+import logging
+import os
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from telegram.error import BadRequest
+
+from sector_ai.admin import clear_cmd, compact_cmd, system_prompt_cmd
+from sector_ai.agent import run_agent
+from sector_ai.artifacts import ARTIFACT_SOURCE, ArtifactSource, reply_artifact
+from sector_ai.autoreply import autoreply_cmd
+from sector_ai.characterize import characterize_cmd
+from sector_ai.chat_events import (
+    handle_edited_message,
+    handle_message_reaction,
+    handle_poll_answer,
+    handle_poll_result,
+    record_poll_closed,
+)
+from sector_ai.coding import code_cmd, html_cmd, svg_cmd
+from sector_ai.images import handle_photo
+from sector_ai.interactions import InteractionAction, encode_callback, handle_interaction_callback, interaction_registry
+from sector_ai.poll import stop_poll_cmd
+from sector_ai.poll_tracking import find_open_poll
+from sector_ai.sector_context import SectorContext
+from sector_ai.storage.codec import encode_message, unpack
+from sector_ai.storage.hooks import bind_update, load_topic, persist
+from sector_ai.storage.migrate import upgrade
+from sector_ai.storage.store import ChatStore
+from tests.test_additional_events import (
+    event_payload,
+    poll_answer_update,
+    poll_update,
+    reaction_count_update,
+    text_update,
+)
+from tests.test_agent import SVG
+from tests.test_interactions import ToolModel, callback_message, callback_update, state_for
+
+
+@pytest.fixture(params=["sqlite", "postgresql"] if os.getenv("SECTOR_TEST_POSTGRES_URL") else ["sqlite"])
+async def boot(request, tmp_path, make_context, make_settings):
+    url = (
+        os.environ["SECTOR_TEST_POSTGRES_URL"] if request.param == "postgresql" else f"sqlite:///{tmp_path / 'chat.db'}"
+    )
+    await upgrade(url)
+    bot_id = uuid4().int % (1 << 60)
+    settings = make_settings(context_length=8192, debounce_max_restarts=0, interaction_cooldown_sec=0)
+    stores = []
+
+    async def restart(*responses, **kwargs):
+        if stores:
+            await stores[-1].engine.dispose()
+        ctx = make_context(*responses, settings=settings, **kwargs)
+        store = ChatStore(url, bot_id)
+        stores.append(store)
+        await store.start(ctx.bot_data)
+        ctx.bot_data["chat_store"] = store
+        return ctx
+
+    yield restart
+    for store in stores:
+        await store.engine.dispose()
+
+
+async def test_silent_ingestion_then_cold_edit_deduplicates_and_isolates_topics(boot):
+    first = await boot()
+    await run_agent(text_update(thread=7), first, engage=False)
+    await run_agent(text_update("sibling", thread=9, message_id=11, update_id=502), first, engage=False)
+
+    second = await boot()
+    edit = text_update("corrected", thread=7, edited=True, update_id=503)
+    await handle_edited_message(edit, second)
+    assert second.chat_message_history[0].content == "alice: corrected"
+    assert event_payload(second.chat_message_history[-1])["previous_excerpt"] == "alice: original"
+    assert 9 not in second.chat_data["topics"]
+
+    third = await boot()
+    await handle_edited_message(edit, third)
+    assert len(third.chat_message_history) == 2
+    assert third.bot_llm.call_count == 0
+    await load_topic(third, 9)
+    third.bind_topic(9)
+    assert [m.content for m in third.chat_message_history] == ["alice: sibling"]
+
+
+async def test_cold_reaction_uses_retained_album_index_and_ignores_stale_counts(boot):
+    first = await boot()
+    await bind_update(first, text_update(thread=7))
+    first.chat_message_history.append(HumanMessage(content="album", additional_kwargs={"album_message_ids": [10, 11]}))
+    assert not first.chat_data.get("message_routes")  # Routable only through retained history.
+    await persist(first)
+
+    second = await boot()
+    await handle_message_reaction(reaction_count_update(message_id=11, reactions=[("👍", 3)]), second)
+    third = await boot()
+    await handle_message_reaction(
+        reaction_count_update(message_id=11, update_id=951, date=1795348899, reactions=[("👍", 1)]), third
+    )
+    third.bind_topic(7)
+    assert len(third.chat_message_history) == 2
+    assert event_payload(third.chat_message_history[-1])["total_count"] == 3
+
+
+async def test_edit_arriving_during_ingestion_commit_is_not_lost(boot, monkeypatch):
+    ctx = await boot()
+    ctx.settings.debounce_max_restarts = 2
+    ctx.chat_autoreply_mode = False
+    store = ctx.bot_data["chat_store"]
+    writing, release = asyncio.Event(), asyncio.Event()
+    save_bindings = store._save_bindings
+
+    async def delayed(*args, **kwargs):
+        writing.set()
+        await release.wait()
+        return await save_bindings(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_save_bindings", delayed)
+    original = asyncio.create_task(run_agent(text_update(), ctx, engage=False, debounce=True))
+    await asyncio.wait_for(writing.wait(), 5)
+    edit = text_update("corrected during commit", edited=True, update_id=502)
+    editing = asyncio.create_task(handle_edited_message(edit, SectorContext(ctx.application, chat_id=1)))
+    await asyncio.sleep(0)  # Let the edit reach the still-blocked writer.
+    release.set()
+    await asyncio.wait_for(asyncio.gather(original, editing), 10)
+    fresh = await boot()
+    await load_topic(fresh, 0)
+    assert fresh.is_processed(edit)
+    assert fresh.chat_message_history[0].content == "alice: corrected during commit"
+    assert len(fresh.chat_message_history) == 2
+
+
+async def test_cold_and_warm_commands_cannot_pass_each_other(boot, make_update):
+    ctx = await boot()
+    ctx.settings.admin_user_ids = [99]
+    store = ctx.bot_data["chat_store"]
+    blocked, release = asyncio.Event(), asyncio.Event()
+
+    async def other_work():
+        async with store.lock:
+            blocked.set()
+            await release.wait()
+
+    def command(text, index):
+        update = make_update(text="/system " + text, thread_id=7, message_id=index)
+        return system_prompt_cmd(update, SectorContext(ctx.application, chat_id=1))
+
+    # One load hydrates topic 7. Unrelated work holds the store lock while
+    # an earlier cold arrival and a later warm arrival compete for topic 7.
+    async with store.lock:
+        initial = asyncio.create_task(load_topic(ctx, 7))
+        unrelated = asyncio.create_task(other_work())
+        older = asyncio.create_task(command("older", 22))
+        await asyncio.sleep(0)
+    await asyncio.wait_for(blocked.wait(), 5)
+    newer = asyncio.create_task(command("newer", 23))
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(initial, unrelated, older, newer), 10)
+    fresh = await boot()
+    await load_topic(fresh, 7)
+    fresh.bind_topic(7)
+    assert fresh.chat_system_prompt == "newer"
+    assert fresh.conversation_data["processed_updates"] == [("message", 22), ("message", 23)]
+
+
+async def test_replayed_message_and_expired_callback_cannot_revive_cleared_routes(boot, make_update, recording_message):
+    first = await boot()
+    message = text_update(thread=7)
+    await run_agent(message, first, engage=False)
+    state = interaction_registry(first).add(state_for(thread_id=7, created_at=time.time()))
+    first.remember_message_route(state.message_id)
+    await persist(first)
+    await clear_cmd(make_update(text="/clear", thread_id=7, message_id=60), first)
+    second = await boot()
+    click = callback_update(callback_message(recording_message, thread_id=7), encode_callback(state.token, 0))
+    await handle_interaction_callback(click, second)
+    await run_agent(message, second, engage=False)
+    third = await boot()
+    for identifier in (state.message_id, message.message.message_id):
+        await handle_message_reaction(reaction_count_update(message_id=identifier, reactions=[("👍", 1)]), third)
+        assert third.message_route(identifier) is None
+    await load_topic(third, 7)
+    third.bind_topic(7)
+    assert third.chat_message_history == []
+
+
+async def test_poll_and_button_can_be_first_update_and_clear_is_scoped(
+    boot, recording_message, make_update, monkeypatch
+):
+    first = await boot()
+    await bind_update(first, text_update(thread=7))
+    origin = {
+        "chat_id": 1,
+        "thread_id": 7,
+        "message_id": 55,
+        "question": "Color?",
+        "options": [{"text": "A"}, {"text": "B"}],
+    }
+    first.bot_data["tracked_polls"]["our-poll"] = origin
+    registry = interaction_registry(first)
+    state = state_for(thread_id=7, created_at=time.time(), message_ids=[49, 50], source_user_id=99)
+    registry.add(state)
+    await persist(first)
+
+    second = await boot()
+    await handle_poll_answer(poll_answer_update(), second)
+    second.bind_topic(7)
+    assert find_open_poll(second) == origin
+    assert event_payload(second.chat_message_history[-1])["options"] == ["B"]
+    await handle_poll_result(poll_update(), second)
+
+    third = await boot()
+    follow_up = AsyncMock()
+    monkeypatch.setattr("sector_ai.interactions._run_follow_up", follow_up)
+    query = callback_update(callback_message(recording_message, thread_id=7), encode_callback(state.token, 0))
+    await handle_interaction_callback(query, third)
+    follow_up.assert_awaited_once()
+    assert find_open_poll(third) is None
+    await handle_poll_result(poll_update(update_id=602), third)
+    assert [event_payload(msg)["event"] for msg in third.chat_message_history] == ["poll_vote", "poll_closed"]
+
+    fourth = await boot()
+    await handle_interaction_callback(query, fourth)
+    follow_up.assert_awaited_once()
+    clear = make_update(text="/clear", thread_id=7, message_id=88)
+    clear.message.is_topic_message = True
+    await clear_cmd(clear, fourth)
+    last = await boot()
+    await handle_poll_answer(poll_answer_update(update_id=802), last)
+    await handle_interaction_callback(query, last)
+    assert last.chat_message_history == []
+    assert last.conversation_data["interaction_generation"] == 1
+    assert not last.bot_data["tracked_polls"]
+    assert interaction_registry(last).get(state.token) is None
+
+
+async def test_typed_history_and_real_artifact_delivery_survive(boot, make_update):
+    source = "<html><body>{keep} 🐈\r\n</body></html>"
+    first = await boot(source)
+    request = make_update(text="/html cat", message_id=21)
+    request.message.reply_document = AsyncMock(return_value=make_update(text=None, message_id=22).message)
+    await html_cmd(request, first)
+    tool = next(msg for msg in first.chat_message_history if isinstance(msg, ToolMessage))
+    original = tool.additional_kwargs[ARTIFACT_SOURCE]
+    assert isinstance(original, ArtifactSource)
+    assert original.source == source
+    first.chat_system_prompt = "{literal} persona"
+    first.chat_autoreply_mode = False
+    first.context_summary = "earlier summary"
+    first.chat_message_history.append(
+        HumanMessage(
+            content="media\x00",
+            additional_kwargs={
+                "telegram": {"message_id": 99, "sender": {"id": 6}},
+                "images": [{"id": "photo", "data": "anBlZw==", "width": 64, "height": 64}, {"status": "detached"}],
+                "media_pending": True,
+                "documents": [{"status": "failed", "error": "unsupported"}],
+                "audio": [{"status": "transcribed", "transcript": "hello"}],
+                "stickers": [{"file_id": "telegram-file"}],
+            },
+        )
+    )
+    await persist(first)
+    second = await boot()
+    await bind_update(second, make_update(text="follow up"))
+    assert [encode_message(m) for m in first.chat_message_history] == [
+        encode_message(m) for m in second.chat_message_history
+    ]
+    assert (second.chat_system_prompt, second.chat_autoreply_mode, second.context_summary) == (
+        "{literal} persona",
+        False,
+        "earlier summary",
+    )
+    assert (
+        reply_artifact(
+            second.chat_message_history,
+            SimpleNamespace(reply_to_message=SimpleNamespace(message_id=original.message_id)),
+        )
+        == original
+    )
+    second._context_time = first._context_time
+    for tool_history in (False, True):
+
+        def prompt(ctx):
+            return ctx.get_templated_messages(tool_history=tool_history).format_messages(USERNAME="bot", MAX_LEN=4096)
+
+        assert prompt(second) == prompt(first)
+    # An eviction must also remove its former source on disk.
+    second.chat_message_history = second.chat_message_history[-1:]
+    await persist(second)
+    last = await boot()
+    await load_topic(last, 0)
+    assert len(last.chat_message_history) == 1
+    assert last.chat_message_history[0].content == "media\x00"
+
+
+@pytest.mark.parametrize(
+    ("command", "source", "method"),
+    [
+        (code_cmd, "print('猫')", "reply_text"),
+        (code_cmd, "# " + "x" * 5000, "reply_document"),
+        (svg_cmd, SVG, "reply_photo"),
+        (svg_cmd, SVG.replace('height="20"', 'height="1"').replace('width="20"', 'width="200"'), "reply_document"),
+    ],
+)
+async def test_reply_to_retained_source_after_restart(boot, make_update, command, source, method):
+    first = await boot(source)
+    kind = command.__name__.removesuffix("_cmd")
+    request = make_update(text=f"/{kind} generate", message_id=31, thread_id=7)
+    delivered = make_update(text=None, message_id=32, thread_id=7).message
+    delivered.from_user.id = first.bot.id
+    setattr(request.message, method, AsyncMock(return_value=delivered))
+    await command(request, first)
+    getattr(request.message, method).assert_awaited_once()
+
+    second = await boot("I can revise it.")
+    reply = make_update(text="Revise this", message_id=33, thread_id=7, reply_to_message=delivered)
+    await run_agent(reply, second, force=True)
+    assert any(isinstance(m.content, str) and m.content.endswith("\n\n" + source) for m in second.bot_llm.received[-1])
+
+
+async def test_real_media_ingestion_is_not_repeated(
+    boot, make_update, make_document, make_photo, make_sticker, make_voice, make_animation
+):
+    first = await boot()
+    photo = make_photo()
+    doc = make_document(data=b"retained words")
+    inputs = [
+        ("documents", {"document": doc}),
+        ("photos", {"photos": [photo]}),
+        ("audios", {"voice": make_voice()}),
+        ("stickers", {"sticker": make_sticker()}),
+        ("animations", {"animation": make_animation()}),
+    ]
+    for index, (kind, kwargs) in enumerate(inputs):
+        update = make_update(text=None, caption="caption", message_id=40 + index, **kwargs)
+        await run_agent(update, first, engage=False, **{kind: [update.message]})
+    second = await boot()
+    await load_topic(second, 0)
+    assert [m.additional_kwargs for m in second.chat_message_history] == [
+        m.additional_kwargs for m in first.chat_message_history
+    ]
+    assert "retained words" in str(second.chat_message_history[0].additional_kwargs["documents"])
+    assert len(doc.downloads) == len(photo.downloads) == 1
+    assert second.bot_llm.call_count == 0
+
+
+async def test_completed_album_straggler_stays_silent_after_restart(boot, make_update, make_photo, monkeypatch):
+    first = await boot()
+    first.settings.album_wait = 0.01
+    tasks = []
+    first.application.create_task = lambda coro, **kwargs: tasks.append(asyncio.create_task(coro))
+
+    def photo(index):
+        update = make_update(text=None, photos=[make_photo(file_unique_id=str(index))], message_id=index, thread_id=7)
+        update.update_id = 500 + index
+        update.message.media_group_id = "album"
+        return update
+
+    first.chat_data["topics"] = {7: {"autoreply_mode": False}}
+    await asyncio.gather(
+        handle_photo(photo(12), first), handle_photo(photo(13), SectorContext(first.application, chat_id=1))
+    )
+    assert len(tasks) == 1
+    await tasks[0]
+    assert first.chat_data["topics"][7]["album_expiries"]["album"] > time.time()
+    second = await boot()
+    await handle_photo(photo(14), second)
+    assert [m.additional_kwargs.get("album_message_ids") for m in second.chat_message_history] == [[12, 13], None]
+    assert second.bot_llm.call_count == 0
+    duplicate = photo(13)
+    assert second.is_processed(duplicate)
+    monkeypatch.setattr("sector_ai.images.time", lambda: time.time() + 600)
+    third = await boot()
+    await handle_photo(duplicate, third)
+    assert not third.bot_data.get("pending_albums")
+    assert duplicate.message.photo[0].downloads == []
+    assert third.bot_llm.call_count == 0
+    # Older stores may not have saved a non-primary member's update ID;
+    # retained history must still rule out executing it again.
+    third.conversation_data.pop("processed_updates")
+    third.conversation_data.pop("ingested_messages")
+    await persist(third)
+    legacy = await boot()
+    await handle_photo(duplicate, legacy)
+    assert not legacy.bot_data.get("pending_albums")
+    assert len(legacy.chat_message_history) == 2
+
+
+async def test_compaction_and_clear_survive_and_do_not_clear_shared_context(boot, make_update, monkeypatch):
+    from sector_ai.chat_events import handle_bot_membership
+    from tests.test_additional_events import member, membership_update
+
+    first = await boot("older messages folded together")
+    await handle_bot_membership(
+        membership_update(member("member"), member("administrator", can_delete_messages=True)), first
+    )
+    await bind_update(first, text_update(thread=7))
+    first.chat_message_history.extend(HumanMessage(content=f"line {i}") for i in range(8))
+    first.settings.admin_user_ids = [99]
+    first.settings.compaction_keep_messages = 2
+    monkeypatch.setattr(first, "count_context_tokens", AsyncMock(return_value=300))
+    first.chat_autoreply_mode = False
+    await persist(first)
+    await compact_cmd(make_update(text="/compact", thread_id=7), first)
+    second = await boot()
+    await load_topic(second, 7)
+    second.bind_topic(7)
+    assert second.context_summary == "older messages folded together"
+    assert [m.content for m in second.chat_message_history] == ["line 6", "line 7"]
+    assert len(second.shared_chat_events()) == 1
+    await clear_cmd(make_update(text="/clear", thread_id=7), second)
+    third = await boot()
+    await load_topic(third, 7)
+    third.bind_topic(7)
+    assert not third.context_summary and not third.chat_message_history and not third.shared_chat_events()
+    assert third.chat_autoreply_mode is False
+    third.bind_topic(8)
+    assert len(third.shared_chat_events()) == 1
+    assert third.chat_data["bot_membership"]["permissions"]["can_delete_messages"]
+
+
+async def test_interrupted_batch_repairs_once_without_executing(boot):
+    first = await boot()
+    await bind_update(first, text_update())
+    calls = [{"id": value, "name": "send_file", "args": {}} for value in ("confirmed", "started", "queued")]
+    first.chat_message_history.extend(
+        [
+            AIMessage(content="", tool_calls=calls),
+            ToolMessage(content='{"status":"delivered"}', tool_call_id="confirmed"),
+        ]
+    )
+    first.conversation_data["started_tool_call_ids"] = ["confirmed", "started"]
+    await persist(first)
+    for _ in range(2):
+        recovered = await boot()
+        await load_topic(recovered, 0)
+        results = [(m.tool_call_id, json.loads(m.content)["status"]) for m in recovered.chat_message_history[1:]]
+        assert results == [("confirmed", "delivered"), ("started", "execution_uncertain"), ("queued", "not_executed")]
+        recovered.bot.send_message.assert_not_called()
+        assert recovered.bot_llm.call_count == 0
+
+
+async def test_unstarted_batch_has_results_even_without_a_start_marker(boot):
+    first = await boot()
+    await bind_update(first, text_update())
+    first.chat_message_history.append(
+        AIMessage(content="", tool_calls=[{"id": "pending", "name": "send_file", "args": {}}])
+    )
+    first.chat_message_history.append(HumanMessage(content="already retained event"))
+    await persist(first)
+    second = await boot()
+    await run_agent(text_update("later", message_id=11, update_id=504), second, engage=False)
+    result = second.chat_message_history[1]
+    assert result.tool_call_id == "pending"
+    assert json.loads(result.content)["status"] == "not_executed"
+    assert second.chat_message_history[2].content == "already retained event"
+    assert second.chat_message_history[-1].content == "alice: later"
+
+
+async def test_stoppoll_and_mutating_controls_deduplicate_across_restarts(boot, make_update):
+    first = await boot()
+    await bind_update(first, text_update(thread=7))
+    for identifier in ("old", "new"):
+        first.bot_data["tracked_polls"][identifier] = {
+            "chat_id": 1,
+            "thread_id": 7,
+            "message_id": 40 if identifier == "old" else 41,
+            "question": identifier,
+        }
+    await persist(first)
+    stop = make_update(text="/stoppoll", thread_id=7, message_id=51)
+    toggle = make_update(text="/autoreply", thread_id=7, message_id=52)
+    second = await boot()
+    second.bot.stop_poll.return_value = poll_update(poll_id="new").poll
+    await stop_poll_cmd(stop, second)
+    second.bot.stop_poll.assert_awaited_once_with(chat_id=1, message_id=41)
+    await autoreply_cmd(toggle, second)
+    third = await boot()
+    await stop_poll_cmd(stop, third)
+    await autoreply_cmd(toggle, third)
+    assert find_open_poll(third)["question"] == "old"
+    assert third.chat_autoreply_mode is False
+    assert event_payload(third.chat_message_history[-1])["event"] == "poll_closed"
+    third.bot.stop_poll.assert_not_awaited()
+
+
+async def test_expiry_and_cross_topic_button_eviction_survive(boot):
+    first = await boot()
+    await bind_update(first, text_update(thread=7))
+    registry = interaction_registry(first)
+    registry.max_entries = 2
+    evicted = registry.add(state_for(thread_id=7, created_at=time.time()))
+    await persist(first)
+    await bind_update(first, text_update(thread=9))
+    expired = registry.add(state_for(thread_id=9, created_at=time.time()))
+    retained = registry.add(state_for(thread_id=9, created_at=time.time()))
+    await persist(first)
+    # Only the expiry policy changes between boots. The other topic's
+    # evicted binding must already be gone, even if capacity increases.
+    expired.created_at -= 30
+    await persist(first)
+    first.settings.interaction_ttl_sec = 10
+    second = await boot()
+    registry = interaction_registry(second)
+    assert registry.get(evicted.token) is None
+    assert registry.get(expired.token) is None
+    assert registry.get(retained.token) == retained
+
+
+async def test_model_generated_delete_button_still_checks_owner(boot, make_update, recording_message):
+    model = ToolModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "offer_actions",
+                        "id": "actions",
+                        "args": {"buttons": [{"label": "Delete", "action": "delete"}]},
+                    }
+                ],
+            ),
+            AIMessage(content="Here is the answer."),
+        ]
+    )
+    first = await boot(model=model)
+    request = make_update(text="hello", message_id=75, thread_id=7)
+    await run_agent(request, first, force=True)
+    sent = first.bot.edit_message_reply_markup.await_args.kwargs
+    data = sent["reply_markup"].inline_keyboard[0][0].callback_data
+    owner = request.effective_message.from_user.id
+    message = callback_message(recording_message, message_id=sent["message_id"], thread_id=7)
+    second = await boot()
+    await handle_interaction_callback(callback_update(message, data, user_id=owner + 1), second)
+    second.bot.delete_message.assert_not_awaited()
+    await handle_interaction_callback(callback_update(message, data, user_id=owner), second)
+    second.bot.delete_message.assert_awaited_once_with(chat_id=1, message_id=sent["message_id"])
+    third = await boot()
+    await handle_interaction_callback(callback_update(message, data, user_id=owner), third)
+    third.bot.delete_message.assert_not_awaited()
+    assert event_payload(third.chat_message_history[-1])["event"] == "message_deleted"
+
+
+async def test_recovery_flushes_staged_poll_after_tool_results_once(boot, monkeypatch):
+    first = await boot()
+    await bind_update(first, text_update(thread=7))
+    origin = {"chat_id": 1, "thread_id": 7, "message_id": 123, "options": [{"text": "A"}, {"text": "B"}]}
+    first.bot_data["tracked_polls"]["our-poll"] = origin
+    first.chat_message_history.append(
+        AIMessage(content="", tool_calls=[{"id": "stop", "name": "stop_poll", "args": {}}])
+    )
+    first.conversation_data["started_tool_call_ids"] = ["stop"]
+    record_poll_closed(first, poll_update().poll, origin, defer=True)
+    await persist(first)
+    interrupted = await boot()
+    store = interrupted.bot_data["chat_store"]
+    monkeypatch.setattr(store, "_save_bindings", AsyncMock(side_effect=RuntimeError("injected during recovery")))
+    with pytest.raises(RuntimeError, match="database write failed"):
+        await handle_poll_result(poll_update(), interrupted)
+    with pytest.raises(RuntimeError, match="restart"):
+        await load_topic(interrupted, 7)
+    for _ in range(2):
+        second = await boot()
+        await handle_poll_result(poll_update(), second)
+        second.bind_topic(7)
+        request, result, event = second.chat_message_history
+        assert request.tool_calls[0]["id"] == result.tool_call_id == "stop"
+        assert event_payload(event)["event"] == "poll_closed"
+        assert second.bot_data["tracked_polls"]["our-poll"]["final_signature"]
+
+
+async def test_split_delete_claims_each_part_and_records_confirmations_before_toast(boot, recording_message):
+    first = await boot()
+    await bind_update(first, text_update(thread=7))
+    state = interaction_registry(first).add(
+        state_for(
+            thread_id=7,
+            message_id=50,
+            message_ids=[48, 49, 50],
+            created_at=time.time(),
+            source_user_id=99,
+            actions=(InteractionAction("Delete", "delete"),),
+        )
+    )
+    await persist(first)
+    message = callback_message(recording_message, thread_id=7)
+    data = encode_callback(state.token, 0)
+    original = callback_update(message, data)
+    original.update_id = 111
+    first.bot.delete_message.side_effect = [True, asyncio.CancelledError()]
+    with pytest.raises(asyncio.CancelledError):
+        await handle_interaction_callback(original, first)
+
+    second = await boot()
+    await handle_interaction_callback(original, second)
+    second.bot.delete_message.assert_not_awaited()
+    assert event_payload(second.chat_message_history[-1])["message_ids"] == [48]
+    retry = callback_update(message, data)
+    retry.update_id = 112
+    retry.callback_query.answer.side_effect = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await handle_interaction_callback(retry, second)
+    second.bot.delete_message.assert_awaited_once_with(chat_id=1, message_id=50)
+    third = await boot()
+    await handle_interaction_callback(original, third)
+    third.bot.delete_message.assert_not_awaited()
+    assert [event_payload(m)["message_ids"] for m in third.chat_message_history] == [[48], [50]]
+
+
+async def test_definitely_rejected_delete_allows_new_click_but_not_redelivery(boot, recording_message):
+    first = await boot()
+    await bind_update(first, text_update(thread=7))
+    state = interaction_registry(first).add(
+        state_for(
+            thread_id=7, message_ids=[50], actions=(InteractionAction("Delete", "delete"),), created_at=time.time()
+        )
+    )
+    await persist(first)
+    click = callback_update(callback_message(recording_message, thread_id=7), encode_callback(state.token, 0))
+    click.update_id = 120
+    first.bot.delete_message.side_effect = BadRequest("definite rejection")
+    await handle_interaction_callback(click, first)
+    second = await boot()
+    await handle_interaction_callback(click, second)
+    second.bot.delete_message.assert_not_awaited()
+    click.update_id += 1
+    await handle_interaction_callback(click, second)
+    second.bot.delete_message.assert_awaited_once_with(chat_id=1, message_id=50)
+
+
+async def test_characterize_is_durable_before_telegram_confirmation(boot, make_update):
+    first = await boot("Use short answers.")
+    first.settings.admin_user_ids = [99]
+    await run_agent(text_update(thread=7), first, engage=False)
+    command = make_update(text="/characterize concise", message_id=52, thread_id=7)
+    command.message.reply_text = AsyncMock(side_effect=asyncio.CancelledError())
+    with pytest.raises(asyncio.CancelledError):
+        await characterize_cmd(command, first)
+    second = await boot()
+    await characterize_cmd(command, second)
+    assert second.chat_system_prompt == "Use short answers."
+    assert second.chat_message_history == []
+    assert second.bot_llm.call_count == 0
+    command.message.reply_text.assert_awaited_once()
+
+
+async def test_debug_logging_does_not_emit_sqlite_parameters_or_rows(tmp_path, caplog, make_context):
+    text, media = "retained-chat-canary", "bWVkaWEtY2FuYXJ5"
+    url = f"sqlite:///{tmp_path / 'debug.db'}"
+    caplog.set_level(logging.DEBUG)
+    for logger in ("aiosqlite", "sqlalchemy.engine.Engine.sector_chat"):
+        caplog.set_level(logging.DEBUG, logger=logger)
+    await upgrade(url)
+    for writing in (True, False):
+        ctx = make_context()
+        store = ChatStore(url, 10)
+        try:
+            await store.start(ctx.bot_data)
+            await store.load(ctx, 0)
+            if writing:
+                ctx.chat_message_history.append(
+                    HumanMessage(content=text, additional_kwargs={"images": [{"data": media}]})
+                )
+                await store.save(ctx)
+            else:
+                assert ctx.chat_message_history[0].content == text
+        finally:
+            await store.engine.dispose()
+    assert text not in caplog.text
+    assert media not in caplog.text
+
+
+async def test_concurrent_topics_and_failed_write(boot, monkeypatch):
+    ctx = await boot()
+    sibling = SectorContext(ctx.application, chat_id=1)
+    await asyncio.gather(
+        run_agent(text_update(thread=7), ctx, engage=False),
+        run_agent(text_update("other", thread=8, message_id=12, update_id=502), sibling, engage=False),
+    )
+    store = ctx.bot_data["chat_store"]
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_save_bindings", AsyncMock(side_effect=RuntimeError("simulate DB failure")))
+        with pytest.raises(RuntimeError, match="database write failed"):
+            await run_agent(text_update("uncommitted", thread=7, message_id=13, update_id=503), ctx, engage=False)
+    with pytest.raises(RuntimeError, match="restart"):
+        await run_agent(text_update(thread=7), ctx, force=True)
+    fresh = await boot()
+    await load_topic(fresh, 7)
+    fresh.bind_topic(7)
+    assert [m.content for m in fresh.chat_message_history] == ["alice: original"]
+    assert not fresh.is_processed(text_update(update_id=503))
+    await load_topic(fresh, 8)
+    fresh.bind_topic(8)
+    assert fresh.chat_message_history[0].content == "alice: other"
+
+
+async def test_missing_schema_refused_and_migration_idempotent(tmp_path, make_settings):
+    url = f"sqlite:///{tmp_path / 'fresh.db'}"
+    store = ChatStore(url, 10)
+    try:
+        with pytest.raises(RuntimeError, match="sector-ai-migrate"):
+            await store.start({"settings": make_settings()})
+        await upgrade(url)
+        await upgrade(url)
+        await store.start({"settings": make_settings()})
+    finally:
+        await store.engine.dispose()
+    with pytest.raises(ValueError, match="version"):
+        unpack('{"v":2}')
+
+
+def test_migration_cli_uses_dotenv_or_environment_without_leaking_credentials(monkeypatch, tmp_path):
+    import sqlite3
+
+    from sector_ai.storage.migrate import main
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("SECTOR_AI_DATABASE_URL", raising=False)
+    with pytest.raises(SystemExit, match="Set SECTOR_AI_DATABASE_URL"):
+        main()
+    (tmp_path / ".env").write_text("SECTOR_AI_DATABASE_URL=sqlite:///chat.db\n")
+    main()
+    with sqlite3.connect("file:chat.db?mode=ro", uri=True) as conn:
+        assert conn.execute("select version_num from alembic_version").fetchone() == ("0001_chat",)
+    monkeypatch.setenv("SECTOR_AI_DATABASE_URL", "mysql://user:private@host/chat")
+    with pytest.raises(SystemExit, match="Chat database migration failed") as error:
+        main()
+    assert "private" not in str(error.value)
+
+
+async def test_managed_postgres_url_passes_tls_verification_mode_to_driver():
+    from sector_ai.storage.migrate import engine_for
+
+    engine = engine_for("postgresql://example.invalid/chat?sslmode=verify-full")
+    try:
+        _, options = engine.dialect.create_connect_args(engine.url)
+        assert options["ssl"] == "verify-full"
+        assert "sslmode" not in options
+    finally:
+        await engine.dispose()
+
+
+async def test_application_lifecycle_and_secret_safe_startup(tmp_path, make_context, make_settings, monkeypatch):
+    from sector_ai.__main__ import start_storage, stop_storage
+
+    profile = AsyncMock()
+    monkeypatch.setattr("sector_ai.__main__.schedule_bot_profile", profile)
+    url = f"sqlite:///{tmp_path / 'bot.db'}"
+    app = make_context(settings=make_settings(database_url=url)).application
+    with pytest.raises(RuntimeError, match="sector-ai-migrate"):
+        await start_storage(app)
+    await upgrade(url)
+    await start_storage(app)
+    profile.assert_awaited_once_with(app)
+    assert app.bot_data["chat_store"].bot_id == app.bot.id
+    await stop_storage(app)
+    assert "chat_store" not in app.bot_data
+    invalid = make_context(settings=make_settings(database_url="postgresql://user:private@host:private/db"))
+    with pytest.raises(RuntimeError, match="SECTOR_AI_DATABASE_URL") as error:
+        await start_storage(invalid.application)
+    assert "private" not in str(error.value)

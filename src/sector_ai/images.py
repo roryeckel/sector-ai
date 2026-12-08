@@ -26,12 +26,14 @@ import asyncio
 import base64
 import logging
 import math
+from time import time
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from . import gifs
 from .gifs import frame_interval, gif_marker, is_gif, is_trimmed_sample, record_data
 from .message_text import message_text
+from .storage.hooks import bind_update
 
 logger = logging.getLogger(__name__)
 
@@ -657,6 +659,18 @@ ALBUM_MAX_WAIT = 10.0
 ALBUM_STRAGGLER_WINDOW = 60.0
 
 
+def remember_ingested_album(context, message):
+    """Retain only the remaining straggler window, not the pending album or its timer."""
+    group = getattr(message, "media_group_id", None)
+    if not isinstance(group, str) or not context.bot_data.get("chat_store"):
+        return
+    flushed_at = context.bot_data.get("flushed_albums", {}).get((context._chat_id, group))
+    if flushed_at is not None:
+        remaining = flushed_at + ALBUM_STRAGGLER_WINDOW - asyncio.get_running_loop().time()
+        if remaining > 0:
+            context.conversation_data.setdefault("album_expiries", {})[group] = time() + remaining
+
+
 async def handle_photo(update, context) -> None:
     """Route photos into the agent, collecting an album into a single turn."""
     from . import debounce
@@ -668,6 +682,11 @@ async def handle_photo(update, context) -> None:
         await run_agent(update, context, photos=[message], debounce=True)
         return
 
+    # Hydrate before looking up or creating an album: two cold updates can
+    # arrive together while the first is awaiting SQL.
+    await bind_update(context, update)
+    if context.is_processed(update) or context.has_ingested_album_member(getattr(message, "message_id", None)):
+        return
     loop = asyncio.get_running_loop()
     chat = getattr(getattr(update, "effective_chat", None), "id", None)
     key = (chat, group)
@@ -687,7 +706,11 @@ async def handle_photo(update, context) -> None:
     flushed = context.bot_data.setdefault("flushed_albums", {})
     for stale in [item for item, at in flushed.items() if loop.time() - at > ALBUM_STRAGGLER_WINDOW]:
         del flushed[stale]
-    if key in flushed:
+    expiries = context.conversation_data.get("album_expiries", {})
+    now = time()
+    for expired in [name for name, end in expiries.items() if end <= now]:
+        del expiries[expired]
+    if key in flushed or group in expiries:
         # The album was already answered; a late photo is context, not a new
         # question. It still registers its place, so a turn already waiting
         # stores first and history keeps arrival order.
@@ -695,7 +718,6 @@ async def handle_photo(update, context) -> None:
         await run_agent(update, context, photos=[message], engage=False, debounce=True)
         return
 
-    context.bind_update(update)
     # Registered now, not after the wait, so the album keeps its place in
     # arrival order ahead of any text sent right after it.
     turn = None
@@ -730,6 +752,7 @@ async def handle_photo(update, context) -> None:
                 primary,
                 context,
                 photos=[item.effective_message for item in updates],
+                album_updates=updates,
                 debounce=True,
                 turn=turn,
             )

@@ -30,7 +30,7 @@ from .documents import document_record, load_documents
 from .errors import UserFacingError
 from .generation import closing_stream
 from .gifs import load_animations, message_animation
-from .images import describe_pending_images, image_mode, load_photos
+from .images import describe_pending_images, image_mode, load_photos, remember_ingested_album
 from .interactions import (
     clear_pending_actions,
     interaction_answered_instruction,
@@ -44,6 +44,7 @@ from .logging_utils import log_prompt, user_error_text
 from .mcp_tools import MCPRegistry
 from .prompts import agent_system_prompt
 from .stickers import sticker_record
+from .storage.hooks import bind_update, changing, persist
 from .streaming_handler import LazyReply, handle_streaming_response
 from .tools import result_content
 from .typing_indicator import typing
@@ -103,6 +104,7 @@ async def run_agent(
     system_prompt=None,
     save_ai_message=True,
     photos=None,
+    album_updates=None,
     animations=None,
     audios=None,
     documents=None,
@@ -131,7 +133,7 @@ async def run_agent(
 
         await handle_message_edit(update, context)
         return
-    context.bind_update(update)
+    await bind_update(context, update)
     if turn is None and debounce and context.settings.debounce_max_restarts > 0 and not command:
         # Synchronous, so the finally below always unregisters it. A caller
         # may register earlier to claim its place in arrival order.
@@ -157,6 +159,7 @@ async def run_agent(
             system_prompt=system_prompt,
             save_ai_message=save_ai_message,
             photos=photos,
+            album_updates=album_updates,
             animations=animations,
             audios=audios,
             documents=documents,
@@ -181,6 +184,7 @@ async def _run_turn(
     system_prompt,
     save_ai_message,
     photos,
+    album_updates,
     animations,
     audios,
     documents,
@@ -188,7 +192,12 @@ async def _run_turn(
     engage,
     interaction,
 ) -> None:
-    async with context.conversation_lock:
+    async with changing(context):
+        if ingest and context.is_processed(update):
+            return
+        if ingest and photos and getattr(update.effective_message, "media_group_id", None):
+            if context.has_ingested_album_member(getattr(update.effective_message, "message_id", None)):
+                return
         if interaction is not None and interaction.generation is not None:
             current_generation = context.conversation_data.get("interaction_generation")
             if interaction.generation != (current_generation if type(current_generation) is int else 0):
@@ -261,6 +270,8 @@ async def _run_turn(
             if turn is not None and reply_target is not None:
                 turn.reply_target = reply_target
             accepted = context.accept_update(update) if ingest else True
+            if not ingest:
+                context.observe_update(update)
             if accepted and interaction is not None:
                 reply_text = interaction.reply_text
                 if interaction.token:
@@ -275,6 +286,9 @@ async def _run_turn(
                     message_id=interaction.message_id,
                 )
             if accepted and ingest:
+                for member in album_updates or ():
+                    if member is not update:
+                        context.accept_update(member)
                 include_command = bool(command) or bool(system_prompt)
                 images = []
                 audios_records = []
@@ -368,7 +382,10 @@ async def _run_turn(
                     documents=[record for record in documents_records if record is not None] if documents else None,
                     stickers=sticker_records or None,
                 )
+                if photos:
+                    remember_ingested_album(context, message)
             debounce_turns.mark_stored(turn)
+            await persist(context)
             return {"accepted": accepted}
 
         async def engagement_node(state):
@@ -462,6 +479,7 @@ async def _run_turn(
                     additional_kwargs={"origin": f"/{command}", "telegram": {"kind": "tool_call", "at": utc_now()}},
                 )
                 context.chat_message_history.append(pending_message)
+                await persist(context)
                 return {"pending": [call]}
             return {}
 
@@ -535,6 +553,7 @@ async def _run_turn(
             needs_post_tool_check = False
             await context.ensure_reply_target()
             await describe_pending_images(context)
+            await persist(context)
             budget = await context.get_context_budget()
             messages = context.get_templated_messages(tool_history=True).format_messages(
                 **await context.get_system_template_dict()
@@ -596,6 +615,7 @@ async def _run_turn(
                     # the plain retry post its own message instead of editing it.
                     if delivered_text and save_ai_message:
                         context.save_assistant_message(delivered_text, placeholder.message)
+                        await persist(context)
                     placeholder = LazyReply(context, update.effective_message, allow_buttons=placeholder.allow_buttons)
                 return await model_node(state)
             if not complete:
@@ -643,9 +663,11 @@ async def _run_turn(
                     placeholder = LazyReply(context, update.effective_message, allow_buttons=placeholder.allow_buttons)
                 context.chat_message_history.append(response)
                 pending_message = response
+                await persist(context)
                 return {"pending": response.tool_calls, "iterations": state.get("iterations", 0) + 1}
             if delivered_text and save_ai_message:
                 context.save_assistant_message(delivered_text, placeholder.message)
+                await persist(context)
             elif (
                 not state.get("delivered")
                 and not delivered_any
@@ -708,6 +730,7 @@ async def _run_turn(
                             started.append(call["id"])
                         if tool.marks_side_effects:
                             context.conversation_data.setdefault("marked_tool_call_ids", []).append(call["id"])
+                        await persist(context)
                         try:
                             async with asyncio.timeout(tool.timeout):
                                 result = await tool.invoke(call["args"])
@@ -792,6 +815,7 @@ async def _run_turn(
                         additional_kwargs=kwargs,
                     )
                 )
+                await persist(context)
             # A tool may have staged a poll-closed event; it belongs after the
             # whole batch's tool results, never between a call and its result.
             flush_deferred_poll_events(context)
@@ -1070,10 +1094,12 @@ def _close_pending(context, message):
         logger.error("Could not find the interrupted tool transaction in history")
         return
     completed = set()
+    insert_at = start + 1
     for item in history[start + 1 :]:
         if not isinstance(item, ToolMessage):
             break
         completed.add(item.tool_call_id)
+        insert_at += 1
     interrupted = context.conversation_data.pop("interrupted_delivery", None)
     if isinstance(interrupted, dict) and not isinstance(interrupted.get("tool_call_id"), str):
         interrupted = None
@@ -1102,15 +1128,17 @@ def _close_pending(context, message):
                     "status": "not_executed",
                     "error": "Run interrupted before this tool started; no side effect occurred. Do not automatically retry.",
                 }
-            context.chat_message_history.append(
+            history.insert(
+                insert_at,
                 ToolMessage(
                     name=call["name"],
                     tool_call_id=call["id"],
                     status="error",
                     content=result_content(result, context.settings),
                     additional_kwargs={"telegram": {"kind": "tool_result", "at": utc_now()}},
-                )
+                ),
             )
+            insert_at += 1
     # An interrupted batch may have staged a poll-closed event before the
     # run was cut off; only after every call has its result may it follow.
     flush_deferred_poll_events(context)

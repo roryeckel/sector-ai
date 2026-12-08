@@ -11,6 +11,7 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
 from .chat_metadata import is_message_edit, render_metadata, render_prompt_message
 from .message_text import message_text
+from .storage.hooks import bind_update, changing, persist
 
 
 def _history_text(message: BaseMessage, render) -> str:
@@ -92,11 +93,12 @@ def record_content_command(function):
 
             await handle_message_edit(update, context)
             return
-        context.bind_update(update)
-        async with context.conversation_lock:
+        await bind_update(context, update)
+        async with changing(context):
             if not context.accept_update(update):
                 return
             context.save_user_message(update.effective_message, include_command=True)
+            await persist(context)
             return await function(update, context, *args, **kwargs)
 
     return wrapped
@@ -107,8 +109,8 @@ def scoped_control(function):
 
     @wraps(function)
     async def wrapped(update, context, *args, **kwargs):
-        context.bind_update(update)
-        async with context.conversation_lock:
+        await bind_update(context, update)
+        async with changing(context):
             return await function(update, context, *args, **kwargs)
 
     return wrapped

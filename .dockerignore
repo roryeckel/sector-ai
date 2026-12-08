@@ -5,6 +5,7 @@
 venv
 .env
 config.json
+sector-ai.db*
 tests
 docs
 scripts

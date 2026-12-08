@@ -227,6 +227,34 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
     return Settings(**overrides)
 
 
+async def start_storage(application):
+    from .storage.migrate import SchemaMismatch
+    from .storage.store import ChatStore
+
+    url = application.bot_data["settings"].database_url.get_secret_value()
+    try:
+        store = ChatStore(url, application.bot.id)
+        try:
+            await store.start(application.bot_data)
+        except BaseException:
+            await store.engine.dispose()
+            raise
+    except SchemaMismatch:
+        raise
+    except Exception as error:
+        raise RuntimeError(
+            f"Could not open the chat database ({type(error).__name__}). Check SECTOR_AI_DATABASE_URL."
+        ) from None
+    application.bot_data["chat_store"] = store
+    await schedule_bot_profile(application)
+
+
+async def stop_storage(application):
+    store = application.bot_data.pop("chat_store", None)
+    if store is not None:
+        await store.engine.dispose()
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -255,13 +283,12 @@ def main(argv: list[str] | None = None) -> None:
 
     # Create the application with custom context type
     context_types = ContextTypes(context=SectorContext)
-    application = (
+    builder = (
         Application.builder()
         .token(settings.telegram_bot_token.get_secret_value())
         .context_types(context_types)
         # Apply the command menus, descriptions and menu button alongside
         # polling, so a slow Telegram call does not delay the first update.
-        .post_init(schedule_bot_profile)
         # Photo/document uploads need more than the library's 5-second default.
         .connect_timeout(15.0)
         .read_timeout(30.0)
@@ -272,8 +299,12 @@ def main(argv: list[str] | None = None) -> None:
         # drafts and typing on their own action budget, and leave headroom in
         # the group's new-message quota for actual replies.
         .rate_limiter(OutboundRateLimiter())
-        .build()
     )
+    if settings.database_url.get_secret_value():
+        builder.post_init(start_storage).post_shutdown(stop_storage)
+    else:
+        builder.post_init(schedule_bot_profile)
+    application = builder.build()
     application.bot_data["settings"] = settings
     if registry is not None:
         application.bot_data["mcp_registry"] = registry

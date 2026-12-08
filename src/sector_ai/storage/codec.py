@@ -1,0 +1,90 @@
+"""The durable part of SectorContext. No pickle, Telegram objects or graph state."""
+
+import json
+
+from langchain_core.messages import messages_from_dict
+
+from ..artifacts import ARTIFACT_SOURCE, ArtifactSource
+
+CHAT_FIELDS = ("chat_metadata", "bot_membership", "chat_event_sequence", "svg_size")
+TOPIC_FIELDS = (
+    "system_prompt",
+    "autoreply_mode",
+    "topic_metadata",
+    "context_summary",
+    "context_compaction",
+    "artifact_compaction_pending",
+    "stored_chat_sequences",
+    "shared_events_after",
+    "clear_epoch",
+    "interaction_generation",
+    "sent_message_ids",
+    "ingested_messages",
+    "processed_updates",
+    "album_expiries",
+    # Write-ahead markers, used only to close incomplete tool groups on recovery.
+    "started_tool_call_ids",
+)
+
+
+def pack(value):
+    return json.dumps({"v": 1, "data": value}, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+
+
+def unpack(text):
+    payload = json.loads(text)
+    if payload["v"] != 1:
+        raise ValueError("Unsupported chat payload version")
+    return payload["data"]
+
+
+def encode_message(message):
+    return {"type": message.type, "data": message.model_dump(mode="json")}
+
+
+def decode_message(record):
+    kwargs = record["data"].get("additional_kwargs", {})
+    if ARTIFACT_SOURCE in kwargs:
+        kwargs[ARTIFACT_SOURCE] = ArtifactSource(**kwargs[ARTIFACT_SOURCE])
+    return messages_from_dict([record])[0]
+
+
+def encode_chat(data):
+    result = {key: data[key] for key in CHAT_FIELDS if key in data}
+    # JSON objects stringify int keys; order also matters for bounded eviction.
+    result["message_routes"] = list(data.get("message_routes", {}).items())
+    result["shared_chat_events"] = [encode_message(item) for item in data.get("shared_chat_events", ())]
+    return pack(result)
+
+
+def decode_chat(text):
+    data = unpack(text)
+    data["message_routes"] = dict(data["message_routes"])
+    data["shared_chat_events"] = [decode_message(item) for item in data["shared_chat_events"]]
+    return data
+
+
+def encode_topic(data):
+    result = {key: data[key] for key in TOPIC_FIELDS if key in data}
+    for key in ("message_edits", "reaction_count_state"):
+        if key in data:
+            result[key] = list(data[key].items())
+    # The live deferred event references the mutable poll registry entry.
+    # Rebind by poll ID rather than persisting a second copy of the origin.
+    if data.get("deferred_poll_events"):
+        result["deferred_poll_events"] = [
+            {"event": entry["event"], "source": entry["source"]} for entry in data["deferred_poll_events"]
+        ]
+    return pack(result)
+
+
+def decode_topic(text, polls):
+    data = unpack(text)
+    for key in ("message_edits", "reaction_count_state"):
+        if key in data:
+            data[key] = dict(data[key])
+    if "processed_updates" in data:
+        data["processed_updates"] = [tuple(key) for key in data["processed_updates"]]
+    for entry in data.get("deferred_poll_events", []):
+        entry["origin"] = polls.get(entry["event"]["poll_id"], {})
+    return data

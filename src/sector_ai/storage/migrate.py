@@ -1,0 +1,95 @@
+"""Installed migration command; shares the bot's URL, without requiring a Telegram token."""
+
+import asyncio
+import logging
+import os
+
+from alembic import command
+from alembic.config import Config
+from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
+from dotenv import dotenv_values
+from sqlalchemy import event
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import create_async_engine
+
+
+class SchemaMismatch(RuntimeError):
+    pass
+
+
+def config():
+    cfg = Config()
+    cfg.set_main_option("script_location", "sector_ai.storage:migrations")
+    return cfg
+
+
+def engine_for(value):
+    url = make_url(value)
+    if url.drivername in {"sqlite", "postgresql"}:
+        url = url.set(drivername={"sqlite": "sqlite+aiosqlite", "postgresql": "postgresql+asyncpg"}[url.drivername])
+    if url.drivername not in {"sqlite+aiosqlite", "postgresql+asyncpg"}:
+        raise ValueError("Use a SQLite or PostgreSQL URL in SECTOR_AI_DATABASE_URL.")
+    if url.drivername == "postgresql+asyncpg" and "sslmode" in url.query:
+        # PostgreSQL providers supply libpq-style URLs; asyncpg names this
+        # keyword "ssl" when SQLAlchemy passes connection options separately.
+        mode = url.query["sslmode"]
+        url = url.difference_update_query(["sslmode"]).update_query_dict({"ssl": mode})
+    # Even with hidden bind parameters, SQLAlchemy DEBUG logs fetched rows
+    # and aiosqlite DEBUG logs the worker calls including their arguments.
+    loggers = ["sqlalchemy.engine.Engine.sector_chat"]
+    if url.get_backend_name() == "sqlite":
+        loggers.append("aiosqlite")
+    for name in loggers:
+        logger = logging.getLogger(name)
+        logger.setLevel(max(logger.level, logging.WARNING))
+    engine = create_async_engine(url, logging_name="sector_chat", hide_parameters=True, pool_pre_ping=True)
+    if url.get_backend_name() == "sqlite":
+        # sqlite3's legacy mode autocommits DDL and does not begin on SELECT.
+        # Let SQLAlchemy own BEGIN so a partially applied migration rolls back.
+        @event.listens_for(engine.sync_engine, "connect")
+        def disable_legacy_begin(connection, _):
+            connection.isolation_level = None
+
+        @event.listens_for(engine.sync_engine, "begin")
+        def begin(connection):
+            connection.exec_driver_sql("BEGIN")
+
+    return engine
+
+
+def check_schema(connection):
+    heads = MigrationContext.configure(connection).get_current_heads()
+    if set(heads) != set(ScriptDirectory.from_config(config()).get_heads()):
+        raise SchemaMismatch("Chat database schema mismatch. Run sector-ai-migrate with the configured database URL.")
+
+
+async def upgrade(url):
+    engine = engine_for(url)
+    try:
+        async with engine.begin() as conn:
+
+            def migrate(connection):
+                cfg = config()
+                cfg.attributes["connection"] = connection
+                command.upgrade(cfg, "head")
+
+            await conn.run_sync(migrate)
+    finally:
+        await engine.dispose()
+
+
+def configured_url():
+    url = os.environ.get("SECTOR_AI_DATABASE_URL", dotenv_values(".env").get("SECTOR_AI_DATABASE_URL"))
+    if not url:
+        raise SystemExit("Set SECTOR_AI_DATABASE_URL before running sector-ai-migrate.")
+    return url
+
+
+def main():
+    try:
+        asyncio.run(upgrade(configured_url()))
+    except Exception as error:
+        raise SystemExit(
+            f"Chat database migration failed ({type(error).__name__}); check the URL and database."
+        ) from None

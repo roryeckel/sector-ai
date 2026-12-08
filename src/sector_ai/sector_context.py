@@ -200,22 +200,34 @@ class SectorContext(CallbackContext):
         # The debounced turn this context is running, if any.
         self._turn = None
 
-    def bind_update(self, update) -> None:
+    @staticmethod
+    def update_topic(update) -> int:
         message = update.effective_message
         # Replies in ordinary supergroups carry a thread ID too, naming the
         # reply chain. Only a forum (or private-chat) topic is a conversation.
         thread = getattr(message, "message_thread_id", None)
-        self.bind_topic(thread if getattr(message, "is_topic_message", False) is True else None)
-        chat = getattr(update, "effective_chat", None) or getattr(update.effective_message, "chat", None)
+        return thread if type(thread) is int and getattr(message, "is_topic_message", False) is True else 0
+
+    def bind_update(self, update) -> None:
+        self.bind_topic(self.update_topic(update))
+        self._observe_chat_labels(update)
+
+    def _observe_chat_labels(self, update) -> None:
+        message = getattr(update, "effective_message", None)
+        chat = getattr(update, "effective_chat", None) or getattr(message, "chat", None)
         self.bind_chat(chat)
-        new_title = text_value(getattr(update.effective_message, "new_chat_title", None))
+        new_title = text_value(getattr(message, "new_chat_title", None))
         if new_title:
             self.chat_data.setdefault("chat_metadata", {})["title"] = new_title
+
+    def observe_update(self, update) -> None:
+        """Publish observed metadata only after a handler accepts this update."""
+        self._observe_chat_labels(update)
         if not is_message_edit(update):
             # An edit of a message sent before /clear must not recreate a route
             # that /clear removed. An applied correction remains findable in
             # history; an unstored, textless edit changes nothing.
-            self.remember_message_route(getattr(message, "message_id", None))
+            self.remember_message_route(getattr(getattr(update, "effective_message", None), "message_id", None))
 
     def bind_chat(self, chat) -> None:
         """Record observed chat labels, including for updates without a message."""
@@ -232,8 +244,7 @@ class SectorContext(CallbackContext):
         """Remember which conversation saw a message, for reaction updates.
 
         Reaction updates name a chat and message but no forum topic. The route
-        is recorded when a message is first seen, stored or sent. Bounded and
-        process-local like the transcript it serves.
+        is recorded when a message is first seen, stored or sent.
         """
         if type(message_id) is not int:
             return
@@ -599,19 +610,22 @@ class SectorContext(CallbackContext):
         )
         self._enforce_history_cap()
 
-    def save_message_deleted(self, message_ids) -> None:
+    def save_message_deleted(self, message_ids, *, replace_last=False) -> None:
         """Record that the bot's own messages were deleted by a button press."""
         identifiers = [value for value in message_ids if type(value) is int]
         if not identifiers:
             return
-        self.chat_message_history.append(
-            HumanMessage(
-                name="telegram_event",
-                content="Telegram event (observed data): "
-                + json.dumps({"event": "message_deleted", "message_ids": identifiers}, ensure_ascii=False),
-                additional_kwargs={"telegram": {"kind": "chat_event", "at": utc_now()}},
-            )
+        event = HumanMessage(
+            name="telegram_event",
+            content="Telegram event (observed data): "
+            + json.dumps({"event": "message_deleted", "message_ids": identifiers}, ensure_ascii=False),
+            additional_kwargs={"telegram": {"kind": "chat_event", "at": utc_now()}},
         )
+        if replace_last:
+            # The delete handler holds the topic lock for the whole split reply.
+            self.chat_message_history[-1] = event
+        else:
+            self.chat_message_history.append(event)
         self._enforce_history_cap()
 
     def mark_media_answered(self, message_ids) -> None:
@@ -657,6 +671,14 @@ class SectorContext(CallbackContext):
         key = self._update_key(update)
         return key is not None and key in self.conversation_data.get("processed_updates", [])
 
+    def has_ingested_album_member(self, message_id) -> bool:
+        if type(message_id) is not int:
+            return False
+        return message_id in self.conversation_data.get("ingested_messages", ()) or any(
+            message_id in item.additional_kwargs.get("album_message_ids", ())
+            for item in self.conversation_data.get("message_history", ())
+        )
+
     def remember_sent(self, message) -> None:
         """Record a message the bot sent, independent of retained history."""
         identifier = getattr(message, "message_id", None)
@@ -674,13 +696,13 @@ class SectorContext(CallbackContext):
     def accept_update(self, update) -> bool:
         """Deduplicate known Telegram updates, including ones with uncertain sends."""
         key = self._update_key(update)
-        if key is None:
-            return True
-        seen = self.conversation_data.setdefault("processed_updates", [])
-        if key in seen:
-            return False
-        seen.append(key)
-        del seen[:-512]
+        if key is not None:
+            seen = self.conversation_data.setdefault("processed_updates", [])
+            if key in seen:
+                return False
+            seen.append(key)
+            del seen[:-512]
+        self.observe_update(update)
         return True
 
     # Settings
@@ -785,6 +807,9 @@ class SectorContext(CallbackContext):
             self.conversation_data.pop(key, None)
         # Buttons from before a clear must not repopulate the emptied conversation.
         self.conversation_data["interaction_generation"] = self.conversation_data.get("interaction_generation", 0) + 1
+        registry = self.bot_data.get("interaction_registry")
+        if registry is not None:
+            registry.clear_topic(self._chat_id, self._message_thread_id)
         self.conversation_data["shared_events_after"] = self.chat_data.get("chat_event_sequence", 0)
         # A monotonic marker lets a reaction that arrived before this clear
         # detect it after waiting for the conversation lock. Ordinary history

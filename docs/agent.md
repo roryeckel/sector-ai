@@ -42,8 +42,8 @@ the PNG. Confirmed SVG, HTML, and `/code` deliveries keep full source verbatim
 on the recent transcript entry. A direct reply to
 the delivered Telegram message includes that source in the model request if it
 fits alongside the rest of the prompt. Ordinary prompts use bounded excerpts.
-There is no artifact database: when history is cleared, compacted past the
-entry, or lost on restart, the bot no longer has the full source. Compaction and
+Full source follows its retained history entry, including across restarts with
+SQL persistence. Clearing or compacting past it removes it. Compaction and
 history limits keep tool call/result groups together. Completed tool batches
 and `/code` deliveries can trigger compaction. Full source also counts toward a
 one-million-character cap per conversation, enforced as each artifact is
@@ -102,8 +102,8 @@ topic has its own. A stored prompt is plain text: braces in it are literal
 (only `{USERNAME}` and `{MAX_LEN}` are substituted), so a prompt containing
 JSON or code cannot break every later turn.
 `/clear` resets the current conversation's transcript, summary, tool context
-and system prompt, in that topic only. All history is lost when the process
-exits, as before this uplift.
+and system prompt, in that topic only. Without `SECTOR_AI_DATABASE_URL`, history
+is lost when the process exits. See [SQL persistence](../README.md#optional-sql-persistence).
 
 `/usage` lists each model and workload separately. Its cache hit rate counts
 only requests whose backend reported cache use, and says "no cache data" when
@@ -148,12 +148,12 @@ an earlier response. There are no URL buttons.
 The callback data is `sector:<random token>:<index>`. The token is generated
 with `secrets`, never derived from a chat, user, message or prompt, and the
 whole value stays under Telegram's 64-byte limit. The token maps, in a
-process-local registry in `bot_data`, to the stored chat, forum topic, message
+bounded registry in `bot_data` (restored when SQL is enabled), to the stored chat, forum topic, message
 and action list. `SECTOR_AI_INTERACTION_TTL_SEC` (default 86400, capped at
 172800 because Telegram hides callbacks older than about 48 hours) expires an
 entry and `SECTOR_AI_INTERACTION_MAX` (default 512) evicts the oldest entry at
-the cap. The registry is not persisted: after a restart, old buttons expire
-with the "These buttons expired. Ask again." alert. A callback cannot choose
+the cap. Without SQL, restarting expires old buttons; with SQL, the original
+expiry still applies. A callback cannot choose
 a different action index or prompt; it is rejected if its message's chat,
 forum topic, message ID or `/clear` generation differs from the stored state.
 The interaction handler is registered before the `/models` callback, so the
@@ -166,8 +166,10 @@ does not run a follow-up twice. Presses share a per-user, per-chat cooldown
 Every follow-up action removes the clicked keyboard before running, so one
 button press cannot chain indefinitely. `delete` is allowed only for the user
 who asked for the reply that carries the buttons, removes every recorded part
-of a split reply, and records a `message_deleted` observed event. Its toast
-reports success or failure; a failed delete leaves the state for a later try.
+of a split reply, and records the confirmed message IDs before answering the
+click. With SQL enabled, each part is claimed before the delete request, so
+a restart cannot repeat a deletion whose outcome is unknown. A new click can
+retry parts Telegram definitively rejected or that the bot never attempted.
 
 `more` and `again` run a real follow-up agent turn through the normal graph,
 with the conversation lock, retained chat/topic history, tools, streaming and
@@ -290,8 +292,8 @@ records the snapshot. Bookkeeping after
 Telegram confirmed a close never turns the receipt into a failure.
 Results and votes go only to the
 originating conversation and do not automatically close other polls. Repeated
-updates are deduplicated by update ID. The process-local registry retains the most recent 512
-polls; restart/eviction loses that routing. `/clear` unregisters polls for the
+updates are deduplicated by update ID. The registry retains the most recent 512
+polls; eviction loses that routing, as does restarting without SQL. `/clear` unregisters polls for the
 cleared conversation and discards any staged poll event, so later votes or
 results cannot repopulate its history.
 The Bot API has no method to fetch votes that were not delivered as updates,
@@ -314,8 +316,8 @@ bots, so observation is inherently per-chat and incomplete. Reaction updates
 carry no forum-topic ID, so the bot routes them by the conversation that saw the
 target message, keeps at most 2048 such routes per chat, and drops a reaction whose
 target is neither routed nor retained in message history rather than guessing a
-topic. Routes and retained history are process-local, so reactions to messages
-seen before a restart are dropped; most short command replies are sent outside
+topic. SQL restores routes and retained history; without SQL, reactions to messages
+seen before a restart are dropped. Most short command replies are sent outside
 the retained transcript and are likewise unroutable. `/clear` forgets that
 conversation's routes so later reactions cannot repopulate it. There is no
 backfill for reactions made while the bot was offline or before it became an

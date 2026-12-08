@@ -31,6 +31,7 @@ from .poll_tracking import (
 )
 from .sector_context import SectorContext
 from .stickers import sticker_record
+from .storage.hooks import bind_update, changing, load_topic
 
 logger = logging.getLogger(__name__)
 
@@ -213,7 +214,7 @@ def _record_edit_version(context, message_id: int, version: dict) -> None:
 
 async def handle_edited_message(update, context):
     """Apply an edit; if it changes a message the bot is still silently working on, restart that turn."""
-    context.bind_update(update)
+    await bind_update(context, update)
     message = update.effective_message
     message_id = getattr(message, "message_id", None)
     limit = context.settings.debounce_max_restarts
@@ -439,8 +440,9 @@ async def handle_poll_answer(update, context):
     if origin is None:
         return
     target = SectorContext(context.application, chat_id=origin["chat_id"])
+    await load_topic(target, origin.get("thread_id") or 0)
     target.bind_topic(origin.get("thread_id") or 0)
-    async with target.conversation_lock:
+    async with changing(target):
         if registry.get(answer.poll_id) is not origin:
             return  # /clear or bounded registry eviction while waiting.
         if not target.accept_update(update):
@@ -567,8 +569,9 @@ async def handle_poll_result(update, context):
     if origin is None:
         return
     target = SectorContext(context.application, chat_id=origin["chat_id"])
+    await load_topic(target, origin["thread_id"])
     target.bind_topic(origin["thread_id"])
-    async with target.conversation_lock:
+    async with changing(target):
         if registry.get(poll.id) is not origin:
             return  # /clear or bounded registry eviction while waiting.
         if not target.accept_update(update):
@@ -822,8 +825,16 @@ async def handle_message_reaction(update, context):
     if type(message_id) is not int:
         return
     target = SectorContext(context.application, chat_id=chat_id)
+    await load_topic(target, 0)
     target.bind_chat(chat)
     route = target.message_route(message_id)
+    store = target.bot_data.get("chat_store")
+    if route is None and store is not None:
+        route = await store.route(chat_id, message_id)
+    if route is not None and store is not None:
+        await load_topic(target, route)
+        # Recheck against loaded state: /clear could have run during the SQL lookup.
+        route = target.message_route(message_id)
     if route is None:
         # Guessing would put a forum reaction in the root conversation.
         logger.debug("Ignoring reaction for message %s with no retained route", message_id)
@@ -834,7 +845,7 @@ async def handle_message_reaction(update, context):
     epoch = target.conversation_data.get("clear_epoch", 0)
     sequence = getattr(update, "update_id", None)
     sequence = sequence if type(sequence) is int else -1
-    async with target.conversation_lock:
+    async with changing(target):
         # /clear takes this lock and bumps the epoch. A reaction that looked
         # routable before the wait must not repopulate a conversation cleared
         # in the meantime. Ordinary trimming or route eviction does not bump it.

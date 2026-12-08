@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest, NetworkError, TelegramError
 
+from .storage.hooks import bind_update, changing, persist
+
 logger = logging.getLogger(__name__)
 
 CALLBACK_PREFIX = "sector:"
@@ -78,6 +80,9 @@ class InteractionState:
     reply_text: str | None = None
     generation: int = 0
     used: bool = False
+    # None until Delete is claimed. An ID is removed before sending the
+    # request and put back only if Telegram definitively rejected it.
+    delete_remaining_ids: list[int] | None = None
 
 
 @dataclass(frozen=True)
@@ -428,6 +433,16 @@ class InteractionRegistry:
     def __len__(self) -> int:
         return len(self._states)
 
+    def delivered_states(self):
+        """Only keyboards bound to an actual Telegram delivery can survive restart."""
+        self.prune()
+        return [state for state in self._states.values() if type(state.message_id) is int]
+
+    def clear_topic(self, chat_id, topic_id):
+        for state in list(self._states.values()):
+            if state.chat_id == chat_id and (state.message_thread_id or 0) == topic_id:
+                self.discard(state.token)
+
 
 def interaction_registry(context) -> InteractionRegistry:
     """The application-wide registry, created from settings on first use."""
@@ -585,43 +600,51 @@ async def _answer(query, text: str | None = None, *, alert: bool = False) -> Non
         logger.debug("Could not answer interaction callback: %s", error)
 
 
-async def _delete_message(query, context, registry, state) -> None:
-    message = _query_message(query)
-    identifiers = list(state.message_ids)
-    if not identifiers:
-        message_id = state.message_id if type(state.message_id) is int else getattr(message, "message_id", None)
-        identifiers = [message_id] if type(message_id) is int else []
+async def _delete_message(update, context, registry, state) -> None:
+    query = update.callback_query
     deleted_ids = []
-    for message_id in identifiers:
-        try:
-            await context.bot.delete_message(chat_id=state.chat_id, message_id=message_id)
-        except BadRequest as error:
-            logger.info("Interaction message %s could not be deleted: %s", message_id, error)
-        except NetworkError as error:
-            logger.warning("Deleting interaction message %s was uncertain: %s", message_id, error)
-        except TelegramError as error:
-            logger.warning("Interaction message %s deletion failed: %s", message_id, error)
+    async with changing(context):
+        # A clear, expiry or another action may have won while we waited.
+        if registry.get(state.token) is not state or state.used:
+            await _answer(query, EXPIRED_TEXT, alert=True)
+            return
+        if type(getattr(update, "update_id", None)) is int:
+            if not context.accept_update(update):
+                await _answer(query)
+                return
         else:
-            deleted_ids.append(message_id)
-    if deleted_ids:
-        registry.discard(state.token)
-    await _answer(
-        query,
-        DELETED_TEXT if deleted_ids else DELETE_FAILED_TEXT,
-        alert=not deleted_ids,
-    )
-    if deleted_ids:
-        # Record under the same lock every other history event uses, after the
-        # toast, so a tool transaction cannot be split by this message.
-        try:
-            async with context.conversation_lock:
-                current_generation = context.conversation_data.get("interaction_generation")
-                if state.generation != (current_generation if type(current_generation) is int else 0):
-                    logger.info("Not recording a delete from before the conversation was cleared")
-                    return
-                context.save_message_deleted(deleted_ids)
-        except Exception:
-            logger.exception("Recording a deleted interaction reply failed")
+            context.observe_update(update)
+        if state.delete_remaining_ids is None:
+            identifiers = list(state.message_ids)
+            if not identifiers:
+                identifier = getattr(_query_message(query), "message_id", None)
+                identifiers = [identifier] if type(identifier) is int else []
+            state.delete_remaining_ids = identifiers
+        remaining = state.delete_remaining_ids
+        for message_id in remaining.copy():
+            remaining.remove(message_id)
+            # Commit both the click and this part's claim before contacting Telegram.
+            await persist(context)
+            try:
+                await context.bot.delete_message(chat_id=state.chat_id, message_id=message_id)
+            except BadRequest as error:
+                remaining.append(message_id)
+                logger.info("Interaction message %s could not be deleted: %s", message_id, error)
+            except NetworkError as error:
+                logger.warning("Deleting interaction message %s was uncertain: %s", message_id, error)
+            except TelegramError as error:
+                remaining.append(message_id)
+                logger.warning("Interaction message %s deletion failed: %s", message_id, error)
+            else:
+                deleted_ids.append(message_id)
+                context.save_message_deleted(deleted_ids, replace_last=len(deleted_ids) > 1)
+            await persist(context)
+        if not remaining and deleted_ids:
+            registry.discard(state.token)
+        elif set(remaining) == set(state.message_ids or [state.message_id]):
+            # Every request definitely failed: the original buttons remain usable.
+            state.delete_remaining_ids = None
+    await _answer(query, DELETED_TEXT if deleted_ids else DELETE_FAILED_TEXT, alert=not deleted_ids)
 
 
 async def _remove_keyboard(query) -> None:
@@ -687,7 +710,7 @@ async def handle_interaction_callback(update, context) -> None:
         return
     # The topic-specific conversation data (including its /clear generation)
     # only exists after the update is bound.
-    context.bind_update(update)
+    await bind_update(context, update)
     parsed = parse_callback(getattr(query, "data", None))
     if parsed is None:
         await _answer(query, EXPIRED_TEXT, alert=True)
@@ -710,6 +733,9 @@ async def handle_interaction_callback(update, context) -> None:
         await _answer(query, EXPIRED_TEXT, alert=True)
         return
     action = state.actions[index]
+    if state.delete_remaining_ids is not None and action.action != "delete":
+        await _answer(query, EXPIRED_TEXT, alert=True)
+        return
     if action.action not in ALLOWED_ACTIONS:
         await _answer(query, EXPIRED_TEXT, alert=True)
         return
@@ -729,15 +755,12 @@ async def handle_interaction_callback(update, context) -> None:
         if not registry.allow_click(state.chat_id, clicker, context.settings.interaction_cooldown_sec):
             await _answer(query, "Please wait a moment before pressing another button.", alert=True)
             return
-        if action.action != "delete":
-            # One-shot: the row is removed best-effort, and the state is consumed
-            # even if that edit fails.
-            state.used = True
         if action.action == "delete":
-            # Deletion is one quick API call and its toast is the result, so it
-            # is answered with the outcome rather than a placeholder.
-            await _delete_message(query, context, registry, state)
+            await _delete_message(update, context, registry, state)
             return
+        context.observe_update(update)
+        state.used = True
+        await persist(context, buttons_only=True)
         await _answer(query)
         await _remove_keyboard(query)
         try:

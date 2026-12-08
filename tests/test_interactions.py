@@ -858,9 +858,9 @@ async def test_delete_records_its_event_under_the_conversation_lock(make_context
     locked = []
     original = context.save_message_deleted
 
-    def save(identifiers):
+    def save(identifiers, **kwargs):
         locked.append(context.conversation_lock.locked())
-        original(identifiers)
+        original(identifiers, **kwargs)
 
     context.save_message_deleted = save
 

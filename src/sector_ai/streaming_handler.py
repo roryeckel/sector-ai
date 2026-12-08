@@ -21,6 +21,7 @@ from .logging_utils import user_error_text
 from .message_text import message_text
 from .retry import MAX_FINAL_RETRY_AFTER, MAX_RETRY_AFTER, retry_after_seconds, retry_on_network_error
 from .sector_context import SectorContext
+from .storage.hooks import persist
 from .telegram_format import render_chunks, render_preview, telegram_entities
 from .usage import record_usage, trace_finish_reason, usage_details
 
@@ -214,6 +215,9 @@ class LazyReply:
             return False
         prepared.record_messages(self.part_messages or [target])
         prepared.record_reply_text(text)
+        # Keep the binding even if Telegram accepts the edit but the process
+        # never gets its response. No draft is committed here.
+        await persist(self.context, buttons_only=True)
         try:
             await self.context.bot.edit_message_reply_markup(
                 chat_id=self.chat_id,
@@ -224,6 +228,7 @@ class LazyReply:
             # A definite rejection (PTB derives BadRequest from NetworkError).
             logger.warning("Could not attach reply buttons: %s", error)
             self._discard_markup()
+            await persist(self.context, buttons_only=True)
             return False
         except NetworkError as error:
             # Telegram may have applied the edit before the connection failed.
@@ -236,6 +241,7 @@ class LazyReply:
             # delivered reply into a failed one.
             logger.warning("Could not attach reply buttons: %s", error)
             self._discard_markup()
+            await persist(self.context, buttons_only=True)
             return False
         return True
 
