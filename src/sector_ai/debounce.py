@@ -35,8 +35,9 @@ class Turn:
     sender_id: int | None
     sequence: int = 0
     restarts: int = 0
-    #: The turn decided to answer (or was told to).
-    engaged: bool = False
+    #: True once an answer is promised; False for explicit context-only turns.
+    #: None lets the engagement decision consider the current message.
+    engaged: bool | None = None
     #: The turn started a Telegram write or a tool; it can no longer be cancelled.
     committed: bool = False
     #: A newer message took over; this turn only records its message.
@@ -47,6 +48,8 @@ class Turn:
     #: It stores its own message. An edit restart does not: the edit handler
     #: has already written the edited text into history.
     ingests: bool = True
+    #: Most recent applied update for an edit replacement waiting to run.
+    latest_edit: object | None = field(default=None, repr=False)
     clear_epoch: int = 0
     task: asyncio.Task | None = field(default=None, repr=False)
     #: Older turns this one took over.
@@ -55,7 +58,12 @@ class Turn:
     #: turn stores these versions instead of the originals.
     edits: dict = field(default_factory=dict, repr=False)
     edit_versions: dict = field(default_factory=dict, repr=False)
+    #: On ingestion these are the edits to acknowledge with the stored input;
+    #: on an edit replacement they are corrections still waiting to commit.
     edit_updates: list = field(default_factory=list, repr=False)
+    #: Unchanged snapshots waiting for a running turn's lock. An intervening
+    #: edit cannot decide whether to cancel the answer until its watermark commits or is withdrawn.
+    pending_watermarks: dict[asyncio.Event, tuple[int, str, int]] = field(default_factory=dict, repr=False)
     #: The media message this turn's user replied to, if any. Carried across
     #: takeovers and edit restarts so compaction cannot lose it.
     reply_target: object | None = field(default=None, repr=False)

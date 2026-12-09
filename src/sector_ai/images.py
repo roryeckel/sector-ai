@@ -112,14 +112,20 @@ def photo_records(messages, max_side: int) -> list[dict]:
     return records
 
 
-async def load_photos(messages, settings) -> list[dict]:
+def _decoded_size(encoded: str) -> int:
+    """Size of our base64-encoded bytes without making another copy."""
+    return len(encoded) // 4 * 3 - encoded.count("=", -2)
+
+
+async def load_photos(messages, settings, *, previous=(), retained=()) -> list[dict]:
     """Download the chosen rendition of every photo, recording failures in place.
 
     The whole call is bounded by ``gifs.MEDIA_LOAD_TIMEOUT``, so a stalled download
     cannot hold the conversation lock indefinitely; unfinished records are
     marked failed, never left looking attached. One record is produced per
     message that has a photo, even when the bound cuts the batch short, so an
-    album keeps its shape.
+    album keeps its shape. ``retained`` contains siblings outside this batch
+    whose attached bytes already count toward the album limit.
     """
     mode = image_mode(settings)
     sizes = []
@@ -129,7 +135,10 @@ async def load_photos(messages, settings) -> list[dict]:
             continue
         sizes.append(size)
     records = [image_record(size) for size in sizes]
-    total = 0
+    # An edit may replace one member during an album download. Budget the
+    # current order from scratch, reusing the unchanged renditions.
+    reusable = {record["id"]: record for record in previous if record.get("id")}
+    total = sum(_decoded_size(data) for sibling in retained for data in record_data(sibling))
     try:
         async with asyncio.timeout(gifs.MEDIA_LOAD_TIMEOUT):
             for record, size in zip(records, sizes, strict=True):
@@ -142,6 +151,19 @@ async def load_photos(messages, settings) -> list[dict]:
                     continue
                 if total + declared > MAX_ALBUM_BYTES:
                     record.update(status="failed", error="album larger than 20 MB")
+                    continue
+                old = reusable.get(record.get("id"), {})
+                encoded = old.get("data")
+                if encoded:
+                    byte_count = _decoded_size(encoded)
+                    if total + byte_count > MAX_ALBUM_BYTES:
+                        record.update(status="failed", error="too large")
+                    else:
+                        record["data"] = encoded
+                        total += byte_count
+                    continue
+                if old.get("error") in {"download failed", "empty download", "media load timed out"}:
+                    record.update(status="failed", error=old["error"])
                     continue
                 try:
                     file = await size.get_file(read_timeout=30, connect_timeout=30)
@@ -179,12 +201,21 @@ def with_images(message, images: list[dict]):
 
 
 def media_markers(images: list[dict]) -> list[str]:
-    """One stable text line per photo or GIF, numbered within its own kind."""
-    photos = [image for image in images if not is_gif(image)]
-    animations = [image for image in images if is_gif(image)]
-    return photo_markers(photos) + [
-        gif_marker(image, number, len(animations)) for number, image in enumerate(animations, 1)
-    ]
+    """Render each member in order, numbering photos and GIFs within their own kind."""
+    photos = [image for image in images if not is_gif(image) and image.get("type") != "non_image"]
+    photo_lines = iter(photo_markers(photos))
+    gif_total = sum(is_gif(image) for image in images)
+    gif_number = 0
+    lines = []
+    for image in images:
+        if is_gif(image):
+            gif_number += 1
+            lines.append(gif_marker(image, gif_number, gif_total))
+        elif image.get("type") == "non_image":
+            lines.append("[album member: non-image media]")
+        else:
+            lines.append(next(photo_lines))
+    return lines
 
 
 def photo_markers(images: list[dict]) -> list[str]:
@@ -714,10 +745,10 @@ async def handle_photo(update, context) -> None:
         del expiries[expired]
     if key in flushed or group in expiries:
         # The album was already answered; a late photo is context, not a new
-        # question. It still registers its place, so a turn already waiting
-        # stores first and history keeps arrival order.
+        # question. Register its turn now; re-entering topic admission would
+        # let a queued reaction pass before the message has a pending route.
         logger.info("A photo arrived after its album was answered; storing it as context")
-        await run_agent(update, context, photos=[message], engage=False, debounce=True)
+        await run_agent(update, context, photos=[message], engage=False, debounce=True, topic_bound=True)
         return
 
     # Registered now, not after the wait, so the album keeps its place in

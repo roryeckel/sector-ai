@@ -27,6 +27,7 @@ from .chat_metadata import (
     actor_metadata,
     context_message,
     context_messages,
+    edit_text_and_digest,
     is_message_edit,
     message_metadata,
     render_prompt_message,
@@ -88,6 +89,7 @@ class PendingMessage:
     ready: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
     accepted_epoch: int | None = None
     discarded: bool = False
+    edit_version: dict | None = None
 
 
 class _SummaryOutputLimit(RuntimeError):
@@ -270,11 +272,23 @@ class SectorContext(CallbackContext):
                 pending.pop(message_id).ready.set()
 
     def pending_topic_messages(self):
-        return [
+        messages = [
             item
             for item in self.chat_data.get("pending_message_routes", {}).values()
             if item.topic == self._message_thread_id
         ]
+        return messages + self.conversation_data.get("waiting_edits", [])
+
+    @contextmanager
+    def waiting_edit(self, update, version):
+        """Include an edit waiting outside the lock in a subsequent /clear's arrival snapshot."""
+        waiting = self.conversation_data.setdefault("waiting_edits", [])
+        pending = PendingMessage(update, self._message_thread_id, None, edit_version=version)
+        waiting.append(pending)
+        try:
+            yield
+        finally:
+            waiting.remove(pending)
 
     def remember_message_route(self, message_id) -> None:
         """Remember which conversation saw a message, for reaction updates.
@@ -493,12 +507,12 @@ class SectorContext(CallbackContext):
         self._enforce_history_cap()
 
     def make_user_message(
-        self, message, *, include_command=False, album=None, audios=None, documents=None, stickers=None
+        self, message, *, include_command=False, album=None, images=None, audios=None, documents=None, stickers=None
     ):
-        """Build the transcript entry; ``album`` lists every message whose photo belongs to it.
+        """Build the transcript entry; ``album`` lists its Telegram members in order.
 
-        Photos and GIFs are recorded as metadata only. Ingestion replaces the
-        records with downloaded ones; other callers just need the markers.
+        Ingestion passes the final ordered image records. Other callers only
+        need metadata markers.
         Voice/audio records arrive already transcribed (or marked unavailable);
         when none are passed, a metadata-only record with an explicit "not
         transcribed yet" status is derived, so a marker is never silently
@@ -513,10 +527,16 @@ class SectorContext(CallbackContext):
         text = message.text or getattr(message, "caption", None) or ""
         if not isinstance(text, str):
             text = ""
-        images = photo_records(album if album is not None else [message], self.settings.image_max_side)
-        animation = animation_record(message)
-        if animation is not None:
-            images.append(animation)
+        if not images:
+            images = []
+            for member in album or [message]:
+                photos = photo_records([member], self.settings.image_max_side)
+                if photos:
+                    images.extend(photos)
+                elif animation := animation_record(member):
+                    images.append(animation)
+                elif album and len(album) > 1:
+                    images.append({"type": "non_image"})
         if stickers is None:
             derived_sticker = sticker_record(message)
             sticker_records = [derived_sticker] if derived_sticker else []
@@ -559,7 +579,7 @@ class SectorContext(CallbackContext):
         additional_kwargs = {"telegram": message_metadata(message)}
         album_ids = [item.message_id for item in album or [] if type(getattr(item, "message_id", None)) is int]
         if len(album_ids) > 1:
-            # Every item of an album, in photo order, so an edit of any of them
+            # Every item of an album, in member order, so an edit of any of them
             # can be matched to this entry. Kept out of the "telegram" envelope:
             # it is internal routing, not something the model should read.
             additional_kwargs["album_message_ids"] = album_ids
@@ -753,6 +773,17 @@ class SectorContext(CallbackContext):
         self.observe_update(update)
         return True
 
+    def record_edit_version(self, message_id: int, version: dict) -> None:
+        """Keep a bounded ordering receipt, without retaining the edited text."""
+        versions = self.conversation_data.setdefault("message_edits", {})
+        previous = versions.get(message_id)
+        if previous and (version["at"], version["sequence"]) < (previous["at"], previous["sequence"]):
+            return
+        versions.pop(message_id, None)
+        versions[message_id] = {key: version[key] for key in ("at", "sequence", "digest")}
+        while len(versions) > 512:
+            versions.pop(next(iter(versions)))
+
     # Settings
 
     @property
@@ -838,13 +869,22 @@ class SectorContext(CallbackContext):
         # An album can be collecting, or a turn checking relevance, outside
         # the lock. Retire only arrivals preceding the clear, in its own commit.
         for pending in self.pending_topic_messages() if pending_before_clear is None else pending_before_clear:
+            if pending.discarded:
+                continue
             pending.discarded = True
             pending.ready.set()
             self._mark_processed(pending.update)
+            message_id = pending.update.effective_message.message_id
+            if pending.edit_version is not None:
+                self.record_edit_version(message_id, pending.edit_version)
             if pending.turn is not None:
                 for edit in pending.turn.edit_updates:
-                    if edit.effective_message.message_id == pending.update.effective_message.message_id:
+                    if edit.effective_message.message_id == message_id:
                         self._mark_processed(edit)
+                if not pending.turn.stored and message_id in pending.turn.edit_versions:
+                    self.record_edit_version(message_id, pending.turn.edit_versions[message_id])
+        # Keep edit ordering receipts alongside processed update IDs: a
+        # delayed intermediate snapshot must not recreate cleared content.
         for key in (
             "message_history",
             "context_summary",
@@ -856,7 +896,6 @@ class SectorContext(CallbackContext):
             "started_tool_call_ids",
             "interrupted_delivery",
             "ingested_messages",
-            "message_edits",
             "reaction_count_state",
             "deferred_poll_events",
             "turn_system_suffix",
@@ -2034,8 +2073,9 @@ class SectorContext(CallbackContext):
             album_ids = item.additional_kwargs.get("album_message_ids") or []
             images = message_images(item)
             if identifier in album_ids:
-                position = album_ids.index(identifier)
-                return position < len(images) and bool(record_data(images[position]))
+                # Older entries can be missing a non-image member's slot. None
+                # of their remaining images can be safely attributed by index.
+                return len(album_ids) == len(images) and bool(record_data(images[album_ids.index(identifier)]))
             if metadata.get("message_id") == identifier:
                 return any(record_data(image) for image in images)
         return False
@@ -2069,6 +2109,12 @@ class SectorContext(CallbackContext):
             # The real entry exists but could not be refreshed; inserting a
             # second copy would duplicate the same message ID.
             return False
+        receipt = self.conversation_data.get("message_edits", {}).get(identifier)
+        if receipt:
+            # The target can be evicted while a reply quoting its old version waits.
+            _, quoted_digest = edit_text_and_digest(reply)
+            if quoted_digest != receipt["digest"]:
+                return False
         event = self.make_user_message(reply, include_command=True)
         if event is None:
             return False
@@ -2099,8 +2145,8 @@ class SectorContext(CallbackContext):
         so this is the one case where a detached file can be restored without
         an extra tool.
         """
-        from .gifs import load_animations, message_animation, record_data
-        from .images import image_mode, load_photos, message_images, with_images
+        from .gifs import load_animations, message_animation
+        from .images import load_photos, message_photos
 
         identifier = getattr(reply, "message_id", None)
         if type(identifier) is not int:
@@ -2110,41 +2156,39 @@ class SectorContext(CallbackContext):
             metadata = item.additional_kwargs.get("telegram") or {}
             if metadata.get("kind") == "chat_event":
                 continue
-            album_ids = item.additional_kwargs.get("album_message_ids") or []
-            if metadata.get("message_id") != identifier and identifier not in album_ids:
+            member_ids = item.additional_kwargs.get("album_message_ids") or [metadata.get("message_id")]
+            if identifier not in member_ids:
                 continue
             images = message_images(item)
-            if not images:
+            if len(images) != len(member_ids):
                 return False
-            # Judge only the exact replied-to member. A failed sibling must not
-            # force a download or replace this member's usable description.
-            if identifier in album_ids and len(album_ids) == len(images):
-                positions = [album_ids.index(identifier)]
-            else:
-                positions = list(range(len(images)))
-            target_images = [images[position] for position in positions if position < len(images)]
-            if not target_images:
+            position = member_ids.index(identifier)
+            target = images[position]
+            animation = message_animation(reply)
+            quoted = [animation] if animation is not None else message_photos(reply)
+            if not quoted or target.get("type") == "non_image" or is_gif(target) != (animation is not None):
                 return False
-            if any(image.get("description") or record_data(image) for image in target_images):
-                # Attached pixels or a text description are already usable.
+            # The reply can predate a media edit. Match any quoted rendition:
+            # a different image_max_side at restart can select another size of
+            # the same photo. Older records without either ID can only match by kind.
+            stored_id = target.get("id") or target.get("file_id")
+            if stored_id and not any(
+                stored_id in (getattr(media, "file_unique_id", None), getattr(media, "file_id", None))
+                for media in quoted
+            ):
+                return False
+            if target.get("description") or record_data(target):
                 return True
-            refresh = any(not record_data(image) for image in target_images)
-            if not refresh:
-                return False
-            if message_animation(reply) is not None:
+            if animation is not None:
                 records = await load_animations([reply], self.settings, image_mode(self.settings))
             else:
-                records = await load_photos([reply], self.settings)
+                siblings = images[:position] + images[position + 1 :]
+                records = await load_photos([reply], self.settings, retained=siblings)
             if not records or not any(record_data(record) for record in records):
                 # A failed/off-mode refresh must not overwrite a usable still or
                 # description with an empty failure marker.
                 return False
-            if len(images) > 1 and identifier in album_ids:
-                position = album_ids.index(identifier)
-                if position >= len(images):
-                    return False
-                records = [*images[:position], *records, *images[position + 1 :]]
-            updated = with_images(item, records)
+            updated = with_images(item, [*images[:position], *records, *images[position + 1 :]])
             updated.additional_kwargs["media_pending"] = True
             history[index] = updated
             self.conversation_data.pop("token_count", None)
@@ -2170,14 +2214,13 @@ class SectorContext(CallbackContext):
             message,
             include_command=include_command,
             album=album,
+            images=images,
             audios=audios,
             documents=documents,
             stickers=stickers,
         )
         if event is None:
             return False
-        if images:
-            event = with_images(event, images)
         seen = self.conversation_data.setdefault("ingested_messages", [])
         message_id = getattr(message, "message_id", None)
         for item in album or [message]:
@@ -2195,6 +2238,9 @@ class SectorContext(CallbackContext):
             # putting chat text or pixels in the journal.
             media = []
             for image in images:
+                if image.get("type") == "non_image":
+                    media.append("non-image album member")
+                    continue
                 kind = "gif" if is_gif(image) else "photo"
                 size = f"{image.get('width')}x{image.get('height')}"
                 frames = len(record_data(image))

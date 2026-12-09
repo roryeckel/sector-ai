@@ -98,7 +98,7 @@ class ChatStore:
         self.engine = engine_for(url)
         self.bot_id = bot_id
         self.lock = asyncio.Lock()
-        self.topic_admission = defaultdict(asyncio.Lock)
+        self.chat_admission = defaultdict(asyncio.Lock)
         self.chats = {}
         self.topics = {}
         self.binding_rows = {}
@@ -149,9 +149,10 @@ class ChatStore:
         """Hydrate before binding update metadata or registering a debounced turn."""
         chat = context._chat_id
         key = chat, topic
-        # All arrivals pass this FIFO gate, including warm ones: a newly
-        # hydrated topic may still have earlier handlers waiting to enter.
-        async with self.topic_admission[key]:
+        # A reaction names only the chat and message. Its root-topic load must
+        # not overtake a cold message handler before that handler can register
+        # the message's pending route. Only hydration uses this per-chat gate.
+        async with self.chat_admission[chat]:
             self.check()
             if key in self.topics:
                 return

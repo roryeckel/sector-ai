@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from telegram.error import BadRequest
+from telegram.error import BadRequest, NetworkError
 
 from sector_ai.admin import clear_cmd, compact_cmd, system_prompt_cmd
 from sector_ai.agent import run_agent
@@ -26,6 +26,7 @@ from sector_ai.chat_events import (
     handle_poll_result,
     record_poll_closed,
 )
+from sector_ai.chat_metadata import render_metadata
 from sector_ai.coding import code_cmd, html_cmd, svg_cmd
 from sector_ai.images import handle_photo, load_photos
 from sector_ai.interactions import (
@@ -109,12 +110,21 @@ async def test_clear_discards_earlier_album_even_on_redelivery(boot, make_update
     original = topic_photo(25, 101, "A", "old caption", album="collecting")
     await handle_photo(original, first)
     edit = topic_photo(25, 102, "A", "corrected caption", album="collecting", edited=True)
+    unchanged = topic_photo(25, 104, "A", "corrected caption", album="collecting", edited=True)
+    late = topic_photo(25, 103, "A", "@testbot stale question", album="collecting", edited=True)
+    for snapshot in (edit, unchanged, late):
+        snapshot.edited_message.edit_date = original.message.date
     await handle_edited_message(edit, SectorContext(first.application, chat_id=1))
     await clear_cmd(make_update(text="/clear", message_id=27, thread_id=7), SectorContext(first.application, chat_id=1))
+    # The original turn still exists, but cannot ingest after the clear.
+    # Its unchanged snapshot must advance the durable receipt directly.
+    await handle_edited_message(unchanged, SectorContext(first.application, chat_id=1))
     await asyncio.wait_for(held.pop(), 5)
     fresh = await boot()
     await handle_photo(original, fresh)
+    assert fresh.is_processed(unchanged)
     await handle_edited_message(edit, fresh)
+    await handle_edited_message(late, fresh)
     assert not fresh.bot_data.get("pending_albums")
     assert not fresh.chat_message_history
     assert fresh.message_route(25) is None
@@ -231,6 +241,269 @@ async def test_photo_replaced_during_download_commits_matching_bytes_and_receipt
     assert image["id"] == "C" and image["data"] == "Qw=="
 
 
+@pytest.mark.parametrize(
+    ("texts", "answers", "queue_behind_usage"),
+    [
+        (["@testbot corrected question"], True, False),
+        (["Spelling correction", "@testbot corrected question"], True, False),
+        (["@testbot earlier mention", "No longer a question"], False, False),
+        (["Spelling correction", "@testbot corrected question"], True, True),
+        (["@testbot earlier mention", "No longer a question"], False, True),
+    ],
+)
+async def test_edit_during_ingestion_commit_answers_only_the_new_mention(
+    boot, make_update, monkeypatch, texts, answers, queue_behind_usage
+):
+    from sector_ai.__main__ import handle_message
+    from sector_ai.admin import usage_cmd
+
+    ctx = await boot("Answer to the corrected question.")
+    ctx.settings.debounce_max_restarts = 1
+    ctx.settings.admin_user_ids = [99]
+    ctx.settings.agent_tools_enabled = False
+    monkeypatch.setattr("sector_ai.agent.should_respond", AsyncMock(return_value=False))
+    store = ctx.bot_data["chat_store"]
+    original = make_update(text="Just a note.", message_id=25, thread_id=7)
+    original.update_id = 100
+    edits = []
+    for index, text in enumerate(texts, 101):
+        edit = make_update(text=text, message_id=25, thread_id=7)
+        edit.update_id = index
+        edit.message.edit_date = original.message.date
+        edit.edited_message, edit.message = edit.message, None
+        edits.append(edit)
+
+    writing, release = asyncio.Event(), asyncio.Event()
+    save_bindings = store._save_bindings
+
+    async def delayed(*args, **kwargs):
+        writing.set()
+        await release.wait()
+        return await save_bindings(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_save_bindings", delayed)
+    storing = asyncio.create_task(handle_message(original, ctx))
+    await asyncio.wait_for(writing.wait(), 5)
+
+    def submit_edit(edit):
+        return asyncio.create_task(handle_edited_message(edit, SectorContext(ctx.application, chat_id=1)))
+
+    editing = [submit_edit(edits[0])]
+    await asyncio.sleep(0)
+    usage_release = asyncio.Event()
+    if queue_behind_usage:
+        # /usage queues after the first edit's correction but before its
+        # replacement takes the lock. Later corrections queue behind that turn.
+        usage_entered = asyncio.Event()
+
+        async def slow_reply(*args, **kwargs):
+            usage_entered.set()
+            await usage_release.wait()
+
+        usage = make_update(text="/usage", message_id=26, thread_id=7)
+        usage.message.reply_text = slow_reply
+        editing.append(asyncio.create_task(usage_cmd(usage, SectorContext(ctx.application, chat_id=1))))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.wait_for(usage_entered.wait(), 5)
+    # A redelivery of the earlier edit must not become the replacement's trigger.
+    for edit in [*edits[1:], edits[0]]:
+        editing.append(submit_edit(edit))
+        await asyncio.sleep(0)
+    if queue_behind_usage:
+        # 104 repeats the content of 102; 103 arrives out of order, in the
+        # same Telegram second. It must not replace 102 as the reply trigger.
+        for sequence, text in [(104, texts[-1]), (103, "@testbot stale question")]:
+            snapshot = make_update(text=text, message_id=25, thread_id=7)
+            snapshot.update_id = sequence
+            snapshot.message.edit_date = original.message.date
+            snapshot.edited_message, snapshot.message = snapshot.message, None
+            editing.append(submit_edit(snapshot))
+            await asyncio.sleep(0)
+    usage_release.set()
+    release.set()
+    await asyncio.wait_for(asyncio.gather(storing, *editing), 10)
+
+    assert not original.effective_message.calls_to("reply_text")
+    assert not any(edit.effective_message.calls_to("reply_text") for edit in edits[:-1])
+    assert len(edits[-1].effective_message.calls_to("reply_text")) == int(answers)
+    assert bool(ctx.bot_llm.received) == answers
+    assert all(any(texts[-1] in str(message.content) for message in call) for call in ctx.bot_llm.received)
+    fresh = await boot()
+    await bind_update(fresh, original)
+    assert all(fresh.is_processed(edit) for edit in edits)
+    if queue_behind_usage:
+        assert fresh.conversation_data["message_edits"][25]["sequence"] == 104
+    for edit in edits:
+        await handle_edited_message(edit, fresh)
+    assert fresh.bot_llm.call_count == 0
+    assert fresh.chat_message_history[0].content == f"testuser: {texts[-1]}"
+    assert sum(message.name == "telegram_event" for message in fresh.chat_message_history) == len(edits)
+
+
+@pytest.mark.parametrize("clear_first", [True, False])
+async def test_waiting_edit_replacement_respects_clear_order(boot, make_update, clear_first):
+    from sector_ai.debounce import register
+
+    ctx = await boot()
+    ctx.settings.debounce_max_restarts = 1
+    await run_agent(text_update(thread=7), ctx, engage=False)
+    first = text_update("@testbot first edit", thread=7, edited=True, update_id=502)
+    await handle_edited_message(first, ctx)
+    replacement = register(first, ctx, edited=True, restarts=1)
+    last = text_update("@testbot latest edit", thread=7, edited=True, update_id=503)
+    clear = make_update(text="/clear", thread_id=7, message_id=12)
+    clearing = clear_cmd(clear, SectorContext(ctx.application, chat_id=1))
+    editing = handle_edited_message(last, SectorContext(ctx.application, chat_id=1))
+    async with ctx.conversation_lock:
+        tasks = [asyncio.create_task(run_agent(first, ctx, edited=True, ingest=False, turn=replacement, engage=True))]
+        await asyncio.sleep(0)
+        for handler in (clearing, editing) if clear_first else (editing, clearing):
+            tasks.append(asyncio.create_task(handler))
+            await asyncio.sleep(0)
+    await asyncio.wait_for(asyncio.gather(*tasks), 5)
+
+    assert ctx.bot_llm.call_count == 0
+    fresh = await boot()
+    await bind_update(fresh, last)
+    assert all(fresh.is_processed(update) for update in (first, last, clear))
+    if clear_first:
+        (event,) = fresh.chat_message_history
+        assert event_payload(event)["new_content"] == "@testbot latest edit"
+    else:
+        assert fresh.chat_message_history == []
+
+
+async def test_edit_during_straggler_ingestion_commit_stays_silent(boot, topic_photo, monkeypatch):
+    ctx = await boot("One album reply.", "Unexpected second reply.")
+    ctx.settings.debounce_max_restarts = 2
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.album_wait = 0
+    ctx.settings.vision_model = ""
+    tasks = []
+    ctx.application.create_task = lambda coro, **kw: tasks.append(coro)
+    first = topic_photo(25, 101, "A", "@testbot first photo", album="answered")
+    await handle_photo(first, ctx)
+    await asyncio.wait_for(tasks.pop(), 5)
+    assert len(first.effective_message.calls_to("reply_text")) == 1
+    calls_before = ctx.bot_llm.call_count
+
+    late = topic_photo(26, 102, "B", "late photo", album="answered")
+    edit = topic_photo(26, 103, "B", "@testbot corrected caption", album="answered", edited=True)
+    writing, release = asyncio.Event(), asyncio.Event()
+    store = ctx.bot_data["chat_store"]
+    save_bindings = store._save_bindings
+
+    async def delayed(*args, **kwargs):
+        writing.set()
+        await release.wait()
+        return await save_bindings(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_save_bindings", delayed)
+    storing = asyncio.create_task(handle_photo(late, ctx))
+    await asyncio.wait_for(writing.wait(), 5)
+    editing = asyncio.create_task(handle_edited_message(edit, SectorContext(ctx.application, chat_id=1)))
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(storing, editing), 10)
+
+    assert ctx.bot_llm.call_count == calls_before
+    assert not late.effective_message.shown() and not edit.effective_message.shown()
+    fresh = await boot()
+    await handle_edited_message(edit, fresh)
+    assert fresh.is_processed(edit) and fresh.bot_llm.call_count == 0
+    assert any(message.content == "testuser: @testbot corrected caption" for message in fresh.chat_message_history)
+
+
+@pytest.mark.parametrize("during_download", [False, True])
+async def test_queued_photo_replaced_by_document_extracts_latest_file_once(
+    boot, make_update, make_photo, make_document, monkeypatch, during_download
+):
+    ctx = await boot()
+    ctx.settings.default_model_vision = True
+    photo = make_photo()
+    original = make_update(text=None, photos=[photo], message_id=25, thread_id=7)
+    original.update_id = 101
+    await bind_update(ctx, original)
+    ctx.chat_autoreply_mode = False
+    document = make_document(data=b"replacement contents", file_name="notes.txt")
+    edit = make_update(text=None, document=document, message_id=25, thread_id=7)
+    edit.update_id = 102
+    edit.edited_message, edit.message = edit.message, None
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def download(messages, settings):
+        started.set()
+        await release.wait()
+        return await load_photos(messages, settings)
+
+    monkeypatch.setattr("sector_ai.agent.load_photos", download)
+    async with ctx.conversation_lock:
+        storing = asyncio.create_task(handle_photo(original, ctx))
+        await asyncio.sleep(0)
+        if not during_download:
+            await asyncio.wait_for(handle_edited_message(edit, SectorContext(ctx.application, chat_id=1)), 5)
+    if during_download:
+        await asyncio.wait_for(started.wait(), 5)
+        await handle_edited_message(edit, SectorContext(ctx.application, chat_id=1))
+    release.set()
+    await asyncio.wait_for(storing, 5)
+
+    fresh = await boot()
+    await handle_photo(original, fresh)
+    await handle_edited_message(edit, fresh)
+    (saved,) = fresh.chat_message_history
+    assert fresh.is_processed(original) and fresh.is_processed(edit)
+    assert not saved.additional_kwargs.get("images")
+    (record,) = saved.additional_kwargs["documents"]
+    assert record["status"] == "extracted" and record["text"] == "replacement contents"
+    assert len(photo.downloads) == int(during_download)
+    assert len(document.downloads) == 1
+
+
+async def test_album_replacement_reuses_sibling_download_and_rechecks_byte_budget(boot, topic_photo, monkeypatch):
+    ctx = await boot()
+    ctx.settings.album_wait = 0
+    ctx.settings.default_model_vision = True
+    tasks = []
+    ctx.application.create_task = lambda coro, **kw: tasks.append(coro)
+    first = topic_photo(25, 101, "A", album="edited")
+    second = topic_photo(26, 102, "BC", album="edited")
+    edit = topic_photo(25, 103, "XYZ", album="edited", edited=True)
+    for message in (first.effective_message, second.effective_message, edit.effective_message):
+        message.photo[0].file_size = 0  # Telegram did not declare the sizes.
+    monkeypatch.setattr("sector_ai.images.MAX_ALBUM_BYTES", 4)
+    await handle_photo(first, ctx)
+    await handle_photo(second, SectorContext(ctx.application, chat_id=1))
+    ctx.chat_autoreply_mode = False
+
+    # The original pass fits (1+2). While it fetches the second member, the
+    # first becomes 3 bytes. The unchanged second member no longer fits.
+    sibling = second.effective_message.photo[0]
+    get_file = sibling.get_file
+
+    async def fetch_after_edit(**kwargs):
+        await handle_edited_message(edit, SectorContext(ctx.application, chat_id=1))
+        return await get_file(**kwargs)
+
+    sibling.get_file = fetch_after_edit
+    await asyncio.wait_for(tasks.pop(), 5)
+    sibling.get_file = get_file
+    fresh = await boot()
+    await handle_edited_message(edit, fresh)
+    (saved,) = fresh.chat_message_history
+    replaced, kept = saved.additional_kwargs["images"]
+    assert replaced["id"] == "XYZ" and replaced["data"] == "WFla"
+    assert kept["id"] == "BC" and "data" not in kept and kept["status"] == "failed"
+    assert len(sibling.downloads) == len(edit.effective_message.photo[0].downloads) == 1
+    assert fresh.is_processed(edit)
+    # Replying to the over-budget member must not restore the same pixels
+    # alongside the replacement that exhausted the album's budget.
+    assert not await fresh.refresh_replied_media(second.effective_message)
+    assert not fresh.media_available(26)
+
+
 @pytest.mark.parametrize("restarts", [0, 2])
 async def test_album_keeps_only_caption_added_to_second_photo_before_flush(boot, topic_photo, restarts):
     ctx = await boot()
@@ -255,6 +528,107 @@ async def test_album_keeps_only_caption_added_to_second_photo_before_flush(boot,
     assert [item["id"] for item in saved.additional_kwargs["images"]] == ["A", "B"]
 
 
+@pytest.fixture
+def queue_album_with_video(topic_photo, make_update):
+    async def queue(ctx, *, replace_both=False):
+        ctx.settings.default_model_vision = True
+        ctx.settings.album_wait = 0
+        held = []
+        ctx.application.create_task = lambda coro, **kw: held.append(coro)
+        first = topic_photo(25, 101, "A", album="revised")
+        second = topic_photo(26, 102, "B", album="revised")
+        await handle_photo(first, ctx)
+        await handle_photo(second, ctx)
+        ctx.chat_autoreply_mode = False
+        for identifier in [25, 26] if replace_both else [25]:
+            video = make_update(text=None, message_id=identifier, thread_id=7)
+            video.message.video = SimpleNamespace(file_unique_id=f"video-{identifier}")
+            video.message.media_group_id = "revised"
+            video.update_id = identifier + 100
+            video.edited_message, video.message = video.message, None
+            await handle_edited_message(video, ctx)
+        return first, second, held.pop()
+
+    return queue
+
+
+@pytest.mark.parametrize("replace_both", [False, True])
+async def test_captionless_album_video_keeps_its_member_slot_in_memory(
+    make_context, queue_album_with_video, replace_both
+):
+    ctx = make_context()
+    first, _, flush = await queue_album_with_video(ctx, replace_both=replace_both)
+    await asyncio.wait_for(flush, 5)
+    (saved,) = ctx.chat_message_history
+    assert saved.additional_kwargs["album_message_ids"] == [25, 26]
+    video, sibling = saved.additional_kwargs["images"]
+    assert video == {"type": "non_image"}
+    assert not ctx.media_available(25)
+    assert not await ctx.refresh_replied_media(first.effective_message)
+    assert not first.effective_message.photo[0].downloads
+    assert ctx.media_available(26) == (not replace_both)
+    rendered = render_metadata(saved).content
+    if replace_both:
+        assert sibling == video
+        assert "[photo" not in rendered
+    else:
+        assert sibling["id"] == "B" and sibling["data"] == "Qg=="
+        assert "[album member: non-image media]\n[photo, 1280x960: attached]" in rendered
+
+
+async def test_cold_sibling_edit_after_queued_photo_becomes_video(boot, topic_photo, queue_album_with_video):
+    ctx = await boot()
+    first, _, flush = await queue_album_with_video(ctx)
+    await asyncio.wait_for(flush, 5)
+    fresh = await boot()
+    await bind_update(fresh, first)
+    assert not fresh.media_available(25) and fresh.media_available(26)
+
+    edit = topic_photo(26, 150, "C", album="revised", edited=True)
+    await handle_edited_message(edit, fresh)
+    restarted = await boot()
+    await handle_edited_message(edit, restarted)
+    saved, correction = restarted.chat_message_history
+    assert event_payload(correction)["message_id"] == 26
+    assert saved.additional_kwargs["album_message_ids"] == [25, 26]
+    video, sibling = saved.additional_kwargs["images"]
+    assert video == {"type": "non_image"}
+    assert sibling["id"] == "C" and sibling["data"] == "Qw=="
+    assert not restarted.media_available(25) and restarted.media_available(26)
+    assert len(edit.effective_message.photo[0].downloads) == 1
+
+
+async def test_queued_reply_cannot_restore_album_photo_from_before_edit(
+    boot, topic_photo, make_update, queue_album_with_video
+):
+    from sector_ai.__main__ import handle_message
+
+    ctx = await boot("One reply.")
+    ctx.settings.debounce_max_restarts = 2
+    ctx.settings.agent_tools_enabled = False
+    _, second, flush = await queue_album_with_video(ctx)
+    ctx.chat_autoreply_mode = True
+    reply = make_update(text="@testbot describe this", message_id=27, thread_id=7, reply_to_message=second.message)
+    reply.update_id = 149
+    answering = asyncio.create_task(handle_message(reply, SectorContext(ctx.application, chat_id=1)))
+    await asyncio.sleep(0)  # The reply quotes B and is waiting for the album.
+    edit = topic_photo(26, 150, "C", album="revised", edited=True)
+    edit.effective_message.photo[0].get_file = AsyncMock(side_effect=NetworkError("download interrupted"))
+    await handle_edited_message(edit, ctx)
+    await asyncio.wait_for(asyncio.gather(flush, answering), 5)
+    edit.effective_message.photo[0].get_file.assert_awaited_once()
+
+    restarted = await boot()
+    await handle_edited_message(edit, restarted)
+    saved = restarted.chat_message_history[0]
+    assert saved.additional_kwargs["album_message_ids"] == [25, 26]
+    video, photo = saved.additional_kwargs["images"]
+    assert video == {"type": "non_image"}
+    assert photo["id"] == "C" and photo["status"] == "failed" and "data" not in photo
+    assert restarted.is_processed(edit) and not second.message.photo[0].downloads
+    assert reply.message.shown() == ["One reply."]
+
+
 async def test_silent_ingestion_then_cold_edit_deduplicates_and_isolates_topics(boot):
     first = await boot()
     await run_agent(text_update(thread=7), first, engage=False)
@@ -274,6 +648,108 @@ async def test_silent_ingestion_then_cold_edit_deduplicates_and_isolates_topics(
     await load_topic(third, 9)
     third.bind_topic(9)
     assert [m.content for m in third.chat_message_history] == ["alice: sibling"]
+
+
+async def test_cold_photo_to_document_edit_replaces_pixels_with_extracted_text(
+    boot, topic_photo, make_document, make_update
+):
+    first = await boot()
+    first.settings.default_model_vision = True
+    original = topic_photo(25, 101, "A", "old photo")
+    await bind_update(first, original)
+    first.chat_autoreply_mode = False
+    await handle_photo(original, first)
+    assert first.chat_message_history[0].additional_kwargs["images"][0]["data"] == "QQ=="
+
+    document = make_document(data=b"replacement contents", file_name="notes.txt")
+    edit = make_update(text=None, document=document, message_id=25, thread_id=7)
+    edit.update_id = 102
+    edit.edited_message, edit.message = edit.message, None
+    second = await boot()
+    await handle_edited_message(edit, second)
+
+    third = await boot()
+    await handle_edited_message(edit, third)
+    saved, correction = third.chat_message_history
+    assert "images" not in saved.additional_kwargs and "media_pending" not in saved.additional_kwargs
+    (record,) = saved.additional_kwargs["documents"]
+    assert record["status"] == "extracted" and record["text"] == "replacement contents"
+    assert event_payload(correction)["document_replaced"] and third.is_processed(edit)
+    assert len(document.downloads) == 1
+
+    # Editing the same message back into a photo must also remove the old text.
+    back = topic_photo(25, 103, "B", edited=True)
+    await handle_edited_message(back, third)
+    saved = third.chat_message_history[0]
+    assert "documents" not in saved.additional_kwargs
+    assert saved.additional_kwargs["images"][0]["data"] == "Qg=="
+
+
+@pytest.mark.parametrize("reported_size", [0, 2])
+async def test_cold_album_edit_budgets_replacement_against_retained_siblings(
+    boot, topic_photo, monkeypatch, reported_size
+):
+    first = await boot()
+    first.settings.album_wait = 0
+    first.settings.default_model_vision = True
+    monkeypatch.setattr("sector_ai.images.MAX_PHOTO_BYTES", 2)
+    monkeypatch.setattr("sector_ai.images.MAX_ALBUM_BYTES", 4)
+    held = []
+    first.application.create_task = lambda coro, **kw: held.append(coro)
+    for message_id, data in enumerate(("A", "B", "CC"), 25):
+        member = topic_photo(message_id, 100 + message_id, data, "album" if message_id == 25 else None, album="g")
+        member.effective_message.photo[0].file_size = len(data)
+        await handle_photo(member, first)
+    first.chat_autoreply_mode = False
+    await asyncio.wait_for(held.pop(), 5)
+    original_images = first.chat_message_history[0].additional_kwargs["images"]
+    assert all(image.get("data") for image in original_images)
+
+    edit = topic_photo(26, 200, "DD", album="g", edited=True)
+    edited_size = edit.effective_message.photo[0]
+    edited_size.file_size = reported_size
+    second = await boot()
+    await handle_edited_message(edit, second)
+
+    third = await boot()
+    await handle_edited_message(edit, third)
+    saved, correction = third.chat_message_history
+    left, replaced, right = saved.additional_kwargs["images"]
+    assert (left, right) == (original_images[0], original_images[2])
+    assert replaced["id"] == "DD" and replaced["status"] == "failed" and "data" not in replaced
+    assert saved.additional_kwargs["album_message_ids"] == [25, 26, 27]
+    assert event_payload(correction)["photo_replaced"] and third.is_processed(edit)
+    assert len(edited_size.downloads) == int(not reported_size)
+
+
+async def test_cold_album_photo_to_video_keeps_sibling_in_its_slot(boot, topic_photo, make_update):
+    first = await boot()
+    first.settings.default_model_vision = True
+    first.settings.album_wait = 0
+    held = []
+    first.application.create_task = lambda coro, **kw: held.append(coro)
+    await handle_photo(topic_photo(25, 101, "A", album="g"), first)
+    await handle_photo(topic_photo(26, 102, "B", "album caption", album="g"), first)
+    first.chat_autoreply_mode = False
+    await asyncio.wait_for(held.pop(), 5)
+
+    video = make_update(text=None, message_id=25, thread_id=7)
+    video.message.media_group_id = "g"
+    video.message.video = SimpleNamespace(file_unique_id="video")
+    video.update_id = 103
+    video.edited_message, video.message = video.message, None
+    await handle_edited_message(video, await boot())
+
+    next_edit = topic_photo(26, 104, "C", "updated caption", album="g", edited=True)
+    third = await boot()
+    await handle_edited_message(next_edit, third)
+    saved = third.chat_message_history[0]
+    assert saved.additional_kwargs["album_message_ids"] == [25, 26]
+    non_image, sibling = saved.additional_kwargs["images"]
+    assert non_image == {"type": "non_image"}
+    assert sibling["id"] == "C" and sibling["data"] == "Qw=="
+    assert saved.content == "testuser: updated caption"
+    assert third.is_processed(video) and third.is_processed(next_edit)
 
 
 async def test_cold_reaction_uses_retained_album_index_and_ignores_stale_counts(boot):
@@ -362,7 +838,7 @@ async def test_cold_edit_cannot_pass_a_later_clear(boot, make_update):
     second = await boot()
     edit = text_update("corrected before clear", thread=7, edited=True, update_id=503)
     clear = make_update(text="/clear", thread_id=7, message_id=30)
-    async with second.bot_data["chat_store"].topic_admission[1, 7]:
+    async with second.bot_data["chat_store"].chat_admission[1]:
         editing = asyncio.create_task(handle_edited_message(edit, second))
         clearing = asyncio.create_task(clear_cmd(clear, SectorContext(second.application, chat_id=1)))
         await asyncio.sleep(0)
@@ -403,32 +879,80 @@ async def test_multiple_queued_edits_commit_with_the_winning_version(boot):
     ctx = await boot()
     ctx.settings.debounce_max_restarts = 2
     original = text_update(thread=7)
-    older = text_update("first correction", edited=True, thread=7, update_id=502)
-    newer = text_update("latest correction", edited=True, thread=7, update_id=503)
+    older = text_update("first correction", edited=True, thread=7, update_id=101)
+    newer = text_update("latest correction", edited=True, thread=7, update_id=102)
+    unchanged = text_update("latest correction", edited=True, thread=7, update_id=104)
+    intervening = text_update("stale correction", edited=True, thread=7, update_id=103)
     await bind_update(ctx, original)
     async with ctx.conversation_lock:
         storing = asyncio.create_task(run_agent(original, ctx, engage=False, debounce=True))
         await asyncio.sleep(0)
-        for edit in (older, newer, older):
+        for edit in (older, newer, unchanged, intervening, older):
             await handle_edited_message(edit, SectorContext(ctx.application, chat_id=1))
+        assert not ctx.is_processed(unchanged)
+        assert "message_edits" not in ctx.conversation_data
     await storing
     fresh = await boot()
-    for edit in (older, newer):
+    await bind_update(fresh, original)
+    assert all(fresh.is_processed(edit) for edit in (older, newer, unchanged))
+    for edit in (unchanged, intervening):
         await handle_edited_message(edit, fresh)
-        assert fresh.is_processed(edit)
     assert [m.content for m in fresh.chat_message_history] == ["alice: latest correction"]
-    assert fresh.conversation_data["message_edits"][10]["sequence"] == 503
+    assert fresh.conversation_data["message_edits"][10]["sequence"] == 104
 
 
-async def test_reaction_to_a_queued_topic_message_survives_restart(boot, monkeypatch):
+async def test_passive_unchanged_edit_blocks_intervening_snapshot_after_restart_and_clear(boot, make_update):
+    from sector_ai.chat_events import handle_message_edit
+
     ctx = await boot()
-    original = text_update(thread=7)
+    await run_agent(text_update(thread=7), ctx, engage=False)
+    first = text_update("No question", edited=True, thread=7, update_id=102)
+    unchanged = text_update("No question", edited=True, thread=7, update_id=104)
+    late = text_update("@testbot stale question", edited=True, thread=7, update_id=103)
+    assert await handle_message_edit(first, ctx)
+    assert not await handle_message_edit(unchanged, ctx)
+
+    fresh = await boot()
+    await bind_update(fresh, late)
+    assert fresh.is_processed(unchanged)
+    assert not await handle_message_edit(late, fresh)
+    assert not await handle_message_edit(unchanged, fresh)
+    assert fresh.chat_message_history[0].content == "alice: No question"
+    assert len(fresh.chat_message_history) == 2
+
+    await clear_cmd(make_update(text="/clear", message_id=11, thread_id=7), fresh)
+    restarted = await boot()
+    for edit in (unchanged, late):
+        assert not await handle_message_edit(edit, restarted)
+    assert restarted.chat_message_history == []
+    assert restarted.message_route(10) is None
+    assert restarted.bot_llm.call_count == 0
+
+
+@pytest.mark.parametrize("arrival", ["cold", "warm", "late album member"])
+async def test_reaction_to_a_queued_topic_message_survives_restart(boot, monkeypatch, topic_photo, arrival):
+    ctx = await boot()
+    if arrival == "late album member":
+        await load_topic(ctx, 7)
+        ctx.bind_topic(7)
+        ctx.conversation_data["album_expiries"] = {"flushed": time.time() + 120}
+        await persist(ctx)
+        ctx = await boot()
+        original = topic_photo(10, 502, "late-photo", "original", album="flushed")
+        ingest = handle_photo(original, ctx)
+    else:
+        original = text_update(thread=7)
+        ingest = run_agent(original, ctx, engage=False)
     await load_topic(ctx, 0)
-    await bind_update(ctx, original)
-    # With a cold route miss, no retained entry is available to SQL yet.
-    monkeypatch.setattr(ctx.bot_data["chat_store"], "route", AsyncMock(return_value=None))
-    async with ctx.conversation_lock:
-        queued = asyncio.create_task(run_agent(original, ctx, engage=False))
+    if arrival == "warm":
+        await load_topic(ctx, 7)
+    ctx.bind_topic(7)
+    store = ctx.bot_data["chat_store"]
+    # The message has no SQL address yet. An unrelated write can hold up a
+    # cold topic load, and a previous turn can hold up ingestion in a warm one.
+    monkeypatch.setattr(store, "route", AsyncMock(return_value=None))
+    async with ctx.conversation_lock, store.lock:
+        queued = asyncio.create_task(ingest)
         await asyncio.sleep(0)
         reaction = asyncio.create_task(
             handle_message_reaction(reaction_count_update(message_id=10, reactions=[("👍", 1)]), ctx)
@@ -437,7 +961,7 @@ async def test_reaction_to_a_queued_topic_message_survives_restart(boot, monkeyp
     await asyncio.wait_for(asyncio.gather(queued, reaction), 5)
     fresh = await boot()
     await bind_update(fresh, original)
-    assert [m.content for m in fresh.chat_message_history[:1]] == ["alice: original"]
+    assert "original" in fresh.chat_message_history[0].content
     assert event_payload(fresh.chat_message_history[1])["total_count"] == 1
     assert not fresh.chat_data.get("message_history")
 
