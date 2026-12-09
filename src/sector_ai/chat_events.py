@@ -131,17 +131,21 @@ def observed_event(event: dict, metadata: dict, extra: dict | None = None):
 
 
 def _edit_version(update) -> dict | None:
-    """When the edit was made, its update order and a digest of its text."""
+    """When the edit was made, its update order and a digest of the edited content."""
     message = update.effective_message
     if type(getattr(message, "message_id", None)) is not int:
         return None
     metadata = message_metadata(message)
     text = text_value(getattr(message, "text", None), 4096) or text_value(getattr(message, "caption", None), 4096)
     update_id = getattr(update, "update_id", None)
+    content = text or "[non-text edit]"
+    photos = message_photos(message)
+    if photos:
+        content = json.dumps([content, [size.file_unique_id for size in photos]])
     return {
         "at": metadata.get("edited_at") or utc_now(),
         "sequence": update_id if type(update_id) is int else -1,
-        "digest": sha256((text or "[non-text edit]").encode()).hexdigest(),
+        "digest": sha256(content.encode()).hexdigest(),
         "text": text,
     }
 
@@ -219,7 +223,7 @@ async def handle_edited_message(update, context):
     message = update.effective_message
     message_id = getattr(message, "message_id", None)
     limit = context.settings.debounce_max_restarts
-    if type(message_id) is not int or limit <= 0:
+    if type(message_id) is not int:
         await _apply_bound_edit(update, context)
         return
     waiting = unstored_turn_for_message(context, message_id)

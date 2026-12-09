@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import time
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call
 from uuid import uuid4
@@ -26,7 +27,7 @@ from sector_ai.chat_events import (
     record_poll_closed,
 )
 from sector_ai.coding import code_cmd, html_cmd, svg_cmd
-from sector_ai.images import handle_photo
+from sector_ai.images import handle_photo, load_photos
 from sector_ai.interactions import (
     DELETE_PARTIAL_TEXT,
     EXPIRED_TEXT,
@@ -82,7 +83,11 @@ async def boot(request, tmp_path, make_context, make_settings):
 def topic_photo(make_update, make_photo):
     def make(message_id, update_id, file_id, caption=None, *, album=None, edited=False):
         update = make_update(
-            text=None, caption=caption, photos=[make_photo(file_unique_id=file_id)], message_id=message_id, thread_id=7
+            text=None,
+            caption=caption,
+            photos=[make_photo(file_unique_id=file_id, data=file_id.encode())],
+            message_id=message_id,
+            thread_id=7,
         )
         update.update_id = update_id
         update.message.media_group_id = album
@@ -187,6 +192,67 @@ async def test_cancelled_photo_remains_retryable_after_waiting_reaction(boot, to
     fresh.chat_autoreply_mode = False
     await handle_photo(original, fresh)
     assert fresh.chat_message_history[0].additional_kwargs["images"][0]["id"] == "A"
+
+
+@pytest.mark.parametrize("restarts", [0, 2])
+async def test_photo_replaced_during_download_commits_matching_bytes_and_receipts(
+    boot, topic_photo, monkeypatch, restarts
+):
+    ctx = await boot()
+    ctx.settings.debounce_max_restarts = restarts
+    ctx.settings.default_model_vision = True
+    original = topic_photo(25, 101, "A", "original")
+    await bind_update(ctx, original)
+    ctx.chat_autoreply_mode = False
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def download(messages, settings):
+        started.set()
+        await release.wait()
+        return await load_photos(messages, settings)
+
+    monkeypatch.setattr("sector_ai.agent.load_photos", download)
+    storing = asyncio.create_task(handle_photo(original, ctx))
+    await asyncio.wait_for(started.wait(), 5)
+    first = topic_photo(25, 102, "B", "corrected", edited=True)
+    last = topic_photo(25, 103, "C", "corrected", edited=True)
+    for edit in (first, last):
+        edit.edited_message.edit_date = datetime(2026, 1, 1, tzinfo=UTC)
+        await handle_edited_message(edit, SectorContext(ctx.application, chat_id=1))
+    release.set()
+    await asyncio.wait_for(storing, 5)
+
+    fresh = await boot()
+    await handle_edited_message(last, fresh)
+    assert all(fresh.is_processed(item) for item in (original, first, last))
+    (saved,) = fresh.chat_message_history
+    (image,) = saved.additional_kwargs["images"]
+    assert saved.content == "testuser: corrected"
+    assert image["id"] == "C" and image["data"] == "Qw=="
+
+
+@pytest.mark.parametrize("restarts", [0, 2])
+async def test_album_keeps_only_caption_added_to_second_photo_before_flush(boot, topic_photo, restarts):
+    ctx = await boot()
+    ctx.settings.debounce_max_restarts = restarts
+    ctx.settings.album_wait = 0
+    held = []
+    ctx.application.create_task = lambda coro, **kw: held.append(coro)
+    for message_id, file_id in [(25, "A"), (26, "B")]:
+        await handle_photo(topic_photo(message_id, message_id, file_id, album="captioned"), ctx)
+    ctx.chat_autoreply_mode = False
+    edit = topic_photo(26, 27, "B", "only caption", album="captioned", edited=True)
+    await handle_edited_message(edit, SectorContext(ctx.application, chat_id=1))
+    await asyncio.wait_for(held.pop(), 5)
+
+    fresh = await boot()
+    await handle_edited_message(edit, fresh)
+    (saved,) = fresh.chat_message_history
+    assert fresh.is_processed(edit)
+    assert saved.content == "testuser: only caption"
+    assert saved.additional_kwargs["telegram"]["message_id"] == 26
+    assert saved.additional_kwargs["album_message_ids"] == [25, 26]
+    assert [item["id"] for item in saved.additional_kwargs["images"]] == ["A", "B"]
 
 
 async def test_silent_ingestion_then_cold_edit_deduplicates_and_isolates_topics(boot):

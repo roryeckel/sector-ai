@@ -722,9 +722,10 @@ async def handle_photo(update, context) -> None:
 
     # Registered now, not after the wait, so the album keeps its place in
     # arrival order ahead of any text sent right after it.
-    turn = None
-    if context.settings.debounce_max_restarts > 0:
-        turn = debounce.register(update, context, photos=[message])
+    # Even without restarts, collect edits until the album is stored.
+    turn = debounce.register(update, context, photos=[message])
+    if turn is None:
+        return
     routes = ExitStack()
     routes.enter_context(context.pending_message_routes([update], turn=turn))
     album = {"updates": [update], "first": loop.time(), "last": loop.time(), "turn": turn, "routes": routes}
@@ -747,13 +748,9 @@ async def handle_photo(update, context) -> None:
             updates = sorted(
                 album["updates"], key=lambda item: _int(getattr(item.effective_message, "message_id", None))
             )
-            primary = next(
-                (item for item in updates if getattr(item.effective_message, "caption", None)),
-                updates[0],
-            )
             started = True
             await run_agent(
-                primary,
+                updates[0],
                 context,
                 photos=[item.effective_message for item in updates],
                 album_updates=updates,

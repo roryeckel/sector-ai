@@ -21,7 +21,7 @@ from telegram.error import NetworkError, TelegramError
 
 from . import debounce as debounce_turns
 from .artifacts import ARTIFACT_SOURCE, reply_artifact
-from .audio import load_audios
+from .audio import audio_record, load_audios
 from .autoreply import should_respond
 from .capabilities import builtin_tools
 from .chat_events import accept_queued_edits, flush_deferred_poll_events
@@ -29,8 +29,8 @@ from .chat_metadata import is_message_edit, message_metadata, utc_now
 from .documents import document_record, load_documents
 from .errors import UserFacingError
 from .generation import closing_stream
-from .gifs import load_animations, message_animation
-from .images import describe_pending_images, image_mode, load_photos, remember_ingested_album
+from .gifs import animation_record, load_animations, message_animation
+from .images import describe_pending_images, image_mode, load_photos, photo_records, remember_ingested_album
 from .interactions import (
     clear_pending_actions,
     interaction_answered_instruction,
@@ -133,7 +133,8 @@ async def run_agent(
         await handle_message_edit(update, context)
         return
     await bind_update(context, update)
-    if turn is None and debounce and context.settings.debounce_max_restarts > 0 and not command:
+    can_restart = context.settings.debounce_max_restarts > 0
+    if turn is None and debounce and (can_restart or photos) and not command:
         # A caller may register earlier to claim its place in arrival order.
         turn = debounce_turns.register(update, context, photos=photos, restarts=restarts, edited=edited)
         if turn is None:
@@ -143,9 +144,15 @@ async def run_agent(
             cleanup.callback(debounce_turns.leave, context, turn)
         if ingest:
             cleanup.enter_context(context.pending_message_routes(album_updates or [update], turn=turn))
-        if turn is not None:
+        if turn is not None and can_restart:
             # A silent straggler keeps its place without taking over a turn that would answer.
-            if engage is not False and await debounce_turns.take_over(update, context, turn):
+            candidate = update
+            if album_updates:
+                remaining = [member for member in album_updates if not context.is_processed(member)]
+                if not remaining:
+                    return
+                candidate = _album_primary(remaining, turn.edits)
+            if engage is not False and await debounce_turns.take_over(candidate, context, turn):
                 engage = True
             await debounce_turns.wait_for_earlier(context, turn)
         await _run_turn(
@@ -207,8 +214,8 @@ async def _run_turn(
             ]
             if not album_updates:
                 return
+            update = album_updates[0]
             photos = [member.effective_message for member in album_updates]
-            update = next((member for member in album_updates if member.effective_message.caption), album_updates[0])
         if ingest and context.is_processed(update):
             return
         if ingest and photos and getattr(update.effective_message, "media_group_id", None):
@@ -271,6 +278,15 @@ async def _run_turn(
 
         async def ingest_message():
             nonlocal update, reply_target
+            edits = turn.edits if turn is not None else {}
+            original_update = update
+            if ingest:
+                images, audio_records, document_records = await _load_turn_media(
+                    context.settings, edits, photos, animations, audios, documents
+                )
+                # Read after the last download. An edit may have moved the
+                # album's only caption to a different photo while it waited.
+                update = _album_primary(album_updates, edits) if album_updates else _edited_update(update, edits)
             message = update.effective_message
             reply = getattr(message, "reply_to_message", None)
             has_reply_media = reply is not None and (
@@ -301,77 +317,7 @@ async def _run_turn(
                     message_id=interaction.message_id,
                 )
             if ingest:
-                original_update = update
                 include_command = bool(command) or bool(system_prompt)
-                images = []
-                audios_records = []
-                documents_records = []
-                if photos or animations or audios or documents:
-                    # A replaced photo is downloaded in its edited version.
-                    early = turn.edits if turn is not None else {}
-                    if photos:
-                        images.extend(
-                            await load_photos(
-                                [early.get(getattr(item, "message_id", None), item) for item in photos],
-                                context.settings,
-                            )
-                        )
-                    if animations:
-                        images.extend(
-                            await load_animations(
-                                [early.get(getattr(item, "message_id", None), item) for item in animations],
-                                context.settings,
-                                image_mode(context.settings),
-                            )
-                        )
-                    if audios:
-                        audios_records.extend(
-                            await load_audios(
-                                [early.get(getattr(item, "message_id", None), item) for item in audios],
-                                context.settings,
-                            )
-                        )
-                    if documents:
-                        documents_records.extend(
-                            await load_documents(
-                                [early.get(getattr(item, "message_id", None), item) for item in documents],
-                                context.settings,
-                            )
-                        )
-                # Read after the last await: an edit that arrived before this
-                # point is stored instead of the original. A re-extraction
-                # below is itself an await, so the read repeats until no edit
-                # changed the document meanwhile.
-                edits = turn.edits if turn is not None else {}
-                latest = edits.get(getattr(message, "message_id", None), message)
-                while latest is not message:
-                    # Decide and answer on the edited text, too.
-                    message = latest
-                    update = _WithMessage(update, latest)
-                    if documents:
-                        # The loads above can take a while; an edit that
-                        # replaced the file during extraction must not leave
-                        # the old text under the new file's name. Positions
-                        # match by message id: an edit is not equal to the
-                        # message it replaced.
-                        message_id = getattr(latest, "message_id", None)
-                        position = next(
-                            (
-                                index
-                                for index, item in enumerate(documents)
-                                if getattr(item, "message_id", None) == message_id
-                            ),
-                            None,
-                        )
-                        if position is not None and position < len(documents_records):
-                            fresh = document_record(latest) or {}
-                            if fresh.get("id") != (documents_records[position] or {}).get("id"):
-                                loaded = await load_documents([latest], context.settings)
-                                # A dropped record keeps its slot (None) so
-                                # positions stay aligned for a later edit.
-                                documents_records[position] = loaded[0] if loaded else None
-                    edits = turn.edits if turn is not None else {}
-                    latest = edits.get(getattr(message, "message_id", None), message)
                 sticker_records = []
                 if stickers:
                     # No download: a sticker's marker is built from the message
@@ -391,8 +337,8 @@ async def _run_turn(
                     images=images,
                     # Only kinds this turn ingested pass records; for the
                     # rest, None keeps the derived metadata-only marker.
-                    audios=audios_records if audios else None,
-                    documents=[record for record in documents_records if record is not None] if documents else None,
+                    audios=audio_records,
+                    documents=document_records,
                     stickers=sticker_records or None,
                 )
                 if photos:
@@ -997,6 +943,49 @@ def _answered_message_ids(turn, update, photos, animations, extra=()) -> set[int
         if type(message_id) is int:
             identifiers.add(message_id)
     return identifiers
+
+
+def _edited_update(update, edits):
+    message = edits.get(getattr(update.effective_message, "message_id", None))
+    return _WithMessage(update, message) if message is not None else update
+
+
+def _album_primary(updates, edits):
+    latest = [_edited_update(item, edits) for item in updates]
+    return next((item for item in latest if item.effective_message.caption), latest[0])
+
+
+async def _load_turn_media(settings, edits, photos, animations, audios, documents):
+    """Load one coherent version of the attachments, respecting album-wide limits."""
+
+    def current(messages):
+        return [edits.get(getattr(item, "message_id", None), item) for item in messages or ()]
+
+    while True:
+        pictures, gifs, sounds, files = map(current, (photos, animations, audios, documents))
+        images = await load_photos(pictures, settings) if pictures else []
+        if gifs:
+            images.extend(await load_animations(gifs, settings, image_mode(settings)))
+        transcripts = await load_audios(sounds, settings) if sounds else None
+        extracted = await load_documents(files, settings) if files else None
+
+        # Most turns see no edits. A caption-only change also keeps the bytes
+        # we just downloaded. Check every member, including non-primary photos.
+        if not edits or not (
+            _media_replaced(pictures, edits, lambda item: photo_records([item], settings.image_max_side))
+            or _media_replaced(gifs, edits, animation_record)
+            or _media_replaced(sounds, edits, audio_record)
+            or _media_replaced(files, edits, document_record)
+        ):
+            return images, transcripts, extracted
+
+
+def _media_replaced(messages, edits, metadata):
+    for message in messages:
+        latest = edits.get(getattr(message, "message_id", None), message)
+        if latest is not message and metadata(latest) != metadata(message):
+            return True
+    return False
 
 
 class _WithMessage:
