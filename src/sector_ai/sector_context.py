@@ -271,13 +271,46 @@ class SectorContext(CallbackContext):
             for message_id in claimed:
                 pending.pop(message_id).ready.set()
 
-    def pending_topic_messages(self):
+    def _clear_inputs(self):
+        """Freeze the edit receipts each pending input owns at the reset's arrival."""
         messages = [
             item
             for item in self.chat_data.get("pending_message_routes", {}).values()
             if item.topic == self._message_thread_id
         ]
-        return messages + self.conversation_data.get("waiting_edits", [])
+        inputs = []
+        for pending in messages + self.conversation_data.get("waiting_edits", []):
+            keys = [self._update_key(pending.update)]
+            version = pending.edit_version
+            if pending.turn is not None:
+                message_id = pending.update.effective_message.message_id
+                keys.extend(
+                    self._update_key(edit)
+                    for edit in pending.turn.edit_updates
+                    if edit.effective_message.message_id == message_id
+                )
+                if not pending.turn.stored:
+                    version = pending.turn.edit_versions.get(message_id)
+            inputs.append((pending, keys, version))
+        return inputs
+
+    @contextmanager
+    def pending_history_reset(self):
+        inputs = self._clear_inputs()
+        # A cancelled collector can be redelivered while the reset is queued.
+        # The arrival boundary belongs to its message ID, not its live Turn.
+        identifiers = {pending.update.effective_message.message_id for pending, _, _ in inputs}
+        resets = self.conversation_data.setdefault("pending_history_resets", [])
+        resets.append(identifiers)
+        try:
+            yield inputs
+        finally:
+            resets.remove(identifiers)
+
+    def reset_pending_for(self, message_id: int) -> bool:
+        return any(
+            message_id in identifiers for identifiers in self.conversation_data.get("pending_history_resets", ())
+        )
 
     @contextmanager
     def waiting_edit(self, update, version):
@@ -756,8 +789,7 @@ class SectorContext(CallbackContext):
     def sent_by_bot(self, message_id) -> bool:
         return message_id in self.conversation_data.get("sent_message_ids", [])
 
-    def _mark_processed(self, update) -> bool:
-        key = self._update_key(update)
+    def _mark_processed_key(self, key) -> bool:
         if key is not None:
             seen = self.conversation_data.setdefault("processed_updates", [])
             if key in seen:
@@ -768,7 +800,7 @@ class SectorContext(CallbackContext):
 
     def accept_update(self, update) -> bool:
         """Deduplicate known Telegram updates, including ones with uncertain sends."""
-        if not self._mark_processed(update):
+        if not self._mark_processed_key(self._update_key(update)):
             return False
         self.observe_update(update)
         return True
@@ -868,21 +900,16 @@ class SectorContext(CallbackContext):
         """Drop the transcript, its summary, and anything counted from them."""
         # An album can be collecting, or a turn checking relevance, outside
         # the lock. Retire only arrivals preceding the clear, in its own commit.
-        for pending in self.pending_topic_messages() if pending_before_clear is None else pending_before_clear:
+        inputs = self._clear_inputs() if pending_before_clear is None else pending_before_clear
+        for pending, keys, version in inputs:
             if pending.discarded:
                 continue
             pending.discarded = True
             pending.ready.set()
-            self._mark_processed(pending.update)
-            message_id = pending.update.effective_message.message_id
-            if pending.edit_version is not None:
-                self.record_edit_version(message_id, pending.edit_version)
-            if pending.turn is not None:
-                for edit in pending.turn.edit_updates:
-                    if edit.effective_message.message_id == message_id:
-                        self._mark_processed(edit)
-                if not pending.turn.stored and message_id in pending.turn.edit_versions:
-                    self.record_edit_version(message_id, pending.turn.edit_versions[message_id])
+            for key in keys:
+                self._mark_processed_key(key)
+            if version is not None:
+                self.record_edit_version(pending.update.effective_message.message_id, version)
         # Keep edit ordering receipts alongside processed update IDs: a
         # delayed intermediate snapshot must not recreate cleared content.
         for key in (

@@ -226,6 +226,22 @@ def _in_history(context, message_id: int) -> bool:
     return False
 
 
+def _queue_unstored_edit(update, context, version, waiting):
+    """Let the collector store this edit with its input and commit their receipts together."""
+    if update in waiting.edit_updates:
+        return
+    status = _edit_status(update, context, version, waiting=waiting)
+    if status == "ignored":
+        return
+    message = update.effective_message
+    if status == "changed":
+        waiting.edits[message.message_id] = message
+        logger.info("Edit of message %s will be stored before its turn answers", message.message_id)
+    waiting.edit_versions[message.message_id] = version
+    waiting.edit_updates.append(update)
+    del waiting.edit_updates[:-512]
+
+
 async def handle_edited_message(update, context):
     """Apply an edit; if it changes a message the bot is still silently working on, restart that turn."""
     await bind_update(context, update)
@@ -236,25 +252,24 @@ async def handle_edited_message(update, context):
     if version is None:
         return
     pending = context.chat_data.get("pending_message_routes", {}).get(message_id)
-    if pending is not None and pending.discarded:
-        # /clear retired this input even if its turn is still collecting.
+    waiting = unstored_turn_for_message(context, message_id)
+    if pending is not None and (pending.discarded or (waiting is not None and context.is_processed(pending.update))):
+        # /clear retired this input; neither it nor its retry can store the edit.
         await _apply_bound_edit(update, context, version)
         return
-    waiting = unstored_turn_for_message(context, message_id)
     if waiting is not None:
-        # Its turn has not stored the message yet, so it stores this version
-        # instead. Nothing to correct in history and nothing to restart.
-        if update in waiting.edit_updates:
-            return
-        status = _edit_status(update, context, version, waiting=waiting)
-        if status == "ignored":
-            return
-        if status == "changed":
-            waiting.edits[message_id] = message
-            logger.info("Edit of message %s will be stored before its turn answers", message_id)
-        waiting.edit_versions[message_id] = version
-        waiting.edit_updates.append(update)
-        del waiting.edit_updates[:-512]
+        if pending is None or not context.reset_pending_for(message_id):
+            _queue_unstored_edit(update, context, version, waiting)
+        else:
+            # Queue behind the reset, in front of subsequent handlers. If it
+            # doesn't clear, the original collector may still own the input.
+            with context.waiting_edit(update, version):
+                async with changing(context):
+                    waiting = unstored_turn_for_message(context, message_id)
+                    if waiting is None or context.is_processed(pending.update):
+                        await _apply_edit(update, context, version)
+                    else:
+                        _queue_unstored_edit(update, context, version, waiting)
         return
     turn = await _turn_for_edit(context, update, version)
     if turn is not None and not turn.ingests and not turn.stored:

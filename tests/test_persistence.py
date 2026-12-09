@@ -14,7 +14,7 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from telegram.error import BadRequest, NetworkError
 
-from sector_ai.admin import clear_cmd, compact_cmd, system_prompt_cmd
+from sector_ai.admin import clear_cmd, compact_cmd, system_prompt_cmd, usage_cmd
 from sector_ai.agent import run_agent
 from sector_ai.artifacts import ARTIFACT_SOURCE, ArtifactSource, reply_artifact
 from sector_ai.autoreply import autoreply_cmd
@@ -148,6 +148,157 @@ async def test_queued_clear_keeps_later_message_and_its_reaction(boot, make_upda
     assert message.content == "alice: original"
     assert event_payload(observed)["message_id"] == 25
     assert fresh.is_processed(reaction)
+
+
+@pytest.mark.parametrize(
+    ("new_caption", "cancel_edit"), [("after clear", False), ("before clear", False), ("after clear", True)]
+)
+async def test_collecting_album_edit_after_queued_clear_has_its_own_receipt(
+    boot, make_update, topic_photo, new_caption, cancel_edit
+):
+    ctx = await boot()
+    ctx.settings.admin_user_ids = [99]
+    ctx.settings.album_wait = 0
+    held = []
+    ctx.application.create_task = lambda coro, **kw: held.append(coro)
+
+    def handler_context():
+        return SectorContext(ctx.application, chat_id=1)
+
+    original = topic_photo(25, 101, "A", "original", album="collecting")
+    before = topic_photo(25, 102, "A", "before clear", album="collecting", edited=True)
+    after = topic_photo(25, 104, "A", new_caption, album="collecting", edited=True)
+    late = topic_photo(25, 103, "A", "stale", album="collecting", edited=True)
+    for edit in (before, after, late):
+        edit.effective_message.edit_date = original.message.date
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_reply(*args, **kwargs):
+        entered.set()
+        await release.wait()
+
+    usage = make_update(text="/usage", message_id=24, thread_id=7)
+    usage.message.reply_text = slow_reply
+    busy = asyncio.create_task(usage_cmd(usage, handler_context()))
+    await asyncio.wait_for(entered.wait(), 5)
+    await handle_photo(original, ctx)
+    await handle_edited_message(before, handler_context())
+    clear = make_update(text="/clear", message_id=26, thread_id=7)
+    clear.update_id = 105
+    at_confirmation = []
+
+    async def confirm(*args, **kwargs):
+        at_confirmation.append((ctx.is_processed(after), ctx.conversation_data["message_edits"][25]["sequence"]))
+
+    clear.message.reply_text = confirm
+    clearing = asyncio.create_task(clear_cmd(clear, handler_context()))
+    await asyncio.sleep(0)
+    editing = asyncio.create_task(handle_edited_message(after, handler_context()))
+    await asyncio.sleep(0)
+    if cancel_edit:
+        editing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await editing
+    release.set()
+    await asyncio.wait_for(asyncio.gather(busy, clearing, held.pop()), 5)
+    if not cancel_edit:
+        await editing
+    assert at_confirmation == [(False, 102)]
+
+    fresh = await boot()
+    await handle_photo(original, fresh)
+    assert all(fresh.is_processed(update) for update in (original, before, clear))
+    assert fresh.is_processed(after) == (not cancel_edit)
+    for edit in (before, after, late, after):
+        await handle_edited_message(edit, fresh)
+    receipt = fresh.conversation_data["message_edits"][25]
+    assert set(receipt) == {"at", "sequence", "digest"} and receipt["sequence"] == 104
+    assert not fresh.bot_data.get("pending_albums") and fresh.bot_llm.call_count == 0
+    if new_caption == "before clear":
+        assert fresh.chat_message_history == []
+    else:
+        (correction,) = fresh.chat_message_history
+        event = event_payload(correction)
+        assert event["new_content"] == new_caption and not event["original_in_recent_history"]
+        assert "previous_excerpt" not in event and "images" not in correction.additional_kwargs
+
+
+@pytest.mark.parametrize("outcome", ["cancelled clear", "unsuccessful characterize", "unauthorized characterize"])
+async def test_collector_keeps_edits_when_reset_does_not_clear(boot, make_update, topic_photo, outcome):
+    ctx = await boot()
+    ctx.settings.album_wait = 0
+    held = []
+    ctx.application.create_task = lambda coro, **kw: held.append(coro)
+    original = topic_photo(25, 101, "A", "original", album="collecting")
+    await handle_photo(original, ctx)
+    ctx.chat_autoreply_mode = False
+    edit = topic_photo(25, 104, "A", "updated caption", album="collecting", edited=True)
+    async with ctx.conversation_lock:
+        if outcome == "cancelled clear":
+            command = make_update(text="/clear", message_id=26, thread_id=7)
+            resetting = asyncio.create_task(clear_cmd(command, SectorContext(ctx.application, chat_id=1)))
+        else:
+            ctx.settings.admin_user_ids = [99] if outcome == "unsuccessful characterize" else []
+            command = make_update(text="/characterize", message_id=26, thread_id=7)
+            resetting = asyncio.create_task(characterize_cmd(command, SectorContext(ctx.application, chat_id=1)))
+        await asyncio.sleep(0)
+        editing = asyncio.create_task(handle_edited_message(edit, SectorContext(ctx.application, chat_id=1)))
+        await asyncio.sleep(0)
+        if outcome == "cancelled clear":
+            resetting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await resetting
+        elif outcome == "unauthorized characterize":
+            assert editing.done()
+    if not resetting.cancelled():
+        await resetting
+    await editing
+    await asyncio.wait_for(held.pop(), 5)
+    fresh = await boot()
+    await handle_photo(original, fresh)
+    await handle_edited_message(edit, fresh)
+    assert fresh.is_processed(original) and fresh.is_processed(edit)
+    assert [message.content for message in fresh.chat_message_history] == ["testuser: updated caption"]
+    assert not fresh.conversation_data.get("clear_epoch")
+
+
+async def test_retry_of_cancelled_pre_clear_input_cannot_claim_post_clear_edit(boot, make_update):
+    from sector_ai.__main__ import handle_message
+
+    ctx = await boot()
+    ctx.settings.debounce_max_restarts = 2
+
+    def handler_context():
+        return SectorContext(ctx.application, chat_id=1)
+
+    original = text_update(thread=7, update_id=101)
+    before = text_update("before clear", edited=True, thread=7, update_id=102)
+    after = text_update("after clear", edited=True, thread=7, update_id=104)
+    await bind_update(ctx, original)
+    async with ctx.conversation_lock:
+        storing = asyncio.create_task(handle_message(original, handler_context()))
+        await asyncio.sleep(0)
+        await handle_edited_message(before, handler_context())
+        clearing = asyncio.create_task(
+            clear_cmd(make_update(text="/clear", message_id=11, thread_id=7), handler_context())
+        )
+        await asyncio.sleep(0)
+        storing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await storing
+        retrying = asyncio.create_task(handle_message(original, handler_context()))
+        await asyncio.sleep(0)
+        editing = asyncio.create_task(handle_edited_message(after, handler_context()))
+        await asyncio.sleep(0)
+    await asyncio.wait_for(asyncio.gather(clearing, retrying, editing), 5)
+    fresh = await boot()
+    await bind_update(fresh, original)
+    assert all(fresh.is_processed(update) for update in (original, before, after))
+    await handle_message(original, fresh)
+    await handle_edited_message(after, fresh)
+    (correction,) = fresh.chat_message_history
+    assert event_payload(correction)["new_content"] == "after clear"
 
 
 async def test_album_straddling_queued_clear_retains_only_later_member(boot, make_update, topic_photo):

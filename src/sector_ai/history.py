@@ -5,6 +5,7 @@ models and summarizers receive an attributed projection, not orphan tool roles.
 """
 
 import json
+from contextlib import nullcontext
 from functools import partial, wraps
 
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
@@ -110,10 +111,11 @@ def scoped_control(function, *, resets_history=False):
     @wraps(function)
     async def wrapped(update, context, *args, **kwargs):
         await bind_update(context, update)
-        if resets_history:
-            kwargs["pending_before_clear"] = context.pending_topic_messages()
-        async with changing(context, incoming=update):
-            return await function(update, context, *args, **kwargs)
+        with context.pending_history_reset() if resets_history else nullcontext() as pending:
+            if resets_history:
+                kwargs["pending_before_clear"] = pending
+            async with changing(context, incoming=update):
+                return await function(update, context, *args, **kwargs)
 
     return wrapped
 
