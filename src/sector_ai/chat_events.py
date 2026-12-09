@@ -242,6 +242,35 @@ def _queue_unstored_edit(update, context, version, waiting):
     del waiting.edit_updates[:-512]
 
 
+async def _edit_after_resets(update, context, version, pending, resets):
+    """Return the edit to ingestion if its resets leave the original input live."""
+    message_id = update.effective_message.message_id
+    task = asyncio.current_task()
+    with context.waiting_edit(update, version) as edit:
+
+        def collect_if_unstored():
+            if edit.ready.is_set() or pending.discarded or context.is_processed(pending.update):
+                return
+            waiting = unstored_turn_for_message(context, message_id)
+            if waiting is not None:
+                _queue_unstored_edit(update, context, version, waiting)
+                edit.ready.set()
+
+        def reset_finished(reset):
+            if reset in resets:
+                resets.remove(reset)
+                if not resets and not task.cancelling():
+                    collect_if_unstored()
+
+        edit.on_reset_finished = reset_finished
+        async with changing(context):
+            # An input without a collector when the reset finished may since
+            # have been retried. Otherwise apply the edit in its FIFO place.
+            collect_if_unstored()
+            if not edit.ready.is_set():
+                await _apply_edit(update, context, version)
+
+
 async def handle_edited_message(update, context):
     """Apply an edit; if it changes a message the bot is still silently working on, restart that turn."""
     await bind_update(context, update)
@@ -258,18 +287,10 @@ async def handle_edited_message(update, context):
         await _apply_bound_edit(update, context, version)
         return
     if waiting is not None:
-        if pending is None or not context.reset_pending_for(message_id):
-            _queue_unstored_edit(update, context, version, waiting)
+        if pending is not None and (resets := context.pending_resets_for(message_id)):
+            await _edit_after_resets(update, context, version, pending, resets)
         else:
-            # Queue behind the reset, in front of subsequent handlers. If it
-            # doesn't clear, the original collector may still own the input.
-            with context.waiting_edit(update, version):
-                async with changing(context):
-                    waiting = unstored_turn_for_message(context, message_id)
-                    if waiting is None or context.is_processed(pending.update):
-                        await _apply_edit(update, context, version)
-                    else:
-                        _queue_unstored_edit(update, context, version, waiting)
+            _queue_unstored_edit(update, context, version, waiting)
         return
     turn = await _turn_for_edit(context, update, version)
     if turn is not None and not turn.ingests and not turn.stored:

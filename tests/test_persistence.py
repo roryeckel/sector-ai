@@ -194,6 +194,8 @@ async def test_collecting_album_edit_after_queued_clear_has_its_own_receipt(
     clear.message.reply_text = confirm
     clearing = asyncio.create_task(clear_cmd(clear, handler_context()))
     await asyncio.sleep(0)
+    flushing = asyncio.create_task(held.pop())
+    await asyncio.sleep(0)
     editing = asyncio.create_task(handle_edited_message(after, handler_context()))
     await asyncio.sleep(0)
     if cancel_edit:
@@ -201,7 +203,7 @@ async def test_collecting_album_edit_after_queued_clear_has_its_own_receipt(
         with pytest.raises(asyncio.CancelledError):
             await editing
     release.set()
-    await asyncio.wait_for(asyncio.gather(busy, clearing, held.pop()), 5)
+    await asyncio.wait_for(asyncio.gather(busy, clearing, flushing), 5)
     if not cancel_edit:
         await editing
     assert at_confirmation == [(False, 102)]
@@ -224,42 +226,91 @@ async def test_collecting_album_edit_after_queued_clear_has_its_own_receipt(
         assert "previous_excerpt" not in event and "images" not in correction.additional_kwargs
 
 
-@pytest.mark.parametrize("outcome", ["cancelled clear", "unsuccessful characterize", "unauthorized characterize"])
-async def test_collector_keeps_edits_when_reset_does_not_clear(boot, make_update, topic_photo, outcome):
-    ctx = await boot()
+@pytest.mark.parametrize(
+    ("command_handler", "outcome"),
+    [
+        (None, "no reset"),
+        (clear_cmd, "cancelled"),
+        (characterize_cmd, "cancelled"),
+        (characterize_cmd, "no prompt"),
+        (characterize_cmd, "send failed"),
+        (characterize_cmd, "unauthorized"),
+        (clear_cmd, "other topic"),
+    ],
+)
+async def test_collector_keeps_edits_when_reset_does_not_clear(
+    boot, make_update, topic_photo, monkeypatch, command_handler, outcome
+):
+    ctx = await boot("Answer to the withdrawn mention.")
     ctx.settings.album_wait = 0
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.admin_user_ids = [] if outcome == "unauthorized" else [99]
+    monkeypatch.setattr("sector_ai.agent.should_respond", AsyncMock(return_value=False))
     held = []
     ctx.application.create_task = lambda coro, **kw: held.append(coro)
+
+    def handler_context():
+        return SectorContext(ctx.application, chat_id=1)
+
     original = topic_photo(25, 101, "A", "original", album="collecting")
+    before = topic_photo(25, 102, "A", "@testbot answer this", album="collecting", edited=True)
+    edit = topic_photo(25, 104, "A", "withdrawn", album="collecting", edited=True)
+    late = topic_photo(25, 103, "A", "@testbot stale mention", album="collecting", edited=True)
+    cancelled = topic_photo(25, 105, "A", "@testbot cancelled edit", album="collecting", edited=True)
+    for snapshot in (before, edit, late, cancelled):
+        snapshot.effective_message.edit_date = original.message.date
     await handle_photo(original, ctx)
-    ctx.chat_autoreply_mode = False
-    edit = topic_photo(25, 104, "A", "updated caption", album="collecting", edited=True)
-    async with ctx.conversation_lock:
-        if outcome == "cancelled clear":
-            command = make_update(text="/clear", message_id=26, thread_id=7)
-            resetting = asyncio.create_task(clear_cmd(command, SectorContext(ctx.application, chat_id=1)))
-        else:
-            ctx.settings.admin_user_ids = [99] if outcome == "unsuccessful characterize" else []
-            command = make_update(text="/characterize", message_id=26, thread_id=7)
-            resetting = asyncio.create_task(characterize_cmd(command, SectorContext(ctx.application, chat_id=1)))
+    await handle_edited_message(before, handler_context())
+    other = handler_context()
+    await load_topic(other, 8)
+    other.bind_topic(8)
+    async with ctx.conversation_lock, other.conversation_lock:
+        resetting = None
+        if command_handler is not None:
+            command = make_update(
+                text="/clear" if command_handler is clear_cmd else "/characterize",
+                message_id=26,
+                thread_id=8 if outcome == "other topic" else 7,
+                fail_times=1 if outcome == "send failed" else 0,
+            )
+            resetting = asyncio.create_task(command_handler(command, handler_context()))
+            await asyncio.sleep(0)
+        # The album timer expires before the edit handler takes its FIFO place.
+        flushing = asyncio.create_task(held.pop())
         await asyncio.sleep(0)
-        editing = asyncio.create_task(handle_edited_message(edit, SectorContext(ctx.application, chat_id=1)))
+        editing = asyncio.create_task(handle_edited_message(edit, handler_context()))
         await asyncio.sleep(0)
-        if outcome == "cancelled clear":
+        delayed = asyncio.create_task(handle_edited_message(late, handler_context()))
+        await asyncio.sleep(0)
+        if outcome == "cancelled":
+            withdrawing = asyncio.create_task(handle_edited_message(cancelled, handler_context()))
+            await asyncio.sleep(0)
+            # The reset unwinds first; it must not hand off an edit whose
+            # cancellation hasn't yet run its waiting_edit cleanup.
             resetting.cancel()
+            withdrawing.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await resetting
-        elif outcome == "unauthorized characterize":
-            assert editing.done()
-    if not resetting.cancelled():
+            with pytest.raises(asyncio.CancelledError):
+                await withdrawing
+        elif outcome in {"no reset", "unauthorized", "other topic"}:
+            assert editing.done() and delayed.done()
+    if outcome == "send failed":
+        with pytest.raises(BadRequest):
+            await resetting
+    elif resetting is not None and not resetting.cancelled():
         await resetting
-    await editing
-    await asyncio.wait_for(held.pop(), 5)
+    await asyncio.wait_for(asyncio.gather(flushing, editing, delayed), 5)
+    assert ctx.bot_llm.call_count == 0
+    assert not any(snapshot.effective_message.shown() for snapshot in (original, before, edit, late, cancelled))
     fresh = await boot()
     await handle_photo(original, fresh)
-    await handle_edited_message(edit, fresh)
-    assert fresh.is_processed(original) and fresh.is_processed(edit)
-    assert [message.content for message in fresh.chat_message_history] == ["testuser: updated caption"]
+    assert all(fresh.is_processed(snapshot) for snapshot in (original, before, edit))
+    assert not fresh.is_processed(cancelled)
+    for snapshot in (before, late, edit):
+        await handle_edited_message(snapshot, fresh)
+    assert fresh.conversation_data["message_edits"][25]["sequence"] == 104
+    assert [message.content for message in fresh.chat_message_history] == ["testuser: withdrawn"]
     assert not fresh.conversation_data.get("clear_epoch")
 
 

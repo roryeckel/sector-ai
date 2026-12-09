@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import re
+from collections.abc import Callable
 from contextlib import contextmanager
 from time import monotonic, time
 from typing import Optional
@@ -90,6 +91,7 @@ class PendingMessage:
     accepted_epoch: int | None = None
     discarded: bool = False
     edit_version: dict | None = None
+    on_reset_finished: Callable[[object], None] | None = None
 
 
 class _SummaryOutputLimit(RuntimeError):
@@ -300,17 +302,25 @@ class SectorContext(CallbackContext):
         # A cancelled collector can be redelivered while the reset is queued.
         # The arrival boundary belongs to its message ID, not its live Turn.
         identifiers = {pending.update.effective_message.message_id for pending, _, _ in inputs}
-        resets = self.conversation_data.setdefault("pending_history_resets", [])
-        resets.append(identifiers)
+        resets = self.conversation_data.setdefault("pending_history_resets", {})
+        reset = object()
+        resets[reset] = identifiers
         try:
             yield inputs
         finally:
-            resets.remove(identifiers)
+            del resets[reset]
+            # Synchronous even on cancellation: a flush already in the lock
+            # queue must see the returned edits before it chooses its caption.
+            for edit in self.conversation_data.get("waiting_edits", ()):
+                if edit.on_reset_finished is not None:
+                    edit.on_reset_finished(reset)
 
-    def reset_pending_for(self, message_id: int) -> bool:
-        return any(
-            message_id in identifiers for identifiers in self.conversation_data.get("pending_history_resets", ())
-        )
+    def pending_resets_for(self, message_id: int) -> set:
+        return {
+            reset
+            for reset, identifiers in self.conversation_data.get("pending_history_resets", {}).items()
+            if message_id in identifiers
+        }
 
     @contextmanager
     def waiting_edit(self, update, version):
@@ -319,8 +329,9 @@ class SectorContext(CallbackContext):
         pending = PendingMessage(update, self._message_thread_id, None, edit_version=version)
         waiting.append(pending)
         try:
-            yield
+            yield pending
         finally:
+            pending.on_reset_finished = None
             waiting.remove(pending)
 
     def remember_message_route(self, message_id) -> None:
