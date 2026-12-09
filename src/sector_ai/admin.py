@@ -5,7 +5,7 @@ from functools import wraps
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import BadRequest
 
-from .history import scoped_control
+from .history import resetting_control, scoped_control
 from .sector_context import SectorContext
 from .settings import Settings
 from .storage.hooks import persist
@@ -53,11 +53,11 @@ def admin_only(func):
     return wrapper
 
 
-@scoped_control
-async def clear_cmd(update: Update, context: SectorContext) -> None:
+@resetting_control
+async def clear_cmd(update: Update, context: SectorContext, *, pending_before_clear) -> None:
     if not context.accept_update(update):
         return
-    context.clear_history()
+    context.clear_history(pending_before_clear=pending_before_clear)
     context.chat_system_prompt = context.settings.system_prompts.default
     await persist(context)
     await update.message.reply_text("Cleared context and set the default system prompt.")

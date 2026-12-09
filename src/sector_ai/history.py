@@ -5,7 +5,7 @@ models and summarizers receive an attributed projection, not orphan tool roles.
 """
 
 import json
-from functools import wraps
+from functools import partial, wraps
 
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
@@ -104,13 +104,18 @@ def record_content_command(function):
     return wrapped
 
 
-def scoped_control(function):
+def scoped_control(function, *, resets_history=False):
     """Serialize conversation controls without adding them to model history."""
 
     @wraps(function)
     async def wrapped(update, context, *args, **kwargs):
         await bind_update(context, update)
+        if resets_history:
+            kwargs["pending_before_clear"] = context.pending_topic_messages()
         async with changing(context, incoming=update):
             return await function(update, context, *args, **kwargs)
 
     return wrapped
+
+
+resetting_control = partial(scoped_control, resets_history=True)

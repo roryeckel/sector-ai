@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 import json
 import logging
 import math
@@ -33,6 +34,7 @@ from .chat_metadata import (
     text_value,
     utc_now,
 )
+from .debounce import Turn
 from .documents import document_record, document_summary
 from .errors import UserFacingError
 from .generation import GenerationRequest
@@ -76,6 +78,16 @@ MAX_COMPACTION_SPLITS = 3
 # Full artifact sources are not in normal prompts, so token pressure cannot
 # bound their memory use.
 MAX_RETAINED_ARTIFACT_CHARS = 1_000_000
+
+
+@dataclasses.dataclass
+class PendingMessage:
+    update: object
+    topic: int
+    turn: Turn | None
+    ready: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    accepted_epoch: int | None = None
+    discarded: bool = False
 
 
 class _SummaryOutputLimit(RuntimeError):
@@ -242,26 +254,27 @@ class SectorContext(CallbackContext):
                 metadata[key] = value
 
     @contextmanager
-    def pending_message_routes(self, updates):
+    def pending_message_routes(self, updates, *, turn=None):
         """Let reactions wait for queued messages without checkpointing unaccepted routes."""
         pending = self.chat_data.setdefault("pending_message_routes", {})
-        routed_or_done = asyncio.Event()
         claimed = []
         try:
             for update in updates:
                 message_id = getattr(update.effective_message, "message_id", None)
                 if type(message_id) is int and message_id not in pending and not self.is_processed(update):
-                    pending[message_id] = (
-                        self._message_thread_id,
-                        self.conversation_data.get("clear_epoch", 0),
-                        routed_or_done,
-                    )
+                    pending[message_id] = PendingMessage(update, self._message_thread_id, turn)
                     claimed.append(message_id)
             yield
         finally:
             for message_id in claimed:
-                del pending[message_id]
-            routed_or_done.set()
+                pending.pop(message_id).ready.set()
+
+    def pending_topic_messages(self):
+        return [
+            item
+            for item in self.chat_data.get("pending_message_routes", {}).values()
+            if item.topic == self._message_thread_id
+        ]
 
     def remember_message_route(self, message_id) -> None:
         """Remember which conversation saw a message, for reaction updates.
@@ -276,7 +289,8 @@ class SectorContext(CallbackContext):
         self._store_message_route(message_id, self._message_thread_id)
         pending = self.chat_data.get("pending_message_routes", {}).get(message_id)
         if pending is not None:
-            pending[2].set()
+            pending.accepted_epoch = self.conversation_data.get("clear_epoch", 0)
+            pending.ready.set()
 
     def _store_message_route(self, message_id: int, thread_id: int) -> None:
         routes = self.chat_data.setdefault("message_routes", {})
@@ -691,7 +705,11 @@ class SectorContext(CallbackContext):
     def is_processed(self, update) -> bool:
         """Whether ``accept_update`` already took this update, without recording it."""
         key = self._update_key(update)
-        return key is not None and key in self.conversation_data.get("processed_updates", [])
+        if key is not None and key in self.conversation_data.get("processed_updates", []):
+            return True
+        message = getattr(update, "effective_message", None)
+        pending = self.chat_data.get("pending_message_routes", {}).get(getattr(message, "message_id", None))
+        return pending is not None and pending.discarded and pending.update is update
 
     def has_ingested_album_member(self, message_id) -> bool:
         if type(message_id) is not int:
@@ -715,8 +733,7 @@ class SectorContext(CallbackContext):
     def sent_by_bot(self, message_id) -> bool:
         return message_id in self.conversation_data.get("sent_message_ids", [])
 
-    def accept_update(self, update) -> bool:
-        """Deduplicate known Telegram updates, including ones with uncertain sends."""
+    def _mark_processed(self, update) -> bool:
         key = self._update_key(update)
         if key is not None:
             seen = self.conversation_data.setdefault("processed_updates", [])
@@ -724,6 +741,12 @@ class SectorContext(CallbackContext):
                 return False
             seen.append(key)
             del seen[:-512]
+        return True
+
+    def accept_update(self, update) -> bool:
+        """Deduplicate known Telegram updates, including ones with uncertain sends."""
+        if not self._mark_processed(update):
+            return False
         self.observe_update(update)
         return True
 
@@ -807,8 +830,18 @@ class SectorContext(CallbackContext):
         else:
             self.conversation_data.pop("context_summary", None)
 
-    def clear_history(self) -> None:
+    def clear_history(self, *, pending_before_clear=None) -> None:
         """Drop the transcript, its summary, and anything counted from them."""
+        # An album can be collecting, or a turn checking relevance, outside
+        # the lock. Retire only arrivals preceding the clear, in its own commit.
+        for pending in self.pending_topic_messages() if pending_before_clear is None else pending_before_clear:
+            pending.discarded = True
+            pending.ready.set()
+            self._mark_processed(pending.update)
+            if pending.turn is not None:
+                for edit in pending.turn.edit_updates:
+                    if edit.effective_message.message_id == pending.update.effective_message.message_id:
+                        self._mark_processed(edit)
         for key in (
             "message_history",
             "context_summary",

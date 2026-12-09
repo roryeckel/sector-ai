@@ -78,6 +78,117 @@ async def boot(request, tmp_path, make_context, make_settings):
         await store.engine.dispose()
 
 
+@pytest.fixture
+def topic_photo(make_update, make_photo):
+    def make(message_id, update_id, file_id, caption=None, *, album=None, edited=False):
+        update = make_update(
+            text=None, caption=caption, photos=[make_photo(file_unique_id=file_id)], message_id=message_id, thread_id=7
+        )
+        update.update_id = update_id
+        update.message.media_group_id = album
+        if edited:
+            update.edited_message = update.message
+            update.message = None
+        return update
+
+    return make
+
+
+@pytest.mark.parametrize("restarts", [0, 2])
+async def test_clear_discards_earlier_album_even_on_redelivery(boot, make_update, topic_photo, restarts):
+    first = await boot()
+    first.settings.debounce_max_restarts = restarts
+    first.settings.album_wait = 0
+    held = []
+    first.application.create_task = lambda coro, **kw: held.append(coro)
+    original = topic_photo(25, 101, "A", "old caption", album="collecting")
+    await handle_photo(original, first)
+    edit = topic_photo(25, 102, "A", "corrected caption", album="collecting", edited=True)
+    await handle_edited_message(edit, SectorContext(first.application, chat_id=1))
+    await clear_cmd(make_update(text="/clear", message_id=27, thread_id=7), SectorContext(first.application, chat_id=1))
+    await asyncio.wait_for(held.pop(), 5)
+    fresh = await boot()
+    await handle_photo(original, fresh)
+    await handle_edited_message(edit, fresh)
+    assert not fresh.bot_data.get("pending_albums")
+    assert not fresh.chat_message_history
+    assert fresh.message_route(25) is None
+
+
+async def test_queued_clear_keeps_later_message_and_its_reaction(boot, make_update):
+    ctx = await boot()
+    original = text_update(thread=7, message_id=25, update_id=26)
+    await load_topic(ctx, 0)
+    await bind_update(ctx, original)
+    reaction = reaction_count_update(message_id=25, reactions=[("👍", 1)])
+    async with ctx.conversation_lock:
+        clearing = asyncio.create_task(clear_cmd(make_update(text="/clear", message_id=24, thread_id=7), ctx))
+        storing = asyncio.create_task(run_agent(original, SectorContext(ctx.application, chat_id=1), engage=False))
+        reacting = asyncio.create_task(handle_message_reaction(reaction, SectorContext(ctx.application, chat_id=1)))
+        await asyncio.sleep(0)
+    await asyncio.wait_for(asyncio.gather(clearing, storing, reacting), 5)
+    fresh = await boot()
+    await bind_update(fresh, original)
+    message, observed = fresh.chat_message_history
+    assert message.content == "alice: original"
+    assert event_payload(observed)["message_id"] == 25
+    assert fresh.is_processed(reaction)
+
+
+async def test_album_straddling_queued_clear_retains_only_later_member(boot, make_update, topic_photo):
+    ctx = await boot()
+    ctx.settings.debounce_max_restarts = 2
+    ctx.settings.album_wait = 0
+    held = []
+    ctx.application.create_task = lambda coro, **kw: held.append(coro)
+    older = topic_photo(25, 101, "A", "old caption", album="split")
+    newer = topic_photo(27, 103, "B", "new caption", album="split")
+    await handle_photo(older, ctx)
+    ctx.chat_autoreply_mode = False
+    async with ctx.conversation_lock:
+        clearing = asyncio.create_task(clear_cmd(make_update(text="/clear", message_id=26, thread_id=7), ctx))
+        await asyncio.sleep(0)
+        await handle_photo(newer, SectorContext(ctx.application, chat_id=1))
+    await clearing
+    await asyncio.wait_for(held.pop(), 5)
+    fresh = await boot()
+    await bind_update(fresh, newer)
+    assert [m.content for m in fresh.chat_message_history] == ["testuser: new caption"]
+    assert fresh.message_route(25) is None and fresh.message_route(27) == 7
+
+
+async def test_cancelled_photo_remains_retryable_after_waiting_reaction(boot, topic_photo, monkeypatch):
+    ctx = await boot()
+    original = topic_photo(25, 101, "A", "original photo")
+    await load_topic(ctx, 0)
+    await bind_update(ctx, original)
+    started = asyncio.Event()
+
+    async def download(*args):
+        started.set()
+        await asyncio.Future()
+
+    reaction = reaction_count_update(message_id=25, reactions=[("👍", 1)])
+    with monkeypatch.context() as patch:
+        patch.setattr("sector_ai.agent.load_photos", download)
+        async with ctx.conversation_lock:
+            storing = asyncio.create_task(handle_photo(original, SectorContext(ctx.application, chat_id=1)))
+            reacting = asyncio.create_task(handle_message_reaction(reaction, SectorContext(ctx.application, chat_id=1)))
+            await asyncio.sleep(0)
+        await asyncio.wait_for(started.wait(), 5)
+        storing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await storing
+        await asyncio.wait_for(reacting, 5)
+    fresh = await boot()
+    await bind_update(fresh, original)
+    assert not fresh.is_processed(original)
+    assert not fresh.chat_message_history
+    fresh.chat_autoreply_mode = False
+    await handle_photo(original, fresh)
+    assert fresh.chat_message_history[0].additional_kwargs["images"][0]["id"] == "A"
+
+
 async def test_silent_ingestion_then_cold_edit_deduplicates_and_isolates_topics(boot):
     first = await boot()
     await run_agent(text_update(thread=7), first, engage=False)

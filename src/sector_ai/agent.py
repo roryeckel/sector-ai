@@ -65,7 +65,6 @@ PRESS_NEUTRAL_TOOLS = frozenset({"react_to_message", "offer_actions"})
 
 class AgentState(TypedDict, total=False):
     conversation: dict
-    accepted: bool
     engage: bool
     pending: list[dict]
     iterations: int
@@ -143,7 +142,7 @@ async def run_agent(
         if turn is not None:
             cleanup.callback(debounce_turns.leave, context, turn)
         if ingest:
-            cleanup.enter_context(context.pending_message_routes(album_updates or [update]))
+            cleanup.enter_context(context.pending_message_routes(album_updates or [update], turn=turn))
         if turn is not None:
             # A silent straggler keeps its place without taking over a turn that would answer.
             if engage is not False and await debounce_turns.take_over(update, context, turn):
@@ -198,6 +197,18 @@ async def _run_turn(
         ):
             # The edit was applied but /clear ran before the replacement could answer it.
             return
+        if album_updates:
+            # A clear can fall between two members of an album still collecting.
+            album_updates = [
+                member
+                for member in album_updates
+                if not context.is_processed(member)
+                and not context.has_ingested_album_member(member.effective_message.message_id)
+            ]
+            if not album_updates:
+                return
+            photos = [member.effective_message for member in album_updates]
+            update = next((member for member in album_updates if member.effective_message.caption), album_updates[0])
         if ingest and context.is_processed(update):
             return
         if ingest and photos and getattr(update.effective_message, "media_group_id", None):
@@ -258,7 +269,7 @@ async def _run_turn(
             answered_extra.add(getattr(reply_target, "message_id", None))
         context.conversation_data.pop("reply_target", None)
 
-        async def ingest_node(state):
+        async def ingest_message():
             nonlocal update, reply_target
             message = update.effective_message
             reply = getattr(message, "reply_to_message", None)
@@ -274,10 +285,9 @@ async def _run_turn(
                 answered_extra.add(reply.message_id)
             if turn is not None and reply_target is not None:
                 turn.reply_target = reply_target
-            accepted = context.accept_update(update) if ingest else True
             if not ingest:
                 context.observe_update(update)
-            if accepted and interaction is not None:
+            if interaction is not None:
                 reply_text = interaction.reply_text
                 if interaction.token:
                     state = interaction_registry(context).get(interaction.token)
@@ -290,10 +300,8 @@ async def _run_turn(
                     reply_text=reply_text,
                     message_id=interaction.message_id,
                 )
-            if accepted and ingest:
-                for member in album_updates or ():
-                    if member is not update:
-                        context.accept_update(member)
+            if ingest:
+                original_update = update
                 include_command = bool(command) or bool(system_prompt)
                 images = []
                 audios_records = []
@@ -389,10 +397,13 @@ async def _run_turn(
                 )
                 if photos:
                     remember_ingested_album(context, message)
-                accept_queued_edits(context, turn)
+                # Nothing above the final media await publishes a deduplication
+                # key or wakes a reaction. Cancellation leaves this input retryable.
+                for member in album_updates or [original_update]:
+                    context.accept_update(member)
+                accept_queued_edits(context, turn, album_updates)
             debounce_turns.mark_stored(turn)
             await persist(context)
-            return {"accepted": accepted}
 
         async def engagement_node(state):
             if turn is not None and turn.superseded:
@@ -851,8 +862,7 @@ async def _run_turn(
 
         # Ingest runs outside the cancellable graph task: a turn superseded by a
         # newer message still leaves its own message in history.
-        if not (await ingest_node({}))["accepted"]:
-            return
+        await ingest_message()
 
         builder = StateGraph(AgentState)
         builder.add_node("should_respond", engagement_node)

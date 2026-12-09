@@ -699,7 +699,7 @@ async def handle_photo(update, context) -> None:
             getattr(item.effective_message, "message_id", None) != message.message_id for item in album["updates"]
         ):
             album["updates"].append(update)
-            album["routes"].enter_context(context.pending_message_routes([update]))
+            album["routes"].enter_context(context.pending_message_routes([update], turn=album["turn"]))
         album["last"] = loop.time()
         if album["turn"] is not None and type(getattr(message, "message_id", None)) is int:
             album["turn"].message_ids.add(message.message_id)
@@ -726,7 +726,7 @@ async def handle_photo(update, context) -> None:
     if context.settings.debounce_max_restarts > 0:
         turn = debounce.register(update, context, photos=[message])
     routes = ExitStack()
-    routes.enter_context(context.pending_message_routes([update]))
+    routes.enter_context(context.pending_message_routes([update], turn=turn))
     album = {"updates": [update], "first": loop.time(), "last": loop.time(), "turn": turn, "routes": routes}
     pending[key] = album
 

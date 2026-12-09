@@ -283,13 +283,18 @@ async def _apply_bound_edit(update, context):
         return await _apply_edit(update, context)
 
 
-def accept_queued_edits(context, turn):
+def accept_queued_edits(context, turn, album_updates=None):
     """Publish edit receipts only alongside the version actually stored by ingestion."""
     if turn is not None:
+        retained = (
+            {member.effective_message.message_id for member in album_updates} if album_updates else turn.message_ids
+        )
         for update in turn.edit_updates:
-            context.accept_update(update)
+            if update.effective_message.message_id in retained:
+                context.accept_update(update)
         for message_id, version in turn.edit_versions.items():
-            _record_edit_version(context, message_id, version)
+            if message_id in retained:
+                _record_edit_version(context, message_id, version)
 
 
 async def _apply_edit(update, context) -> bool:
@@ -300,8 +305,6 @@ async def _apply_edit(update, context) -> bool:
     message = update.effective_message
     version = _edit_version(update)
     if version is None or not edit_changes_message(update, context):
-        return False
-    if not context.accept_update(update):
         return False
     message_id = message.message_id
     metadata = message_metadata(message)
@@ -418,6 +421,7 @@ async def _apply_edit(update, context) -> bool:
         context.chat_message_history[index] = replacement
         break
     event["original_in_recent_history"] = found
+    context.accept_update(update)
     event["new_excerpt" if found else "new_content"] = (text or "[non-text message edited]")[: 600 if found else 4096]
     _record_edit_version(context, message_id, version)
     context.chat_message_history.append(observed_event(event, metadata))
@@ -858,10 +862,9 @@ async def handle_message_reaction(update, context):
     route = target.message_route(message_id)
     pending = target.chat_data.get("pending_message_routes", {}).get(message_id)
     if route is None and pending is not None:
-        topic, admitted_epoch, done = pending
-        await done.wait()
-        target.bind_topic(topic)
-        if target.conversation_data.get("clear_epoch", 0) != admitted_epoch:
+        await pending.ready.wait()
+        target.bind_topic(pending.topic)
+        if target.conversation_data.get("clear_epoch", 0) != pending.accepted_epoch:
             return
         route = target.message_route(message_id)
     store = target.bot_data.get("chat_store")
