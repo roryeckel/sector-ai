@@ -620,6 +620,31 @@ async def test_artifact_opt_out_applies_before_first_reply_and_is_durable(boot, 
     assert source not in str([encode_message(m) for m in third.chat_message_history])
 
 
+@pytest.mark.parametrize("retention_at_delivery", [0, 128])
+async def test_code_file_receipt_keeps_filename_when_source_is_disabled(boot, make_update, retention_at_delivery):
+    first = await boot("[[filename:Report.py]]\n" + "x" * 5000)
+    first.settings.artifact_history_max_chars = retention_at_delivery
+    request = make_update(text="/code generate", message_id=25, thread_id=7)
+    await code_cmd(request, first)
+    saved = first.chat_message_history[-1]
+    if not retention_at_delivery:
+        assert saved.content == "Delivered as Report.py."
+        # Exercise the format emitted before filenames were stored separately.
+        del saved.additional_kwargs["telegram"]["filename"]
+        await persist(first)
+
+    first.settings.artifact_history_max_chars = 0
+    second = await boot()
+    await bind_update(second, request)
+    receipt = second.chat_message_history[-1]
+    assert receipt.content == "Delivered as Report.py."
+    assert ARTIFACT_SOURCE not in receipt.additional_kwargs
+    second.settings.artifact_history_max_chars = 8000
+    third = await boot()
+    await bind_update(third, request)
+    assert encode_message(third.chat_message_history[-1]) == encode_message(receipt)
+
+
 async def test_cancelled_html_generation_retains_known_not_sent_outcome(boot, make_update, monkeypatch):
     first = await boot()
     generating = asyncio.Event()

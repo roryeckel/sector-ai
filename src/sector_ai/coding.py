@@ -122,7 +122,7 @@ async def _remember_code(context: SectorContext, sent, source: str, *, filename:
     if notes:
         excerpt = "\n\n".join(filter(None, [" ".join(notes), excerpt]))
     context.save_assistant_message(
-        excerpt, sent, artifact=artifact, kind=CODE_ARTIFACT_KIND, source_truncated=truncated
+        excerpt, sent, artifact=artifact, kind=CODE_ARTIFACT_KIND, filename=filename, source_truncated=truncated
     )
     await persist(context)
     await context.maybe_compact(for_chat=False)

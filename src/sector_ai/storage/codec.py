@@ -1,6 +1,7 @@
 """The durable part of SectorContext. No pickle, Telegram objects or graph state."""
 
 import json
+import re
 
 from langchain_core.messages import messages_from_dict
 
@@ -55,11 +56,23 @@ def remove_artifact_source(message):
     """Apply the source opt-out to both copies, including receipts whose attachment was evicted."""
     extra = message.additional_kwargs
     changed = extra.pop(ARTIFACT_SOURCE, None) is not None
-    if extra.get("telegram", {}).get("kind") == CODE_ARTIFACT_KIND:
-        receipt = "Code was delivered in this chat."
+    metadata = extra.get("telegram", {})
+    if metadata.get("kind") == CODE_ARTIFACT_KIND:
+        filename = metadata.get("filename")
+        receipt = f"Delivered as {filename}." if filename else "Code was delivered in this chat."
+        # Older source-free file receipts have no separate filename field.
+        # When source was retained, truncated excerpts always had a header
+        # and a blank line; untruncated inline code can itself look like a receipt.
+        if (
+            not filename
+            and not changed
+            and metadata.get("source_truncated")
+            and re.fullmatch(r"Delivered as [A-Za-z0-9][A-Za-z0-9 ._-]*\.", message.content)
+        ):
+            return False
         if message.content != receipt:
             message.content = receipt
-            extra["telegram"]["source_truncated"] = True
+            metadata["source_truncated"] = True
             changed = True
     elif message.type == "tool" and message.name in {"generate_svg", "generate_html", "generate_sticker"}:
         receipt = json.loads(message.content)

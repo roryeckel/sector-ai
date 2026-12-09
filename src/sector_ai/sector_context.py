@@ -587,6 +587,7 @@ class SectorContext(CallbackContext):
         *,
         artifact: ArtifactSource | None = None,
         kind: str | None = None,
+        filename: str | None = None,
         source_truncated: bool = False,
     ) -> None:
         metadata = message_metadata(message) if message is not None else {}
@@ -594,6 +595,8 @@ class SectorContext(CallbackContext):
         metadata["sender"] = {"is_bot": True}
         if kind is not None:
             metadata["kind"] = kind
+        if filename is not None:
+            metadata["filename"] = filename
         if source_truncated:
             metadata["source_truncated"] = True
         if message is not None:
