@@ -151,8 +151,11 @@ whole value stays under Telegram's 64-byte limit. The token maps, in a
 bounded registry in `bot_data` (restored when SQL is enabled), to the stored chat, forum topic, message
 and action list. `SECTOR_AI_INTERACTION_TTL_SEC` (default 86400, capped at
 172800 because Telegram hides callbacks older than about 48 hours) expires an
-entry and `SECTOR_AI_INTERACTION_MAX` (default 512) evicts the oldest entry at
-the cap. Without SQL, restarting expires old buttons. With SQL, a shorter TTL
+entry. At `SECTOR_AI_INTERACTION_MAX` (default 512), registration and SQL restore
+evict spent keyboards first: a used follow-up or a Delete with no parts left
+to attempt. In-flight clicks and Deletes with retryable parts keep their place
+among live keyboards. Within each group the oldest keyboard goes first.
+Without SQL, restarting expires old buttons. With SQL, a shorter TTL
 can bring a saved deadline forward; a longer TTL cannot extend it. On the
 first restore of an older SQL record without a deadline, the bot uses 60 seconds
 from the button's original creation, the shortest supported TTL. Buttons already
@@ -489,7 +492,9 @@ detached. Replying to a detached message restores its frames before that turn
 because Telegram includes the media object in `reply_to_message`; an
 explicitly replied-to target gets cap priority and is re-inserted even if
 compaction removed it, though it remains subject to the prompt's token
-budget. Very old pending media with no explicit reply can still be summarized
+budget. If the topic still has an edit receipt for the removed target, only
+a matching snapshot is restored. Without a receipt, Telegram's quoted
+snapshot is used. Very old pending media with no explicit reply can still be summarized
 away, so the explicit reply is the durable recovery path.
 
 ## GIFs

@@ -349,7 +349,7 @@ class InteractionRegistry:
         self._clock = clock
         self._last_order = 0
         self._states: OrderedDict[str, InteractionState] = OrderedDict()
-        self._in_flight: set[tuple[str, int]] = set()
+        self._in_flight: dict[str, int] = {}
         self._last_click: dict[tuple[object, int], float] = {}
 
     def now(self) -> float:
@@ -364,7 +364,7 @@ class InteractionRegistry:
             self._states.pop(token, None)
 
     def add(self, state: InteractionState, *, now: float | None = None) -> InteractionState:
-        """Store a state, evicting the oldest entries when the cap is reached."""
+        """Store a state, evicting spent keyboards before live ones, oldest first."""
         current = self._clock() if now is None else now
         self.prune(now=current)
         # A shorter policy also applies to restored buttons. A longer policy
@@ -378,9 +378,17 @@ class InteractionRegistry:
         # Keep admission order independent of the clock and the SQL row ID.
         self._last_order = max(self._last_order + 1, state.creation_order)
         state.creation_order = self._last_order
-        while len(self._states) >= self.max_entries:
-            self._states.popitem(last=False)
         self._states[state.token] = state
+        while len(self._states) > self.max_entries:
+            # Include the incoming state: a restored spent keyboard can itself
+            # lose the slot. An in-flight last Delete can still be rejected.
+            spent = (
+                token
+                for token, entry in self._states.items()
+                if token not in self._in_flight and (entry.used or entry.delete_remaining_ids == [])
+            )
+            evicted = next(spent, next(iter(self._states)))
+            del self._states[evicted]
         return state
 
     def get(self, token: str, *, now: float | None = None) -> InteractionState | None:
@@ -433,21 +441,21 @@ class InteractionRegistry:
 
     def discard(self, token: str) -> None:
         self._states.pop(token, None)
-        self._in_flight = {key for key in self._in_flight if key[0] != token}
+        self._in_flight.pop(token, None)
 
     def begin(self, token: str, index: int) -> bool:
         """Claim a click; False means it was already used or is running."""
         state = self.get(token)
         if state is not None and state.used:
             return False
-        key = (token, index)
-        if any(active_token == token for active_token, _ in self._in_flight):
+        if token in self._in_flight:
             return False
-        self._in_flight.add(key)
+        self._in_flight[token] = index
         return True
 
     def end(self, token: str, index: int) -> None:
-        self._in_flight.discard((token, index))
+        if self._in_flight.get(token) == index:
+            del self._in_flight[token]
 
     def __len__(self) -> int:
         return len(self._states)

@@ -859,6 +859,42 @@ async def test_button_eviction_uses_creation_order_across_topics(boot, restart_c
     assert restored.get(newer.token) == newer
 
 
+@pytest.mark.parametrize("spent_action", ["follow-up", "unconfirmed-delete"])
+async def test_reduced_capacity_restores_live_button_over_newer_spent_one(
+    boot, recording_message, monkeypatch, spent_action
+):
+    first = await boot()
+    await bind_update(first, text_update(thread=7))
+    registry = interaction_registry(first)
+    delete = (InteractionAction("Delete", "delete"),)
+    active = registry.add(state_for(thread_id=7, message_id=51, actions=delete, created_at=registry.now()))
+    actions = delete if spent_action == "unconfirmed-delete" else None
+    spent = registry.add(state_for(thread_id=7, actions=actions, created_at=registry.now()))
+    await persist(first)
+    follow_up = AsyncMock()
+    monkeypatch.setattr("sector_ai.agent.run_agent", follow_up)
+    first.bot.delete_message.side_effect = NetworkError("timeout")
+    click = callback_update(callback_message(recording_message, thread_id=7), encode_callback(spent.token, 0))
+    await handle_interaction_callback(click, first)
+    if spent_action == "follow-up":
+        follow_up.assert_awaited_once()
+    else:
+        first.bot.delete_message.assert_awaited_once_with(chat_id=1, message_id=50)
+    follow_up.reset_mock()
+
+    first.settings.interaction_max = 1
+    second = await boot()
+    assert interaction_registry(second).get(active.token) == active
+    assert interaction_registry(second).get(spent.token) is None
+    # Reopening capacity must not make the evicted action runnable again.
+    second.settings.interaction_max = 2
+    third = await boot()
+    await handle_interaction_callback(click, third)
+    assert click.callback_query.answer.await_args == call(EXPIRED_TEXT, show_alert=True)
+    follow_up.assert_not_awaited()
+    third.bot.delete_message.assert_not_awaited()
+
+
 async def test_legacy_button_eviction_uses_creation_time(boot):
     from dataclasses import asdict
 

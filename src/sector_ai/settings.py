@@ -220,7 +220,7 @@ class Settings(BaseSettings):
     # Inline action buttons under agent replies. The model decides when to offer
     # them with offer_actions; False removes the tool and any buttons entirely.
     reply_buttons: bool = True
-    # Old buttons expire, and the registry evicts its oldest entry at the cap.
+    # At the cap the registry evicts spent keyboards first, then the oldest live one.
     interaction_ttl_sec: int = Field(default=86400, ge=MIN_INTERACTION_TTL_SEC, le=172800)
     interaction_max: int = Field(default=512, ge=1, le=10000)
     # Per-chat, per-user cooldown between button presses; 0 disables it.

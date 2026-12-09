@@ -182,6 +182,44 @@ def test_restoring_expired_keyboard_cannot_evict_live_keyboard():
     assert registry.get(active.token) is active
 
 
+@pytest.mark.parametrize("spent_action", ["follow-up", "unconfirmed-delete"])
+def test_registration_evicts_spent_keyboards_before_live_ones(spent_action):
+    registry = InteractionRegistry(max_entries=2)
+    oldest = registry.add(state_for())
+    if spent_action == "follow-up":
+        spent = registry.add(state_for())
+        spent.used = True
+    else:
+        spent = registry.add(state_for(actions=(InteractionAction("Delete", "delete"),)))
+        spent.delete_remaining_ids = []
+        spent.delete_unconfirmed_ids = [spent.message_id]
+
+    newer = registry.add(state_for())
+    assert registry.get(spent.token) is None
+    assert registry.get(oldest.token) is oldest
+    registry.add(state_for())
+    assert registry.get(oldest.token) is None
+    assert registry.get(newer.token) is newer
+
+
+@pytest.mark.parametrize("in_flight", [True, False], ids=["awaiting-last-part", "retryable-part"])
+def test_unfinished_delete_keeps_fifo_priority(in_flight):
+    registry = InteractionRegistry(max_entries=2)
+    oldest = registry.add(state_for())
+    deleting = registry.add(state_for(actions=(InteractionAction("Delete", "delete"),), message_ids=[49, 50]))
+    if in_flight:
+        assert registry.begin(deleting.token, 0)
+        deleting.delete_remaining_ids = []
+        deleting.delete_unconfirmed_ids = [50]
+    else:
+        deleting.delete_remaining_ids = [deleting.message_id]
+        deleting.delete_unconfirmed_ids = [49]
+
+    registry.add(state_for())
+    assert registry.get(oldest.token) is None
+    assert registry.get(deleting.token) is deleting
+
+
 def test_registry_update_and_discard_are_bounded():
     registry = InteractionRegistry(ttl_sec=100, max_entries=5, clock=lambda: 0.0)
     state = state_for()
