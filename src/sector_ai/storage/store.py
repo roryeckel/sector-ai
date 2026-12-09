@@ -19,6 +19,7 @@ from ..interactions import (
     InteractionState,
     record_delete_receipt,
 )
+from ..settings import MIN_INTERACTION_TTL_SEC
 from . import schema
 from .codec import (
     decode_chat,
@@ -111,6 +112,7 @@ class ChatStore:
         )
         polls = {}
         receipts = {}
+        buttons = []
         async with self.engine.begin() as conn:
             await conn.run_sync(check_schema)
             rows = await conn.execute(
@@ -124,9 +126,16 @@ class ChatStore:
                     receipts[row.identifier] = value
                 elif settings.reply_buttons:
                     value["actions"] = tuple(InteractionAction(**action) for action in value["actions"])
-                    state = InteractionState(**value)
-                    registry.add(state)
+                    buttons.append(InteractionState(**value))
                 self.binding_rows[row.kind, row.identifier] = row.body
+            # Cross-topic deliveries can be confirmed in a different order
+            # from keyboard creation. For rows predating the insertion ordinal,
+            # use their creation timestamp (SQL row order breaks legacy ties).
+            for state in sorted(buttons, key=lambda state: (state.creation_order, state.created_at)):
+                if state.expires_at is None:
+                    # Legacy rows did not record which TTL was in effect at creation.
+                    state.expires_at = state.created_at + MIN_INTERACTION_TTL_SEC
+                registry.add(state)
             bot_data[INTERACTION_REGISTRY_KEY] = registry
             bot_data["tracked_polls"] = polls
             bot_data["delete_receipts"] = receipts

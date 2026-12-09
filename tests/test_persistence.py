@@ -834,7 +834,60 @@ async def test_stoppoll_and_mutating_controls_deduplicate_across_restarts(boot, 
     third.bot.stop_poll.assert_not_awaited()
 
 
+@pytest.mark.parametrize("restart_capacity", [2, 1])
+async def test_button_eviction_uses_creation_order_across_topics(boot, restart_capacity):
+    first = await boot()
+    registry = interaction_registry(first)
+    registry.max_entries = 2
+    now = registry.now()
+    # Two registrations on the same wall-clock tick still have a FIFO order.
+    older = registry.add(state_for(thread_id=7, created_at=now, message_id=None))
+    newer = registry.add(state_for(thread_id=9, created_at=now, message_id=None))
+    # The second keyboard reaches Telegram and gets a database row first.
+    for state, message_id in ((newer, 51), (older, 52)):
+        await bind_update(first, text_update(thread=state.message_thread_id))
+        registry.update(state.token, message_id=message_id)
+        await persist(first)
+
+    first.settings.interaction_max = restart_capacity
+    second = await boot()
+    restored = interaction_registry(second)
+    if restart_capacity == 2:
+        assert restored.get(older.token) == older
+        restored.add(state_for(thread_id=11, created_at=restored.now()))
+    assert restored.get(older.token) is None
+    assert restored.get(newer.token) == newer
+
+
+async def test_legacy_button_eviction_uses_creation_time(boot):
+    from dataclasses import asdict
+
+    from sector_ai.storage.codec import pack
+    from sector_ai.storage.schema import bindings
+
+    first = await boot()
+    store = first.bot_data["chat_store"]
+    now = interaction_registry(first).now()
+    older = state_for(thread_id=7, created_at=now - 1)
+    newer = state_for(thread_id=9, created_at=now)
+    async with store.engine.begin() as conn:
+        await conn.execute(
+            bindings.insert(),
+            [
+                {"bot_id": store.bot_id, "kind": "button", "identifier": state.token, "body": pack(asdict(state))}
+                for state in (newer, older)
+            ],
+        )
+
+    first.settings.interaction_max = 1
+    restored = interaction_registry(await boot())
+    assert restored.get(older.token) is None
+    assert restored.get(newer.token) is not None
+
+
 async def test_expiry_and_cross_topic_button_eviction_survive(boot):
+    from dataclasses import replace
+
     first = await boot()
     await bind_update(first, text_update(thread=7))
     registry = interaction_registry(first)
@@ -854,7 +907,7 @@ async def test_expiry_and_cross_topic_button_eviction_survive(boot):
     registry = interaction_registry(second)
     assert registry.get(evicted.token) is None
     assert registry.get(expired.token) is None
-    assert registry.get(retained.token) == retained
+    assert registry.get(retained.token) == replace(retained, expires_at=retained.created_at + 10)
 
 
 async def test_model_generated_delete_button_still_checks_owner(boot, make_update, recording_message):
@@ -1228,3 +1281,75 @@ async def test_application_lifecycle_and_secret_safe_startup(tmp_path, make_cont
     with pytest.raises(RuntimeError, match="SECTOR_AI_DATABASE_URL") as error:
         await start_storage(invalid.application)
     assert "private" not in str(error.value)
+
+
+async def remove_saved_button_deadline(context, token):
+    from sqlalchemy import select
+
+    from sector_ai.storage.schema import bindings
+
+    store = context.bot_data["chat_store"]
+    where = (bindings.c.bot_id == store.bot_id) & (bindings.c.kind == "button") & (bindings.c.identifier == token)
+    async with store.engine.begin() as conn:
+        payload = json.loads(await conn.scalar(select(bindings.c.body).where(where)))
+        del payload["data"]["expires_at"]
+        await conn.execute(bindings.update().where(where).values(body=json.dumps(payload)))
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["saved-deadline", "missing-deadline"])
+async def test_longer_ttl_after_restart_cannot_revive_button_or_evict_active_one(
+    boot, recording_message, monkeypatch, legacy
+):
+    now = 100_000
+    monkeypatch.setattr("sector_ai.storage.store.time", SimpleNamespace(time=lambda: now))
+    first = await boot()
+    await bind_update(first, text_update(thread=7))
+    registry = interaction_registry(first)
+    delete = (InteractionAction("Delete", "delete"),)
+    active = registry.add(state_for(thread_id=7, message_id=51, actions=delete, created_at=now))
+    await persist(first)
+    # The second row reaches its saved or legacy deadline exactly at restart.
+    created_at = now if legacy else now + 60 - registry.ttl_sec
+    expired = registry.add(state_for(thread_id=7, actions=delete, created_at=created_at))
+    await persist(first)
+    if legacy:
+        await remove_saved_button_deadline(first, expired.token)
+    first.settings.interaction_ttl_sec = 172800
+    first.settings.interaction_max = 1
+    now += 60
+
+    second = await boot()
+    for state in (expired, active):
+        click = callback_update(
+            callback_message(recording_message, thread_id=7, message_id=state.message_id),
+            encode_callback(state.token, 0),
+        )
+        await handle_interaction_callback(click, second)
+        if state is expired:
+            click.callback_query.answer.assert_awaited_once_with(EXPIRED_TEXT, show_alert=True)
+            second.bot.delete_message.assert_not_awaited()
+    second.bot.delete_message.assert_awaited_once_with(chat_id=1, message_id=51)
+
+
+@pytest.mark.parametrize("short_ttl", [30, 60])
+async def test_shorter_ttl_is_durable_for_current_and_legacy_buttons(boot, monkeypatch, short_ttl):
+    now = 100_000
+    monkeypatch.setattr("sector_ai.storage.store.time", SimpleNamespace(time=lambda: now))
+    first = await boot()
+    await bind_update(first, text_update(thread=7))
+    registry = interaction_registry(first)
+    current = registry.add(state_for(thread_id=7, created_at=now))
+    legacy = registry.add(state_for(thread_id=7, created_at=now))
+    await persist(first)
+    await remove_saved_button_deadline(first, legacy.token)
+
+    first.settings.interaction_ttl_sec = short_ttl
+    now += short_ttl - 1
+    second = await boot()
+    for state in (current, legacy):
+        assert interaction_registry(second).get(state.token).expires_at == state.created_at + short_ttl
+    second.settings.interaction_ttl_sec = 600
+    now += 1
+    third = await boot()
+    assert interaction_registry(third).get(current.token) is None
+    assert interaction_registry(third).get(legacy.token) is None

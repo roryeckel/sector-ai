@@ -152,8 +152,11 @@ bounded registry in `bot_data` (restored when SQL is enabled), to the stored cha
 and action list. `SECTOR_AI_INTERACTION_TTL_SEC` (default 86400, capped at
 172800 because Telegram hides callbacks older than about 48 hours) expires an
 entry and `SECTOR_AI_INTERACTION_MAX` (default 512) evicts the oldest entry at
-the cap. Without SQL, restarting expires old buttons; with SQL, the original
-expiry still applies. Starting with `SECTOR_AI_REPLY_BUTTONS=false` expires
+the cap. Without SQL, restarting expires old buttons. With SQL, a shorter TTL
+can bring a saved deadline forward; a longer TTL cannot extend it. On the
+first restore of an older SQL record without a deadline, the bot uses 60 seconds
+from the button's original creation, the shortest supported TTL. Buttons already
+that old expire immediately. Starting with `SECTOR_AI_REPLY_BUTTONS=false` expires
 previously delivered buttons, including Delete. A callback cannot choose
 a different action index or prompt; it is rejected if its message's chat,
 forum topic, message ID or `/clear` generation differs from the stored state.
@@ -169,9 +172,11 @@ button press cannot chain indefinitely. `delete` is allowed only for the user
 who asked for the reply that carries the buttons, removes every recorded part
 of a split reply, and answers the click without waiting for the model turn's
 lock. With SQL enabled, each part is claimed before the delete request and
-confirmed IDs are saved before the click is answered. If an earlier part is
-definitively rejected, the keyboard stays on the last part so a new click can
-retry. A restart never retries a deletion whose outcome is unknown.
+confirmed IDs are saved before the click is answered. If Telegram says a part
+is already gone, Delete continues with the other parts and leaves that ID out
+of the bot's deletion receipt. If Telegram refuses to delete an existing part,
+the keyboard stays on the last part so a new click can retry. A restart never
+retries a deletion whose outcome is unknown.
 
 `more` and `again` run a real follow-up agent turn through the normal graph,
 with the conversation lock, retained chat/topic history, tools, streaming and

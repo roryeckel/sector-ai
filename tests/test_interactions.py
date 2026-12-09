@@ -1,6 +1,7 @@
 """Inline reply buttons: registry, callback routing, markup and offer_actions."""
 
 import asyncio
+import json
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call
@@ -15,6 +16,7 @@ from sector_ai.capabilities import builtin_tools
 from sector_ai.interactions import (
     CALLBACK_PREFIX,
     DELETE_FAILED_TEXT,
+    DELETE_UNCONFIRMED_TEXT,
     DELETED_TEXT,
     EXPIRED_TEXT,
     INTERACTION_REGISTRY_KEY,
@@ -167,6 +169,17 @@ def test_registry_prune_drops_only_expired_states():
 
     assert registry.get(expired.token, now=12.0) is None
     assert registry.get(fresh.token, now=12.0) is fresh
+
+
+def test_restoring_expired_keyboard_cannot_evict_live_keyboard():
+    registry = InteractionRegistry(ttl_sec=100, max_entries=1, clock=lambda: 50)
+    active = registry.add(state_for(created_at=10))
+    expired = state_for(created_at=20)
+    expired.expires_at = 50
+    registry.add(expired)
+
+    assert registry.get(expired.token) is None
+    assert registry.get(active.token) is active
 
 
 def test_registry_update_and_discard_are_bounded():
@@ -740,10 +753,14 @@ async def test_delete_removes_only_the_registered_button_message(make_context, r
 
 
 @pytest.mark.parametrize(
-    "error",
-    [BadRequest("message can't be deleted"), NetworkError("timeout"), Forbidden("not allowed")],
+    ("error", "expected_text"),
+    [
+        (BadRequest("message can't be deleted"), DELETE_FAILED_TEXT),
+        (NetworkError("timeout"), DELETE_UNCONFIRMED_TEXT),
+        (Forbidden("not allowed"), DELETE_FAILED_TEXT),
+    ],
 )
-async def test_a_failed_delete_is_toasted_and_keeps_the_state(make_context, recording_message, error):
+async def test_a_failed_delete_is_toasted_and_keeps_the_state(make_context, recording_message, error, expected_text):
     context = make_context()
     context.bot.delete_message = AsyncMock(side_effect=error)
     message = callback_message(recording_message, message_id=70)
@@ -753,8 +770,34 @@ async def test_a_failed_delete_is_toasted_and_keeps_the_state(make_context, reco
 
     await handle_interaction_callback(update, context)
 
-    update.callback_query.answer.assert_awaited_once_with(DELETE_FAILED_TEXT, show_alert=True)
+    update.callback_query.answer.assert_awaited_once_with(expected_text, show_alert=True)
     assert len(registry) == 1
+
+
+@pytest.mark.parametrize(
+    ("other_outcomes", "confirmed", "toast"),
+    [
+        ([True, True], [49, 50], "The reply is gone."),
+        ([NetworkError("timeout"), True], [50], DELETE_UNCONFIRMED_TEXT),
+        ([BadRequest("Message to delete not found")] * 2, [], "The reply is gone."),
+    ],
+)
+async def test_delete_skips_absent_parts_and_records_only_confirmations(
+    make_context, recording_message, other_outcomes, confirmed, toast
+):
+    context = make_context()
+    state = state_for(actions=(InteractionAction("Delete", "delete"),), message_ids=[48, 49, 50])
+    registry = store(context, state)
+    context.bot.delete_message.side_effect = [BadRequest("Message to delete not found"), *other_outcomes]
+    update = callback_update(callback_message(recording_message), encode_callback(state.token, 0))
+
+    await handle_interaction_callback(update, context)
+
+    assert context.bot.delete_message.await_args_list == [call(chat_id=1, message_id=i) for i in (48, 49, 50)]
+    assert registry.get(state.token) is None
+    update.callback_query.answer.assert_awaited_once_with(toast, show_alert=toast == DELETE_UNCONFIRMED_TEXT)
+    events = [json.loads(item.content.split(": ", 1)[1]) for item in context.chat_message_history]
+    assert events == ([{"event": "message_deleted", "message_ids": confirmed}] if confirmed else [])
 
 
 async def test_delete_without_a_known_message_id_reports_failure(make_context, recording_message):

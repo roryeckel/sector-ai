@@ -50,6 +50,7 @@ INVALID_TEXT = "These buttons are not valid in this conversation."
 DELETED_TEXT = "Deleted."
 DELETE_FAILED_TEXT = "Could not delete that message."
 DELETE_PARTIAL_TEXT = "Some parts could not be deleted. Press Delete to retry the remaining parts."
+DELETE_UNCONFIRMED_TEXT = "Telegram did not confirm deletion of every part."
 
 _TOKEN = re.compile(r"^[A-Za-z0-9_-]{8,32}$")
 _INDEX = re.compile(r"^[0-3]$")
@@ -86,6 +87,12 @@ class InteractionState:
     delete_remaining_ids: list[int] | None = None
     delete_update_ids: list[int] = field(default_factory=list)
     delete_unconfirmed_ids: list[int] = field(default_factory=list)
+    # New keyboards get their deadline on admission.
+    expires_at: float | None = None
+    creation_order: int = 0
+
+    def expired(self, now: float) -> bool:
+        return self.expires_at is not None and now >= self.expires_at
 
 
 @dataclass(frozen=True)
@@ -340,6 +347,7 @@ class InteractionRegistry:
         self.ttl_sec = ttl_sec
         self.max_entries = max(1, max_entries)
         self._clock = clock
+        self._last_order = 0
         self._states: OrderedDict[str, InteractionState] = OrderedDict()
         self._in_flight: set[tuple[str, int]] = set()
         self._last_click: dict[tuple[object, int], float] = {}
@@ -348,13 +356,10 @@ class InteractionRegistry:
         """The registry's clock, shared with callers creating a state."""
         return self._clock()
 
-    def _expired(self, state: InteractionState, now: float) -> bool:
-        return now - state.created_at >= self.ttl_sec
-
     def prune(self, *, now: float | None = None) -> None:
-        """Drop every expired state; insertion order makes this a short prefix."""
+        """Drop expired states regardless of the order they were restored."""
         current = self._clock() if now is None else now
-        expired = [token for token, state in self._states.items() if self._expired(state, current)]
+        expired = [token for token, state in self._states.items() if state.expired(current)]
         for token in expired:
             self._states.pop(token, None)
 
@@ -362,6 +367,17 @@ class InteractionRegistry:
         """Store a state, evicting the oldest entries when the cap is reached."""
         current = self._clock() if now is None else now
         self.prune(now=current)
+        # A shorter policy also applies to restored buttons. A longer policy
+        # must not extend a deadline set by an earlier process.
+        deadline = state.created_at + self.ttl_sec
+        if state.expires_at is None or deadline < state.expires_at:
+            state.expires_at = deadline
+        if state.expired(current):
+            return state
+        # Confirmation of delivery can arrive out of order across topics.
+        # Keep admission order independent of the clock and the SQL row ID.
+        self._last_order = max(self._last_order + 1, state.creation_order)
+        state.creation_order = self._last_order
         while len(self._states) >= self.max_entries:
             self._states.popitem(last=False)
         self._states[state.token] = state
@@ -372,7 +388,7 @@ class InteractionRegistry:
         if state is None:
             return None
         current = self._clock() if now is None else now
-        if self._expired(state, current):
+        if state.expired(current):
             self._states.pop(token, None)
             return None
         return state
@@ -627,6 +643,7 @@ async def _delete_message(update, context, registry, state) -> None:
     remaining = state.delete_remaining_ids
     receipt_id = new_token()
     deleted_ids = []
+    already_absent = False
     receipts = context.bot_data.setdefault("delete_receipts", {})
     try:
         for message_id in sorted(remaining, key=lambda identifier: identifier == keyboard):
@@ -642,8 +659,13 @@ async def _delete_message(update, context, registry, state) -> None:
                 await context.bot.delete_message(chat_id=state.chat_id, message_id=message_id)
             except BadRequest as error:
                 state.delete_unconfirmed_ids.remove(message_id)
-                remaining.append(message_id)
-                logger.info("Interaction message %s could not be deleted: %s", message_id, error)
+                if str(error).casefold() == "message to delete not found":
+                    # A user or admin already removed it. It neither blocks the
+                    # keyboard part nor belongs in this click's deletion receipt.
+                    already_absent = True
+                else:
+                    remaining.append(message_id)
+                    logger.info("Interaction message %s could not be deleted: %s", message_id, error)
             except NetworkError as error:
                 logger.warning("Deleting interaction message %s was uncertain: %s", message_id, error)
             except TelegramError as error:
@@ -661,7 +683,7 @@ async def _delete_message(update, context, registry, state) -> None:
                         "message_ids": deleted_ids,
                     }
             await persist(context, buttons_only=True)
-        if not remaining and deleted_ids:
+        if not remaining and (deleted_ids or already_absent):
             registry.discard(state.token)
         elif set(remaining) == set(state.message_ids or [state.message_id]):
             # Every request definitely failed: the original buttons remain usable.
@@ -669,10 +691,12 @@ async def _delete_message(update, context, registry, state) -> None:
         await persist(context, buttons_only=True)
         if remaining and registry.get(state.token) is not state:
             await _answer(query, EXPIRED_TEXT, alert=True)
-        elif remaining and deleted_ids:
+        elif remaining and (deleted_ids or already_absent):
             await _answer(query, DELETE_PARTIAL_TEXT, alert=True)
-        elif deleted_ids and state.delete_unconfirmed_ids:
-            await _answer(query, "Some parts were deleted; Telegram did not confirm the rest.", alert=True)
+        elif state.delete_unconfirmed_ids:
+            await _answer(query, DELETE_UNCONFIRMED_TEXT, alert=True)
+        elif already_absent:
+            await _answer(query, "The reply is gone.")
         elif deleted_ids:
             await _answer(query, DELETED_TEXT)
         else:
