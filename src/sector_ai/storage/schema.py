@@ -1,4 +1,4 @@
-"""Portable SQL tables. Payloads are versioned JSON text (including literal NUL escapes)."""
+"""Portable SQL tables. Payloads are versioned, ASCII-only JSON text (see codec.pack)."""
 
 import sqlalchemy as sa
 
@@ -38,4 +38,13 @@ bindings = sa.Table(
     sa.Column("identifier", sa.String(255), nullable=False),
     sa.Column("body", sa.Text, nullable=False),
     sa.UniqueConstraint("bot_id", "kind", "identifier"),
+)
+# The process allowed to write for a bot. Starting a store claims the row; every
+# write transaction locks and checks it first, so an older process that is still
+# running stops instead of overwriting the newer process's state.
+owners = sa.Table(
+    "sector_owners",
+    metadata,
+    sa.Column("bot_id", sa.BigInteger, primary_key=True),
+    sa.Column("owner", sa.String(32), nullable=False),
 )

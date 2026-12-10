@@ -37,6 +37,10 @@ from .migrate import check_schema, engine_for
 logger = logging.getLogger(__name__)
 
 
+class OwnershipLost(RuntimeError):
+    """A newer process claimed this bot's database; this one must not write again."""
+
+
 @dataclass
 class TopicSnapshot:
     body: str | None = None
@@ -97,6 +101,9 @@ class ChatStore:
     def __init__(self, url, bot_id):
         self.engine = engine_for(url)
         self.bot_id = bot_id
+        self.owner = uuid4().hex
+        # Serializes all database I/O for this bot: simple to reason about,
+        # at the cost of one slow commit or cold load delaying every chat.
         self.lock = asyncio.Lock()
         self.chat_admission = defaultdict(asyncio.Lock)
         self.chats = {}
@@ -115,6 +122,12 @@ class ChatStore:
         buttons = []
         async with self.engine.begin() as conn:
             await conn.run_sync(check_schema)
+            # Claim before reading: an older writer's commit either lands first
+            # (and is read below) or fails its fence after this one commits.
+            owners = schema.owners
+            claimed = await conn.execute(owners.update().where(owners.c.bot_id == self.bot_id).values(owner=self.owner))
+            if claimed.rowcount == 0:
+                await conn.execute(owners.insert().values(bot_id=self.bot_id, owner=self.owner))
             rows = await conn.execute(
                 sa.select(schema.bindings).where(schema.bindings.c.bot_id == self.bot_id).order_by(schema.bindings.c.id)
             )
@@ -240,6 +253,9 @@ class ChatStore:
         scope = context._chat_id, context._message_thread_id
         bindings = _binding_snapshot(context.bot_data, scope, buttons_only)
         chat_body = None if buttons_only else encode_chat(context.chat_data)
+        # No await between the snapshots and creating the task: tasks start in
+        # creation order and asyncio.Lock wakes waiters first-come, first-served,
+        # so a chat body snapshotted earlier can never commit after a later one.
         task = asyncio.create_task(self._write(context, chat_body, bindings))
         try:
             await asyncio.shield(task)
@@ -254,6 +270,7 @@ class ChatStore:
             with self._guard_write(context):
                 if chat_body is None:
                     async with self.engine.begin() as conn:
+                        await self._fence(conn)
                         rows = await self._save_bindings(conn, bindings, buttons_only=True)
                     self.binding_rows = rows
                 else:
@@ -267,14 +284,33 @@ class ChatStore:
             yield
         except (Exception, asyncio.CancelledError) as error:
             self.failed = True
-            logger.error(
-                "Chat database write failed (%s). Restore connectivity and restart the bot.", type(error).__name__
-            )
+            if isinstance(error, OwnershipLost):
+                logger.error(
+                    "Another sector-ai process started with this bot's chat database; this process is stopping. "
+                    "Run one process per bot token."
+                )
+            else:
+                logger.error(
+                    "Chat database write failed (%s). Restore connectivity and restart the bot.", type(error).__name__
+                )
             if getattr(context.application, "running", False):
                 context.application.stop_running()
             if isinstance(error, asyncio.CancelledError):
                 raise
+            if isinstance(error, OwnershipLost):
+                raise RuntimeError("Chat database write refused: another process now owns it.") from None
             raise RuntimeError("Chat database write failed; restart the bot.") from None
+
+    async def _fence(self, conn):
+        """Lock this bot's owner row for the transaction and confirm it still names this process."""
+        owners = schema.owners
+        result = await conn.execute(
+            owners.update()
+            .where(sa.and_(owners.c.bot_id == self.bot_id, owners.c.owner == self.owner))
+            .values(owner=self.owner)
+        )
+        if result.rowcount != 1:
+            raise OwnershipLost
 
     async def _save(self, context, previous, chat_body, bindings):
         chat, topic = context._chat_id, context._message_thread_id
@@ -300,6 +336,7 @@ class ChatStore:
                 moves.append(dict(entry=entry, position=position))
 
         async with self.engine.begin() as conn:
+            await self._fence(conn)
             await _save_body(conn, schema.chats, scope, self.chats[chat], chat_body)
             await _save_body(conn, schema.topics, topic_scope, previous.body, current.body)
             entry_where = _where(schema.messages, {**topic_scope, "entry_id": sa.bindparam("entry")})

@@ -59,3 +59,9 @@ jobs:
         run: |
           docker run --rm -v history:/var/lib/sector-ai -e SECTOR_AI_DATABASE_URL=sqlite:////var/lib/sector-ai/chat.db --entrypoint sector-ai-migrate sector-ai:pr
           docker run --rm -v history:/var/lib/sector-ai --entrypoint python sector-ai:pr -c "import sqlite3; assert sqlite3.connect('file:/var/lib/sector-ai/chat.db?mode=ro', uri=True).execute('select version_num from alembic_version').fetchone()"
+
+      - name: Compose migration step succeeds in memory-only mode
+        run: |
+          touch .env
+          docker compose config --quiet
+          docker run --rm --entrypoint sector-ai-migrate sector-ai:pr --if-configured

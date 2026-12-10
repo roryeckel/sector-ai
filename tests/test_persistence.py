@@ -56,10 +56,15 @@ from tests.test_interactions import ToolModel, callback_message, callback_update
 
 
 @pytest.fixture(params=["sqlite", "postgresql"] if os.getenv("SECTOR_TEST_POSTGRES_URL") else ["sqlite"])
-async def boot(request, tmp_path, make_context, make_settings):
-    url = (
-        os.environ["SECTOR_TEST_POSTGRES_URL"] if request.param == "postgresql" else f"sqlite:///{tmp_path / 'chat.db'}"
-    )
+def database_url(request, tmp_path):
+    if request.param == "postgresql":
+        return os.environ["SECTOR_TEST_POSTGRES_URL"]
+    return f"sqlite:///{tmp_path / 'chat.db'}"
+
+
+@pytest.fixture
+async def boot(database_url, make_context, make_settings):
+    url = database_url
     await upgrade(url)
     bot_id = uuid4().int % (1 << 60)
     settings = make_settings(context_length=8192, debounce_max_restarts=0, interaction_cooldown_sec=0)
@@ -2001,15 +2006,129 @@ def test_migration_cli_uses_dotenv_or_environment_without_leaking_credentials(mo
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("SECTOR_AI_DATABASE_URL", raising=False)
     with pytest.raises(SystemExit, match="Set SECTOR_AI_DATABASE_URL"):
-        main()
+        main([])
+    # The Compose start step: memory-only configuration is not an error there.
+    main(["--if-configured"])
+    assert not (tmp_path / "chat.db").exists()
     (tmp_path / ".env").write_text("SECTOR_AI_DATABASE_URL=sqlite:///chat.db\n")
-    main()
+    main(["--if-configured"])
     with sqlite3.connect("file:chat.db?mode=ro", uri=True) as conn:
-        assert conn.execute("select version_num from alembic_version").fetchone() == ("0001_chat",)
+        assert conn.execute("select version_num from alembic_version").fetchone() == ("0002_owner",)
+    main([])
     monkeypatch.setenv("SECTOR_AI_DATABASE_URL", "mysql://user:private@host/chat")
     with pytest.raises(SystemExit, match="Chat database migration failed") as error:
-        main()
+        main([])
     assert "private" not in str(error.value)
+
+
+async def test_schema_module_matches_migrations(database_url):
+    """schema.py and the Alembic revisions are written separately; autogenerate relies on them agreeing."""
+    from alembic.autogenerate import compare_metadata
+    from alembic.runtime.migration import MigrationContext
+
+    from sector_ai.storage.migrate import engine_for
+    from sector_ai.storage.schema import metadata
+
+    await upgrade(database_url)
+    engine = engine_for(database_url)
+    try:
+        async with engine.connect() as conn:
+            diff = await conn.run_sync(
+                lambda sync: compare_metadata(MigrationContext.configure(sync, opts={"compare_type": True}), metadata)
+            )
+    finally:
+        await engine.dispose()
+    assert diff == []
+
+
+async def test_upgrade_from_first_revision_keeps_history(tmp_path, make_context):
+    import sqlalchemy as sa
+    from alembic import command
+
+    from sector_ai.storage.migrate import config, engine_for
+
+    url = f"sqlite:///{tmp_path / 'old.db'}"
+    engine = engine_for(url)
+    try:
+        async with engine.begin() as conn:
+
+            def first_revision(connection):
+                cfg = config()
+                cfg.attributes["connection"] = connection
+                command.upgrade(cfg, "0001_chat")
+
+            await conn.run_sync(first_revision)
+            await conn.execute(
+                sa.text("insert into sector_chats (bot_id, chat_id, body) values (10, 1, :body)"),
+                {
+                    "body": json.dumps(
+                        {"v": 1, "data": {"message_routes": [], "shared_chat_events": [], "svg_size": 77}}
+                    )
+                },
+            )
+    finally:
+        await engine.dispose()
+    store = ChatStore(url, 10)
+    ctx = make_context()
+    try:
+        with pytest.raises(RuntimeError, match="sector-ai-migrate"):
+            await store.start(ctx.bot_data)
+        await upgrade(url)
+        await store.start(ctx.bot_data)
+        await store.load(ctx, 0)
+        assert ctx.chat_data["svg_size"] == 77
+        ctx.chat_message_history.append(HumanMessage(content="after upgrade"))
+        await store.save(ctx)
+    finally:
+        await store.engine.dispose()
+
+
+@pytest.mark.parametrize("buttons_only", [False, True], ids=["history", "buttons"])
+async def test_newer_process_fences_out_an_older_writer(boot, buttons_only):
+    first = await boot()
+    await run_agent(text_update(thread=7), first, engage=False)
+    second = await boot()  # Starts while the first process is still running.
+    first.chat_message_history.append(HumanMessage(content="stale writer"))
+    with pytest.raises(RuntimeError, match="another process"):
+        await persist(first, buttons_only=buttons_only)
+    assert first.bot_data["chat_store"].failed
+    with pytest.raises(RuntimeError, match="restart"):
+        await run_agent(text_update("after takeover", thread=7, message_id=13, update_id=503), first, engage=False)
+
+    await run_agent(text_update("current", thread=7, message_id=14, update_id=504), second, engage=False)
+    third = await boot()
+    await load_topic(third, 7)
+    third.bind_topic(7)
+    assert [m.content for m in third.chat_message_history] == ["alice: original", "alice: current"]
+
+
+async def test_payloads_round_trip_any_unicode_and_non_finite_metadata(boot):
+    first = await boot()
+    await bind_update(first, text_update(thread=7))
+    text = "emoji 😀, CJK 漢字, lone surrogate \ud800, NUL \x00"
+    first.chat_message_history.extend(
+        [
+            HumanMessage(content=text),
+            AIMessage(
+                content="ok",
+                additional_kwargs={"nested": {"values": [float("inf"), 1.5]}},
+                response_metadata={"score": float("nan")},
+            ),
+        ]
+    )
+    await persist(first)
+    fresh = await boot()
+    await load_topic(fresh, 7)
+    fresh.bind_topic(7)
+    human, ai = fresh.chat_message_history
+    assert human.content == text
+    assert ai.additional_kwargs["nested"] == {"values": [None, 1.5]}
+    assert ai.response_metadata["score"] is None
+    # Saving again finds nothing changed: non-finite values cannot defeat the diff.
+    store = fresh.bot_data["chat_store"]
+    before = dict(store.topics[1, 7].entries)
+    await persist(fresh)
+    assert store.topics[1, 7].entries == before
 
 
 async def test_managed_postgres_url_passes_tls_verification_mode_to_driver():

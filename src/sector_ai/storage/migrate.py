@@ -1,5 +1,6 @@
 """Installed migration command; shares the bot's URL, without requiring a Telegram token."""
 
+import argparse
 import asyncio
 import logging
 import os
@@ -79,16 +80,29 @@ async def upgrade(url):
         await engine.dispose()
 
 
-def configured_url():
+def configured_url(*, required=True):
     url = os.environ.get("SECTOR_AI_DATABASE_URL", dotenv_values(".env").get("SECTOR_AI_DATABASE_URL"))
-    if not url:
+    if not url and required:
         raise SystemExit("Set SECTOR_AI_DATABASE_URL before running sector-ai-migrate.")
-    return url
+    return url or None
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="sector-ai-migrate", description="Upgrade the chat database to the schema this version expects."
+    )
+    parser.add_argument(
+        "--if-configured",
+        action="store_true",
+        help="exit successfully when SECTOR_AI_DATABASE_URL is empty (memory-only), e.g. as a container start step",
+    )
+    args = parser.parse_args(argv)
+    url = configured_url(required=not args.if_configured)
+    if url is None:
+        print("SECTOR_AI_DATABASE_URL is empty; chat history stays in memory. Nothing to migrate.")
+        return
     try:
-        asyncio.run(upgrade(configured_url()))
+        asyncio.run(upgrade(url))
     except Exception as error:
         raise SystemExit(
             f"Chat database migration failed ({type(error).__name__}); check the URL and database."

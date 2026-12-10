@@ -26,15 +26,27 @@ TOPIC_FIELDS = (
     "processed_updates",
     "album_expiries",
     # Write-ahead markers, used only to close incomplete tool groups on recovery.
+    # The finer in-memory flags (marked_tool_call_ids, side_effect_started,
+    # interrupted_delivery) are deliberately not saved: side_effect_started is set
+    # right before a send without a write, so after a crash a saved "marked" ID
+    # could report a call that did send as not executed. Recovery therefore
+    # reports every started call as execution_uncertain.
     "started_tool_call_ids",
 )
 
 
 def pack(value):
+    # ASCII-only output escapes lone surrogates (and NUL), so every payload is
+    # valid UTF-8 text that PostgreSQL accepts. Non-Latin text grows 2-3x in
+    # storage; retained images, already ASCII base64, dominate the size anyway.
+    # Messages reach here through model_dump(mode="json"), which already turns
+    # non-finite floats into null, so allow_nan=False only guards our own fields.
     return json.dumps({"v": 1, "data": value}, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
 
 
 def unpack(text):
+    # A future shape change bumps "v" and either rewrites stored bodies in an
+    # Alembic data migration or upgrades older versions here when reading.
     payload = json.loads(text)
     if payload["v"] != 1:
         raise ValueError("Unsupported chat payload version")
