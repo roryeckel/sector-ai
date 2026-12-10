@@ -50,6 +50,8 @@ class Turn:
     ingests: bool = True
     #: Most recent applied update for an edit replacement waiting to run.
     latest_edit: object | None = field(default=None, repr=False)
+    #: The conversation's clear_epoch when it registered; an ingesting turn
+    #: moves it forward once it holds the lock (see ``separated_by_clear``).
     clear_epoch: int = 0
     task: asyncio.Task | None = field(default=None, repr=False)
     #: Older turns this one took over.
@@ -174,7 +176,8 @@ async def take_over(update, context, turn: Turn) -> bool:
     """Supersede older unanswered turns if this message is relevant.
 
     Returns whether it did, in which case the turn answers without deciding
-    again.
+    again, unless a /clear separates it from what it took over
+    (``separated_by_clear``).
     """
     limit = context.settings.debounce_max_restarts
     if turn.superseded:
@@ -207,6 +210,22 @@ async def take_over(update, context, turn: Turn) -> bool:
         turn.restarts,
     )
     return True
+
+
+def separated_by_clear(turn: Turn, epoch: int) -> bool:
+    """Whether a /clear ran after this turn, or any turn it took over, registered.
+
+    A takeover is decided outside the lock, on turns and history that a queued
+    or concurrent /clear may retire. Checked under the lock, where every reset
+    that arrived before this message has already run.
+    """
+    return turn.clear_epoch != epoch or any(separated_by_clear(item, epoch) for item in turn.replaced)
+
+
+def forget_takeover(turn: Turn) -> None:
+    """Drop what a takeover inherited; the turn keeps its own message and decides for itself."""
+    turn.replaced.clear()
+    turn.reply_target = None
 
 
 async def wait_for_earlier(context, turn: Turn) -> None:

@@ -963,12 +963,9 @@ class SectorContext(CallbackContext):
 
     @property
     def chat_svg_size(self) -> int:
-        try:
-            return self.chat_data["svg_size"]
-        except KeyError:
-            default_svg_size = self.settings.default_svg_size
-            self.chat_data["svg_size"] = default_svg_size
-            return default_svg_size
+        # Never store the default: the chat body persists svg_size, so a stored
+        # default would hide a later change of the configured one.
+        return self.chat_data.get("svg_size", self.settings.default_svg_size)
 
     @chat_svg_size.setter
     def chat_svg_size(self, size: int) -> None:

@@ -190,10 +190,17 @@ async def _edited_images(message, settings, images, album_ids):
     old = images[position] if position < len(images) else {}
     photos = photo_records([message], settings.image_max_side)
     fresh = photos[0] if photos else animation_record(message)
+    # The stored rendition was chosen under the image_max_side of its time, so
+    # any rendition of the edited photo identifies the same picture.
+    renditions = {getattr(size, "file_unique_id", None) for size in message_photos(message) or ()} if photos else set()
     if fresh is None:
         # Only albums need a slot when an edit removes the image.
         updated = [{"type": "non_image"}] if album_ids else []
-    elif old and fresh.get("type") == old.get("type") and fresh.get("id") == old.get("id"):
+    elif (
+        old
+        and fresh.get("type") == old.get("type")
+        and (fresh.get("id") == old.get("id") or (old.get("id") and old.get("id") in renditions))
+    ):
         return images  # Caption-only edits must not reattach evicted pixels.
     elif photos:
         siblings = images[:position] + images[position + 1 :]
@@ -322,6 +329,9 @@ async def handle_edited_message(update, context):
     if replacement is not None:
         replacement.engaged = turn.engaged
         replacement.reply_target = turn.reply_target
+        # It answers everything the restarted turn did: an edit of another
+        # album member must update or restart it, not wait as a correction.
+        replacement.message_ids |= turn.message_ids
     logger.info("Edit of message %s restarted its unanswered turn", message_id)
     try:
         applied = await _apply_bound_edit(update, context, version, replacement=replacement)
@@ -438,8 +448,10 @@ async def _apply_edit(update, context, version) -> bool:
         album_ids = item.additional_kwargs.get("album_message_ids") or []
         if original.get("message_id") != message_id and message_id not in album_ids:
             continue
-        # An edit arriving late must not replace a newer version.
-        if original.get("edited_at", "") > edited_at:
+        # An edit arriving late must not replace a newer version. The entry's
+        # edited_at belongs to the member it is keyed by; another album member
+        # is ordered by its own receipt, checked in _edit_status above.
+        if original.get("message_id") == message_id and original.get("edited_at", "") > edited_at:
             return False
         found = True
         stored_images = item.additional_kwargs.get("images") or []
@@ -931,7 +943,8 @@ async def handle_message_reaction(update, context):
         return
     target = SectorContext(context.application, chat_id=chat_id)
     await load_topic(target, 0)
-    target.bind_chat(chat)
+    # Chat labels are recorded by accept_update below: a redelivered reaction
+    # must not copy its older chat title over a later rename.
     route = target.message_route(message_id)
     pending = target.chat_data.get("pending_message_routes", {}).get(message_id)
     if route is None and pending is not None:

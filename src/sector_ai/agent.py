@@ -156,8 +156,9 @@ async def run_agent(
                 candidate = _album_primary(remaining, turn.edits)
             # A silent straggler never takes over. An edit replacement also
             # keeps its place: it inherits or decides engagement on the corrected input.
+            # The caller's engage stays as it was: _run_turn answers on the
+            # takeover only if no /clear separated it from what it took over.
             if turn.ingests and engage is not False and await debounce_turns.take_over(candidate, context, turn):
-                engage = True
                 turn.engaged = True
             await debounce_turns.wait_for_earlier(context, turn)
         await _run_turn(
@@ -215,8 +216,21 @@ async def _run_turn(
     interaction,
 ) -> None:
     async with _changing_turn(context, turn):
+        epoch = context.conversation_data.get("clear_epoch", 0)
+        if turn is not None and turn.ingests:
+            if turn.replaced:
+                if debounce_turns.separated_by_clear(turn, epoch):
+                    # This message arrived after the /clear (an earlier one was
+                    # retired by it), so it is kept; but the reply target and
+                    # engagement it took over stay on the cleared side.
+                    debounce_turns.forget_takeover(turn)
+                    turn.engaged = True if force else engage
+                else:
+                    engage = True
+            # Its engagement and reply target are now judged against this epoch.
+            turn.clear_epoch = epoch
         if turn is not None and not turn.ingests:
-            if turn.clear_epoch != context.conversation_data.get("clear_epoch", 0):
+            if turn.clear_epoch != epoch:
                 return  # /clear ran before the replacement could answer the edit.
             # No accepted correction can slip between choosing the winning
             # update and marking it stored: both run under this lock, without awaiting.
