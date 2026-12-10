@@ -277,7 +277,9 @@ Operating notes:
   command cancelled mid-run, or a button click still waiting behind another
   answer when the bot stops, is not run again after a restart. A photo that
   joins an album after `/clear` interrupted it does not start a new turn, even
-  if it mentions the bot.
+  if it mentions the bot. Around a queued `/clear`, a few rare combinations of
+  follow-up messages, album edits that move the caption, and cancelled albums
+  can miss an answer or answer about the wrong caption.
 
 For schema changes in a checkout, update `src/sector_ai/storage/schema.py`,
 generate and review an `alembic revision --autogenerate -m "..."` against a

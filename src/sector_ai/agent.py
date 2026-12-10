@@ -238,7 +238,9 @@ async def _run_turn(
                 return  # /clear ran before the replacement could answer the edit.
             # No accepted correction can slip between choosing the winning
             # update and marking it stored: both run under this lock, without awaiting.
-            update = turn.latest_edit or update
+            # An album is judged by its caption-bearing item, whichever member
+            # was edited.
+            update = turn.filed_update or turn.latest_edit or update
             debounce_turns.mark_stored(turn)
         if album_updates:
             # A clear can fall between two members of an album still collecting.
@@ -333,6 +335,8 @@ async def _run_turn(
                 # Read after the last download. An edit may have moved the
                 # album's only caption to a different photo while it waited.
                 update = _album_primary(album_updates, edits) if album_updates else _edited_update(update, edits)
+                if turn is not None and album_updates:
+                    turn.filed_update = update
             message = update.effective_message
             reply = getattr(message, "reply_to_message", None)
             has_reply_media = reply is not None and (

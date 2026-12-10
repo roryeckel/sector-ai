@@ -1083,8 +1083,80 @@ async def test_context_only_straggler_cannot_cause_a_reply_after_a_clear(boot, m
     assert message_ids(ctx.chat_message_history) == [11, 12]
 
 
+@pytest.mark.parametrize(
+    ("filed_caption", "edited", "edited_caption", "answered"),
+    [
+        pytest.param("@testbot a question", 12, "second photo", True, id="other-item-edited-plain"),
+        pytest.param("travel photos", 12, "@testbot second photo", False, id="other-item-edited-to-mention"),
+        pytest.param("travel photos", 11, "@testbot travel photos", True, id="filed-item-edited-to-mention"),
+        pytest.param("@testbot a question", 11, "a question", False, id="filed-item-edited-plain"),
+    ],
+)
+@pytest.mark.parametrize("clear", [False, True], ids=["no-clear", "after-clear"])
+async def test_album_edit_restart_is_judged_by_its_caption_bearing_item(
+    boot, make_update, topic_photo, monkeypatch, clear, filed_caption, edited, edited_caption, answered
+):
+    """An album's edit restart is judged by its caption-bearing item, as edited, whichever item was edited.
+
+    The album has stored its photos but not yet decided whether to answer when
+    one of them is edited. An edit of its other photo neither silences the
+    mention on the caption-bearing one nor makes a plain album answer; an edit
+    of the caption-bearing photo itself is what the album is judged by.
+    """
+    ctx = await boot(*(["Answer"] * 6))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.default_model_vision = True
+    ctx.settings.debounce_max_restarts = 5
+    ctx.settings.album_wait = 0
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    before = topic_photo(9, 109, "old", None, album="pair")
+    reset = make_update(text="/clear", message_id=10, thread_id=7)
+    reset.update_id = 110
+    filed = topic_photo(11, 111, "a", filed_caption, album="pair")
+    other = topic_photo(12, 112, "b", "another one", album="pair")
+    edit = topic_photo(edited, 113, "a" if edited == 11 else "b", edited_caption, album="pair", edited=True)
+    await bind_update(ctx, filed)
+    if clear:
+        # The album's first photo arrives before the /clear, which retires it.
+        await handle_photo(before, handler(ctx))
+        await clear_cmd(reset, handler(ctx))
+    await handle_photo(filed, handler(ctx))
+    await handle_photo(other, handler(ctx))
+    seen = judge(monkeypatch, lambda message_id, history: False)
+    stored, release = asyncio.Event(), asyncio.Event()
+    persist = agent_module.persist
+
+    async def hold_first_store(context):
+        if not stored.is_set():
+            stored.set()
+            await release.wait()
+        await persist(context)
+
+    monkeypatch.setattr(agent_module, "persist", hold_first_store)
+    album = asyncio.create_task(held.pop())
+    await asyncio.wait_for(stored.wait(), 5)
+    original = turn_for(ctx, 11)
+    assert original.stored and original.engaged is None  # Stored, not yet decided.
+    restarting = asyncio.create_task(handle_edited_message(edit, handler(ctx)))
+    await until(lambda: original.superseded)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(album, restarting), 10)
+
+    if clear:
+        assert reset.message.shown() == [CLEARED]
+    assert ctx.is_processed(edit)
+    assert not other.message.shown()
+    assert filed.message.shown() + edit.effective_message.shown() == (["Answer"] if answered else [])
+    assert seen == ([] if answered else [(11, [11])])
+    assert message_ids(ctx.chat_message_history) == [11]
+
+
 async def test_album_answer_restarted_by_a_member_edit_owns_sibling_edits(boot, topic_photo, monkeypatch):
-    """An edit restart of an album answer tracks every member, so a sibling's edit restarts it again."""
+    """An edit restart of an album answer tracks every member, so a sibling's edit restarts it again.
+
+    The answer still replies to the album's caption-bearing photo, as last edited.
+    """
     ctx = await boot(*(["Answer about the newest photos"] * 6))
     ctx.settings.agent_tools_enabled = False
     ctx.settings.debounce_max_restarts = 3
@@ -1124,8 +1196,8 @@ async def test_album_answer_restarted_by_a_member_edit_owns_sibling_edits(boot, 
     await asyncio.wait_for(asyncio.gather(original, replacing, applying), 10)
 
     assert ctx.is_processed(sibling_edit)
-    assert not first.message.shown() and not caption_edit.effective_message.shown()
-    assert sibling_edit.effective_message.shown() == ["Answer about the newest photos"]
+    assert not first.message.shown() and not sibling_edit.effective_message.shown()
+    assert caption_edit.effective_message.shown() == ["Answer about the newest photos"]
     assert image_ids(ctx.bot_llm.received[-1]) == {"imageA", "imageC"}
     restored = await boot()
     await bind_update(restored, first)

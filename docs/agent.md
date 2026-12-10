@@ -466,7 +466,9 @@ Album items arrive as separate updates. The first one starts a
 answered as one message holding every photo, with the caption-bearing item as
 the reply target. Engagement judges the caption-bearing item, the only caption
 the album's history entry keeps; a mention in another item's caption does not
-address the bot. The wait is capped at 10 seconds after the first photo, or at
+address the bot. An edit of any item restarts an album answer that has not been
+sent yet; the restarted answer is still judged by, and replies to, the
+caption-bearing item, in its latest edited form. The wait is capped at 10 seconds after the first photo, or at
 the configured wait if that is longer (up to its 30-second maximum): while the
 album waits, later turns in the chat queue behind it. The album claims its place
 in arrival order when its first photo arrives, so a text sent right after it is
@@ -1044,7 +1046,9 @@ Invariants:
   settlement is checked again after the turn stores its messages if a `/clear`
   touched it (`touched_by_clear`): if what it stored no longer keeps it (an edit
   withdrew the mention), it decides for itself. Only then is its engagement
-  marked owned. `clear_history` records the
+  marked owned. An album's edit restart carries `filed_update`, its
+  caption-bearing item in its latest version; an applied edit of that item
+  replaces it. `clear_history` records the
   message IDs it retires on each turn (`retired_ids`) and retires every finished
   turn a retired turn took over (`retire_lineage`); a turn is retired only when
   all its IDs are. Under the lock, `settle_takeover` always rechecks the reason:
@@ -1109,8 +1113,9 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_album_owes_an_answer_to_a_kept_caption_mention_whatever_its_takeover_judged` and
   `test_superseded_collecting_album_owes_an_answer_to_a_caption_mention_after_the_clear`,
   `test_context_only_straggler_cannot_cause_a_reply_after_a_clear`,
-  `test_mention_withdrawn_before_storage_cannot_outlive_a_clear` and
-  `test_album_is_judged_by_its_caption_bearing_item`.
+  `test_mention_withdrawn_before_storage_cannot_outlive_a_clear`,
+  `test_album_is_judged_by_its_caption_bearing_item` and
+  `test_album_edit_restart_is_judged_by_its_caption_bearing_item`.
 - `/clear`, `_clear_inputs` or anything new that holds input outside the lock:
   `test_queued_clear_keeps_later_message_and_its_reaction`,
   `test_collecting_album_edit_after_queued_clear_has_its_own_receipt`,

@@ -336,6 +336,7 @@ async def handle_edited_message(update, context):
         # restarted turn, its answer also covers what that turn took over.
         replacement.message_ids |= turn.message_ids
         replacement.replaced = [turn]
+        replacement.filed_update = turn.filed_update
     logger.info("Edit of message %s restarted its unanswered turn", message_id)
     try:
         applied = await _apply_bound_edit(update, context, version, replacement=replacement)
@@ -400,6 +401,10 @@ async def _apply_bound_edit(update, context, version, *, replacement=None):
             applied = await _apply_edit(update, context, version)
             if applied and replacement is not None:
                 replacement.latest_edit = update
+                filed = replacement.filed_update
+                if filed is not None and filed.effective_message.message_id == message_id:
+                    # The edit is of the album's caption-bearing item itself.
+                    replacement.filed_update = update
             return applied
     finally:
         if done is not None:

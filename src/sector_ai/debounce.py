@@ -63,6 +63,9 @@ class Turn:
     ingests: bool = True
     #: Most recent applied update for an edit replacement waiting to run.
     latest_edit: object | None = field(default=None, repr=False)
+    #: An album's caption-bearing item, in its latest version: what it is
+    #: judged by and replies to, whichever member's edit restarts it.
+    filed_update: object | None = field(default=None, repr=False)
     clear_epoch: int = 0
     task: asyncio.Task | None = field(default=None, repr=False)
     #: Older turns this one took over.
