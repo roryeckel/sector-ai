@@ -388,7 +388,7 @@ Below is a summary of each command:
 - **Usage**: `/autoreply` to toggle the feature
 
 ### Reset Chat Context (`/clear`)
-- **Description**: Resets the context of the conversation, effectively starting a new chat from scratch. Everything sent before `/clear` is forgotten, including messages still waiting for a reply: an answer to them that has not started sending is cancelled as soon as `/clear` arrives, while one already sending finishes. Everything sent after it, even while it waits its turn, is new conversation, and a message to the bot after it always gets a reply, unless it waited more than two minutes, like any message. See [combining around `/clear`](docs/agent.md#debouncing).
+- **Description**: Resets the context of the conversation, effectively starting a new chat from scratch. Everything sent before `/clear` is forgotten, including messages still waiting for a reply: an answer to them that has not started sending is cancelled as soon as `/clear` arrives, while one already sending finishes. Everything sent after it, even while it waits its turn, is new conversation, and a message to the bot after it always gets a reply, unless it waited more than two minutes, like any message. Messages sent right after a `/clear` or `/characterize` wait for it to finish before the bot handles them: usually for milliseconds, and longer only when it is queued behind an answer already being sent, or while `/characterize` waits for its model call. See [combining around `/clear`](docs/agent.md#debouncing).
 - **Usage**: `/clear`
 
 ### Set System Prompt (Admin Only) (`/system`)

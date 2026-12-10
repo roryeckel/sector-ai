@@ -140,6 +140,17 @@ async def run_agent(
         return
     if not topic_bound:
         await bind_update(context, update)
+    # A command (/chat, /summarize, /topic, an artifact command) registers no
+    # turn and only queues on the lock; no reset forgets it. A button press's
+    # follow-up is not one: it answers about a reply a clear forgets.
+    from_command = turn is None and not edited and interaction is None and (command is not None or bool(force))
+    if turn is None and not edited:
+        # The reset barrier: input that arrives while a reset is queued in
+        # this topic waits for it before registering anything, so it is new
+        # conversation after it. Nothing awaits between here and registration.
+        # A command waits only behind what is already waiting there.
+        if not await context.wait_for_resets(update, queues_on_lock=from_command):
+            return  # A reset sent after it cleared meanwhile, forgetting it.
     can_restart = context.settings.debounce_max_restarts > 0
     if turn is None and debounce and not command:
         # A caller may register earlier to claim its place in arrival order.
@@ -157,7 +168,9 @@ async def run_agent(
                 # what it copied: engagement passed along to it is not owned.
                 turn.owns_engagement = bool(force)
         if ingest:
-            cleanup.enter_context(context.pending_message_routes(album_updates or [update], turn=turn))
+            cleanup.enter_context(
+                context.pending_message_routes(album_updates or [update], turn=turn, command=from_command)
+            )
         if turn is not None and can_restart:
             candidate = update
             if album_updates:
@@ -263,9 +276,14 @@ async def _run_turn(
             # It answers what the restarted turn answered, as edited, whichever
             # message of the batch was edited (an album as one message). The
             # restarted turn may have saved it only after this one registered.
-            restarted = turn.replaced[0].filed_update if turn.replaced else None
-            update = turn.filed_update or restarted or turn.latest_edit or update
+            restarted = turn.replaced[0] if turn.replaced else None
+            update = turn.filed_update or getattr(restarted, "filed_update", None) or turn.latest_edit or update
             turn.filed_update = update
+            if restarted is not None and turn.saved_epoch is None:
+                # Registered before the restarted turn saved its message: what
+                # it copied then was empty. Take what that turn saved, as
+                # edited since, so that a decision this one makes counts.
+                debounce_turns.adopt_saved(turn, restarted)
             debounce_turns.mark_stored(turn)
             if engage is True and not turn.owns_engagement and not debounce_turns.settle_takeover(turn, epoch):
                 # The answer was passed along to it; nothing in the batch is

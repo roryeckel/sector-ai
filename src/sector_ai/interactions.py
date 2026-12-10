@@ -627,10 +627,20 @@ async def _answer(query, text: str | None = None, *, alert: bool = False) -> Non
         logger.debug("Could not answer interaction callback: %s", error)
 
 
-def record_delete_receipt(context, receipt_id):
-    """Move a confirmed Delete into history under its topic lock, or discard it after a clear."""
-    receipt = context.bot_data["delete_receipts"].pop(receipt_id, None)
-    if receipt and receipt["generation"] == context.conversation_data.get("interaction_generation", 0):
+def record_delete_receipt(context, receipt_id, update=None, receipt=None):
+    """Move a confirmed Delete into history under its topic lock, or discard it after a clear.
+
+    Only a clear by a reset sent before the Delete (its ``update``) discards
+    it: a reset forgets conversation, never a command sent before it. A clear
+    by a later one drops the stored receipt, so the Delete passes the copy it
+    took before waiting (``receipt``).
+    """
+    stored = context.bot_data.get("delete_receipts", {}).pop(receipt_id, None)
+    receipt = stored or receipt
+    if not receipt:
+        return
+    behind = context.conversation_data.get("interaction_generation", 0) - receipt["generation"]
+    if (stored and behind == 0) or (update is not None and context.cleared_only_after(update, behind)):
         context.save_message_deleted(receipt["message_ids"])
 
 
@@ -711,8 +721,12 @@ async def _delete_message(update, context, registry, state) -> None:
             await _answer(query, DELETE_FAILED_TEXT, alert=True)
     finally:
         if receipt_id in receipts:
+            receipt = dict(receipts[receipt_id])
+            # The reset barrier: recorded after what arrived before it. A
+            # clear by a reset sent before it drops the receipt (its generation).
+            await context.wait_for_resets(update, queues_on_lock=True)
             async with changing(context):
-                record_delete_receipt(context, receipt_id)
+                record_delete_receipt(context, receipt_id, update, receipt)
 
 
 async def _remove_keyboard(query) -> None:

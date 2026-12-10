@@ -31,7 +31,9 @@ async def persist(context, *, buttons_only=False):
 
 @asynccontextmanager
 async def changing(context, *, incoming=None):
-    with context.pending_message_routes([incoming]) if incoming is not None else nullcontext():
+    # ``incoming`` is a control's or content command's own update: no reset
+    # forgets it (a reset forgets conversation input, never commands).
+    with context.pending_message_routes([incoming], command=True) if incoming is not None else nullcontext():
         async with context.conversation_lock:
             store = context.bot_data.get("chat_store")
             if store is not None:

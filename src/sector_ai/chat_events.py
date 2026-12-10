@@ -291,10 +291,14 @@ async def _edit_after_resets(update, context, version, pending, resets):
 async def handle_edited_message(update, context):
     """Apply an edit; if it changes a message the bot is still silently working on, restart that turn."""
     await bind_update(context, update)
+    # The reset barrier: an edit made while a reset is queued is handled
+    # after it, so it can neither restart nor join a batch the reset forgets.
+    version = _edit_version(update)
+    if not await context.wait_for_resets(update, edit_version=version):
+        return  # A reset sent after it cleared meanwhile, forgetting it.
     message = update.effective_message
     message_id = getattr(message, "message_id", None)
     limit = context.settings.debounce_max_restarts
-    version = _edit_version(update)
     if version is None:
         return
     pending = context.chat_data.get("pending_message_routes", {}).get(message_id)
@@ -387,7 +391,10 @@ async def handle_edited_message(update, context):
 async def handle_message_edit(update, context) -> bool:
     """Apply a passive correction without starting or restarting a turn."""
     await bind_update(context, update)
-    return await _apply_bound_edit(update, context, _edit_version(update))
+    version = _edit_version(update)
+    if not await context.wait_for_resets(update, edit_version=version):
+        return False  # A reset sent after it cleared meanwhile, forgetting it.
+    return await _apply_bound_edit(update, context, version)
 
 
 async def _turn_for_edit(context, update, version):
@@ -469,7 +476,11 @@ async def _apply_edit(update, context, version) -> bool:
     if status == "ignored":
         return False
     message_id = message.message_id
-    if status == "advance":
+    if status == "advance" or context.cleared_after(update):
+        # An unchanged snapshot only advances the update order. So does an
+        # edit that a reset sent after it has cleared: it is before that
+        # reset's line, forgotten (the barrier let it go before that reset
+        # ran, but the reset was ahead of it in the lock queue).
         context.accept_update(update)
         context.record_edit_version(message_id, version)
         return False
@@ -600,6 +611,11 @@ def poll_voter(answer) -> dict:
     return result
 
 
+def _cleared_only_after(context, update, epoch) -> bool:
+    """Whether every clear since ``epoch`` was by a reset sent after ``update``."""
+    return context.cleared_only_after(update, context.conversation_data.get("clear_epoch", 0) - epoch)
+
+
 async def handle_poll_answer(update, context):
     """Record votes only for polls this bot sent; Telegram sends no read API."""
     answer = getattr(update, "poll_answer", None)
@@ -612,9 +628,17 @@ async def handle_poll_answer(update, context):
     target = SectorContext(context.application, chat_id=origin["chat_id"])
     await load_topic(target, origin.get("thread_id") or 0)
     target.bind_topic(origin.get("thread_id") or 0)
+    if registry.get(answer.poll_id) is not origin:
+        return  # A /clear before it, or bounded registry eviction, while loading.
+    epoch = target.conversation_data.get("clear_epoch", 0)
+    # The reset barrier: recorded after what arrived before it (arrival order).
+    await target.wait_for_resets(update, queues_on_lock=True)
     async with changing(target):
-        if registry.get(answer.poll_id) is not origin:
-            return  # /clear or bounded registry eviction while waiting.
+        if registry.get(answer.poll_id) is not origin and not _cleared_only_after(target, update, epoch):
+            # A /clear before it or bounded registry eviction, while waiting.
+            # Only clears by resets sent after it leave it its poll: they
+            # forget conversation, never a vote sent before them.
+            return
         if not target.accept_update(update):
             return
         labels = poll_vote_labels(origin, answer)
@@ -741,9 +765,14 @@ async def handle_poll_result(update, context):
     target = SectorContext(context.application, chat_id=origin["chat_id"])
     await load_topic(target, origin["thread_id"])
     target.bind_topic(origin["thread_id"])
+    if registry.get(poll.id) is not origin:
+        return  # A /clear before it, or bounded registry eviction, while loading.
+    epoch = target.conversation_data.get("clear_epoch", 0)
+    # The reset barrier: recorded after what arrived before it (arrival order).
+    await target.wait_for_resets(update, queues_on_lock=True)
     async with changing(target):
-        if registry.get(poll.id) is not origin:
-            return  # /clear or bounded registry eviction while waiting.
+        if registry.get(poll.id) is not origin and not _cleared_only_after(target, update, epoch):
+            return  # A /clear before it, or bounded registry eviction, while waiting.
         if not target.accept_update(update):
             return
         record_poll_closed(target, poll, origin)
@@ -996,6 +1025,7 @@ async def handle_message_reaction(update, context):
         return
     target = SectorContext(context.application, chat_id=chat_id)
     store = target.bot_data.get("chat_store")
+    arriving = None
     # The root load, route lookup and routed load hold one place in the chat's
     # load order, so a handler for the routed topic that arrived after this
     # reaction cannot load that topic and queue on its lock first. Nothing
@@ -1006,12 +1036,20 @@ async def handle_message_reaction(update, context):
         # must not copy its older chat title over a later rename.
         route = target.message_route(message_id)
         pending = target.chat_data.get("pending_message_routes", {}).get(message_id)
-        if route is None and pending is None and store is not None:
+        if route is None and pending is None:
+            arriving = target.message_at_reset_barrier(message_id)
+        if route is None and pending is None and arriving is None and store is not None:
             route = await store.route(chat_id, message_id)
         if route is not None and store is not None:
             await load_topic(target, route, admitted=True)
             # Recheck against loaded state: /clear could have run during the SQL lookup.
             route = target.message_route(message_id)
+    if arriving is not None:
+        # Its message is waiting at a reset barrier: it registers as soon as
+        # it passes, or is forgotten by a reset sent after it.
+        await arriving.wait()
+        pending = target.chat_data.get("pending_message_routes", {}).get(message_id)
+        route = target.message_route(message_id)
     awaited = None
     if route is None and pending is not None:
         # Its handler registered the message, and its loaded topic, before this
@@ -1023,10 +1061,16 @@ async def handle_message_reaction(update, context):
         logger.debug("Ignoring reaction for message %s with no retained route", message_id)
         return
     target.bind_topic(route)
-    # Nothing awaits between the routed load and queueing on the lock below:
-    # the epoch is read from the routed conversation as loaded, and a handler
-    # woken by the released admission queues behind this reaction.
+    # The epoch is read from the routed conversation as loaded, before the
+    # reset barrier, the only await before queueing on the lock below.
     epoch = target.conversation_data.get("clear_epoch", 0)
+    # The reset barrier: a reaction arriving while a reset is queued in its
+    # topic is recorded after it, unless that reset cleared its message.
+    if not await target.wait_for_resets(update):
+        return  # A reset sent after it cleared meanwhile, forgetting it.
+    if target.conversation_data.get("clear_epoch", 0) != epoch:
+        logger.debug("Ignoring reaction for message %s cleared before it was recorded", message_id)
+        return
     sequence = getattr(update, "update_id", None)
     sequence = sequence if type(sequence) is int else -1
 

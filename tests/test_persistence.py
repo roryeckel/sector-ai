@@ -244,9 +244,18 @@ async def test_collecting_album_edit_after_queued_clear_has_its_own_receipt(
         (clear_cmd, "other topic"),
     ],
 )
+@pytest.mark.parametrize("barrier", [True, False], ids=["barrier", "safety-net"])
 async def test_collector_keeps_edits_when_reset_does_not_clear(
-    boot, make_update, topic_photo, monkeypatch, command_handler, outcome
+    boot, request, make_update, topic_photo, monkeypatch, command_handler, outcome, barrier
 ):
+    """An edit made while a reset that does not clear is queued counts for the album collector it edits.
+
+    With the reset barrier, the edit waits for the reset and goes on before the
+    album's flush queued behind it; without it (the safety net), the reset
+    hands the waiting edit back to the collector as it ends.
+    """
+    if not barrier:
+        request.getfixturevalue("without_reset_barrier")
     ctx = await boot("Answer to the withdrawn mention.")
     ctx.settings.album_wait = 0
     ctx.settings.agent_tools_enabled = False
@@ -358,6 +367,7 @@ async def test_retry_of_cancelled_pre_clear_input_cannot_claim_post_clear_edit(b
     assert event_payload(correction)["new_content"] == "after clear"
 
 
+@pytest.mark.usefixtures("without_reset_barrier")
 async def test_album_straddling_queued_clear_retains_only_later_member(boot, make_update, topic_photo):
     ctx = await boot()
     ctx.settings.debounce_max_restarts = 2

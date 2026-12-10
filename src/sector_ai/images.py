@@ -717,6 +717,11 @@ async def handle_photo(update, context) -> None:
     # Hydrate before looking up or creating an album: two cold updates can
     # arrive together while the first is awaiting SQL.
     await bind_update(context, update)
+    # The reset barrier: a photo sent while a reset is queued waits for it
+    # before joining or starting an album. Nothing awaits from here until it
+    # has registered (the straggler's run_agent passes the barrier at once).
+    if not await context.wait_for_resets(update):
+        return  # A reset sent after it cleared meanwhile, forgetting it.
     if context.is_processed(update) or context.has_ingested_album_member(getattr(message, "message_id", None)):
         return
     loop = asyncio.get_running_loop()
@@ -749,9 +754,12 @@ async def handle_photo(update, context) -> None:
     epoch = context.conversation_data.get("clear_epoch", 0)
     album_turn = album_turns.get(key) if key in flushed else None
     answered = key in flushed or group in expiries
-    if album_turn is not None and album_turn.saved_epoch not in (None, epoch):
-        # A /clear ran since the album was saved: it is before the line, and
-        # this photo is new conversation. It starts an album of its own.
+    if album_turn is not None and (
+        album_turn.saved_epoch not in (None, epoch) or debounce.retired(album_turn, context)
+    ):
+        # A reset ran since the album was saved, or retired all of it while it
+        # was being stored: it is before the line, and this photo is new
+        # conversation. It starts an album of its own, which later photos join.
         answered = False
     elif answered and debounce.queued_clear_after(context, album_turn.sequence if album_turn else 0):
         # A /clear queued after the album will forget it: the photo is already
@@ -828,14 +836,16 @@ async def handle_photo(update, context) -> None:
         finally:
             routes.close()
             if not started:
-                pending.pop(key, None)
+                if pending.get(key) is album:
+                    pending.pop(key)
                 if turn is not None:
                     debounce.leave(context, turn)
             turn.collecting = False
-            if turn.saved_epoch is None:
+            if turn.saved_epoch is None and album_turns.get(key) is turn:
                 # Nothing of it was saved (a /clear retired it, or it was
                 # cancelled): it counts for nothing, and a later photo of it
-                # starts its own album.
+                # starts its own album. Only its own entries: a newer album of
+                # the same group may have claimed the key meanwhile.
                 flushed.pop(key, None)
                 album_turns.pop(key, None)
 

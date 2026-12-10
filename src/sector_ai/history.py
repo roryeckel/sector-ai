@@ -95,6 +95,10 @@ def record_content_command(function):
             await handle_message_edit(update, context)
             return
         await bind_update(context, update)
+        # The reset barrier: queued on the lock only after whatever arrived
+        # before it and is still waiting for a reset (arrival order).
+        if not await context.wait_for_resets(update, queues_on_lock=True):
+            return  # A reset sent after it cleared meanwhile, forgetting it.
         async with changing(context, incoming=update):
             if not context.accept_update(update):
                 return
@@ -110,18 +114,30 @@ def scoped_control(function, *, resets_history=False, cancels_answers=False):
 
     ``resets_history`` registers the control's arrival boundary before it
     waits; ``cancels_answers`` also cancels, at arrival, answers to messages
-    before it that have sent nothing yet (/clear, which always clears).
+    before it that have sent nothing yet (/clear, which always clears). Any
+    other control passes the reset barrier first, so it queues on the lock
+    behind what arrived before it and is waiting for a reset; a reset itself
+    never waits there, and takes its place in the lock queue at arrival.
     """
 
     @wraps(function)
     async def wrapped(update, context, *args, **kwargs):
         await bind_update(context, update)
+        if not resets_history and not await context.wait_for_resets(update, queues_on_lock=True):
+            return  # A reset sent after it cleared meanwhile, forgetting it.
         reset = context.pending_history_reset(update, cancels_answers=cancels_answers) if resets_history else None
         with reset or nullcontext() as pending:
             if resets_history:
                 kwargs["pending_before_clear"] = pending
             async with changing(context, incoming=update):
-                return await function(update, context, *args, **kwargs)
+                try:
+                    return await function(update, context, *args, **kwargs)
+                finally:
+                    if pending is not None:
+                        # Input that waited for this reset goes on while it
+                        # still holds the lock: ahead of whatever queued for
+                        # the lock behind it, as if sent just after it.
+                        context.finish_reset(pending)
 
     return wrapped
 

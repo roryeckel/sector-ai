@@ -79,6 +79,8 @@ class Turn:
     collecting: bool = False
     #: Its message IDs whose input a /clear retired.
     retired_ids: set[int] = field(default_factory=set, repr=False)
+    #: Its update's place at the reset barrier (``SectorContext.wait_for_resets``).
+    ticket: int | None = None
     #: The turn started a Telegram write or a tool; it can no longer be cancelled.
     committed: bool = False
     #: A newer message took over; this turn only records its message.
@@ -178,6 +180,15 @@ def edits_of(turn: "Turn", identifiers) -> int:
 
 def count_edit(turn: "Turn", message_id: int) -> None:
     turn.edit_counts[message_id] = turn.edit_counts.get(message_id, 0) + 1
+
+
+def adopt_saved(turn: "Turn", restarted: "Turn") -> None:
+    """An edit restart takes what the turn it restarted saved, and decided, as it stands now."""
+    turn.saved_epoch = restarted.saved_epoch
+    turn.addressed_ids = set(restarted.addressed_ids)
+    turn.decided_epoch, turn.decided_on = restarted.decided_epoch, restarted.decided_on
+    turn.decided_ids, turn.decided_edits = restarted.decided_ids, restarted.decided_edits
+    turn.edit_counts = dict(restarted.edit_counts)
 
 
 def record_decision(turn: "Turn", message, epoch: int, counts: dict | None = None) -> None:
@@ -282,6 +293,7 @@ def register(update, context, *, photos=None, restarts: int = 0, edited: bool = 
         sequence=sequence,
         restarts=restarts,
         ingests=not edited,
+        ticket=context.reset_ticket(update) if hasattr(context, "reset_ticket") else None,
     )
     turns.append(turn)
     return turn
