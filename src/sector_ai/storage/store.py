@@ -136,7 +136,7 @@ class ChatStore:
             # Writing first also lets SQLite wait for a running writer instead of
             # refusing a read lock's upgrade with SQLITE_BUSY, and the upsert
             # lets two simultaneous first starts both succeed (the later wins).
-            await conn.execute(_claim(conn.dialect.name, self.bot_id, self.owner))
+            await self._claim_owner(conn)
             rows = await conn.execute(
                 sa.select(schema.bindings).where(schema.bindings.c.bot_id == self.bot_id).order_by(schema.bindings.c.id)
             )
@@ -309,6 +309,9 @@ class ChatStore:
             if isinstance(error, OwnershipLost):
                 raise RuntimeError("Chat database write refused: another process now owns it.") from None
             raise RuntimeError("Chat database write failed; restart the bot.") from None
+
+    async def _claim_owner(self, conn):
+        await conn.execute(_claim(conn.dialect.name, self.bot_id, self.owner))
 
     async def _fence(self, conn):
         """Lock this bot's owner row for the transaction and confirm it still names this process."""

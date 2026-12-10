@@ -81,8 +81,10 @@ async def upgrade(url):
 
 
 def _database_url(values):
-    # Like the bot's settings, accept the variable name in any case.
-    return next((value for key, value in values.items() if key.upper() == "SECTOR_AI_DATABASE_URL"), None)
+    # Like the bot's settings, accept the variable name in any case; the last
+    # spelling wins, as it does when pydantic lowercases the keys.
+    matches = [value for key, value in values.items() if key.upper() == "SECTOR_AI_DATABASE_URL"]
+    return matches[-1] if matches else None
 
 
 def configured_url(*, required=True):

@@ -58,6 +58,7 @@ dependencies = [
 sector-ai = "sector_ai.__main__:main"
 sector-ai-install-svg-tools = "sector_ai.install_svg_tools:main"
 sector-ai-migrate = "sector_ai.storage.migrate:main"
+sector-ai-erase-chat = "sector_ai.storage.erase:main"
 
 [project.optional-dependencies]
 dev = [

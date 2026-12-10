@@ -1074,7 +1074,9 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_newer_process_fences_out_an_older_writer`,
   `test_takeover_waits_for_an_in_flight_write`.
 - Tables or migrations: `test_schema_module_matches_migrations`,
-  `test_upgrade_from_first_revision_keeps_history`.
+  `test_upgrade_from_first_revision_keeps_history`,
+  `test_erase_chat_leaves_nothing_of_that_chat_and_fences_the_running_bot`
+  (a new binding kind or table must stay erasable by `sector-ai-erase-chat`).
 
 ## Limits and failures
 

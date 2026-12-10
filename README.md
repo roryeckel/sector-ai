@@ -246,23 +246,14 @@ Operating notes:
   compaction detaches all but `SECTOR_AI_IMAGE_HISTORY_LIMIT` per topic). Treat
   the database and its backups accordingly.
 - **Erasing a chat.** `/clear` removes a topic's history, summary, polls and
-  buttons, but keeps its settings (such as a custom system prompt) and
-  content-free edit hashes, and nothing is removed when the bot leaves a chat. To
-  erase a chat completely, stop the bot and run the statements below. `:bot` is
-  the bot's numeric ID (the token's part before `:`); set the values with
-  `.param set :bot 123` in `sqlite3` or `\set bot 123` in `psql`.
-
-  ```sql
-  DELETE FROM sector_messages WHERE bot_id = :bot AND chat_id = :chat;
-  DELETE FROM sector_message_topics WHERE bot_id = :bot AND chat_id = :chat;
-  DELETE FROM sector_topics WHERE bot_id = :bot AND chat_id = :chat;
-  DELETE FROM sector_chats WHERE bot_id = :bot AND chat_id = :chat;
-  -- Polls, buttons and Delete receipts name the chat inside their JSON body.
-  -- SQLite:
-  DELETE FROM sector_bindings WHERE bot_id = :bot AND json_extract(body, '$.data.chat_id') = :chat;
-  -- PostgreSQL:
-  DELETE FROM sector_bindings WHERE bot_id = :bot AND (body::json -> 'data' ->> 'chat_id')::bigint = :chat;
-  ```
+  buttons and resets its system prompt, but keeps settings such as autoreply
+  and content-free edit hashes; nothing is removed when the bot leaves a chat.
+  To erase everything stored about a chat, run `sector-ai-erase-chat CHAT_ID`
+  (with the same database URL; add `--bot-id` to limit it to one bot). With
+  Docker Compose: `docker compose run --rm --no-deps --entrypoint
+  sector-ai-erase-chat sector-ai -1001234567890`. A bot running on that database
+  stops at its next write, since its memory still holds the chat; restart it
+  (Compose does) and it reloads without the chat.
 - **Backups.** For SQLite, use `sqlite3 sector-ai.db ".backup backup.db"` (or
   stop the bot) rather than copying a file that is being written. For PostgreSQL,
   use `pg_dump`.

@@ -10,6 +10,7 @@ on:
     paths:
       - Dockerfile
       - .dockerignore
+      - compose.yaml
       - pyproject.toml
       - scripts/smoke_svg_render.py
       - src/**
@@ -71,3 +72,4 @@ jobs:
           assert services["migrate"]["extra_hosts"] == services["sector-ai"]["extra_hosts"]
           '
           docker run --rm --entrypoint sector-ai-migrate sector-ai:pr --if-configured
+          docker run --rm --entrypoint sector-ai-erase-chat sector-ai:pr --help
