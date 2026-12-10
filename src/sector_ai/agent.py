@@ -319,6 +319,9 @@ async def _run_turn(
             edits = turn.edits if turn is not None else {}
             original_update = update
             if ingest:
+                # Before the last await: the stored messages are checked for
+                # mentions without awaiting, below.
+                username = await context.get_username() if turn is not None and context.chat_autoreply_mode else None
                 media = [*(photos or ()), *(animations or ()), *(audios or ()), *(documents or ()), *(stickers or ())]
                 if not media and getattr(update.effective_message, "message_id", None) in edits:
                     media = [update.effective_message]
@@ -391,6 +394,16 @@ async def _run_turn(
                 for member in album_updates or [original_update]:
                     context.accept_update(member)
                 accept_queued_edits(context, turn, album_updates)
+                if turn is not None:
+                    # Whatever path the takeovers took, a turn that takes this
+                    # one over owes these an answer (debounce.settle_takeover).
+                    stored = [_edited_update(member, edits) for member in album_updates] if album_updates else [update]
+                    turn.addressed_ids.update(
+                        item.effective_message.message_id
+                        for item in stored
+                        if type(getattr(item.effective_message, "message_id", None)) is int
+                        and debounce_turns.mentions_bot(item.effective_message, context, username)
+                    )
             if turn is None or turn.ingests:
                 # An edit replacement's input was already committed by its
                 # edit handler; it only needs to run the graph on that input.

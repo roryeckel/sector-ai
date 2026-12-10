@@ -761,6 +761,155 @@ async def test_takeover_through_a_retired_turn_reaches_nothing_from_before_the_c
     assert "PRE-CLEAR" not in stored_image_ids(restored.chat_message_history)
 
 
+@pytest.mark.parametrize("judged_member_kept", [False, True], ids=["judged-caption-cleared", "judged-caption-kept"])
+async def test_album_decision_stands_only_if_the_caption_it_judged_was_kept(
+    boot, make_update, topic_photo, monkeypatch, judged_member_kept
+):
+    """An album's takeover decision, made on the cleared history, stands only on a caption the /clear kept.
+
+    The album is judged by its first caption while the /clear is queued; the
+    decision waits for its budget while the /clear runs, so it reads the
+    cleared history. If the caption it judged was on the photo the /clear
+    retired, the album decides again, on the photo it kept.
+    """
+    ctx = await boot('{"result": true}', *(["Answer"] * 4))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.default_model_vision = True
+    ctx.settings.debounce_max_restarts = 4
+    ctx.settings.album_wait = 0
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    judged = "Please explain this picture"
+    older = topic_photo(8, 108, "older", None, album="first")
+    before = topic_photo(9, 109, "old", None if judged_member_kept else judged, album="second")
+    reset = make_update(text="/clear", message_id=10, thread_id=7)
+    reset.update_id = 110
+    after = topic_photo(11, 111, "kept", judged if judged_member_kept else "never mind", album="second")
+    await bind_update(ctx, reset)
+    decisions = record_decisions(monkeypatch, False)  # Only decisions under the lock.
+    budgeting, release = asyncio.Event(), asyncio.Event()
+    budget = SectorContext.get_context_budget
+
+    async def delay_first_budget(self):
+        if not budgeting.is_set():
+            budgeting.set()
+            await release.wait()
+        return await budget(self)
+
+    monkeypatch.setattr(SectorContext, "get_context_budget", delay_first_budget)
+    async with ctx.conversation_lock:
+        await handle_photo(older, handler(ctx))
+        await handle_photo(before, handler(ctx))
+        clearing = asyncio.create_task(clear_cmd(reset, handler(ctx)))
+        await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+        await handle_photo(after, handler(ctx))
+        album = asyncio.create_task(held.pop())
+        await asyncio.wait_for(budgeting.wait(), 5)
+    await clearing
+    assert reset.message.shown() == [CLEARED]
+    release.set()
+    await until(lambda: (turn := turn_for(ctx, 11)) is not None and turn.engaged)
+    assert judged in str(ctx.bot_llm.received[0][-1])
+    await asyncio.wait_for(asyncio.gather(held.pop(), album), 10)
+
+    assert not before.message.shown()
+    assert after.message.shown() == (["Answer"] if judged_member_kept else [])
+    assert decisions == ([] if judged_member_kept else [[11]])
+    assert message_ids(ctx.chat_message_history) == [11]
+
+
+@pytest.mark.parametrize("kept_member_addressed", [True, False], ids=["kept-caption-mentions", "kept-caption-plain"])
+async def test_album_owes_an_answer_to_a_kept_caption_mention_whatever_its_takeover_judged(
+    boot, make_update, topic_photo, monkeypatch, kept_member_addressed
+):
+    """An album taken over by a follow-up owes an answer to its kept photo's mention.
+
+    The album takes over an engaged question by the same-sender rule, judged by
+    its first, ordinary caption; its second photo arrives after the /clear was
+    queued. If that photo's caption mentions the bot, the follow-up answers it;
+    otherwise the follow-up decides for itself.
+    """
+    ctx = await boot(*(["Owed answer"] * 6))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.default_model_vision = True
+    ctx.settings.debounce_max_restarts = 6
+    ctx.settings.album_wait = 0
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    first = make_update(text="hi", message_id=7, thread_id=7)
+    question = make_update(text="@testbot a question", message_id=8, thread_id=7)
+    before = topic_photo(9, 109, "old", "first photo", album="pair")
+    reset = make_update(text="/clear", message_id=10, thread_id=7)
+    caption = "what colour is this?"
+    after = topic_photo(11, 111, "kept", "@testbot " + caption if kept_member_addressed else caption, album="pair")
+    last = make_update(text="in Spanish please", message_id=12, thread_id=7)
+    first.update_id, question.update_id, reset.update_id, last.update_id = 107, 108, 110, 112
+    await bind_update(ctx, first)
+    seen = judge(monkeypatch, lambda message_id, history: False)
+    async with ctx.conversation_lock:
+        tasks = [asyncio.create_task(handle_message(first, handler(ctx)))]
+        await until(lambda: turn_for(ctx, 7) is not None)
+        await send_engaged(ctx, tasks, handle_message, question)
+        await handle_photo(before, handler(ctx))
+        tasks.append(asyncio.create_task(clear_cmd(reset, handler(ctx))))
+        await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+        await handle_photo(after, handler(ctx))
+        tasks.append(asyncio.create_task(held.pop()))
+        await until(lambda: (turn := turn_for(ctx, 11)) is not None and turn.engaged)
+        await send_engaged(ctx, tasks, handle_message, last)
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert reset.message.shown() == [CLEARED]
+    assert not after.message.shown()
+    assert last.message.shown() == (["Owed answer"] if kept_member_addressed else [])
+    assert seen == ([] if kept_member_addressed else [(12, [11, 12])])
+    assert message_ids(ctx.chat_message_history) == [11, 12]
+
+
+@pytest.mark.parametrize("kept_member_addressed", [True, False], ids=["kept-caption-mentions", "kept-caption-plain"])
+async def test_superseded_collecting_album_owes_an_answer_to_a_caption_mention_after_the_clear(
+    boot, make_update, topic_photo, monkeypatch, kept_member_addressed
+):
+    """A collecting album superseded before its mention arrives is still owed that answer.
+
+    A question takes over a collecting album; /clear is queued; the album's next
+    photo arrives, then a same-sender follow-up takes over the question. The
+    /clear retires the question and the album's first photo; if the kept photo
+    mentions the bot, the follow-up answers it, otherwise it decides for itself.
+    """
+    ctx = await boot(*(["Owed answer"] * 6))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.default_model_vision = True
+    ctx.settings.debounce_max_restarts = 4
+    ctx.settings.album_wait = 0
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    first = topic_photo(8, 108, "old", None, album="pair")
+    middle = make_update(text="@testbot first question", message_id=9, thread_id=7)
+    reset = make_update(text="/clear", message_id=10, thread_id=7)
+    caption = "how old is this painting?"
+    after = topic_photo(11, 111, "kept", "@testbot " + caption if kept_member_addressed else caption, album="pair")
+    last = make_update(text="in Spanish please", message_id=12, thread_id=7)
+    middle.update_id, reset.update_id, last.update_id = 109, 110, 112
+    await bind_update(ctx, first)
+    seen = judge(monkeypatch, lambda message_id, history: False)
+    tasks = []
+    async with ctx.conversation_lock:
+        await handle_photo(first, handler(ctx))
+        await send_engaged(ctx, tasks, handle_message, middle)
+        tasks.append(asyncio.create_task(clear_cmd(reset, handler(ctx))))
+        await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+        await handle_photo(after, handler(ctx))
+        await send_engaged(ctx, tasks, handle_message, last)
+    await asyncio.wait_for(asyncio.gather(held.pop(), *tasks), 10)
+
+    assert reset.message.shown() == [CLEARED]
+    assert not middle.message.shown() and not after.message.shown()
+    assert last.message.shown() == (["Owed answer"] if kept_member_addressed else [])
+    assert seen == ([] if kept_member_addressed else [(12, [11, 12])])
+    assert message_ids(ctx.chat_message_history) == [11, 12]
+
+
 async def test_album_answer_restarted_by_a_member_edit_owns_sibling_edits(boot, topic_photo, monkeypatch):
     """An edit restart of an album answer tracks every member, so a sibling's edit restarts it again."""
     ctx = await boot(*(["Answer about the newest photos"] * 6))

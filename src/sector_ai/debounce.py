@@ -41,10 +41,13 @@ class Turn:
     #: Why a takeover engaged it, checked under the lock (``settle_takeover``):
     #: its caller asked for an answer or it was settled under the lock ...
     owns_engagement: bool = False
-    #: ... these messages of its own (an album's) are addressed to the bot ...
+    #: ... these messages of its own (an album's) are addressed to the bot,
+    #: recorded at the takeover and when it stores them; a turn that took it
+    #: over owes them an answer ...
     addressed_ids: set[int] = field(default_factory=set, repr=False)
-    #: ... or the engagement decision judged it relevant, on the history of
-    #: this clear_epoch. A same-sender match rests on the turn it took over.
+    #: ... or the engagement decision judged this message relevant, on the
+    #: history of this clear_epoch. A same-sender match rests on the turn it took over.
+    decided_on: int | None = None
     decided_epoch: int | None = None
     #: Its message IDs whose input a /clear retired.
     retired_ids: set[int] = field(default_factory=set, repr=False)
@@ -130,12 +133,16 @@ def live_turns(context, before: "Turn") -> list[Turn]:
 
 async def addressed_to_bot(update, context) -> bool:
     """A reply to the bot, or an @mention while autoreply is on."""
-    message = update.effective_message
+    username = await context.get_username() if context.chat_autoreply_mode else None
+    return mentions_bot(update.effective_message, context, username)
+
+
+def mentions_bot(message, context, username: str | None) -> bool:
+    """``addressed_to_bot`` without awaiting; ``username`` is needed while autoreply is on."""
     reply = getattr(message, "reply_to_message", None)
     if reply and getattr(getattr(reply, "from_user", None), "id", None) == context.bot.id:
         return True
-    if context.chat_autoreply_mode:
-        username = await context.get_username()
+    if context.chat_autoreply_mode and username:
         body = message.text or getattr(message, "caption", None) or ""
         if isinstance(body, str) and re.search(rf"(?<!\w)@{re.escape(username)}(?!\w)", body, re.IGNORECASE):
             return True
@@ -228,6 +235,7 @@ async def take_over(update, context, turn: Turn, members=()) -> bool:
     if reason == "decided":
         # History read on both sides of a /clear decides nothing.
         turn.decided_epoch = None if len(epochs) > 1 else next(iter(epochs), epoch)
+        turn.decided_on = getattr(update.effective_message, "message_id", None)
     turn.replaced.extend(targets)
     turn.restarts = max(turn.restarts, *(item.restarts + 1 for item in targets))
     logger.info(
@@ -280,13 +288,17 @@ def _keeps_engagement(turn: Turn, epoch: int) -> bool:
     """Whether its engagement stands on the conversation as it is now; mirrors ``_relevance``.
 
     Nothing from retired input counts, nor a decision that read history a
-    /clear has since erased.
+    /clear has since erased or judged a message it retired. A message the
+    /clear kept that is addressed to the bot, here or anywhere in what this
+    turn took over, is owed an answer.
     """
     if _retired(turn, epoch) or not turn.engaged:
         return False
-    if turn.owns_engagement or turn.decided_epoch == epoch:
+    if turn.owns_engagement:
         return True
-    if turn.addressed_ids - turn.retired_ids:
+    if turn.decided_epoch == epoch and turn.decided_on not in turn.retired_ids:
+        return True
+    if any(item.addressed_ids - item.retired_ids for item in (turn, *survivors(turn, epoch))):
         return True
     return turn.sender_id is not None and any(
         item.sender_id == turn.sender_id and _keeps_engagement(item, epoch) for item in turn.replaced

@@ -1025,13 +1025,17 @@ Invariants:
 - Recheck after waiting: code that read state before the lock compares
   `clear_epoch` afterwards (reactions, `accepted_epoch`, `Turn.clear_epoch`) or
   rechecks `is_processed`. An ingesting turn that took over others decides that
-  takeover outside the lock and records why it engaged: its own messages (every
-  album member) addressed to the bot (`addressed_ids`; engagement stands if any
-  survived), the engagement decision judged it relevant (`decided_epoch`: the
+  takeover outside the lock and records why it engaged: its messages addressed to
+  the bot (`addressed_ids`, recorded when the takeover is judged and again when
+  the turn stores its messages, whatever path its takeover took), the engagement
+  decision judged a message relevant (`decided_on`, with `decided_epoch`: the
   `clear_epoch` of the history that decision actually read, collected by
-  `SectorContext.history_reads`; a decision that read history on both sides of a
-  `/clear` is stale), the same sender's engaged turn (resting on that turn), or
-  its caller required an answer (`owns_engagement`). `clear_history` records the
+  `SectorContext.history_reads`; it counts only if both survive the `/clear`, and
+  a decision that read history on both sides of a `/clear` is stale), the same
+  sender's engaged turn (resting on that turn), or its caller required an answer
+  (`owns_engagement`). Engagement also stands if any message the `/clear` kept and
+  that is addressed to the bot is in the surviving lineage (past retired turns
+  too): the turn that took it over owes it an answer. `clear_history` records the
   message IDs it retires on each turn (`retired_ids`) and retires every finished
   turn a retired turn took over (`retire_lineage`); a turn is retired only when
   all its IDs are. Under the lock, `settle_takeover` always rechecks the reason:
@@ -1090,8 +1094,11 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_takeover_decision_that_read_the_cleared_history_stands`,
   `test_takeover_decision_that_read_history_on_both_sides_of_a_clear_decides_again`,
   `test_edit_restart_answer_covers_what_its_turn_took_over`,
-  `test_retired_middle_turn_does_not_hide_an_album_member_kept_after_the_clear` and
-  `test_takeover_through_a_retired_turn_reaches_nothing_from_before_the_clear`.
+  `test_retired_middle_turn_does_not_hide_an_album_member_kept_after_the_clear`,
+  `test_takeover_through_a_retired_turn_reaches_nothing_from_before_the_clear`,
+  `test_album_decision_stands_only_if_the_caption_it_judged_was_kept`,
+  `test_album_owes_an_answer_to_a_kept_caption_mention_whatever_its_takeover_judged` and
+  `test_superseded_collecting_album_owes_an_answer_to_a_caption_mention_after_the_clear`.
 - `/clear`, `_clear_inputs` or anything new that holds input outside the lock:
   `test_queued_clear_keeps_later_message_and_its_reaction`,
   `test_collecting_album_edit_after_queued_clear_has_its_own_receipt`,
