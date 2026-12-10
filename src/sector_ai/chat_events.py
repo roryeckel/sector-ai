@@ -22,6 +22,7 @@ from .chat_metadata import (
 )
 from .debounce import (
     addressed_to_bot,
+    count_edit,
     leave,
     register,
     saved_turns_for_message,
@@ -250,7 +251,7 @@ def _queue_unstored_edit(update, context, version, waiting):
     message = update.effective_message
     if status == "changed":
         waiting.edits[message.message_id] = message
-        waiting.edit_count += 1
+        count_edit(waiting, message.message_id)
         logger.info("Edit of message %s will be stored before its turn answers", message.message_id)
     waiting.edit_versions[message.message_id] = version
     waiting.edit_updates.append(update)
@@ -341,14 +342,18 @@ async def handle_edited_message(update, context):
         # It answers everything the restarted turn did (never an album member
         # /clear retired: ingestion dropped those): an edit of another member
         # must update or restart it, not wait as a correction. Through the
-        # restarted turn, its answer also covers what that turn took over.
+        # restarted turn, its answer also covers what that turn took over,
+        # where the edited message may be (rule 5).
         replacement.message_ids |= turn.message_ids
         replacement.replaced = [turn]
         # What the restarted turn saved and decided; the edit below updates it.
+        # A turn still waiting to save its own message passes it on when it
+        # does (agent._run_turn reads it from the restarted turn).
         replacement.filed_update, replacement.saved_epoch = turn.filed_update, turn.saved_epoch
         replacement.addressed_ids = set(turn.addressed_ids)
         replacement.decided_epoch, replacement.decided_on = turn.decided_epoch, turn.decided_on
-        replacement.decided_edits, replacement.edit_count = turn.decided_edits, turn.edit_count
+        replacement.decided_ids = turn.decided_ids
+        replacement.decided_edits, replacement.edit_counts = turn.decided_edits, dict(turn.edit_counts)
     logger.info("Edit of message %s restarted its unanswered turn", message_id)
     try:
         applied = await _apply_bound_edit(update, context, version, replacement=replacement)
@@ -412,18 +417,22 @@ async def _apply_bound_edit(update, context, version, *, replacement=None):
         async with changing(context):
             applied = await _apply_edit(update, context, version)
             if applied and replacement is not None:
-                from .agent import album_with_edit
+                from .agent import with_edit
 
                 replacement.latest_edit = update
-                if replacement.filed_update is not None:
-                    replacement.filed_update = album_with_edit(replacement.filed_update, update.effective_message)
+                filed = replacement.filed_update
+                if filed is None and replacement.replaced:
+                    # Registered before the restarted turn saved its message.
+                    filed = replacement.replaced[0].filed_update
+                if filed is not None:
+                    replacement.filed_update = with_edit(filed, update)
             if applied and (holders := saved_turns_for_message(context, message_id)):
                 # A saved message counts only in its edited form, for every
                 # unanswered turn that holds it: a decision on an earlier
                 # version no longer counts (debounce.settle_takeover).
                 addressed = await addressed_to_bot(update, context)
                 for holder in holders:
-                    holder.edit_count += 1
+                    count_edit(holder, message_id)
                     (holder.addressed_ids.add if addressed else holder.addressed_ids.discard)(message_id)
             return applied
     finally:

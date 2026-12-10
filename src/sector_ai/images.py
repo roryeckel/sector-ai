@@ -737,25 +737,46 @@ async def handle_photo(update, context) -> None:
         return
 
     flushed = context.bot_data.setdefault("flushed_albums", {})
-    # The clear_epoch each flushed album saved its photos in.
-    saved_in = context.bot_data.setdefault("flushed_album_epochs", {})
+    # Each flushed album's turn: the clear_epoch it saved its photos in, once it has.
+    album_turns = context.bot_data.setdefault("flushed_album_turns", {})
     for stale in [item for item, at in flushed.items() if loop.time() - at > ALBUM_STRAGGLER_WINDOW]:
         del flushed[stale]
-        saved_in.pop(stale, None)
+        album_turns.pop(stale, None)
     expiries = context.conversation_data.get("album_expiries", {})
     now = time()
     for expired in [name for name, end in expiries.items() if end <= now]:
         del expiries[expired]
     epoch = context.conversation_data.get("clear_epoch", 0)
-    answered = (key in flushed and saved_in.get(key, epoch) == epoch) or group in expiries
-    if answered and not context.conversation_data.get("pending_history_resets"):
-        # The album was already answered; a late photo is context, not a new
-        # question. Register its turn now; re-entering topic admission would
-        # let a queued reaction pass before the message has a pending route.
-        # A /clear since, or queued, puts the album before the line: the photo
-        # is new conversation.
+    album_turn = album_turns.get(key) if key in flushed else None
+    if album_turn is not None and album_turn.saved_epoch not in (None, epoch):
+        # A /clear ran since the album was saved: it is before the line, and
+        # this photo is new conversation. It starts an album of its own.
+        answered = False
+    else:
+        answered = key in flushed or group in expiries
+    if answered:
+        # The album was answered, or is being stored; a late photo is context,
+        # not a new question. Register its turn now; re-entering topic
+        # admission would let a queued reaction pass before the message has a
+        # pending route. Whether its album is still in this conversation is
+        # settled under the lock, once any /clear queued meanwhile has run or
+        # not (a redelivered /clear clears nothing): an album a /clear put
+        # before its line, or that saved nothing, makes it new conversation.
+        def still_context(current):
+            if album_turn is not None:
+                return album_turn.saved_epoch == current
+            return group in context.conversation_data.get("album_expiries", {})
+
         logger.info("A photo arrived after its album was answered; storing it as context")
-        await run_agent(update, context, photos=[message], engage=False, debounce=True, topic_bound=True)
+        await run_agent(
+            update,
+            context,
+            photos=[message],
+            engage=False,
+            debounce=True,
+            topic_bound=True,
+            context_only_if=still_context,
+        )
         return
 
     # Registered now, not after the wait, so the album keeps its place in
@@ -764,6 +785,7 @@ async def handle_photo(update, context) -> None:
     turn = debounce.register(update, context, photos=[message])
     if turn is None:
         return
+    turn.collecting = True
     routes = ExitStack()
     routes.enter_context(context.pending_message_routes([update], turn=turn))
     album = {"updates": [update], "first": loop.time(), "last": loop.time(), "turn": turn, "routes": routes}
@@ -783,6 +805,9 @@ async def handle_photo(update, context) -> None:
                 await asyncio.sleep(remaining)
             pending.pop(key, None)
             flushed[key] = loop.time()
+            album_turns[key] = turn
+            # Collected: a /clear arriving from now on cancels its answer like any other.
+            turn.collecting = False
             updates = sorted(
                 album["updates"], key=lambda item: _int(getattr(item.effective_message, "message_id", None))
             )
@@ -801,12 +826,12 @@ async def handle_photo(update, context) -> None:
                 pending.pop(key, None)
                 if turn is not None:
                     debounce.leave(context, turn)
+            turn.collecting = False
             if turn.saved_epoch is None:
                 # Nothing of it was saved (a /clear retired it, or it was
                 # cancelled): it counts for nothing, and a later photo of it
                 # starts its own album.
                 flushed.pop(key, None)
-            else:
-                saved_in[key] = turn.saved_epoch
+                album_turns.pop(key, None)
 
     context.application.create_task(flush(), update=update)

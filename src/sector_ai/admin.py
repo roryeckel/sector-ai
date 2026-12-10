@@ -5,7 +5,7 @@ from functools import wraps
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import BadRequest
 
-from .history import resetting_control, scoped_control
+from .history import clearing_control, scoped_control
 from .sector_context import SectorContext
 from .settings import Settings
 from .storage.hooks import persist
@@ -53,7 +53,7 @@ def admin_only(func):
     return wrapper
 
 
-@resetting_control
+@clearing_control
 async def clear_cmd(update: Update, context: SectorContext, *, pending_before_clear) -> None:
     if not context.accept_update(update):
         return

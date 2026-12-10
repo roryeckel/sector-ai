@@ -37,7 +37,7 @@ from .chat_metadata import (
     utc_now,
     utc_timestamp,
 )
-from .debounce import TURNS, Turn, retire_lineage
+from .debounce import CLEAR_LINES, TURNS, Turn, cancel_answers_before_clear, retire_lineage
 from .debounce import message_text as debounce_message_text
 from .documents import document_record, document_summary
 from .errors import UserFacingError
@@ -369,7 +369,14 @@ class SectorContext(CallbackContext):
         return inputs
 
     @contextmanager
-    def pending_history_reset(self):
+    def pending_history_reset(self, update=None, *, cancels_answers=False):
+        """Register a queued reset's arrival boundary: the inputs pending now are before its line.
+
+        ``cancels_answers`` (/clear) also cancels, at arrival, every answer to
+        those inputs that has sent nothing yet (rule 1), unless ``update`` is a
+        redelivery, which will not clear. A reset that may not clear
+        (/characterize) leaves them running.
+        """
         inputs = self._clear_inputs()
         # A cancelled collector can be redelivered while the reset is queued.
         # The arrival boundary belongs to its message ID, not its live Turn.
@@ -377,10 +384,22 @@ class SectorContext(CallbackContext):
         resets = self.conversation_data.setdefault("pending_history_resets", {})
         reset = object()
         resets[reset] = identifiers
+        key = self._update_key(update) if update is not None else None
+        claims = self.conversation_data.setdefault("pending_reset_updates", {})
+        duplicate = key is not None and (self.is_processed(update) or key in claims.values())
+        lines = self.conversation_data.setdefault(CLEAR_LINES, {})
+        if not duplicate:
+            lines[reset] = identifiers
+            if key is not None:
+                claims[reset] = key
+            if cancels_answers:
+                cancel_answers_before_clear(self)
         try:
             yield inputs
         finally:
             del resets[reset]
+            lines.pop(reset, None)
+            claims.pop(reset, None)
             # Synchronous even on cancellation: a flush already in the lock
             # queue must see the returned edits before it chooses its caption.
             for edit in self.conversation_data.get("waiting_edits", ()):
@@ -640,11 +659,14 @@ class SectorContext(CallbackContext):
         turn never ingests, so its derived records are marked failed with
         that reason instead of staying pending forever.
         """
+        # Only a text message can be a command; a caption never is (rule 6).
+        command_text = False
         if album and len(album) > 1:
             # An album is one message with every caption, in order.
             text = "\n".join(caption for item in album if (caption := debounce_message_text(item)).strip())
         else:
             text = message.text or getattr(message, "caption", None) or ""
+            command_text = isinstance(message.text, str) and bool(message.text)
         if not isinstance(text, str):
             text = ""
         if not images:
@@ -685,7 +707,7 @@ class SectorContext(CallbackContext):
             audio_records = [record for record in audios if isinstance(record, dict)]
         if not text.strip() and not images and not audio_records and not document_records and not sticker_records:
             return None
-        if text.startswith("/") and not include_command:
+        if command_text and text.startswith("/") and not include_command:
             parts = text.split(maxsplit=1)
             if len(parts) < 2 and not images and not audio_records and not document_records and not sticker_records:
                 return None

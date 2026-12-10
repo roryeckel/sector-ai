@@ -25,11 +25,9 @@ async def should_respond(update: Update, context: SectorContext) -> bool | str:
     has_animation = message_animation(message) is not None
     has_sticker = message_sticker(message) is not None
     has_voice = message_voice(message)[0] is not None
-    if (
-        context.chat_autoreply_mode
-        and (text or has_photo or has_animation or has_sticker or has_voice)
-        and not text.startswith("/")
-    ):
+    # Only a text message can be a command; a caption never is.
+    command = isinstance(message.text, str) and message.text.startswith("/")
+    if context.chat_autoreply_mode and (text or has_photo or has_animation or has_sticker or has_voice) and not command:
         # The autoreply prompt has no {input} placeholder: the incoming text
         # only satisfies the template's input list, and the message itself
         # (with its photo/GIF/sticker/voice markers) reaches the model as the

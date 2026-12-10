@@ -23,6 +23,9 @@ logger = logging.getLogger(__name__)
 
 TURNS = "turns"
 SEQUENCE = "turn_sequence"
+#: Queued resets that will clear if they run (not redeliveries): the message
+#: IDs pending at each one's arrival, before its line.
+CLEAR_LINES = "pending_clear_lines"
 
 
 class Superseded(asyncio.CancelledError):
@@ -46,15 +49,23 @@ class Turn:
     #: Its saved messages, as last edited, that mention or reply to the bot
     #: (any caption of an album). Never recorded for context-only turns.
     addressed_ids: set[int] = field(default_factory=set, repr=False)
-    #: A decision that it is relevant, its takeover's or its own under the
-    #: lock: the clear_epoch of the history it read (-1 if it read both sides
-    #: of a /clear), the message it judged, and how many edits the turn had
-    #: then. Edited since, it no longer counts.
+    #: A relevance decision (``should_respond``), its takeover's or its own
+    #: under the lock: the clear_epoch of the history it read (-1 if it read
+    #: both sides of a /clear), the message it judged (an album's
+    #: caption-bearing item: it counts while a /clear keeps that item), every
+    #: item it judged, and how many edits they had then. Once one of them is
+    #: edited it no longer counts. Engagement passed along is not a decision.
     decided_epoch: int | None = None
     decided_on: int | None = None
+    decided_ids: frozenset = frozenset()
     decided_edits: int = 0
-    #: Changed edits of its input, before it saved it or after, until answered.
-    edit_count: int = 0
+    #: Changed edits of each of its messages (and of messages in what it took
+    #: over), by message ID, before they were saved or after, until answered.
+    edit_counts: dict = field(default_factory=dict, repr=False)
+    #: An album collector still collecting its photos: its flush has not
+    #: started. A /clear arriving meanwhile does not cancel it (photos sent
+    #: after the /clear may still join it); its retired photos are dropped.
+    collecting: bool = False
     #: Its message IDs whose input a /clear retired.
     retired_ids: set[int] = field(default_factory=set, repr=False)
     #: The turn started a Telegram write or a tool; it can no longer be cancelled.
@@ -69,8 +80,9 @@ class Turn:
     ingests: bool = True
     #: Most recent applied update for an edit replacement waiting to run.
     latest_edit: object | None = field(default=None, repr=False)
-    #: An album, as one message (``AlbumMessage``) in its latest version: what
-    #: it is judged by and replies to, whichever member's edit restarts it.
+    #: The update it answers, as saved and then edited (an album as one
+    #: ``AlbumMessage``): what an edit restart is judged by and replies to,
+    #: whichever message of the batch was edited.
     filed_update: object | None = field(default=None, repr=False)
     clear_epoch: int = 0
     task: asyncio.Task | None = field(default=None, repr=False)
@@ -142,6 +154,33 @@ def _sender_id(message) -> int | None:
 def message_ids(update, photos=None) -> set[int]:
     messages = list(photos or []) or [update.effective_message]
     return {item.message_id for item in messages if type(getattr(item, "message_id", None)) is int}
+
+
+def judged_ids(message) -> frozenset:
+    """The messages a decision on ``message`` judges: every item of an album."""
+    items = message.album_messages if isinstance(message, AlbumMessage) else [message]
+    return frozenset(item.message_id for item in items if type(getattr(item, "message_id", None)) is int)
+
+
+def edits_of(turn: "Turn", identifiers) -> int:
+    return sum(turn.edit_counts.get(identifier, 0) for identifier in identifiers)
+
+
+def count_edit(turn: "Turn", message_id: int) -> None:
+    turn.edit_counts[message_id] = turn.edit_counts.get(message_id, 0) + 1
+
+
+def record_decision(turn: "Turn", message, epoch: int, counts: dict | None = None) -> None:
+    """A relevance decision judged ``message`` on the history of ``epoch`` (-1: both sides of a /clear).
+
+    ``counts`` are the turn's edit counts when the decision started: an edit
+    that arrived while it ran already makes it stale.
+    """
+    turn.decided_epoch = epoch
+    turn.decided_on = getattr(message, "message_id", None)
+    turn.decided_ids = judged_ids(message)
+    counts = turn.edit_counts if counts is None else counts
+    turn.decided_edits = sum(counts.get(identifier, 0) for identifier in turn.decided_ids)
 
 
 def try_commit(context) -> bool:
@@ -243,7 +282,7 @@ async def take_over(update, context, turn: Turn) -> bool:
     """Supersede older unanswered turns if this message is relevant.
 
     Returns whether it did, in which case the turn answers without deciding
-    again, unless a /clear touched the takeover (``settle_takeover``). An
+    again, while what made it relevant is still owed (``settle_takeover``). An
     album's ``update`` is the album as one message (``AlbumMessage``).
     """
     limit = context.settings.debounce_max_restarts
@@ -251,10 +290,10 @@ async def take_over(update, context, turn: Turn) -> bool:
         # Taken over while it waited (an album collecting its photos).
         return False
     targets = live_turns(context, turn)
-    if limit <= 0 or not targets or max(item.restarts for item in targets) >= limit:
+    if limit <= 0 or not targets or _restarts(context, targets) > limit:
         return False
     epoch = context.conversation_data.get("clear_epoch", 0)
-    edits = turn.edit_count
+    edits = dict(turn.edit_counts)
     try:
         # A /clear can run while the decision waits; what counts is the
         # history it read.
@@ -272,11 +311,11 @@ async def take_over(update, context, turn: Turn) -> bool:
     supersede(targets)
     if reason == "decided":
         # History read on both sides of a /clear decides nothing.
-        turn.decided_epoch = -1 if len(epochs) > 1 else next(iter(epochs), epoch)
-        turn.decided_on = getattr(update.effective_message, "message_id", None)
-        turn.decided_edits = edits
+        record_decision(
+            turn, update.effective_message, -1 if len(epochs) > 1 else next(iter(epochs), epoch), counts=edits
+        )
     turn.replaced.extend(targets)
-    turn.restarts = max(turn.restarts, *(item.restarts + 1 for item in targets))
+    turn.restarts = max(turn.restarts, _restarts(context, targets))
     logger.info(
         "Message %s superseded %d unanswered turn(s); restart %d",
         sorted(turn.message_ids),
@@ -284,6 +323,24 @@ async def take_over(update, context, turn: Turn) -> bool:
         turn.restarts,
     )
     return True
+
+
+def _restarts(context, targets: list[Turn]) -> int:
+    """The restart count of taking over ``targets``: one more than the longest chain among them.
+
+    A turn before a /clear's line, retired or about to be, passes on nothing:
+    not even its restart allowance (rule 2).
+    """
+    lines = context.conversation_data.get(CLEAR_LINES, {}).values()
+    return max(
+        (
+            item.restarts + 1
+            for item in targets
+            if not (item.retired_ids and item.message_ids <= item.retired_ids)
+            and not any(item.message_ids <= identifiers for identifiers in lines)
+        ),
+        default=0,
+    )
 
 
 def _retired(turn: Turn, epoch: int) -> bool:
@@ -340,25 +397,12 @@ def _lineage(turn: Turn):
         yield from _lineage(item)
 
 
-def _touched_by_clear(turn: Turn, epoch: int) -> bool:
-    """Whether a /clear falls inside this takeover, or ran after one of its decisions.
-
-    The line falls inside it if a /clear retired any of its input, even part
-    of an album. A /clear that ran before every message of it, retiring
-    nothing it rests on, leaves it as it would be without the /clear.
-    """
-    return any(
-        item.retired_ids or _retired(item, epoch) or (item.decided_epoch is not None and item.decided_epoch != epoch)
-        for item in (turn, *_lineage(turn))
-    )
-
-
 def _owed(turn: Turn, epoch: int) -> bool:
     """Whether this turn is owed an answer on the conversation as it is now, judged on what it saved.
 
     Its caller asked for an answer; its message, as edited, mentions or
-    replies to the bot; or a decision (its takeover's, or its own under the
-    lock) judged it relevant on this history, with no edit of it since.
+    replies to the bot; or a relevance decision judged it on this history,
+    and nothing it judged was retired or edited since.
     """
     if turn.saved_epoch is None or _retired(turn, epoch):
         return False
@@ -366,21 +410,22 @@ def _owed(turn: Turn, epoch: int) -> bool:
         return True
     return (
         turn.decided_epoch == epoch
+        and turn.decided_on is not None
         and turn.decided_on not in turn.retired_ids
-        and turn.decided_edits == turn.edit_count
+        and edits_of(turn, turn.decided_ids) == turn.decided_edits
     )
 
 
 def settle_takeover(turn: Turn, epoch: int) -> bool:
-    """Whether a takeover still answers, once it saved its own input; under the lock.
+    """Whether an answer passed along to this turn still stands; under the lock.
 
-    Without a /clear inside it, it answers as before. Otherwise combining stops
-    at the /clear: what the /clear retired is dropped, and the takeover answers
-    only if it or a turn it took over that the /clear kept is owed an answer.
-    Else it decides for itself, on the conversation it replies from.
+    A takeover (once it saved its own input) or an edit restart answers
+    without deciding only if it, or a turn it took over that no /clear
+    retired, is still owed an answer, judged now, on what was saved as
+    edited. Without a /clear or an edit that is every takeover, as before;
+    otherwise combining stops at the /clear (rules 2 and 4) and a withdrawn
+    reason leaves nothing owed (rule 5). Else it decides for itself.
     """
-    if not _touched_by_clear(turn, epoch):
-        return True
     return any(_owed(item, epoch) for item in (turn, *survivors(turn, epoch)))
 
 
@@ -424,11 +469,37 @@ def leave(context, turn: Turn) -> None:
 
 
 def turn_for_message(context, message_id: int) -> Turn | None:
-    """The live turn answering ``message_id``, if any."""
+    """The live turn answering ``message_id``, if any: its own, or one in the batch it took over.
+
+    An edit of any message in a batch being combined restarts the answer
+    (rule 5); a message a /clear retired is in no batch after it.
+    """
+    epoch = context.conversation_data.get("clear_epoch", 0)
     for turn in context.conversation_data.get(TURNS, []):
-        if turn.live and message_id in turn.message_ids:
+        if not turn.live:
+            continue
+        if message_id in turn.message_ids:
+            return turn
+        if any(
+            message_id in item.message_ids and message_id not in item.retired_ids for item in survivors(turn, epoch)
+        ):
             return turn
     return None
+
+
+def cancel_answers_before_clear(context) -> None:
+    """A /clear arrived: cancel every answer to messages sent before it that has sent nothing yet (rule 1).
+
+    An answer already sending finishes. An album still collecting is left to
+    collect: photos sent after the /clear may join it, and the /clear drops
+    the ones before it. Whatever took it over is before the line too, so it is
+    released to answer, or be taken over, on its own again (rule 2).
+    """
+    turns = context.conversation_data.get(TURNS, [])
+    for turn in turns:
+        if turn.collecting:
+            turn.superseded = False
+    supersede([turn for turn in turns if turn.live and not turn.collecting])
 
 
 def saved_turns_for_message(context, message_id: int) -> list[Turn]:

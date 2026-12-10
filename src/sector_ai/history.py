@@ -105,13 +105,19 @@ def record_content_command(function):
     return wrapped
 
 
-def scoped_control(function, *, resets_history=False):
-    """Serialize conversation controls without adding them to model history."""
+def scoped_control(function, *, resets_history=False, cancels_answers=False):
+    """Serialize conversation controls without adding them to model history.
+
+    ``resets_history`` registers the control's arrival boundary before it
+    waits; ``cancels_answers`` also cancels, at arrival, answers to messages
+    before it that have sent nothing yet (/clear, which always clears).
+    """
 
     @wraps(function)
     async def wrapped(update, context, *args, **kwargs):
         await bind_update(context, update)
-        with context.pending_history_reset() if resets_history else nullcontext() as pending:
+        reset = context.pending_history_reset(update, cancels_answers=cancels_answers) if resets_history else None
+        with reset or nullcontext() as pending:
             if resets_history:
                 kwargs["pending_before_clear"] = pending
             async with changing(context, incoming=update):
@@ -120,4 +126,7 @@ def scoped_control(function, *, resets_history=False):
     return wrapped
 
 
+#: A control that may clear history (/characterize: only if it succeeds).
 resetting_control = partial(scoped_control, resets_history=True)
+#: /clear: a line in time from its arrival (rule 1).
+clearing_control = partial(scoped_control, resets_history=True, cancels_answers=True)
