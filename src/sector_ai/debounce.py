@@ -284,7 +284,18 @@ def survivors(turn: Turn, epoch: int):
             yield from survivors(item, epoch)
 
 
-def _keeps_engagement(turn: Turn, epoch: int) -> bool:
+def touched_by_clear(turn: Turn, epoch: int) -> bool:
+    """Whether a /clear ran since this turn registered, or retired anything it took over."""
+
+    def lineage(item):
+        for taken in item.replaced:
+            yield taken
+            yield from lineage(taken)
+
+    return turn.clear_epoch != epoch or any(_retired(item, epoch) for item in lineage(turn))
+
+
+def keeps_engagement(turn: Turn, epoch: int) -> bool:
     """Whether its engagement stands on the conversation as it is now; mirrors ``_relevance``.
 
     Nothing from retired input counts, nor a decision that read history a
@@ -301,7 +312,7 @@ def _keeps_engagement(turn: Turn, epoch: int) -> bool:
     if any(item.addressed_ids - item.retired_ids for item in (turn, *survivors(turn, epoch))):
         return True
     return turn.sender_id is not None and any(
-        item.sender_id == turn.sender_id and _keeps_engagement(item, epoch) for item in turn.replaced
+        item.sender_id == turn.sender_id and keeps_engagement(item, epoch) for item in turn.replaced
     )
 
 
@@ -312,13 +323,13 @@ def settle_takeover(turn: Turn, epoch: int) -> bool:
     queued /clear then retires. Here, every reset that arrived before this
     message has run, and the turns it took over have stored their messages.
     Its reply target is the latest one a surviving turn's own message replied
-    to; its engagement stands only for a reason that still holds.
+    to; its engagement stands only for a reason that still holds. The caller
+    marks it owned once its own stored messages confirm that (``_run_turn``).
     """
     replied = [item for item in survivors(turn, epoch) if item.replied_itself()]
     owner = max(replied, key=lambda item: item.sequence, default=None)
     turn.reply_target, turn.reply_target_owner = (owner.reply_target, owner) if owner else (None, None)
-    turn.owns_engagement = _keeps_engagement(turn, epoch)
-    return turn.owns_engagement
+    return keeps_engagement(turn, epoch)
 
 
 async def wait_for_earlier(context, turn: Turn) -> None:

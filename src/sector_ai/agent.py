@@ -223,8 +223,10 @@ async def _run_turn(
 ) -> None:
     async with _changing_turn(context, turn):
         epoch = context.conversation_data.get("clear_epoch", 0)
+        requested, settled = engage, False
         if turn is not None and turn.ingests and turn.replaced:
-            if debounce_turns.settle_takeover(turn, epoch):
+            settled = debounce_turns.settle_takeover(turn, epoch)
+            if settled:
                 engage = True
             else:
                 # Its engagement rested on input a /clear retired, or on history
@@ -308,9 +310,6 @@ async def _run_turn(
         model_key = context._model_config(context.get_model())
         unsupported = context.bot_data.setdefault("non_tool_models", set())
         answered_extra: set[int] = set()
-        # The stored messages (each album member's kept, edited version) that
-        # are addressed to the bot.
-        addressed: set[int] = set()
         reply_target = None if command else getattr(turn, "reply_target", None)
         needs_post_tool_check = False
         if reply_target is not None:
@@ -398,18 +397,19 @@ async def _run_turn(
                     context.accept_update(member)
                 accept_queued_edits(context, turn, album_updates)
                 if turn is not None:
-                    stored = [_edited_update(member, edits) for member in album_updates] if album_updates else [update]
-                    addressed.update(
-                        item.effective_message.message_id
-                        for item in stored
-                        if type(getattr(item.effective_message, "message_id", None)) is int
-                        and debounce_turns.mentions_bot(item.effective_message, context, username)
-                    )
-                    if engage is not False:
-                        # Whatever path the takeovers took, a turn that takes
-                        # this one over owes these an answer (debounce.settle_takeover);
-                        # never for context its caller ruled out answering.
-                        turn.addressed_ids |= addressed
+                    # What it stored decides its own messages' mentions, not the
+                    # versions its takeover saw. Only the stored text counts: an
+                    # album is filed under its caption-bearing item. A turn that
+                    # takes this one over owes it an answer (debounce.settle_takeover),
+                    # never for context its caller ruled out answering.
+                    stored = album_updates or [original_update]
+                    turn.addressed_ids -= {getattr(member.effective_message, "message_id", None) for member in stored}
+                    if (
+                        engage is not False
+                        and type(getattr(message, "message_id", None)) is int
+                        and debounce_turns.mentions_bot(message, context, username)
+                    ):
+                        turn.addressed_ids.add(message.message_id)
             if turn is None or turn.ingests:
                 # An edit replacement's input was already committed by its
                 # edit handler; it only needs to run the graph on that input.
@@ -444,9 +444,8 @@ async def _run_turn(
             if isinstance(date, datetime) and datetime.now(UTC) - date > timedelta(minutes=2):
                 return False
             # An explicitly addressed bot should not run an LLM just to decide
-            # whether it was addressed. Respect autoreply=off for mentions. Any
-            # caption of an album counts, not only the one it is filed under.
-            if addressed or await debounce_turns.addressed_to_bot(update, context):
+            # whether it was addressed. Respect autoreply=off for mentions.
+            if await debounce_turns.addressed_to_bot(update, context):
                 return True
             return bool(await should_respond(update, context))
 
@@ -877,6 +876,14 @@ async def _run_turn(
         # Ingest runs outside the cancellable graph task: a turn superseded by a
         # newer message still leaves its own message in history.
         await ingest_message()
+        if settled:
+            if debounce_turns.touched_by_clear(turn, epoch) and not debounce_turns.keeps_engagement(turn, epoch):
+                # A mention of its own kept it across a /clear, but what it
+                # stored no longer makes it (an edit withdrew it). It decides
+                # for itself, on the stored version.
+                engage = turn.engaged = True if force else requested
+            else:
+                turn.owns_engagement = True
 
         builder = StateGraph(AgentState)
         builder.add_node("should_respond", engagement_node)

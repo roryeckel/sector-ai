@@ -464,9 +464,9 @@ stalling the chat.
 Album items arrive as separate updates. The first one starts a
 `SECTOR_AI_ALBUM_WAIT` timer that restarts with each new item, and the album is
 answered as one message holding every photo, with the caption-bearing item as
-the reply target. The album answers without an engagement decision if any of
-its stored items, as edited, mentions the bot or replies to it; otherwise the
-decision judges its caption-bearing item. The wait is capped at 10 seconds after the first photo, or at
+the reply target. Engagement judges the caption-bearing item, the only caption
+the album's history entry keeps; a mention in another item's caption does not
+address the bot. The wait is capped at 10 seconds after the first photo, or at
 the configured wait if that is longer (up to its 30-second maximum): while the
 album waits, later turns in the chat queue behind it. The album claims its place
 in arrival order when its first photo arrives, so a text sent right after it is
@@ -1029,9 +1029,10 @@ Invariants:
   `clear_epoch` afterwards (reactions, `accepted_epoch`, `Turn.clear_epoch`) or
   rechecks `is_processed`. An ingesting turn that took over others decides that
   takeover outside the lock and records why it engaged: its messages addressed to
-  the bot (`addressed_ids`, recorded at a takeover judged "addressed" and when
-  the turn stores its messages, whatever path its takeover took, except for a
-  turn whose caller ruled out answering, such as a context-only straggler), the engagement
+  the bot (`addressed_ids`, recorded at a takeover judged "addressed" and
+  replaced for the turn's own messages by what it stores: only the stored
+  caption-bearing item counts, and nothing for a turn whose caller ruled out
+  answering, such as a context-only straggler), the engagement
   decision judged a message relevant (`decided_on`, with `decided_epoch`: the
   `clear_epoch` of the history that decision actually read, collected by
   `SectorContext.history_reads`; it counts only if both survive the `/clear`, and
@@ -1039,7 +1040,11 @@ Invariants:
   sender's engaged turn (resting on that turn), or its caller required an answer
   (`owns_engagement`). Engagement also stands if any message the `/clear` kept and
   that is addressed to the bot is in the surviving lineage (past retired turns
-  too): the turn that took it over owes it an answer. `clear_history` records the
+  too): the turn that took it over owes it an answer. A takeover kept at
+  settlement is checked again after the turn stores its messages if a `/clear`
+  touched it (`touched_by_clear`): if what it stored no longer keeps it (an edit
+  withdrew the mention), it decides for itself. Only then is its engagement
+  marked owned. `clear_history` records the
   message IDs it retires on each turn (`retired_ids`) and retires every finished
   turn a retired turn took over (`retire_lineage`); a turn is retired only when
   all its IDs are. Under the lock, `settle_takeover` always rechecks the reason:
@@ -1103,8 +1108,9 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_album_decision_stands_only_if_the_caption_it_judged_was_kept`,
   `test_album_owes_an_answer_to_a_kept_caption_mention_whatever_its_takeover_judged` and
   `test_superseded_collecting_album_owes_an_answer_to_a_caption_mention_after_the_clear`,
-  `test_context_only_straggler_cannot_cause_a_reply_after_a_clear` and
-  `test_album_answers_a_mention_on_any_of_its_captions`.
+  `test_context_only_straggler_cannot_cause_a_reply_after_a_clear`,
+  `test_mention_withdrawn_before_storage_cannot_outlive_a_clear` and
+  `test_album_is_judged_by_its_caption_bearing_item`.
 - `/clear`, `_clear_inputs` or anything new that holds input outside the lock:
   `test_queued_clear_keeps_later_message_and_its_reaction`,
   `test_collecting_album_edit_after_queued_clear_has_its_own_receipt`,

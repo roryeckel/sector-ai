@@ -910,17 +910,20 @@ async def test_superseded_collecting_album_owes_an_answer_to_a_caption_mention_a
     assert message_ids(ctx.chat_message_history) == [11, 12]
 
 
-@pytest.mark.parametrize("second", ["mention", "reply-to-bot", "plain"])
-@pytest.mark.parametrize("cleared_question", [False, True], ids=["standalone", "after-taking-over-a-cleared-question"])
-async def test_album_answers_a_mention_on_any_of_its_captions(
-    boot, make_update, topic_photo, recording_message, monkeypatch, cleared_question, second
+@pytest.mark.parametrize("addressed", ["first-caption", "second-caption", "second-replies-to-bot", "none"])
+@pytest.mark.parametrize(
+    "scenario", ["standalone", "after-taking-over-a-cleared-question", "followed-up-after-a-clear"]
+)
+async def test_album_is_judged_by_its_caption_bearing_item(
+    boot, make_update, topic_photo, recording_message, monkeypatch, scenario, addressed
 ):
-    """An album addressed to the bot on any caption answers without a decision, with or without a /clear.
+    """An album is addressed to the bot only through the item it is filed under, its first caption.
 
-    Its first caption is ordinary; the second mentions the bot, replies to it,
-    or is ordinary too, in which case the album goes through the normal
-    decision. After a /clear retires the question the album took over, the
-    album decides for itself, the same way.
+    The model sees only that caption's text, so a mention of the bot on, or a
+    reply to it from, a later item does not answer without a decision: the
+    album goes through the normal decision on its caption-bearing item, with or
+    without a /clear. Nor does such a mention make a follow-up that took the
+    album over answer after a /clear; it decides for itself.
     """
     ctx = await boot(*(["Owed answer"] * 6))
     ctx.settings.agent_tools_enabled = False
@@ -932,11 +935,14 @@ async def test_album_answers_a_mention_on_any_of_its_captions(
     first = make_update(text="hi", message_id=7, thread_id=7)
     question = make_update(text="@testbot a question", message_id=8, thread_id=7)
     reset = make_update(text="/clear", message_id=10, thread_id=7)
-    first.update_id, question.update_id, reset.update_id = 107, 108, 110
-    plain = topic_photo(11, 111, "a", "look at this", album="pair")
+    more = make_update(text="in Spanish please", message_id=13, thread_id=7)
+    first.update_id, question.update_id, reset.update_id, more.update_id = 107, 108, 110, 113
+    filed = topic_photo(
+        11, 111, "a", ("@testbot " if addressed == "first-caption" else "") + "look at this", album="pair"
+    )
     caption = "what colour is this?"
-    other = topic_photo(12, 112, "b", "@testbot " + caption if second == "mention" else caption, album="pair")
-    if second == "reply-to-bot":
+    other = topic_photo(12, 112, "b", ("@testbot " if addressed == "second-caption" else "") + caption, album="pair")
+    if addressed == "second-replies-to-bot":
         earlier_answer = recording_message(text="An earlier answer", user_id=ctx.bot.id)
         earlier_answer.message_id, earlier_answer.message_thread_id = 3, 7
         other.effective_message.reply_to_message = earlier_answer
@@ -944,27 +950,93 @@ async def test_album_answers_a_mention_on_any_of_its_captions(
     seen = judge(monkeypatch, lambda message_id, history: False)
     tasks = []
     async with ctx.conversation_lock:
-        if cleared_question:
+        if scenario != "standalone":
             tasks.append(asyncio.create_task(handle_message(first, handler(ctx))))
             await until(lambda: turn_for(ctx, 7) is not None)
             await send_engaged(ctx, tasks, handle_message, question)
             tasks.append(asyncio.create_task(clear_cmd(reset, handler(ctx))))
             await until(lambda: ctx.conversation_data.get("pending_history_resets"))
-        await handle_photo(plain, handler(ctx))
+        await handle_photo(filed, handler(ctx))
         await handle_photo(other, handler(ctx))
         tasks.append(asyncio.create_task(held.pop()))
-        if cleared_question:
+        if scenario != "standalone":
             await until(lambda: (turn := turn_for(ctx, 11)) is not None and turn.engaged)
+        if scenario == "followed-up-after-a-clear":
+            await send_engaged(ctx, tasks, handle_message, more)
     await asyncio.wait_for(asyncio.gather(*tasks), 10)
 
-    if cleared_question:
+    if scenario != "standalone":
         assert reset.message.shown() == [CLEARED]
         assert not question.message.shown()
-    answered = second != "plain"
-    assert plain.message.shown() == (["Owed answer"] if answered else [])
+    answered = addressed == "first-caption"
+    answerer, decider = (more, 13) if scenario == "followed-up-after-a-clear" else (filed, 11)
+    assert answerer.message.shown() == (["Owed answer"] if answered else [])
     assert not other.message.shown()
+    history = [11, 13] if scenario == "followed-up-after-a-clear" else [11]
+    assert seen == ([] if answered else [(decider, history)])
+    assert message_ids(ctx.chat_message_history) == history
+
+
+@pytest.mark.parametrize(
+    ("clear", "edited_caption", "answered"),
+    [
+        pytest.param(True, "withdrawn", False, id="withdrawn-after-clear"),
+        pytest.param(True, "@testbot later question, reworded", True, id="still-mentions-after-clear"),
+        pytest.param(False, "withdrawn", True, id="withdrawn-without-clear"),
+    ],
+)
+async def test_mention_withdrawn_before_storage_cannot_outlive_a_clear(
+    boot, make_update, topic_photo, monkeypatch, clear, edited_caption, answered
+):
+    """What a turn stores decides its own mentions, not the versions its takeover saw.
+
+    An album with a mention on each side of a queued /clear takes over an
+    earlier message; before it stores, the later caption is edited. Once the
+    /clear retires the first photo, the album answers only if the stored
+    caption still mentions the bot, and otherwise decides for itself. Without
+    a /clear, the takeover's mention on the first photo stands, as before.
+    """
+    ctx = await boot(*(["Answer"] * 6))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.default_model_vision = True
+    ctx.settings.debounce_max_restarts = 5
+    ctx.settings.album_wait = 0
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    older = make_update(text="hi", message_id=7, thread_id=7)
+    reset = make_update(text="/clear", message_id=10, thread_id=7)
+    older.update_id, reset.update_id = 107, 110
+    before = topic_photo(8, 108, "a", "@testbot first question", album="pair")
+    after = topic_photo(11, 111, "b", "@testbot later question", album="pair")
+    edit = topic_photo(11, 112, "b", edited_caption, album="pair", edited=True)
+    await bind_update(ctx, older)
+    seen = judge(monkeypatch, lambda message_id, history: False)
+    tasks = []
+    async with ctx.conversation_lock:
+        tasks.append(asyncio.create_task(handle_message(older, handler(ctx))))
+        await until(lambda: turn_for(ctx, 7) is not None)
+        await handle_photo(before, handler(ctx))
+        if clear:
+            tasks.append(asyncio.create_task(clear_cmd(reset, handler(ctx))))
+            await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+        await handle_photo(after, handler(ctx))
+        tasks.append(asyncio.create_task(held.pop()))
+        await until(lambda: (turn := turn_for(ctx, 11)) is not None and turn.engaged)
+        await handle_edited_message(edit, handler(ctx))
+        assert turn_for(ctx, 11).edits[11].caption == edited_caption
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert ctx.is_processed(edit)
+    # Without a /clear the album is filed under its first photo; after it,
+    # under the edited one it kept.
+    answerer = edit.effective_message if clear else before.message
+    assert answerer.shown() == (["Answer"] if answered else [])
+    assert not older.message.shown()
     assert seen == ([] if answered else [(11, [11])])
-    assert message_ids(ctx.chat_message_history) == [11]
+    if clear:
+        assert reset.message.shown() == [CLEARED]
+        assert message_ids(ctx.chat_message_history) == [11]
+        assert edited_caption in ctx.chat_message_history[0].content
 
 
 async def test_context_only_straggler_cannot_cause_a_reply_after_a_clear(boot, make_update, topic_photo, monkeypatch):
