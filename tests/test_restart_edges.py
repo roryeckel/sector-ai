@@ -1,6 +1,7 @@
 """Updates interrupted or interleaved around a restart, through the real handlers."""
 
 import asyncio
+import json
 import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -14,25 +15,33 @@ from sqlalchemy import event
 from sqlalchemy.util import await_only
 from telegram import Update
 from telegram.error import RetryAfter
+from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
+from telegram.request import HTTPXRequest
 
+import sector_ai.agent as agent_module
+import sector_ai.sector_context as sector_context_module
 import sector_ai.storage.erase as erase_module
-from sector_ai.__main__ import handle_message
+from sector_ai.__main__ import error_handler, handle_message
 from sector_ai.admin import clear_cmd, compact_cmd
 from sector_ai.agent import run_agent
 from sector_ai.characterize import characterize_cmd
 from sector_ai.chat_events import handle_chat_event, handle_message_reaction
+from sector_ai.chat_metadata import utc_timestamp
+from sector_ai.errors import StoreStopped
 from sector_ai.images import handle_photo
 from sector_ai.interactions import encode_callback, handle_interaction_callback, interaction_registry
 from sector_ai.sector_context import MAX_MESSAGE_ROUTES, SectorContext
 from sector_ai.storage.hooks import bind_update, load_topic, persist
 from sector_ai.storage.migrate import engine_for, upgrade
 from sector_ai.storage.store import ChatStore
+from tests.conftest import TEST_TOKEN
 from tests.test_additional_events import CHAT, USER, event_payload, reaction_count_update, text_update
+from tests.test_agent import POLL, agent_context, tool_call
 from tests.test_interactions import callback_message, callback_update, state_for
 from tests.test_persistence import boot, database_url, topic_photo
 
 # Shared fixtures, injected by name: both backends through ``database_url``.
-FIXTURES = (boot, database_url, topic_photo)
+FIXTURES = (agent_context, boot, database_url, topic_photo)
 WAITING_FOR_OWNERS = "select count(*) from pg_locks where relation = 'sector_owners'::regclass and not granted"
 
 
@@ -293,6 +302,35 @@ async def test_message_sent_before_a_rename_cannot_restore_the_old_title(boot):
     assert await saved_title(boot) == "Newest title"
 
 
+async def test_tap_records_its_current_labels_unless_issued_before_newer_ones(boot, recording_message, monkeypatch):
+    """A callback query has no event time of its own: it is ordered by when it was received, then update ID."""
+    received = {"at": datetime.fromtimestamp(1795348900, UTC)}
+    monkeypatch.setattr(sector_context_module, "utc_now", lambda: utc_timestamp(received["at"]))
+    first = await boot("More detail.", "Even more.")
+    await run_agent(text_update(chat={**CHAT, "username": "oldname"}, thread=7), first, engage=False)  # Sent at …800.
+    registry = interaction_registry(first)
+    states = [registry.add(state_for(thread_id=7, message_id=50 + i, created_at=time.time())) for i in range(2)]
+    await persist(first)
+
+    def tap(state, update_id, **labels):
+        message = callback_message(recording_message, message_id=state.message_id, thread_id=7)
+        message.chat = SimpleNamespace(**{**CHAT, **labels})
+        message.date = datetime.fromtimestamp(1795348700, UTC)  # The keyboard is older than the stored message.
+        update = callback_update(message, encode_callback(state.token, 0))
+        update.update_id = update_id
+        return update
+
+    await handle_interaction_callback(tap(states[0], 502, username="newname"), handler(first))
+    fresh = await boot()
+    await load_topic(fresh, 0)
+    assert fresh.chat_data["chat_metadata"]["username"] == "newname"
+    # Renamed at …910 (update 602); a tap issued before that, handled at …1000, keeps the rename.
+    await handle_chat_event(rename("Renamed"), handler(fresh))
+    received["at"] = datetime.fromtimestamp(1795349000, UTC)
+    await handle_interaction_callback(tap(states[1], 503, title="Design club"), handler(fresh))
+    assert await saved_title(boot) == "Renamed"
+
+
 @pytest.mark.parametrize("name", ["compact", "characterize"])
 async def test_failed_command_whose_reply_is_rejected_runs_when_redelivered(boot, make_update, monkeypatch, name):
     """Only a command's effect marks it processed; a failure or refusal leaves it retryable."""
@@ -449,8 +487,13 @@ async def test_process_taken_over_cannot_acknowledge_a_click(boot, recording_mes
     assert [press["label"] for press in presses(current.chat_message_history)] == ["Tell me more"]
 
 
-async def test_process_taken_over_answers_no_tap(boot, recording_message):
-    """Neither a double tap that finds the first click in flight nor a button the old process never saw is answered."""
+@pytest.mark.parametrize("case", ["double tap", "unknown button"])
+async def test_process_taken_over_answers_no_tap(boot, recording_message, case):
+    """The first tap after a takeover fails its own fence write before any answer.
+
+    A double tap finds the first click in flight; an unknown button was created
+    by the newer process. Either would otherwise be answered from memory.
+    """
     old = await boot()
     await bind_update(old, text_update(thread=7))
     state = interaction_registry(old).add(state_for(thread_id=7, created_at=time.time()))
@@ -462,25 +505,127 @@ async def test_process_taken_over_answers_no_tap(boot, recording_message):
         removed.set()
 
     message.edit_reply_markup = remove
-    first, double_tap = (callback_update(message, encode_callback(state.token, 0)) for _ in range(2))
-    unknown = callback_update(message, encode_callback("NewerButton1", 0))  # Created by the newer process.
-    for update_id, tap in enumerate((first, double_tap, unknown), 301):
-        tap.update_id = update_id
+    first = callback_update(message, encode_callback(state.token, 0))
+    first.update_id = 301
+    tap = callback_update(message, encode_callback(state.token if case == "double tap" else "NewerButton1", 0))
+    tap.update_id = 302
     busy = handler(old)
     busy.bind_topic(7)
-    async with busy.conversation_lock:  # The first click waits behind another answer.
+    async with busy.conversation_lock:  # The first click waits behind another answer, claimed in flight.
         clicking = asyncio.create_task(handle_interaction_callback(first, handler(old)))
         await asyncio.wait_for(removed.wait(), 5)
         current = await boot()  # A newer process takes over.
-        with pytest.raises(RuntimeError, match="another process"):
-            await handle_interaction_callback(unknown, handler(old))
-        with pytest.raises(RuntimeError, match="restart"):
-            await handle_interaction_callback(double_tap, handler(old))
+        assert not old.bot_data["chat_store"].failed  # This tap is the first to find out.
+        with pytest.raises(StoreStopped, match="another process"):
+            await handle_interaction_callback(tap, handler(old))
     await asyncio.wait_for(clicking, 5)  # Its follow-up fails at the stopped store, already answered.
     first.callback_query.answer.assert_awaited_once()
-    unknown.callback_query.answer.assert_not_awaited()
-    double_tap.callback_query.answer.assert_not_awaited()
+    tap.callback_query.answer.assert_not_awaited()
     assert not interaction_registry(current).get(state.token).used
+
+
+@pytest.fixture
+def telegram_calls(monkeypatch):
+    """Telegram's Bot API answered locally; lists every method the process calls."""
+    calls = []
+
+    async def api(self, url, *args, **kwargs):
+        method = url.rsplit("/", 1)[1]
+        calls.append(method)
+        if method == "getMe":
+            result = {"id": 42, "is_bot": True, "first_name": "Bot", "username": "testbot"}
+        elif method.startswith("send"):
+            result = {"message_id": 900, "date": 1795349000, "chat": CHAT}
+        else:
+            result = True
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+    monkeypatch.setattr(HTTPXRequest, "do_request", api)
+    return calls
+
+
+@pytest.mark.parametrize("case", ["tap", "message", "store stops mid-turn"])
+async def test_stopped_store_says_nothing_through_dispatch_and_the_error_handler(
+    database_url, make_settings, fake_model, telegram_calls, monkeypatch, case
+):
+    """Through python-telegram-bot's own dispatch: a fenced process answers, replies and apologizes for nothing."""
+    await upgrade(database_url)
+    bot_id = uuid4().int % (1 << 60)
+    settings = make_settings(context_length=8192, debounce_max_restarts=0, agent_tools_enabled=False)
+    application = Application.builder().token(TEST_TOKEN).context_types(ContextTypes(context=SectorContext)).build()
+    await application.initialize()
+    stores = [ChatStore(database_url, bot_id)]
+    application.bot_data.update(settings=settings, llm=fake_model("An answer."), model_name="fake-model")
+    await stores[0].start(application.bot_data)
+    application.bot_data["chat_store"] = stores[0]
+    application.add_handler(CallbackQueryHandler(handle_interaction_callback, pattern=r"^sector:"))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    application.add_error_handler(error_handler)
+
+    async def take_over():
+        stores.append(ChatStore(database_url, bot_id))
+        await stores[-1].start({"settings": settings})
+
+    topic = {"chat": CHAT, "date": 1795348890, "message_thread_id": 7, "is_topic_message": True}
+    try:
+        if case == "tap":
+            await take_over()
+            data = encode_callback("NewerButton1", 0)  # A button only the newer process knows.
+            payload = {
+                "id": "1",
+                "from": USER,
+                "chat_instance": "1",
+                "data": data,
+                "message": {"message_id": 50, **topic},
+            }
+            update = Update.de_json({"update_id": 304, "callback_query": payload}, application.bot)
+        else:
+            if case == "message":
+                await take_over()
+            else:
+                compact = SectorContext.maybe_compact
+
+                async def taken_over_first(self, *args, **kwargs):
+                    if len(stores) == 1:
+                        await take_over()
+                    return await compact(self, *args, **kwargs)
+
+                monkeypatch.setattr(SectorContext, "maybe_compact", taken_over_first)
+            # Addressed to the bot and recent: older messages are not answered.
+            mention = [{"type": "mention", "offset": 0, "length": 8}]
+            text = {"message_id": 60, "from": USER, "text": "@testbot hello", "entities": mention, **topic}
+            text["date"] = int(time.time())
+            update = Update.de_json({"update_id": 305, "message": text}, application.bot)
+        await application.process_update(update)
+        assert stores[0].failed
+        # Typing may start before the process learns it lost the database; nothing is said.
+        assert [method for method in telegram_calls if method not in {"getMe", "sendChatAction"}] == []
+    finally:
+        await application.shutdown()
+        for store in stores:
+            await store.engine.dispose()
+
+
+async def test_store_stopped_at_a_tool_start_ends_the_turn(agent_context, make_update, monkeypatch):
+    """The write before a tool runs fails: the turn neither runs the tool nor asks the model again."""
+    context = agent_context(tool_call("create_poll"), AIMessage(content=json.dumps(POLL)), AIMessage(content=""))
+    write = agent_module.persist
+    stopped = False
+
+    async def stops_at_tool_start(ctx, **kwargs):
+        nonlocal stopped
+        if stopped or ctx.conversation_data.get("active_tool_call_id"):
+            stopped = True
+            raise StoreStopped("Chat database write refused: another process now owns it.")
+        return await write(ctx, **kwargs)
+
+    monkeypatch.setattr(agent_module, "persist", stops_at_tool_start)
+    update = make_update(text="/chat ask us to choose a color")
+    with pytest.raises(StoreStopped):
+        await run_agent(update, context, force=True)
+    assert len(context.bot_llm.received) == 1
+    assert update.message.calls_to("reply_poll") == []
+    assert update.message.shown() == []
 
 
 async def test_erase_fences_a_bot_that_starts_for_the_first_time_during_it(

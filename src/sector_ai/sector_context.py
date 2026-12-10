@@ -89,21 +89,26 @@ CHAT_LABELS_SEEN = "chat_labels_seen"
 _DATED_EVENTS = ("message_reaction", "message_reaction_count", "my_chat_member", "chat_member", "chat_join_request")
 
 
-def _update_order(update) -> tuple[str, int]:
-    """Telegram's time for an update's event (seconds), then its update ID.
+def _update_order(update) -> tuple[str, int, bool]:
+    """Telegram's time for an update's event (seconds), its update ID, and whether that time is the event's own.
 
     Time comes first, as for edit receipts: Telegram restarts update IDs at a
-    random value after a week without updates.
+    random value after a week without updates. An update without its own event
+    time is ordered by when it was received: a callback query's message is the
+    keyboard's, sent long before the tap, and a poll answer has no date.
     """
-    message = getattr(update, "effective_message", None)
-    if message is not None:
-        edited = getattr(message, "edit_date", None) if is_message_edit(update) else None
-        when = edited or getattr(message, "date", None)
-    else:
-        events = (getattr(update, name, None) for name in _DATED_EVENTS)
-        when = getattr(next((event for event in events if event is not None), None), "date", None)
+    when = None
+    if getattr(update, "callback_query", None) is None:
+        message = getattr(update, "effective_message", None)
+        if message is not None:
+            edited = getattr(message, "edit_date", None) if is_message_edit(update) else None
+            when = edited or getattr(message, "date", None)
+        else:
+            events = (getattr(update, name, None) for name in _DATED_EVENTS)
+            when = getattr(next((event for event in events if event is not None), None), "date", None)
     sequence = getattr(update, "update_id", None)
-    return utc_timestamp(when) or "", sequence if type(sequence) is int else -1
+    at = utc_timestamp(when)
+    return at or utc_now(), sequence if type(sequence) is int else -1, at is not None
 
 
 @dataclasses.dataclass
@@ -259,11 +264,17 @@ class SectorContext(CallbackContext):
         # An update handled after a newer one (it waited for a lock, or was
         # redelivered after a restart) must not bring back labels the newer one
         # replaced. A rename is just another update in this order.
-        order = _update_order(update)
+        at, sequence, own_time = _update_order(update)
         seen = self.chat_data.get(CHAT_LABELS_SEEN)
-        if isinstance(seen, dict) and order < (seen.get("at", ""), seen.get("sequence", -1)):
-            return
-        self.chat_data[CHAT_LABELS_SEEN] = {"at": order[0], "sequence": order[1]}
+        if isinstance(seen, dict):
+            newest = seen.get("at", ""), seen.get("sequence", -1)
+            if (at, sequence) < newest:
+                return
+            if not own_time and 0 <= sequence < newest[1]:
+                # Received now, but issued before the update that set them:
+                # a tap redelivered after a restart.
+                return
+        self.chat_data[CHAT_LABELS_SEEN] = {"at": at, "sequence": sequence}
         message = getattr(update, "effective_message", None)
         chat = getattr(update, "effective_chat", None) or getattr(message, "chat", None)
         self.bind_chat(chat)

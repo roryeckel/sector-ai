@@ -174,7 +174,8 @@ another answer runs if Telegram redelivers it after a restart, and a
 redelivery after the press was recorded runs nothing. Every tap is saved once
 before anything is answered, so a process that another one has taken over
 answers no tap, not even a duplicate or a button it never saw, and removes no
-keyboard. Presses share a per-user, per-chat cooldown
+keyboard. That costs one small database write per tap, including taps on
+expired buttons and ones the cooldown rejects. Presses share a per-user, per-chat cooldown
 (`SECTOR_AI_INTERACTION_COOLDOWN_SEC`, default 2 seconds; 0 disables it).
 Every follow-up action removes the clicked keyboard before running, so one
 button press cannot chain indefinitely. `delete` is allowed only for the user
@@ -249,10 +250,14 @@ on their own, even with autoreply enabled.
 
 The chat's labels in the snapshot (title, type, username) come from the newest
 update that carried them, ordered like edit receipts: by Telegram's time for the
-update's event (send, edit or reaction time), then by update ID. An update handled
-later, because it waited behind another answer or was redelivered after a
-restart, cannot bring back labels that a newer one replaced; a title change is
-ordered the same way.
+update's event (send, edit or reaction time), then by update ID. An update with no
+event time of its own, such as a button tap (its message is the keyboard, sent
+earlier) or a poll answer, is ordered by when the bot received it, so a tap's
+current labels apply; it still loses to an update with a higher update ID, so a
+tap redelivered after a restart cannot undo a rename that came after it. An
+update handled later, because it waited behind another answer or was redelivered
+after a restart, cannot bring back labels that a newer one replaced; a title
+change is ordered the same way.
 
 Message and channel-post edits are intercepted before command or photo
 dispatch. Live-location updates, which Telegram sends as a stream of edits, are
@@ -997,6 +1002,11 @@ chat-body snapshot never commits after a newer one. Any failure or cancellation
 in a write or in load recovery trips `_guard_write`, which stops the application
 (`stop_storage` then leaves a marker that makes `main()` exit non-zero);
 `check()` then refuses all work, since memory is already ahead of the database.
+Both raise `StoreStopped` (a `RuntimeError`). Nothing more is said in Telegram for
+the update that hit it: `error_handler` logs it without replying, answering or
+apologizing, and the catch-alls that would turn an error into a reply, an error
+notice or a tool result (the turn, the tool loop, `stream_chat`, streaming)
+re-raise it, so a turn never continues after a failed write.
 Every write transaction first locks and checks the bot's `sector_owners` row
 (`_fence`); a store claims that row in `start()`, as the first statement of the
 transaction that then reads bindings, so a newer process fences out an older one
@@ -1152,7 +1162,8 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_failed_command_whose_reply_is_rejected_runs_when_redelivered`,
   `test_rename_while_a_command_runs_is_kept`,
   `test_command_sent_before_a_rename_cannot_restore_the_old_title`,
-  `test_message_sent_before_a_rename_cannot_restore_the_old_title` and
+  `test_message_sent_before_a_rename_cannot_restore_the_old_title`,
+  `test_tap_records_its_current_labels_unless_issued_before_newer_ones` and
   `test_click_waiting_behind_an_answer_runs_once_when_redelivered_after_a_restart`.
 - Takeovers, edit restarts and album edits: `tests/test_restart_ordering.py`,
   in particular `test_takeover_keeps_engagement_owed_to_input_after_the_clear`,
@@ -1188,8 +1199,10 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_concurrent_topics_and_failed_write`,
   `test_newer_process_fences_out_an_older_writer`,
   `test_takeover_waits_for_an_in_flight_write`, in `tests/test_restart_edges.py`
-  `test_process_taken_over_cannot_acknowledge_a_click` and
-  `test_process_taken_over_answers_no_tap`, and in `tests/test_main.py`
+  `test_process_taken_over_cannot_acknowledge_a_click`,
+  `test_process_taken_over_answers_no_tap`,
+  `test_stopped_store_says_nothing_through_dispatch_and_the_error_handler` and
+  `test_store_stopped_at_a_tool_start_ends_the_turn`, and in `tests/test_main.py`
   `test_main_exits_non_zero_after_the_chat_store_stops_polling`.
 - Tables or migrations: `test_schema_module_matches_migrations`,
   `test_upgrade_from_first_revision_keeps_history`,

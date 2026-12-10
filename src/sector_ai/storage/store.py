@@ -13,6 +13,7 @@ from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from ..chat_events import flush_deferred_poll_events
+from ..errors import StoreStopped
 from ..history import history_groups
 from ..interactions import (
     INTERACTION_REGISTRY_KEY,
@@ -165,7 +166,7 @@ class ChatStore:
 
     def check(self):
         if self.failed:
-            raise RuntimeError("Chat persistence stopped after a database error; restart the bot.")
+            raise StoreStopped("Chat persistence stopped after a database error; restart the bot.")
 
     async def load(self, context, topic, *, admitted=False):
         """Hydrate before binding update metadata or registering a debounced turn.
@@ -314,8 +315,8 @@ class ChatStore:
             if isinstance(error, asyncio.CancelledError):
                 raise
             if isinstance(error, OwnershipLost):
-                raise RuntimeError("Chat database write refused: another process now owns it.") from None
-            raise RuntimeError("Chat database write failed; restart the bot.") from None
+                raise StoreStopped("Chat database write refused: another process now owns it.") from None
+            raise StoreStopped("Chat database write failed; restart the bot.") from None
 
     async def _claim_owner(self, conn):
         await conn.execute(_claim(conn.dialect.name, self.bot_id, self.owner))

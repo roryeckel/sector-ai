@@ -6,7 +6,7 @@ from telegram.error import NetworkError
 
 from .agent import run_agent
 from .artifacts import reply_artifact
-from .errors import UserFacingError
+from .errors import StoreStopped, UserFacingError
 from .images import describe_pending_images
 from .logging_utils import log_prompt, user_error_text
 from .sector_context import SectorContext
@@ -83,7 +83,8 @@ async def stream_chat(
             context.save_assistant_message(response, response_message.message)
             await persist(context)
         delivered = bool(response) or bool(getattr(response_message, "delivered", False))
-    except NetworkError:
+    except (NetworkError, StoreStopped):
+        # A stopped store says nothing more in Telegram (see error_handler).
         raise
     except Exception as e:
         await response_message.notify(f"Error processing chat response: {user_error_text(e)}")
