@@ -925,13 +925,12 @@ class SectorContext(CallbackContext):
             if version is not None:
                 self.record_edit_version(message_id, version)
             if pending.turn is not None:
-                pending.turn.retired = True
+                pending.turn.retired_ids.add(message_id)
         # A takeover must not carry what these turns owe to retired input
         # (debounce.settle_takeover). This includes a retry of a retired
         # message, whose turn its PendingMessage no longer names.
         for turn in self.conversation_data.get(TURNS, ()):
-            if turn.message_ids & retired:
-                turn.retired = True
+            turn.retired_ids |= turn.message_ids & retired
         # Keep edit ordering receipts alongside processed update IDs: a
         # delayed intermediate snapshot must not recreate cleared content.
         for key in (

@@ -222,9 +222,9 @@ async def _run_turn(
             if debounce_turns.settle_takeover(turn, epoch):
                 engage = True
             else:
-                # Its engagement came from input a /clear retired. This message
-                # arrived after that /clear (or it is retired too), so it is
-                # kept and decides for itself.
+                # Its engagement rested on input a /clear retired, or on history
+                # it erased. This message arrived after that /clear (or it is
+                # retired too), so it is kept and decides for itself.
                 turn.engaged = True if force else engage
         if turn is not None and not turn.ingests:
             if turn.clear_epoch != epoch:
@@ -386,10 +386,6 @@ async def _run_turn(
                 for member in album_updates or [original_update]:
                     context.accept_update(member)
                 accept_queued_edits(context, turn, album_updates)
-                if turn is not None:
-                    # What it stored came after any /clear that retired part
-                    # of its input (an album straddling the /clear).
-                    turn.retired = False
             if turn is None or turn.ingests:
                 # An edit replacement's input was already committed by its
                 # edit handler; it only needs to run the graph on that input.
@@ -953,7 +949,9 @@ async def _run_turn(
             if placeholder is not None and placeholder.delivered:
                 delivered_any = True
             if delivered_any:
-                context.mark_media_answered(_answered_message_ids(turn, update, photos, animations, answered_extra))
+                context.mark_media_answered(
+                    _answered_message_ids(turn, update, photos, animations, answered_extra, epoch=epoch)
+                )
             context.conversation_data.pop("reply_target", None)
             context.conversation_data.pop("turn_system_suffix", None)
             context.conversation_data.pop("interaction_source_user_id", None)
@@ -968,18 +966,19 @@ async def _run_turn(
             context._request_model_name = None
 
 
-def _answered_message_ids(turn, update, photos, animations, extra=()) -> set[int]:
+def _answered_message_ids(turn, update, photos, animations, extra=(), *, epoch=0) -> set[int]:
     """Messages a delivered reply can be said to have answered.
 
-    A turn owns its trigger messages and everything it superseded. Direct
-    command turns have no Turn object, so their own message and explicit media
-    inputs stand in for that set. ``extra`` covers a replied-to media message
-    that was re-downloaded for this turn.
+    A turn owns its trigger messages and everything it superseded, directly or
+    through a chain of takeovers, that a /clear left standing. Direct command
+    turns have no Turn object, so their own message and explicit media inputs
+    stand in for that set. ``extra`` covers a replied-to media message that was
+    re-downloaded for this turn.
     """
     identifiers: set[int] = set(identifier for identifier in extra if type(identifier) is int)
     if turn is not None:
         identifiers.update(turn.message_ids)
-        for replaced in turn.replaced:
+        for replaced in debounce_turns.survivors(turn, epoch):
             identifiers.update(replaced.message_ids)
     else:
         message_id = getattr(getattr(update, "effective_message", None), "message_id", None)

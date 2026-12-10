@@ -38,12 +38,16 @@ class Turn:
     #: True once an answer is promised; False for explicit context-only turns.
     #: None lets the engagement decision consider the current message.
     engaged: bool | None = None
-    #: Its engagement does not rest on a turn it took over: its own message is
-    #: addressed to the bot, its caller asked for an answer, or it was settled
-    #: under the lock.
+    #: Why a takeover engaged it, checked under the lock (``settle_takeover``):
+    #: its caller asked for an answer or it was settled under the lock ...
     owns_engagement: bool = False
-    #: A /clear retired its input, and it has stored nothing since.
-    retired: bool = False
+    #: ... this message of its own is addressed to the bot ...
+    addressed_by: int | None = None
+    #: ... or the engagement decision judged it relevant, on the history of
+    #: this clear_epoch. A same-sender match rests on the turn it took over.
+    decided_epoch: int | None = None
+    #: Its message IDs whose input a /clear retired.
+    retired_ids: set[int] = field(default_factory=set, repr=False)
     #: The turn started a Telegram write or a tool; it can no longer be cancelled.
     committed: bool = False
     #: A newer message took over; this turn only records its message.
@@ -80,6 +84,9 @@ class Turn:
     @property
     def live(self) -> bool:
         return not (self.committed or self.superseded or self.done)
+
+    def replied_itself(self) -> bool:
+        return self.reply_target is not None and self.reply_target_owner is self
 
 
 def _sender_id(message) -> int | None:
@@ -135,16 +142,20 @@ async def addressed_to_bot(update, context) -> bool:
     return False
 
 
-async def _relevant(update, context, targets: list[Turn]) -> bool:
-    """For a message not addressed to the bot: the same sender's engaged turn, else the
-    normal engagement decision, on a history snapshot."""
+async def _relevance(update, context, targets: list[Turn]) -> str | None:
+    """Why this message is relevant to the turns it would take over, if it is.
+
+    Fast paths first; otherwise the normal engagement decision, on a history snapshot.
+    """
+    if await addressed_to_bot(update, context):
+        return "addressed"
     sender = _sender_id(update.effective_message)
     if sender is not None and any(turn.engaged and turn.sender_id == sender for turn in targets):
-        return True
+        return "same sender"
     from .autoreply import should_respond
 
     # The message is not in history yet; engagement treats it as the latest.
-    return bool(await should_respond(update, context))
+    return "decided" if await should_respond(update, context) else None
 
 
 def register(update, context, *, photos=None, restarts: int = 0, edited: bool = False) -> Turn | None:
@@ -190,23 +201,24 @@ async def take_over(update, context, turn: Turn) -> bool:
     targets = live_turns(context, turn)
     if limit <= 0 or not targets or max(item.restarts for item in targets) >= limit:
         return False
+    # Read before the decision reads history: a /clear can run while it waits.
+    epoch = context.conversation_data.get("clear_epoch", 0)
     try:
-        addressed = await addressed_to_bot(update, context)
-        relevant = addressed or await _relevant(update, context, targets)
+        reason = await _relevance(update, context, targets)
     except Exception as error:
         logger.warning("Debounce relevance check failed: %s", error)
         return False
-    if not relevant or turn.superseded:
+    if reason is None or turn.superseded:
         return False
     # Re-check: a turn may have committed while the decision ran.
     targets = live_turns(context, turn)
     if not targets:
         return False
     supersede(targets)
-    for item in targets:
-        if item.reply_target is not None:
-            turn.reply_target, turn.reply_target_owner = item.reply_target, item.reply_target_owner
-    turn.owns_engagement = turn.owns_engagement or addressed
+    if reason == "addressed":
+        turn.addressed_by = update.effective_message.message_id
+    elif reason == "decided":
+        turn.decided_epoch = epoch
     turn.replaced.extend(targets)
     turn.restarts = max(turn.restarts, *(item.restarts + 1 for item in targets))
     logger.info(
@@ -220,15 +232,14 @@ async def take_over(update, context, turn: Turn) -> bool:
 
 def _retired(turn: Turn, epoch: int) -> bool:
     # An edit restart holds no pending input; like its own check in _run_turn,
-    # any /clear after it registered retires it.
-    return turn.retired or (not turn.ingests and turn.clear_epoch != epoch)
+    # any /clear after it registered retires it. An album keeps the members
+    # that arrived after the /clear.
+    if not turn.ingests:
+        return turn.clear_epoch != epoch
+    return bool(turn.retired_ids) and turn.message_ids <= turn.retired_ids
 
 
-def _carries_retired(turn: Turn, epoch: int) -> bool:
-    return _retired(turn, epoch) or any(_carries_retired(item, epoch) for item in turn.replaced)
-
-
-def _survivors(turn: Turn, epoch: int):
+def survivors(turn: Turn, epoch: int):
     """Turns it took over, directly or not, reached without passing one a /clear retired.
 
     Whatever a retired turn took over arrived before it, so before the /clear too.
@@ -236,14 +247,20 @@ def _survivors(turn: Turn, epoch: int):
     for item in turn.replaced:
         if not _retired(item, epoch):
             yield item
-            yield from _survivors(item, epoch)
+            yield from survivors(item, epoch)
 
 
 def _keeps_engagement(turn: Turn, epoch: int) -> bool:
-    """Whether its engagement stands without retired input; mirrors the takeover's reasons."""
+    """Whether its engagement stands on the conversation as it is now; mirrors ``_relevance``.
+
+    Nothing from retired input counts, nor a decision that read history a
+    /clear has since erased.
+    """
     if _retired(turn, epoch) or not turn.engaged:
         return False
-    if turn.owns_engagement:
+    if turn.owns_engagement or turn.decided_epoch == epoch:
+        return True
+    if turn.addressed_by is not None and turn.addressed_by not in turn.retired_ids:
         return True
     return turn.sender_id is not None and any(
         item.sender_id == turn.sender_id and _keeps_engagement(item, epoch) for item in turn.replaced
@@ -251,18 +268,17 @@ def _keeps_engagement(turn: Turn, epoch: int) -> bool:
 
 
 def settle_takeover(turn: Turn, epoch: int) -> bool:
-    """Drop what this takeover owes to input a /clear retired; return whether its engagement stands.
+    """Settle a takeover under the lock; return whether its engagement stands.
 
-    A takeover is decided outside the lock, possibly on turns a queued /clear
-    then retires. Called under the lock, where every reset that arrived before
-    this message has run. Input that arrived after a reset survives it, and so
-    do engagement and reply targets owed to that input.
+    A takeover is decided outside the lock, possibly on turns or history a
+    queued /clear then retires. Here, every reset that arrived before this
+    message has run, and the turns it took over have stored their messages.
+    Its reply target is the latest one a surviving turn's own message replied
+    to; its engagement stands only for a reason that still holds.
     """
-    if not _carries_retired(turn, epoch):
-        turn.owns_engagement = True
-        return True
-    if not any(item is turn.reply_target_owner for item in _survivors(turn, epoch)):
-        turn.reply_target = turn.reply_target_owner = None
+    replied = [item for item in survivors(turn, epoch) if item.replied_itself()]
+    owner = max(replied, key=lambda item: item.sequence, default=None)
+    turn.reply_target, turn.reply_target_owner = (owner.reply_target, owner) if owner else (None, None)
     turn.owns_engagement = _keeps_engagement(turn, epoch)
     return turn.owns_engagement
 

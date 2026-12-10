@@ -7,6 +7,7 @@ import pytest
 from telegram import Update
 
 import sector_ai.agent as agent_module
+import sector_ai.autoreply as autoreply_module
 from sector_ai.__main__ import handle_message
 from sector_ai.admin import clear_cmd
 from sector_ai.agent import run_agent
@@ -81,6 +82,31 @@ def record_decisions(monkeypatch, decision) -> list[list[int]]:
 
     monkeypatch.setattr(agent_module, "should_respond", should_respond)
     return decisions
+
+
+def judge(monkeypatch, verdict) -> list[tuple[int, list[int]]]:
+    """Stub every engagement decision, a takeover's outside the lock included.
+
+    Records each as (message ID, the history it saw by message ID).
+    """
+    seen = []
+
+    async def should_respond(update, context):
+        message_id = update.effective_message.message_id
+        history = message_ids(context.chat_message_history)
+        seen.append((message_id, history))
+        return verdict(message_id, history)
+
+    monkeypatch.setattr(agent_module, "should_respond", should_respond)
+    monkeypatch.setattr(autoreply_module, "should_respond", should_respond)
+    return seen
+
+
+async def send_engaged(ctx, tasks, handle, update):
+    """Send ``update`` and wait until its turn has taken over the one before it."""
+    tasks.append(asyncio.create_task(handle(update, handler(ctx))))
+    message_id = update.effective_message.message_id
+    await until(lambda: (turn := turn_for(ctx, message_id)) is not None and turn.engaged)
 
 
 async def hold_answer_then(ctx, monkeypatch, first, reset, *later):
@@ -247,8 +273,8 @@ async def test_takeover_after_a_clear_queued_before_all_of_it_loses_nothing(
     """A /clear queued behind a busy topic retires nothing that arrives after it.
 
     A photo, a question about it and a same-sender "thanks" all arrive after the
-    /clear; the takeovers between them keep their engagement, and an answer to
-    the question marks the photo answered.
+    /clear; the takeovers between them keep their engagement, and the answer
+    marks the photo answered, also through two takeovers.
     """
     ctx = await boot(*(["Answer"] * 6))
     ctx.settings.agent_tools_enabled = False
@@ -281,8 +307,202 @@ async def test_takeover_after_a_clear_queued_before_all_of_it_loses_nothing(
     restored = await boot()
     await bind_update(restored, photo)
     assert message_ids(restored.chat_message_history) == [11, 12, 13][: 3 if follow_up else 2]
-    if not follow_up:
-        assert restored.chat_message_history[0].additional_kwargs["media_pending"] is False
+    assert restored.chat_message_history[0].additional_kwargs["media_pending"] is False
+
+
+@pytest.mark.parametrize(
+    "chain",
+    [
+        pytest.param((None, "okay"), id="photo-then-okay"),
+        pytest.param(("nice", "what do you think?"), id="another-sender"),
+        pytest.param(("nice", "what do you think?", "and why?"), id="another-sender-then-same-sender-follow-up"),
+    ],
+)
+async def test_takeover_decided_on_cleared_history_decides_again(boot, make_update, topic_photo, monkeypatch, chain):
+    """A takeover judged relevant on history a queued /clear then erases decides again.
+
+    Nothing it took over is retired: the messages arrive after the /clear. But
+    the relevance decision ran outside the lock, on the old history, and says
+    yes only because of a cleared message. Under the lock it decides again, on
+    the cleared conversation, and so does a same-sender follow-up that took it
+    over in turn.
+    """
+    ctx = await boot(*(["Unexpected answer"] * 6))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 3
+    old = make_update(text="Please answer when I next say okay", message_id=8, thread_id=7)
+    reset = make_update(text="/clear", message_id=10, thread_id=7)
+    old.update_id, reset.update_id = 108, 110
+    if chain[0] is None:
+        first, handle_first = topic_photo(11, 111, "new-photo", "a quiet photo"), handle_photo
+    else:
+        first, handle_first = make_update(text=chain[0], message_id=11, thread_id=7), handle_message
+        first.update_id = 111
+        first.effective_message.from_user.id = 201
+    later = [make_update(text=text, message_id=12 + index, thread_id=7) for index, text in enumerate(chain[1:])]
+    for index, update in enumerate(later):
+        update.update_id = 112 + index
+        if chain[0] is not None:
+            update.effective_message.from_user.id = 202
+    await bind_update(ctx, old)
+    await run_agent(old, handler(ctx), engage=False)
+    seen = judge(monkeypatch, lambda message_id, history: 8 in history)
+    async with ctx.conversation_lock:  # A busy topic: the /clear queues.
+        tasks = [asyncio.create_task(clear_cmd(reset, handler(ctx)))]
+        await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+        tasks.append(asyncio.create_task(handle_first(first, handler(ctx))))
+        await until(lambda: turn_for(ctx, 11) is not None)
+        for update in later:
+            await send_engaged(ctx, tasks, handle_message, update)
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert reset.message.shown() == [CLEARED]
+    assert not any(update.message.shown() for update in (first, *later))
+    last = 11 + len(later)
+    assert seen == [(12, [8]), (last, list(range(11, last + 1)))]
+    restored = await boot()
+    await bind_update(restored, old)
+    assert message_ids(restored.chat_message_history) == list(range(11, last + 1))
+    assert not any(item.type == "ai" for item in restored.chat_message_history)
+
+
+@pytest.mark.parametrize("clear", [True, False], ids=["after-clear", "no-clear"])
+async def test_follow_up_answers_about_the_media_its_question_replied_to(boot, make_update, topic_photo, clear):
+    """A takeover's reply target is the latest a surviving turn's own message replied to.
+
+    The follow-up takes over the question before the question stores its
+    message and learns its reply target; the answer still shows that photo.
+    """
+    ctx = await boot("Answer")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.default_model_vision = True
+    ctx.settings.debounce_max_restarts = 3
+    reset = make_update(text="/clear", message_id=10, thread_id=7)
+    photo = topic_photo(11, 111, "new-photo", "a quiet photo")
+    target = topic_photo(7, 107, "target", "previously unseen photo").message
+    ask = make_update(text="@testbot what color is this photo?", reply_to_message=target, message_id=12, thread_id=7)
+    more = make_update(text="what about the background?", message_id=13, thread_id=7)
+    reset.update_id, ask.update_id, more.update_id = 110, 112, 113
+    await bind_update(ctx, reset)
+    tasks = []
+    async with ctx.conversation_lock:
+        if clear:
+            tasks.append(asyncio.create_task(clear_cmd(reset, handler(ctx))))
+            await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+        tasks.append(asyncio.create_task(handle_photo(photo, handler(ctx))))
+        await until(lambda: turn_for(ctx, 11) is not None)
+        await send_engaged(ctx, tasks, handle_message, ask)
+        await send_engaged(ctx, tasks, handle_message, more)
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert not ask.message.shown()
+    assert more.message.shown() == ["Answer"]
+    assert image_ids(ctx.bot_llm.received[-1]) == {"new-photo", "target"}
+
+
+async def test_follow_up_keeps_engagement_decided_on_the_cleared_history(boot, make_update, monkeypatch):
+    """A relevance decision made after the /clear ran stands, even with a retired turn further back.
+
+    An addressed message takes over a retired one; another sender's question
+    is judged relevant on the cleared history and takes it over; that sender's
+    follow-up takes over the question and answers on its engagement.
+    """
+    ctx = await boot(*(["Owed answer"] * 6))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 4
+    old = make_update(text="old", message_id=8, thread_id=7)
+    reset = make_update(text="/clear", message_id=10, thread_id=7)
+    mention = make_update(text="@testbot a question", message_id=11, thread_id=7)
+    ask = make_update(text="what do you think about this?", message_id=12, thread_id=7)
+    follow = make_update(text="in one sentence please", message_id=13, thread_id=7)
+    for update in (old, reset, mention, ask, follow):
+        update.update_id = 100 + update.message.message_id
+    for update in (ask, follow):
+        update.effective_message.from_user.id = 77
+    await bind_update(ctx, old)
+    seen = judge(monkeypatch, lambda message_id, history: message_id == 12)
+    preparing, release = asyncio.Event(), asyncio.Event()
+    compact = SectorContext.maybe_compact
+
+    async def hold_first_answer(self, *args, **kwargs):
+        # The mention's answer keeps the lock, even once superseded, until released.
+        if not preparing.is_set():
+            preparing.set()
+            try:
+                await asyncio.Future()
+            finally:
+                await release.wait()
+        return await compact(self, *args, **kwargs)
+
+    monkeypatch.setattr(SectorContext, "maybe_compact", hold_first_answer)
+    async with ctx.conversation_lock:
+        tasks = [asyncio.create_task(handle_message(old, handler(ctx)))]
+        await until(lambda: turn_for(ctx, 8) is not None)
+        tasks.append(asyncio.create_task(clear_cmd(reset, handler(ctx))))
+        await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+        await send_engaged(ctx, tasks, handle_message, mention)
+    await asyncio.wait_for(preparing.wait(), 5)
+    assert reset.message.shown() == [CLEARED]
+    await send_engaged(ctx, tasks, handle_message, ask)
+    await send_engaged(ctx, tasks, handle_message, follow)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert seen == [(12, [11])]
+    assert not mention.message.shown() and not ask.message.shown()
+    assert follow.message.shown() == ["Owed answer"]
+
+
+@pytest.mark.parametrize(
+    "addressed_after_clear", [True, False], ids=["kept-member-addressed", "cleared-member-addressed"]
+)
+async def test_album_straddling_clear_keeps_only_engagement_its_kept_member_earned(
+    boot, make_update, topic_photo, monkeypatch, addressed_after_clear
+):
+    """An album the /clear partly retires keeps engagement its later member earned, and only that.
+
+    While the /clear is queued, an album whose first photo arrived before it
+    takes over an older message because one of its captions mentions the bot;
+    a same-sender follow-up takes over the album. The follow-up answers on that
+    engagement only if the mention is on the photo that arrived after the
+    /clear; otherwise it decides for itself, on the cleared conversation.
+    """
+    ctx = await boot(*(["Owed answer"] * 6))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.default_model_vision = True
+    ctx.settings.debounce_max_restarts = 3
+    ctx.settings.album_wait = 0
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    mention = "@testbot what color?"
+    old = make_update(text="incoming", message_id=8, thread_id=7)
+    before = topic_photo(9, 109, "old", None if addressed_after_clear else mention, album="two")
+    reset = make_update(text="/clear", message_id=10, thread_id=7)
+    after = topic_photo(11, 111, "kept", mention if addressed_after_clear else None, album="two")
+    more = make_update(text="a bit more detail please", message_id=12, thread_id=7)
+    old.update_id, reset.update_id, more.update_id = 108, 110, 112
+    await bind_update(ctx, reset)
+    seen = judge(monkeypatch, lambda message_id, history: False)
+    async with ctx.conversation_lock:
+        tasks = [asyncio.create_task(handle_message(old, handler(ctx)))]
+        await until(lambda: turn_for(ctx, 8) is not None)
+        await handle_photo(before, handler(ctx))
+        tasks.append(asyncio.create_task(clear_cmd(reset, handler(ctx))))
+        await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+        await handle_photo(after, handler(ctx))
+        tasks.append(asyncio.create_task(held.pop()))
+        await until(lambda: (turn := turn_for(ctx, 11)) is not None and turn.engaged)
+        await send_engaged(ctx, tasks, handle_message, more)
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert reset.message.shown() == [CLEARED]
+    assert not after.message.shown()
+    assert more.message.shown() == (["Owed answer"] if addressed_after_clear else [])
+    assert seen == ([] if addressed_after_clear else [(12, [11, 12])])
+    restored = await boot()
+    await bind_update(restored, more)
+    assert message_ids(restored.chat_message_history) == [11, 12]
+    assert stored_image_ids(restored.chat_message_history) == ["kept"]
 
 
 async def test_album_answer_restarted_by_a_member_edit_owns_sibling_edits(boot, topic_photo, monkeypatch):

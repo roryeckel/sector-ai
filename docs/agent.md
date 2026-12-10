@@ -1025,13 +1025,18 @@ Invariants:
 - Recheck after waiting: code that read state before the lock compares
   `clear_epoch` afterwards (reactions, `accepted_epoch`, `Turn.clear_epoch`) or
   rechecks `is_processed`. An ingesting turn that took over others decides that
-  takeover outside the lock. `clear_history` marks every turn whose input it
-  retires (`Turn.retired`); under the lock, `settle_takeover` drops only what the
-  takeover owes to retired turns: a reply target whose owner (`reply_target_owner`)
-  is reachable only through a retired turn, and engagement that rests on one
-  (`owns_engagement` records engagement a turn earned itself). Input that arrived
-  after the reset keeps what it is owed; if nothing stands, the turn decides for
-  itself. An album turn narrows `message_ids` to the members it ingests, so a
+  takeover outside the lock and records why it engaged: its own message is
+  addressed to the bot (`addressed_by`), the engagement decision judged it
+  relevant on the history of a given `clear_epoch` (`decided_epoch`, read before
+  that decision awaits), the same sender's engaged turn (resting on that turn),
+  or its caller required an answer (`owns_engagement`). `clear_history` records
+  the message IDs it retires on each turn (`retired_ids`); a turn is retired only
+  when all its IDs are. Under the lock, `settle_takeover` always rechecks the
+  reason: nothing from a retired turn counts, and a history-based decision stands
+  only if no `/clear` ran since. If nothing stands, the turn decides for itself.
+  The reply target is rebuilt there from the latest surviving turn whose own
+  message replied to media, and answered media cover the whole surviving
+  lineage. An album turn narrows `message_ids` to the members it ingests, so a
   member the reset retired cannot reach its answer or an edit restart of it.
 
 Edit receipts. `_edit_version` records `at` (`edit_date` as a seconds-resolution
@@ -1070,7 +1075,11 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_cancelled_photo_remains_retryable_after_waiting_reaction`.
 - Takeovers, edit restarts and album edits: `tests/test_restart_ordering.py`,
   in particular `test_takeover_keeps_engagement_owed_to_input_after_the_clear`,
-  `test_takeover_after_a_clear_queued_before_all_of_it_loses_nothing` and
+  `test_takeover_after_a_clear_queued_before_all_of_it_loses_nothing`,
+  `test_takeover_decided_on_cleared_history_decides_again`,
+  `test_follow_up_keeps_engagement_decided_on_the_cleared_history`,
+  `test_follow_up_answers_about_the_media_its_question_replied_to`,
+  `test_album_straddling_clear_keeps_only_engagement_its_kept_member_earned` and
   `test_album_member_retired_by_clear_cannot_restart_the_survivors_answer`.
 - `/clear`, `_clear_inputs` or anything new that holds input outside the lock:
   `test_queued_clear_keeps_later_message_and_its_reaction`,
