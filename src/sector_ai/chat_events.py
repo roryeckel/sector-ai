@@ -25,15 +25,18 @@ from .debounce import (
     chain_restarts,
     count_edit,
     leave,
+    mark_stored,
     register,
+    register_place,
     saved_turns_for_message,
     supersede,
     turn_for_message,
     unstored_turn_for_message,
+    wait_for_earlier,
 )
 from .documents import document_record, load_documents, message_document_records
 from .gifs import animation_record, load_animations
-from .history import scoped_control
+from .history import conversation_event, in_place
 from .images import image_mode, load_photos, message_photos, photo_records
 from .poll_tracking import (
     MAX_POLL_OPTIONS,
@@ -77,7 +80,7 @@ MAX_REACTION_COUNT_STATES = 512
 MAX_REACTION_TARGET_EXCERPT = 200
 
 
-@scoped_control
+@conversation_event
 async def handle_chat_event(update, context):
     message = update.effective_message
     event = None
@@ -259,8 +262,12 @@ def _queue_unstored_edit(update, context, version, waiting):
     del waiting.edit_updates[:-512]
 
 
-async def _edit_after_resets(update, context, version, pending, resets):
-    """Return the edit to ingestion if its resets leave the original input live."""
+async def _edit_after_resets(update, context, version, pending, resets, place):
+    """Return the edit to ingestion if its resets leave the original input live.
+
+    It keeps its place in line meanwhile: it queues on the lock once every
+    turn before it (that input's own included) is stored.
+    """
     message_id = update.effective_message.message_id
     task = asyncio.current_task()
     with context.waiting_edit(update, version) as edit:
@@ -280,12 +287,34 @@ async def _edit_after_resets(update, context, version, pending, resets):
                     collect_if_unstored()
 
         edit.on_reset_finished = reset_finished
+        await wait_for_earlier(context, place)
         async with changing(context):
+            mark_stored(place)
             # An input without a collector when the reset finished may since
             # have been retried. Otherwise apply the edit in its FIFO place.
             collect_if_unstored()
             if not edit.ready.is_set():
                 await _apply_edit(update, context, version)
+
+
+def _behind(target, place):
+    """What an edit announced to ``target``, an edit restart that has not run, waits for before the lock.
+
+    Every turn before its own place (``place``) except ``target`` and what
+    comes after ``target``: those wait for ``target``, which waits for this
+    edit (``agent._changing_turn``). So: what is ahead of ``target``, the
+    restart's own edit (its place, ``target``'s sequence), and the edits
+    announced to ``target`` before this one, each in its place.
+    """
+
+    def ahead(item):
+        if item is target or item.sequence >= place.sequence:
+            return False
+        if item.sequence <= target.sequence:
+            return True
+        return item.command and any(item.filed_update is edit for edit in target.edit_updates)
+
+    return ahead
 
 
 async def handle_edited_message(update, context):
@@ -296,24 +325,38 @@ async def handle_edited_message(update, context):
     version = _edit_version(update)
     if not await context.wait_for_resets(update, edit_version=version):
         return  # A reset sent after it cleared meanwhile, forgetting it.
+    if version is None:
+        return
+    # Its place in line, taken as it passes the barrier (no await between),
+    # and held through every wait of its own (an earlier edit's snapshot,
+    # earlier turns) until it holds the lock or its edit is handed to an
+    # earlier turn's input: nothing sent after it overtakes it.
+    place = register_place(update, context, answers=False)
+    try:
+        await _edit_in_place(update, context, version, place)
+    finally:
+        leave(context, place)
+
+
+async def _edit_in_place(update, context, version, place):
     message = update.effective_message
     message_id = getattr(message, "message_id", None)
     limit = context.settings.debounce_max_restarts
-    if version is None:
-        return
     pending = context.chat_data.get("pending_message_routes", {}).get(message_id)
     waiting = unstored_turn_for_message(context, message_id)
     if pending is not None and (pending.discarded or (waiting is not None and context.is_processed(pending.update))):
         # /clear retired this input; neither it nor its retry can store the edit.
-        await _apply_bound_edit(update, context, version)
+        await _apply_bound_edit(update, context, version, place)
         return
     if waiting is not None:
         if pending is not None and (resets := context.pending_resets_for(message_id)):
-            await _edit_after_resets(update, context, version, pending, resets)
+            await _edit_after_resets(update, context, version, pending, resets, place)
         else:
+            # Part of that earlier turn's input now, stored with it: its place
+            # is that turn's, so it leaves its own.
             _queue_unstored_edit(update, context, version, waiting)
         return
-    turn = await _turn_for_edit(context, update, version)
+    turn = await _turn_for_edit(context, update, version, place)
     if turn is not None and not turn.ingests and not turn.stored:
         # Announce the edit before waiting: the replacement may already be
         # ahead of this handler in the lock queue. Only an applied correction
@@ -321,7 +364,7 @@ async def handle_edited_message(update, context):
         if not context.is_processed(update):
             turn.edit_updates.append(update)
             try:
-                await _apply_bound_edit(update, context, version, replacement=turn)
+                await _apply_bound_edit(update, context, version, place, replacement=turn, ahead=_behind(turn, place))
             finally:
                 turn.edit_updates.remove(update)
         return
@@ -335,11 +378,12 @@ async def handle_edited_message(update, context):
         or (restarts := chain_restarts(turn, context.conversation_data.get("clear_epoch", 0))) >= limit
         or _edit_status(update, context, version) != "changed"
     ):
-        await _apply_bound_edit(update, context, version)
+        await _apply_bound_edit(update, context, version, place)
         return
     supersede([turn])
-    # Registered before any await, so it keeps this edit's place in arrival order.
-    replacement = register(update, context, restarts=restarts + 1, edited=True)
+    # Registered in this edit's place (its sequence, right after it), so it
+    # keeps the edit's place in arrival order however long the edit waited.
+    replacement = register(update, context, restarts=restarts + 1, edited=True, place=place)
     if replacement is not None:
         replacement.engaged, replacement.owns_engagement = turn.engaged, turn.owns_engagement
         # It answers the restarted turn's message, whoever edited which message
@@ -364,7 +408,7 @@ async def handle_edited_message(update, context):
         replacement.decided_edits, replacement.edit_counts = turn.decided_edits, dict(turn.edit_counts)
     logger.info("Edit of message %s restarted its unanswered turn", message_id)
     try:
-        applied = await _apply_bound_edit(update, context, version, replacement=replacement)
+        applied = await _apply_bound_edit(update, context, version, place, replacement=replacement)
     except BaseException:
         if replacement is not None:
             leave(context, replacement)
@@ -394,10 +438,17 @@ async def handle_message_edit(update, context) -> bool:
     version = _edit_version(update)
     if not await context.wait_for_resets(update, edit_version=version):
         return False  # A reset sent after it cleared meanwhile, forgetting it.
-    return await _apply_bound_edit(update, context, version)
+    if version is None:
+        return False
+    # Its place in line, held until it holds the lock (see handle_edited_message).
+    place = register_place(update, context, answers=False)
+    try:
+        return await _apply_bound_edit(update, context, version, place)
+    finally:
+        leave(context, place)
 
 
-async def _turn_for_edit(context, update, version):
+async def _turn_for_edit(context, update, version, place):
     # A running answer owns the lock. Don't cancel it based on an older edit
     # while a newer unchanged snapshot is waiting for that same lock.
     message_id = update.effective_message.message_id
@@ -405,17 +456,25 @@ async def _turn_for_edit(context, update, version):
     while (turn := turn_for_message(context, message_id)) is not None:
         if not turn.pending_watermarks or _edit_status(update, context, version) != "changed":
             return turn
-        for settled, (identifier, at, sequence) in turn.pending_watermarks.items():
-            if identifier == message_id and order <= (at, sequence):
+        for settled, (identifier, at, sequence, owner) in turn.pending_watermarks.items():
+            # Only a snapshot sent before this edit: one sent after it waits
+            # for this edit's place, so it cannot hold this edit back.
+            if identifier == message_id and owner < place.sequence and order <= (at, sequence):
                 break
         else:
             return turn
+        # This edit keeps its place meanwhile: what was sent after it waits.
         with context.waiting_edit(update, version):
             await settled.wait()
     return None
 
 
-async def _apply_bound_edit(update, context, version, *, replacement=None):
+async def _apply_bound_edit(update, context, version, place, *, replacement=None, ahead=None):
+    """Apply an edit in its place in line (``place``): once every update sent before it is stored.
+
+    ``ahead``: what it waits for instead (an edit of a restart that has not
+    run: ``_behind``). The place is stored once it holds the lock.
+    """
     if version is None:
         return False
     message_id = update.effective_message.message_id
@@ -423,9 +482,14 @@ async def _apply_bound_edit(update, context, version, *, replacement=None):
     done = None
     if turn is not None and turn.stored and _edit_status(update, context, version) == "advance":
         done = asyncio.Event()
-        turn.pending_watermarks[done] = (message_id, version["at"], version["sequence"])
+        turn.pending_watermarks[done] = (message_id, version["at"], version["sequence"], place.sequence)
     try:
+        # A reset arriving while it waits outside the lock finds it in its
+        # snapshot (``waiting_edits``), as one that arrived before it.
+        with context.waiting_edit(update, version):
+            await wait_for_earlier(context, place, ahead=ahead)
         async with changing(context):
+            mark_stored(place)
             applied = await _apply_edit(update, context, version)
             if applied and replacement is not None:
                 from .agent import with_edit
@@ -611,11 +675,6 @@ def poll_voter(answer) -> dict:
     return result
 
 
-def _cleared_only_after(context, update, epoch) -> bool:
-    """Whether every clear since ``epoch`` was by a reset sent after ``update``."""
-    return context.cleared_only_after(update, context.conversation_data.get("clear_epoch", 0) - epoch)
-
-
 async def handle_poll_answer(update, context):
     """Record votes only for polls this bot sent; Telegram sends no read API."""
     answer = getattr(update, "poll_answer", None)
@@ -629,15 +688,15 @@ async def handle_poll_answer(update, context):
     await load_topic(target, origin.get("thread_id") or 0)
     target.bind_topic(origin.get("thread_id") or 0)
     if registry.get(answer.poll_id) is not origin:
-        return  # A /clear before it, or bounded registry eviction, while loading.
-    epoch = target.conversation_data.get("clear_epoch", 0)
-    # The reset barrier: recorded after what arrived before it (arrival order).
-    await target.wait_for_resets(update, queues_on_lock=True)
-    async with changing(target):
-        if registry.get(answer.poll_id) is not origin and not _cleared_only_after(target, update, epoch):
-            # A /clear before it or bounded registry eviction, while waiting.
-            # Only clears by resets sent after it leave it its poll: they
-            # forget conversation, never a vote sent before them.
+        return  # A /clear, or bounded registry eviction, while loading.
+    # The reset barrier, then its place in line: recorded after what was sent
+    # before it (arrival order).
+    if not await target.wait_for_resets(update, queues_on_lock=True):
+        return  # A reset sent after it cleared meanwhile, forgetting it.
+    async with in_place(target, register_place(update, target, answers=False)):
+        if registry.get(answer.poll_id) is not origin:
+            # A /clear (before it or after it: a vote adds to the conversation)
+            # or bounded registry eviction, while waiting.
             return
         if not target.accept_update(update):
             return
@@ -766,13 +825,14 @@ async def handle_poll_result(update, context):
     await load_topic(target, origin["thread_id"])
     target.bind_topic(origin["thread_id"])
     if registry.get(poll.id) is not origin:
-        return  # A /clear before it, or bounded registry eviction, while loading.
-    epoch = target.conversation_data.get("clear_epoch", 0)
-    # The reset barrier: recorded after what arrived before it (arrival order).
-    await target.wait_for_resets(update, queues_on_lock=True)
-    async with changing(target):
-        if registry.get(poll.id) is not origin and not _cleared_only_after(target, update, epoch):
-            return  # A /clear before it, or bounded registry eviction, while waiting.
+        return  # A /clear, or bounded registry eviction, while loading.
+    # The reset barrier, then its place in line: recorded after what was sent
+    # before it (arrival order).
+    if not await target.wait_for_resets(update, queues_on_lock=True):
+        return  # A reset sent after it cleared meanwhile, forgetting it.
+    async with in_place(target, register_place(update, target, answers=False)):
+        if registry.get(poll.id) is not origin:
+            return  # A /clear (before or after it), or bounded registry eviction, while waiting.
         if not target.accept_update(update):
             return
         record_poll_closed(target, poll, origin)
@@ -1025,89 +1085,87 @@ async def handle_message_reaction(update, context):
         return
     target = SectorContext(context.application, chat_id=chat_id)
     store = target.bot_data.get("chat_store")
-    arriving = None
-    # The root load, route lookup and routed load hold one place in the chat's
-    # load order, so a handler for the routed topic that arrived after this
-    # reaction cannot load that topic and queue on its lock first. Nothing
-    # here waits on a conversation lock.
+    # Its topic is its message's: retained, still being handled, or (a new
+    # message) waiting at a reset barrier; the store is the fallback for an
+    # evicted route. The root load, route lookup and routed load hold one
+    # place in the chat's load order, so a handler for the routed topic that
+    # arrived after this reaction cannot load that topic first. Nothing here
+    # waits on a conversation lock.
     async with chat_admission(target):
         await load_topic(target, 0, admitted=True)
         # Chat labels are recorded by accept_update below: a redelivered reaction
         # must not copy its older chat title over a later rename.
         route = target.message_route(message_id)
-        pending = target.chat_data.get("pending_message_routes", {}).get(message_id)
-        if route is None and pending is None:
-            arriving = target.message_at_reset_barrier(message_id)
-        if route is None and pending is None and arriving is None and store is not None:
+        routes = target.chat_data.get("pending_message_routes", {})
+        pending = routes.get(message_id)
+        waiting = None if route is not None or pending is not None else target.message_at_reset_barrier(message_id)
+        if route is None and pending is None and waiting is None and store is not None:
             route = await store.route(chat_id, message_id)
-        if route is not None and store is not None:
-            await load_topic(target, route, admitted=True)
-            # Recheck against loaded state: /clear could have run during the SQL lookup.
-            route = target.message_route(message_id)
-    if arriving is not None:
-        # Its message is waiting at a reset barrier: it registers as soon as
-        # it passes, or is forgotten by a reset sent after it.
-        await arriving.wait()
-        pending = target.chat_data.get("pending_message_routes", {}).get(message_id)
-        route = target.message_route(message_id)
-    awaited = None
-    if route is None and pending is not None:
-        # Its handler registered the message, and its loaded topic, before this
-        # reaction arrived. Queue on that topic's lock now, in arrival order,
-        # and record only once the message was accepted there.
-        awaited, route = pending, pending.topic
-    if route is None:
+        topic = route if route is not None else pending.topic if pending is not None else waiting
+        if topic is not None:
+            # Loaded already unless it was found in the store (a pending or
+            # waiting message's topic always is): then this loads it.
+            await load_topic(target, topic, admitted=True)
+            if route is not None:
+                # Recheck against loaded state: /clear could have run during the SQL lookup.
+                route = target.message_route(message_id)
+                if route is None:
+                    topic = pending = None
+    if topic is None:
         # Guessing would put a forum reaction in the root conversation.
         logger.debug("Ignoring reaction for message %s with no retained route", message_id)
         return
-    target.bind_topic(route)
-    # The epoch is read from the routed conversation as loaded, before the
-    # reset barrier, the only await before queueing on the lock below.
+    # From the admission's release to its place in line below nothing awaits:
+    # a handler woken by that release takes its place behind this reaction.
+    target.bind_topic(topic)
+    # Read before the next await: a clear from now on forgets a message
+    # already stored. Ordinary trimming or route eviction does not bump it.
     epoch = target.conversation_data.get("clear_epoch", 0)
-    # The reset barrier: a reaction arriving while a reset is queued in its
-    # topic is recorded after it, unless that reset cleared its message.
-    if not await target.wait_for_resets(update):
+    # The reset barrier: behind whatever was sent before it, its own message
+    # included if that is still waiting there. A reaction adds to the
+    # conversation: a reset after it forgets it.
+    if not await target.wait_for_resets(update, queues_on_lock=True):
         return  # A reset sent after it cleared meanwhile, forgetting it.
-    if target.conversation_data.get("clear_epoch", 0) != epoch:
-        logger.debug("Ignoring reaction for message %s cleared before it was recorded", message_id)
-        return
+    if route is None and pending is None:
+        # Its message passed the barrier just before it, and registered.
+        pending = routes.get(message_id)
+        if pending is None:
+            logger.debug("Ignoring reaction for message %s forgotten before it was stored", message_id)
+            return
     sequence = getattr(update, "update_id", None)
     sequence = sequence if type(sequence) is int else -1
-
-    def record():
-        current = target.conversation_data.get("clear_epoch", 0)
-        if awaited is not None:
-            if awaited.discarded or awaited.accepted_epoch != current:
-                # Its message was retired by /clear, given up by its handler,
-                # or accepted before a /clear that has run since.
-                logger.debug("Ignoring reaction for message %s that was not kept", message_id)
+    # Its place in line, held from here: what was sent after it waits for it.
+    place = register_place(update, target, answers=False)
+    try:
+        if pending is not None:
+            # Its message is accepted (its route recorded) or forgotten: its
+            # handler may still be outside the lock (an album collecting, an
+            # engagement decision), and goes first.
+            await pending.ready.wait()
+        # Recorded once every earlier turn (its message's included) is stored.
+        async with in_place(target, place):
+            # /clear takes this lock and bumps the epoch. A reaction must not
+            # repopulate a conversation cleared since its message was stored
+            # (or, for a message stored already, since the reaction arrived):
+            # its message was retired by /clear, given up by its handler, or
+            # accepted before a /clear that has run since.
+            stored_in = epoch if pending is None else pending.accepted_epoch
+            if stored_in is None or target.conversation_data.get("clear_epoch", 0) != stored_in:
+                logger.debug("Ignoring reaction for message %s cleared before it was recorded", message_id)
                 return
-        elif current != epoch:
-            # /clear takes this lock and bumps the epoch. A reaction that looked
-            # routable before the wait must not repopulate a conversation cleared
-            # in the meantime. Ordinary trimming or route eviction does not bump it.
-            logger.debug("Ignoring reaction for message %s cleared before it was recorded", message_id)
-            return
-        if not target.accept_update(update):
-            return
-        if reaction is not None:
-            event = _direct_reaction_event(reaction, message_id)
-            if event is None:
+            if not target.accept_update(update):
                 return
-            event["target"] = reaction_target(target, message_id)
-            target.chat_message_history.append(observed_event(event, {"at": at, "source": source}))
-        elif not _record_reaction_counts(target, counts, message_id, at, source, sequence):
-            return
-        target._enforce_history_cap()
-
-    while True:
-        async with changing(target):
-            if awaited is None or awaited.ready.is_set():
-                record()
+            if reaction is not None:
+                event = _direct_reaction_event(reaction, message_id)
+                if event is None:
+                    return
+                event["target"] = reaction_target(target, message_id)
+                target.chat_message_history.append(observed_event(event, {"at": at, "source": source}))
+            elif not _record_reaction_counts(target, counts, message_id, at, source, sequence):
                 return
-        # Its handler has not reached this lock yet (an album still collecting,
-        # or an engagement decision made outside the lock): let it in first.
-        await awaited.ready.wait()
+            target._enforce_history_cap()
+    finally:
+        leave(target, place)
 
 
 def membership_state(member):
@@ -1127,7 +1185,7 @@ def membership_state(member):
     return result
 
 
-@scoped_control
+@conversation_event
 async def handle_bot_membership(update, context):
     change = getattr(update, "my_chat_member", None)
     if change is None or change.new_chat_member.user.id != context.bot.id:

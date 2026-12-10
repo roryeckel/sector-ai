@@ -4,6 +4,7 @@ Tool calls and their results are indivisible when trimming history. Text-only
 models and summarizers receive an attributed projection, not orphan tool roles.
 """
 
+import contextlib
 import json
 from contextlib import nullcontext
 from functools import partial, wraps
@@ -85,7 +86,14 @@ def safe_cut(messages: list[BaseMessage], index: int) -> int:
 
 
 def record_content_command(function):
-    """Give legacy content commands the same ingestion/serialization boundary."""
+    """Give legacy content commands the same ingestion/serialization boundary.
+
+    A content command (``/code``, ``/emoji``, ``/decide``, ``/speak``) adds to
+    the conversation: its text is stored, and its answer. It keeps arrival
+    order (the reset barrier, then its place among the topic's turns, behind
+    every earlier one), a reset after it forgets it, and a /clear arriving
+    before its answer has sent anything cancels that answer (rule 1).
+    """
 
     @wraps(function)
     async def wrapped(update, context, *args, **kwargs):
@@ -94,55 +102,130 @@ def record_content_command(function):
 
             await handle_message_edit(update, context)
             return
+        from . import debounce
+
         await bind_update(context, update)
-        # The reset barrier: queued on the lock only after whatever arrived
-        # before it and is still waiting for a reset (arrival order).
         if not await context.wait_for_resets(update, queues_on_lock=True):
             return  # A reset sent after it cleared meanwhile, forgetting it.
-        async with changing(context, incoming=update):
-            if not context.accept_update(update):
-                return
-            context.save_user_message(update.effective_message, include_command=True)
-            await persist(context)
-            return await function(update, context, *args, **kwargs)
+        turn = debounce.register_place(update, context, answers=True)
+        try:
+            # Its route at once, before it waits: a reset that runs meanwhile
+            # retires it with what came before that reset.
+            with context.pending_message_routes([update]):
+                await debounce.wait_for_earlier(context, turn)
+                async with changing(context):
+                    if not context.accept_update(update):
+                        return  # A redelivery, or input a reset before it retired.
+                    context.save_user_message(update.effective_message, include_command=True)
+                    debounce.mark_stored(turn)
+                    await persist(context)
+                    if turn.superseded:
+                        # A /clear arrived before it answered: its text stays for
+                        # that /clear to forget, its answer is cancelled (rule 1).
+                        return
+                    return await _answer_content_command(function, update, context, turn, *args, **kwargs)
+        finally:
+            debounce.leave(context, turn)
 
     return wrapped
 
 
-def scoped_control(function, *, resets_history=False, cancels_answers=False):
+async def _answer_content_command(function, update, context, turn, *args, **kwargs):
+    """Run a content command's answer as its turn: a /clear cancels it until it sends something."""
+    import asyncio
+
+    from . import debounce
+
+    context._turn = turn
+    # A separate task, so a /clear can cancel the answer without the handler
+    # that owns the turn.
+    task = asyncio.ensure_future(function(debounce.gated_update(update, context), context, *args, **kwargs))
+    turn.task = task
+    try:
+        return await task
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if turn.superseded and task.cancelled() and not (current is not None and current.cancelling()):
+            return  # Cancelled by a /clear before it sent anything (rule 1).
+        raise
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        context._turn = None
+
+
+def scoped_control(function, *, resets_history=False, cancels_answers=False, conversation=False):
     """Serialize conversation controls without adding them to model history.
 
     ``resets_history`` registers the control's arrival boundary before it
     waits; ``cancels_answers`` also cancels, at arrival, answers to messages
-    before it that have sent nothing yet (/clear, which always clears). Any
-    other control passes the reset barrier first, so it queues on the lock
-    behind what arrived before it and is waiting for a reset; a reset itself
-    never waits there, and takes its place in the lock queue at arrival.
+    before it that have sent nothing yet (/clear, which always clears). A
+    reset never waits at the reset barrier, and takes its place in the lock
+    queue at arrival. Any other control passes the barrier first, then holds
+    its place among the topic's turns and waits for every earlier one to be
+    stored before it queues on the lock, so it never overtakes an update sent
+    before it, with or without a reset. A settings or report control is never
+    forgotten by a reset after it, and runs in its place in the lock queue;
+    ``conversation`` marks an event recorded into history (a chat event),
+    which a reset after it forgets like any other input.
     """
 
     @wraps(function)
     async def wrapped(update, context, *args, **kwargs):
         await bind_update(context, update)
-        if not resets_history and not await context.wait_for_resets(update, queues_on_lock=True):
-            return  # A reset sent after it cleared meanwhile, forgetting it.
-        reset = context.pending_history_reset(update, cancels_answers=cancels_answers) if resets_history else None
-        with reset or nullcontext() as pending:
-            if resets_history:
+        if resets_history:
+            reset = context.pending_history_reset(update, cancels_answers=cancels_answers)
+            with reset as pending:
                 kwargs["pending_before_clear"] = pending
-            async with changing(context, incoming=update):
-                try:
-                    return await function(update, context, *args, **kwargs)
-                finally:
-                    if pending is not None:
+                async with changing(context, incoming=update, command=True):
+                    try:
+                        return await function(update, context, *args, **kwargs)
+                    finally:
                         # Input that waited for this reset goes on while it
                         # still holds the lock: ahead of whatever queued for
                         # the lock behind it, as if sent just after it.
                         context.finish_reset(pending)
+        from . import debounce
+
+        if not await context.wait_for_resets(update, queues_on_lock=True, forgettable=conversation):
+            return  # A reset sent after it cleared meanwhile, forgetting it.
+        place = debounce.register_place(update, context, answers=False)
+        async with in_place(context, place, incoming=update, command=not conversation):
+            return await function(update, context, *args, **kwargs)
 
     return wrapped
+
+
+@contextlib.asynccontextmanager
+async def in_place(context, place, *, incoming=None, command=False):
+    """Hold the conversation lock in ``place``'s turn (``debounce.register_place``), then leave it.
+
+    Queues on the lock once every earlier turn is stored, so it never
+    overtakes what was sent before it; from then on, what came after it may
+    queue behind it. ``incoming``'s pending route is registered at once,
+    before that wait, so a reset that runs meanwhile finds it (``command``: a
+    settings or report control's, which no reset forgets). Always leaves the
+    place, so nothing waits for it after.
+    """
+    from . import debounce
+
+    routes = context.pending_message_routes([incoming], command=command) if incoming is not None else nullcontext()
+    try:
+        with routes:
+            await debounce.wait_for_earlier(context, place)
+            async with changing(context):
+                debounce.mark_stored(place)
+                yield
+    finally:
+        debounce.leave(context, place)
 
 
 #: A control that may clear history (/characterize: only if it succeeds).
 resetting_control = partial(scoped_control, resets_history=True)
 #: /clear: a line in time from its arrival (rule 1).
 clearing_control = partial(scoped_control, resets_history=True, cancels_answers=True)
+#: An event recorded into history (a chat event, the bot's membership): it adds
+#: to the conversation, so a reset after it forgets it.
+conversation_event = partial(scoped_control, conversation=True)

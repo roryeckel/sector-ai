@@ -1,6 +1,7 @@
 """Handler ordering across /clear, album edits and replayed updates, through the real handlers."""
 
 import asyncio
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -13,9 +14,11 @@ from sector_ai.admin import clear_cmd, system_prompt_cmd, usage_cmd
 from sector_ai.agent import run_agent
 from sector_ai.autoreply import autoreply_cmd
 from sector_ai.characterize import characterize_cmd
+from sector_ai.chat import chat_cmd
 from sector_ai.chat_events import handle_chat_event, handle_edited_message, handle_message_reaction, handle_poll_answer
+from sector_ai.coding import code_cmd, html_cmd
 from sector_ai.images import handle_photo
-from sector_ai.interactions import record_delete_receipt
+from sector_ai.interactions import InteractionAction, encode_callback, handle_interaction_callback, interaction_registry
 from sector_ai.sector_context import RESET_BARRIER, SectorContext
 from sector_ai.storage.hooks import bind_update, persist
 from sector_ai.summarize import summarize_cmd
@@ -27,6 +30,7 @@ from tests.test_additional_events import (
     reaction_update,
     text_update,
 )
+from tests.test_interactions import callback_message, callback_update, state_for
 from tests.test_persistence import boot, database_url, topic_photo
 from tests.test_poll_tools import origin as poll_origin
 from tests.test_poll_tools import poll_answer_update
@@ -2201,7 +2205,7 @@ async def test_edits_and_reactions_sent_while_a_reset_is_queued_wait_for_it(boot
         tasks.append(asyncio.create_task(handle_message_reaction(reaction, handler(ctx))))
         waiting = ctx.conversation_data[RESET_BARRIER].waiting
         await until(lambda: len(waiting) == 2)
-        assert {id(entry[0]) for entry in waiting.values()} == {id(edit), id(reaction)}
+        assert {id(entry.update) for entry in waiting.values()} == {id(edit), id(reaction)}
         assert not ctx.is_processed(edit) and not ctx.is_processed(reaction)
         assert not ctx.conversation_data.get("waiting_edits")
     await asyncio.wait_for(asyncio.gather(*tasks), 10)
@@ -2267,10 +2271,14 @@ async def test_input_between_two_queued_resets_is_forgotten_by_the_second(boot, 
 
 
 def queued(ctx, update) -> bool:
-    """Whether an update has taken its place: registered, or waiting at the reset barrier."""
+    """Whether an update has taken its place: waiting at the reset barrier, holding a place in line, or registered."""
     barrier = ctx.conversation_data.get(RESET_BARRIER)
-    waiting = barrier is not None and any(entry[0] is update for entry in barrier.waiting.values())
-    return waiting or registered(ctx, update.effective_message.message_id)
+    if barrier is not None and any(entry.update is update for entry in barrier.waiting.values()):
+        return True
+    if any(turn.command and turn.filed_update is update for turn in ctx.conversation_data.get("turns", [])):
+        return True
+    message = getattr(update, "effective_message", None)
+    return message is not None and registered(ctx, message.message_id)
 
 
 @pytest.mark.parametrize("reset", [True, False], ids=["after-a-queued-clear", "no-reset"])
@@ -2400,16 +2408,19 @@ async def test_a_control_between_two_queued_clears_runs_between_them(boot, make_
     assert "system_prompt" not in ctx.conversation_data  # The second /clear reset it.
 
 
-@pytest.mark.parametrize("command", ["autoreply", "usage", "summarize"])
-async def test_a_command_overtaken_by_a_later_clear_still_runs(boot, make_update, command):
-    """A reset forgets conversation input, never commands (rule 1 is about conversation).
+CONTENT_COMMANDS = {"chat": chat_cmd, "summarize": summarize_cmd, "code": code_cmd, "html": html_cmd}
+
+
+@pytest.mark.parametrize("command", ["autoreply", "usage"])
+async def test_a_settings_control_overtaken_by_a_later_clear_still_runs(boot, make_update, command):
+    """A reset forgets what adds to the conversation, never a settings or report control.
 
     A /clear is queued; a question sent after it waits at the barrier, and a
-    command sent after the question waits behind it; then a second /clear is
+    control sent after the question waits behind it; then a second /clear is
     queued. The first /clear lets both go, but the second is already ahead of
     them in the lock queue. It forgets the question, sent before it, while the
-    command still runs, in its place after the second /clear: an /autoreply
-    toggle persists, /usage and /summarize reply.
+    control still runs, in its place after the second /clear: an /autoreply
+    toggle persists, /usage replies.
     """
     ctx = await boot(*(["Answer"] * 6))
     ctx.settings.agent_tools_enabled = False
@@ -2419,7 +2430,7 @@ async def test_a_command_overtaken_by_a_later_clear_still_runs(boot, make_update
     question.update_id = 111
     sent = make_update(text=f"/{command}", message_id=12, thread_id=7)
     sent.update_id = 112
-    handle = {"autoreply": autoreply_cmd, "usage": usage_cmd, "summarize": summarize_cmd}[command]
+    handle = {"autoreply": autoreply_cmd, "usage": usage_cmd}[command]
     second, _ = reset_of(ctx, make_update, "clear", 13, 113)
     await bind_update(ctx, question)
     autoreply = ctx.chat_autoreply_mode
@@ -2444,23 +2455,114 @@ async def test_a_command_overtaken_by_a_later_clear_still_runs(boot, make_update
         restored = await boot()
         await bind_update(restored, question)
         assert restored.chat_autoreply_mode is not autoreply
-    elif command == "usage":
-        assert len(shown) == 1 and shown[0].startswith("Usage for")
     else:
-        assert shown == ["Answer"]
+        assert len(shown) == 1 and shown[0].startswith("Usage for")
+
+
+@pytest.mark.parametrize("command", sorted(CONTENT_COMMANDS))
+async def test_a_content_command_overtaken_by_a_later_clear_is_forgotten(boot, make_update, monkeypatch, command):
+    """A content command adds to the conversation: a reset sent after it forgets it, text and answer (rule 1).
+
+    A /clear is queued; a question sent after it waits at the barrier, and a
+    content command sent after the question waits behind it; then a second
+    /clear is queued. The first /clear lets both go, but the second is already
+    ahead of them in the lock queue, and forgets both: neither the command nor
+    its answer reaches the conversation after it.
+    """
+    ctx = await boot(*(["Answer"] * 6))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.admin_user_ids = [99]
+    judge(monkeypatch, lambda message_id, history: False)
+    first, _ = reset_of(ctx, make_update, "clear", 10, 110)
+    question = make_update(text="@testbot a question", message_id=11, thread_id=7)
+    question.update_id = 111
+    sent = make_update(text=f"/{command} SECRET-QUESTION", message_id=12, thread_id=7)
+    sent.update_id = 112
+    second, _ = reset_of(ctx, make_update, "clear", 13, 113)
+    after = make_update(text="@testbot after both", message_id=14, thread_id=7)
+    after.update_id = 114
+    await bind_update(ctx, question)
+    resets = ctx.conversation_data.setdefault("pending_history_resets", {})
+    async with ctx.conversation_lock:  # A busy topic: both resets queue.
+        tasks = [asyncio.create_task(clear_cmd(first, handler(ctx)))]
+        await until(lambda: len(resets) == 1)
+        tasks.append(asyncio.create_task(handle_message(question, handler(ctx))))
+        await until(lambda: queued(ctx, question))
+        tasks.append(asyncio.create_task(CONTENT_COMMANDS[command](sent, handler(ctx))))
+        await until(lambda: queued(ctx, sent))
+        tasks.append(asyncio.create_task(clear_cmd(second, handler(ctx))))
+        await until(lambda: len(resets) == 2)
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+    calls = len(ctx.bot_llm.received)
+    await handle_message(after, handler(ctx))
+
+    assert second.message.shown() == [CLEARED]
+    assert not question.message.shown() and not sent.message.shown()
+    assert message_ids(ctx.chat_message_history) == [14]
+    assert not any("SECRET-QUESTION" in str(item.content) for item in ctx.chat_message_history)
+    assert not any("SECRET-QUESTION" in str(item.content) for call in ctx.bot_llm.received[calls:] for item in call)
+    assert ctx.is_processed(sent)
+
+
+@pytest.mark.parametrize("command", ["chat", "code"])
+@pytest.mark.parametrize("stage", ["queued", "answering"])
+async def test_a_content_command_before_a_clear_is_cancelled_until_it_sends(
+    boot, make_update, monkeypatch, command, stage
+):
+    """Rule 1 for content commands: a /clear cancels, at its arrival, an answer to one sent before it that has sent nothing.
+
+    The command waits for the lock behind a busy topic, or is preparing its
+    answer, when a /clear arrives. Its answer is cancelled; its text, stored,
+    is forgotten with everything before the /clear.
+    """
+    ctx = await boot(*(["Answer"] * 6))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.admin_user_ids = [99]
+    sent = make_update(text=f"/{command} SECRET-QUESTION", message_id=12, thread_id=7)
+    sent.update_id = 112
+    clear, _ = reset_of(ctx, make_update, "clear", 13, 113)
+    await bind_update(ctx, sent)
+    resets = ctx.conversation_data.setdefault("pending_history_resets", {})
+    entered, release = asyncio.Event(), asyncio.Event()
+    if command == "chat":
+        entered, release = hold_first_answer(monkeypatch)
+    else:
+
+        async def preparing(*args, **kwargs):  # /code's typing indicator: it is preparing its answer.
+            entered.set()
+            await release.wait()
+
+        sent.message.reply_chat_action = preparing
+    tasks = []
+    if stage == "queued":
+        async with ctx.conversation_lock:  # A busy topic.
+            tasks.append(asyncio.create_task(CONTENT_COMMANDS[command](sent, handler(ctx))))
+            await until(lambda: queued(ctx, sent))
+            tasks.append(asyncio.create_task(clear_cmd(clear, handler(ctx))))
+            await until(lambda: resets)
+            release.set()
+    else:
+        tasks.append(asyncio.create_task(CONTENT_COMMANDS[command](sent, handler(ctx))))
+        await asyncio.wait_for(entered.wait(), 5)
+        tasks.append(asyncio.create_task(clear_cmd(clear, handler(ctx))))
+        await until(lambda: resets)
+        release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert clear.message.shown() == [CLEARED]
+    assert not sent.message.shown()
+    assert not any("SECRET-QUESTION" in str(item.content) for item in ctx.chat_message_history)
 
 
 @pytest.mark.parametrize("first", ["characterize-that-fails", "clear"])
-async def test_a_poll_vote_overtaken_by_a_later_clear_is_still_recorded(boot, make_update, first):
-    """A vote sent before a /clear is recorded even when that /clear runs first, unless an earlier reset forgot its poll.
+async def test_a_poll_vote_overtaken_by_a_later_clear_is_forgotten(boot, make_update, first):
+    """A vote adds to the conversation: a /clear sent after it forgets it, even when that /clear runs first.
 
     A reset is queued; a question sent after it waits at the barrier, and a
     vote on a poll of the topic waits behind it; then a /clear is queued. The
     first reset lets both go, but the /clear is already ahead of them in the
-    lock queue, and stops tracking the poll. The vote, sent before it, is
-    recorded all the same. If the first reset cleared as well, it forgot the
-    poll before the vote was sent: the vote is dropped, like any vote on a
-    poll a clear forgot.
+    lock queue: it forgets the vote, sent before it, whether or not the first
+    reset had already forgotten the poll.
     """
     ctx = await boot(*(["Answer"] * 6))
     ctx.settings.agent_tools_enabled = False
@@ -2475,7 +2577,7 @@ async def test_a_poll_vote_overtaken_by_a_later_clear_is_still_recorded(boot, ma
 
     def vote_waits():
         barrier = ctx.conversation_data.get(RESET_BARRIER)
-        return barrier is not None and any(entry[0] is vote for entry in barrier.waiting.values())
+        return barrier is not None and any(entry.update is vote for entry in barrier.waiting.values())
 
     async with ctx.conversation_lock:  # A busy topic: both resets queue.
         tasks = [asyncio.create_task(first_command(first_reset, handler(ctx)))]
@@ -2490,40 +2592,401 @@ async def test_a_poll_vote_overtaken_by_a_later_clear_is_still_recorded(boot, ma
 
     assert second.message.shown() == [CLEARED] and "our-poll" not in ctx.bot_data["tracked_polls"]
     assert not question.message.shown()  # Forgotten by the /clear.
-    voted = any('"poll_vote"' in str(item.content) for item in ctx.chat_message_history)
-    assert voted is (first == "characterize-that-fails")
+    assert not any('"poll_vote"' in str(item.content) for item in ctx.chat_message_history)
 
 
-@pytest.mark.parametrize("clear", ["sent-after-the-delete", "sent-before-the-delete"])
-async def test_a_delete_receipt_is_dropped_only_by_a_clear_sent_before_it(boot, make_update, clear):
-    """A Delete's receipt is recorded unless a clear sent before the Delete forgot its reply.
+def held_click(ctx, recording_message, action, update_id):
+    """A press of a button of an earlier reply in topic 7, whose acknowledgement waits until ``resume`` is set."""
+    state = interaction_registry(ctx).add(state_for(thread_id=7, actions=(action,), created_at=time.time()))
+    click = callback_update(callback_message(recording_message, thread_id=7), encode_callback(state.token, 0))
+    click.update_id = update_id
+    acknowledging, resume = asyncio.Event(), asyncio.Event()
 
-    The clear drops the stored receipt either way. One by a reset sent after
-    the Delete (it ran first, ahead of it in the lock queue) leaves the
-    Delete its receipt: it records the copy it took before waiting.
+    async def acknowledge(*args, **kwargs):
+        acknowledging.set()
+        await resume.wait()
+
+    click.callback_query.answer.side_effect = acknowledge
+    return click, acknowledging, resume
+
+
+async def test_a_delete_keeps_its_place_before_a_later_message(boot, make_update, recording_message):
+    """A Delete takes its place in line when pressed: its event comes before a message sent while it is acknowledged.
+
+    The deletion and its acknowledgement come first; the event recording it is
+    stored before the question sent meanwhile, which waits for it.
+    """
+    ctx = await boot(*(["Answer"] * 4))
+    ctx.settings.agent_tools_enabled = False
+    question = make_update(text="@testbot a question", message_id=56, thread_id=7)
+    question.update_id = 156
+    await bind_update(ctx, question)
+    click, acknowledging, resume = held_click(ctx, recording_message, InteractionAction("Delete", "delete"), 155)
+    await persist(ctx)
+    pressing = handler(ctx)
+    deleting = asyncio.create_task(handle_interaction_callback(click, pressing))
+    await asyncio.wait_for(acknowledging.wait(), 5)
+    assert pressing.reset_ticket(click) is not None  # Its place, taken before the deletion.
+    asking = asyncio.create_task(handle_message(question, handler(ctx)))
+    await until(lambda: registered(ctx, 56))
+    await settle_loop()
+    assert not question.message.shown()  # It waits for the Delete's place.
+    resume.set()
+    await asyncio.wait_for(asyncio.gather(deleting, asking), 10)
+
+    ctx.bot.delete_message.assert_awaited_once_with(chat_id=1, message_id=50)
+    contents = [str(item.content) for item in ctx.chat_message_history]
+    deleted = next(index for index, content in enumerate(contents) if '"message_deleted"' in content)
+    asked = next(index for index, content in enumerate(contents) if "a question" in content)
+    assert deleted < asked
+    assert question.message.shown() == ["Answer"]
+
+
+async def test_a_delete_event_is_forgotten_by_a_clear_sent_after_it(boot, make_update, recording_message):
+    """The deletion is done, but a /clear sent after the Delete forgets the event recording it.
+
+    The /clear arrives while the Delete is still being acknowledged: the
+    Delete already holds its place before it, so it is the /clear's to forget.
     """
     ctx = await boot()
-    click = make_update(text="Delete", message_id=20, thread_id=7)
-    click.update_id = 120
-    reset = make_update(text="/clear", message_id=21, thread_id=7)
-    reset.update_id = 121
-    await bind_update(ctx, click)
-    receipts = ctx.bot_data.setdefault("delete_receipts", {})
-    receipts["r"] = {"chat_id": 1, "thread_id": 7, "generation": 0, "message_ids": [5]}
-    receipt = dict(receipts["r"])
-    if clear == "sent-before-the-delete":
-        with ctx.pending_history_reset(reset, cancels_answers=True) as inputs:
-            await ctx.wait_for_resets(click, queues_on_lock=True)  # The Delete reaches the barrier after it.
-            ctx.clear_history(pending_before_clear=inputs)
-    else:
-        await ctx.wait_for_resets(click, queues_on_lock=True)
-        with ctx.pending_history_reset(reset, cancels_answers=True) as inputs:
-            ctx.clear_history(pending_before_clear=inputs)
-    assert "r" not in receipts
-    record_delete_receipt(ctx, "r", click, receipt)
+    reset, _ = reset_of(ctx, make_update, "clear", 55, 157)
+    await bind_update(ctx, reset)
+    click, acknowledging, resume = held_click(ctx, recording_message, InteractionAction("Delete", "delete"), 154)
+    await persist(ctx)
+    pressing = handler(ctx)
+    async with ctx.conversation_lock:  # A busy topic.
+        deleting = asyncio.create_task(handle_interaction_callback(click, pressing))
+        await asyncio.wait_for(acknowledging.wait(), 5)
+        assert ctx.bot_data["delete_receipts"]
+        assert pressing.reset_ticket(click) is not None  # Its place, before the /clear's.
+        clearing = asyncio.create_task(clear_cmd(reset, handler(ctx)))
+        await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+        resume.set()
+    await asyncio.wait_for(asyncio.gather(deleting, clearing), 10)
 
-    deleted = any('"message_deleted"' in str(item.content) for item in ctx.chat_message_history)
-    assert deleted is (clear == "sent-after-the-delete")
+    ctx.bot.delete_message.assert_awaited_once_with(chat_id=1, message_id=50)
+    assert reset.message.shown() == [CLEARED]
+    assert not any('"message_deleted"' in str(item.content) for item in ctx.chat_message_history)
+
+
+async def test_a_follow_up_keeps_its_place_while_its_press_is_acknowledged(boot, make_update, recording_message):
+    """A button press takes its place in line when pressed: answered before a question sent while it is acknowledged.
+
+    It is pressed while a /characterize that will fail is queued, and waits
+    for it there from its place; the question sent next waits behind it.
+    """
+    ctx = await boot("first response", "second response")
+    ctx.settings.agent_tools_enabled = False
+    reset, command = reset_of(ctx, make_update, "characterize-that-fails", 55, 155)
+    await bind_update(ctx, reset)
+    click, acknowledging, resume = held_click(ctx, recording_message, InteractionAction("More", "ask", "Explain."), 156)
+    await persist(ctx)
+    question = make_update(text="@testbot what did the button do?", message_id=57, thread_id=7)
+    question.update_id = 157
+    pressing = handler(ctx)
+    async with ctx.conversation_lock:  # A busy topic: the reset queues.
+        tasks = [asyncio.create_task(command(reset, handler(ctx)))]
+        await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+        tasks.append(asyncio.create_task(handle_interaction_callback(click, pressing)))
+        await asyncio.wait_for(acknowledging.wait(), 5)
+        assert pressing.reset_ticket(click) is not None  # Its place, taken before the acknowledgement.
+        tasks.append(asyncio.create_task(handle_message(question, handler(ctx))))
+        await until(lambda: queued(ctx, question))
+        resume.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert click.effective_message.shown() == ["first response"]
+    assert question.message.shown() == ["second response"]
+
+
+@pytest.mark.parametrize("reset", [True, False], ids=["after-a-queued-clear", "no-reset"])
+async def test_a_reaction_keeps_its_place_before_a_later_question(boot, make_update, monkeypatch, reset):
+    """A reaction takes its place in line on arrival: recorded before a question sent after it, which sees it.
+
+    The reaction is to a question still waiting (for a /clear, or for a busy
+    topic); the next question takes the first over, and its answer reads the
+    reaction, recorded in between.
+    """
+    ctx = await boot(*(["Answer"] * 5))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 3
+    clear, _ = reset_of(ctx, make_update, "clear", 9, 109)
+    first = make_update(text="@testbot first question", message_id=10, thread_id=7)
+    second = make_update(text="@testbot what reaction did that get?", message_id=11, thread_id=7)
+    first.update_id, second.update_id = 110, 112
+    react = reaction_update(update_id=111, message_id=10, new=[reaction_emoji("😀")])
+    await bind_update(ctx, first)
+    async with ctx.conversation_lock:  # A busy topic.
+        tasks = []
+        if reset:
+            tasks.append(asyncio.create_task(clear_cmd(clear, handler(ctx))))
+            await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+        tasks.append(asyncio.create_task(handle_message(first, handler(ctx))))
+        await until(lambda: queued(ctx, first))
+        tasks.append(asyncio.create_task(handle_message_reaction(react, handler(ctx))))
+        await until(lambda: queued(ctx, react))
+        tasks.append(asyncio.create_task(handle_message(second, handler(ctx))))
+        await until(lambda: queued(ctx, second))
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    contents = [str(item.content) for item in ctx.chat_message_history]
+    reacted = next(index for index, content in enumerate(contents) if "message_reaction" in content)
+    asked = next(index for index, content in enumerate(contents) if "what reaction" in content)
+    assert reacted < asked
+    assert (first.message.shown(), second.message.shown()) == ([], ["Answer"])
+    assert any("message_reaction" in str(item.content) for item in ctx.bot_llm.received[-1])
+
+
+@pytest.mark.parametrize("reset", [True, False], ids=["after-a-queued-clear", "no-reset"])
+async def test_a_control_never_overtakes_an_earlier_turn_still_to_be_stored(boot, make_update, reset):
+    """A control waits for every turn sent before it to be stored: a /system never applies to an earlier question.
+
+    A question and its clarification are sent, then a /system. The
+    clarification takes the question over, so it waits for the question to be
+    stored before it takes the lock; the /system waits for both, and the
+    clarification is answered under the prompt in force when it was sent.
+    With or without a reset before them.
+    """
+    ctx = await boot(*(["Answer"] * 5))
+    ctx.settings.admin_user_ids = [99]
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 3
+    clear, _ = reset_of(ctx, make_update, "clear", 9, 109)
+    first = make_update(text="@testbot first question", message_id=10, thread_id=7)
+    second = make_update(text="@testbot clarification", message_id=11, thread_id=7)
+    control = make_update(text="/system NEW-PERSONA", message_id=12, thread_id=7)
+    first.update_id, second.update_id, control.update_id = 110, 111, 112
+    await bind_update(ctx, first)
+    async with ctx.conversation_lock:  # A busy topic.
+        tasks = []
+        if reset:
+            tasks.append(asyncio.create_task(clear_cmd(clear, handler(ctx))))
+            await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+        for handle, update in ((handle_message, first), (handle_message, second), (system_prompt_cmd, control)):
+            tasks.append(asyncio.create_task(handle(update, handler(ctx))))
+            await until(lambda: queued(ctx, update))
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert (first.message.shown(), second.message.shown()) == ([], ["Answer"])
+    assert control.message.shown() == ["Updated the system prompt."]
+    assert not any("NEW-PERSONA" in str(item.content) for call in ctx.bot_llm.received for item in call)
+    assert ctx.chat_system_prompt == "NEW-PERSONA"
+
+
+def waiting_edit(ctx, update) -> bool:
+    """Whether an edit is waiting outside the conversation lock (``waiting_edits``)."""
+    return any(item.update is update for item in ctx.conversation_data.get("waiting_edits", []))
+
+
+def topic_renamed(update_id, message_id):
+    """A chat event: the forum topic was renamed."""
+    return Update.de_json(
+        {
+            "update_id": update_id,
+            "message": {
+                "message_id": message_id,
+                "from": USER,
+                "chat": CHAT,
+                "date": 1795348910,
+                "message_thread_id": 7,
+                "is_topic_message": True,
+                "forum_topic_edited": {"name": "Renamed topic"},
+            },
+        },
+        None,
+    )
+
+
+@pytest.mark.parametrize("later", ["message", "chat-event"])
+async def test_an_edit_waiting_on_an_earlier_edit_keeps_its_place(boot, make_update, monkeypatch, later):
+    """An edit that waits for an earlier edit of its message keeps its place in line: nothing sent after it overtakes it.
+
+    A question's answer is being prepared, holding the conversation lock. An
+    unchanged snapshot of the question arrives and queues for the lock; then
+    an edit made in the same second but delivered after it, which waits to
+    see whether that snapshot commits (that would make it stale). Then a
+    message or a chat event is sent. The snapshot is withdrawn (its handler
+    cancelled), so the edit applies: before what was sent after it.
+    """
+    ctx = await boot(*(["Answer"] * 4))
+    ctx.settings.agent_tools_enabled = False
+    question = make_update(text="@testbot first draft", message_id=10, thread_id=7)
+    question.update_id = 110
+    made = datetime.now(UTC) + timedelta(seconds=5)
+
+    def edit(update_id, text):
+        update = edit_of(make_update, 10, update_id, text)
+        update.edited_message.edit_date = made
+        return update
+
+    corrected = edit(111, "@testbot corrected")
+    snapshot = edit(114, "@testbot corrected")  # Unchanged: it only advances the receipt.
+    stale = edit(113, "@testbot corrected again")  # A change, but older than the snapshot.
+    if later == "message":
+        after, handle_after = make_update(text="@testbot a second question", message_id=12, thread_id=7), handle_message
+        after.update_id = 115
+    else:
+        after, handle_after = topic_renamed(115, 12), handle_chat_event
+    entered, release = hold_first_answer(monkeypatch)
+    await bind_update(ctx, question)
+    async with ctx.conversation_lock:  # A busy topic: the question waits, and takes its correction.
+        tasks = [asyncio.create_task(handle_message(question, handler(ctx)))]
+        await until(lambda: registered(ctx, 10))
+        await handle_edited_message(corrected, handler(ctx))
+    await asyncio.wait_for(entered.wait(), 5)  # Answering the corrected question: nothing sent yet.
+    withdrawn = asyncio.create_task(handle_edited_message(snapshot, handler(ctx)))
+    await until(lambda: turn_for(ctx, 10).pending_watermarks)
+    tasks.append(asyncio.create_task(handle_edited_message(stale, handler(ctx))))
+    await until(lambda: waiting_edit(ctx, stale))  # For the snapshot.
+    tasks.append(asyncio.create_task(handle_after(after, handler(ctx))))
+    await settle_loop()
+    withdrawn.cancel()
+    await asyncio.gather(withdrawn, return_exceptions=True)
+    await settle_loop()
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    contents = [str(item.content) for item in ctx.chat_message_history]
+    edited = next(index for index, content in enumerate(contents) if "message_edited" in content)
+    sent = next(
+        index
+        for index, content in enumerate(contents)
+        if ("second question" if later == "message" else "topic_edited") in content
+    )
+    assert edited < sent
+    assert "corrected again" in contents[edited] and "@testbot corrected again" in contents[0]
+    assert withdrawn.cancelled()
+    # Answered once, as corrected before it was stored.
+    assert question.message.shown() + corrected.edited_message.shown() == ["Answer"]
+
+
+async def test_an_edit_never_waits_for_a_snapshot_sent_after_it(boot, make_update, monkeypatch):
+    """An edit waits only for an unchanged snapshot sent before it; one sent after it waits for the edit instead.
+
+    As above, an edit waits for an earlier snapshot. Another snapshot, newer
+    still, arrives after the edit and waits for the edit's place. When the
+    first snapshot is withdrawn the edit goes on, in its place: waiting for
+    the later snapshot would wait for itself. Everything is handled, and the
+    newest version is the one kept.
+    """
+    ctx = await boot(*(["Answer"] * 4))
+    ctx.settings.agent_tools_enabled = False
+    question = make_update(text="@testbot first draft", message_id=10, thread_id=7)
+    question.update_id = 110
+    made = datetime.now(UTC) + timedelta(seconds=5)
+
+    def edit(update_id, text):
+        update = edit_of(make_update, 10, update_id, text)
+        update.edited_message.edit_date = made
+        return update
+
+    corrected = edit(111, "@testbot corrected")
+    snapshot = edit(114, "@testbot corrected")
+    stale = edit(113, "@testbot corrected again")
+    newer = edit(115, "@testbot corrected")  # Another unchanged snapshot, sent after the stale edit.
+    entered, release = hold_first_answer(monkeypatch)
+    await bind_update(ctx, question)
+    async with ctx.conversation_lock:
+        tasks = [asyncio.create_task(handle_message(question, handler(ctx)))]
+        await until(lambda: registered(ctx, 10))
+        await handle_edited_message(corrected, handler(ctx))
+    await asyncio.wait_for(entered.wait(), 5)
+    withdrawn = asyncio.create_task(handle_edited_message(snapshot, handler(ctx)))
+    await until(lambda: turn_for(ctx, 10).pending_watermarks)
+    tasks.append(asyncio.create_task(handle_edited_message(stale, handler(ctx))))
+    await until(lambda: waiting_edit(ctx, stale))
+    tasks.append(asyncio.create_task(handle_edited_message(newer, handler(ctx))))
+    await until(lambda: len(turn_for(ctx, 10).pending_watermarks) == 2)
+    withdrawn.cancel()
+    await asyncio.gather(withdrawn, return_exceptions=True)
+    await settle_loop()
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    stored = str(ctx.chat_message_history[0].content)
+    assert "@testbot corrected" in stored and "again" not in stored
+    assert not ctx.conversation_data.get("turns") and not ctx.conversation_data.get("waiting_edits")
+
+
+async def test_an_edit_never_overtakes_an_earlier_turn_still_to_be_stored(boot, make_update, monkeypatch):
+    """An edit waits for every turn sent before it to be stored, as a control does.
+
+    A question and its clarification are sent while the topic is busy, then
+    an edit of an older message. The clarification takes the question over,
+    so it waits for the question to be stored; the edit's correction is
+    recorded after both, not ahead of the clarification.
+    """
+    ctx = await boot(*(["Answer"] * 4))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 3
+    earlier = make_update(text="something earlier", message_id=8, thread_id=7)
+    first = make_update(text="@testbot first question", message_id=10, thread_id=7)
+    second = make_update(text="@testbot clarification", message_id=11, thread_id=7)
+    earlier.update_id, first.update_id, second.update_id = 108, 110, 111
+    edit = edit_of(make_update, 8, 112, "something earlier, corrected")
+    await bind_update(ctx, earlier)
+    judge(monkeypatch, lambda message_id, history: False)
+    await handle_message(earlier, handler(ctx))
+    async with ctx.conversation_lock:  # A busy topic.
+        tasks = []
+        for update in (first, second):
+            tasks.append(asyncio.create_task(handle_message(update, handler(ctx))))
+            await until(lambda: queued(ctx, update))
+        await until(lambda: turn_for(ctx, 11).engaged)  # It took the question over: it waits for it.
+        tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
+        await settle_loop()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    contents = [str(item.content) for item in ctx.chat_message_history]
+    asked = next(index for index, content in enumerate(contents) if "clarification" in content)
+    edited = next(index for index, content in enumerate(contents) if "message_edited" in content)
+    assert asked < edited
+    assert (first.message.shown(), second.message.shown()) == ([], ["Answer"])
+
+
+async def test_a_photo_after_a_reset_starts_its_album_at_its_own_place(boot, make_update, topic_photo, monkeypatch):
+    """A photo of an album still collecting when a /clear arrived starts a new album, in its place after the /clear.
+
+    The album's first photo came before the /clear, which forgets it. A
+    question and then another photo of that album are sent while the /clear
+    is queued. The photo does not join the old album, which would put it
+    before the question: it starts the album sent after the /clear, behind
+    the question, which it takes over (rules 1, 6 and 7).
+    """
+    ctx = await boot(*(["Answer"] * 5))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.default_model_vision = True
+    ctx.settings.debounce_max_restarts = 3
+    ctx.settings.album_wait = 0
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    old = topic_photo(8, 108, "old", "cleared", album="g")
+    clear, _ = reset_of(ctx, make_update, "clear", 9, 109)
+    first = make_update(text="@testbot first question", message_id=10, thread_id=7)
+    first.update_id = 110
+    late = topic_photo(11, 111, "late", "@testbot this is my clarification", album="g")
+    await bind_update(ctx, old)
+    entered, release = hold_first_answer(monkeypatch)
+    async with ctx.conversation_lock:  # A busy topic: the /clear queues.
+        await handle_photo(old, handler(ctx))
+        tasks = [asyncio.create_task(clear_cmd(clear, handler(ctx)))]
+        await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+        tasks.append(asyncio.create_task(handle_message(first, handler(ctx))))
+        await until(lambda: queued(ctx, first))
+        tasks.append(asyncio.create_task(handle_photo(late, handler(ctx))))
+        await until(lambda: queued(ctx, late))
+    await asyncio.wait_for(entered.wait(), 5)  # The question is answering: nothing sent yet.
+    album = turn_for(ctx, 11)
+    assert album is not turn_for(ctx, 8) and album.sequence > turn_for(ctx, 10).sequence
+    assert len(held) == 2  # The old album's flush, and the new one's.
+    tasks.append(asyncio.create_task(held.pop()))  # The new album takes the question over.
+    await until(lambda: turn_for(ctx, 10) is None or turn_for(ctx, 10).superseded)
+    release.set()
+    tasks.append(asyncio.create_task(held.pop()))  # The old album saves nothing.
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert message_ids(ctx.chat_message_history) == [10, 11]
+    assert (first.message.shown(), late.message.shown(), old.message.shown()) == ([], ["Answer"], [])
 
 
 async def test_a_reset_cancelled_while_queued_lets_waiting_input_through(boot, make_update, monkeypatch):
@@ -2559,12 +3022,13 @@ async def test_a_reset_cancelled_while_queued_lets_waiting_input_through(boot, m
 async def test_photos_sent_while_a_reset_is_queued_form_one_album_after_it(
     boot, make_update, topic_photo, monkeypatch, kind, taken_over
 ):
-    """Photos of a collecting album sent while a reset is queued join it after the reset, and are answered once.
+    """Photos of a collecting album sent while a reset is queued form a new album after it, answered once.
 
     The album's first photo came before the reset (and, in one case, a question
-    to the bot took the collecting album over). The later photos wait for the
-    reset, then join the album, still collecting: the reset forgot its first
-    photo, and released it from the question before its line (rules 1, 2, 6 and 7).
+    to the bot took the collecting album over). The reset forgets it, with all
+    of that album. The later photos wait for the reset, then form an album of
+    their own, in their place after it: the old one leaves, saving nothing
+    (rules 1, 2, 6 and 7).
     """
     ctx = await boot(*(["Answer"] * 8))
     ctx.settings.agent_tools_enabled = False
@@ -2595,10 +3059,11 @@ async def test_photos_sent_while_a_reset_is_queued_form_one_album_after_it(
         await settle_loop()
         assert not registered(ctx, 11) and not registered(ctx, 12)
     await asyncio.wait_for(asyncio.gather(*tasks), 10)
-    album = turn_for(ctx, 8)
-    assert album.message_ids == {8, 11, 12} and album.collecting  # They joined the album.
-    assert not album.superseded  # Released by the reset from the question before its line.
-    await asyncio.wait_for(asyncio.gather(held.pop(), *taker), 10)
+    album = turn_for(ctx, 11)
+    assert album.message_ids == {11, 12} and album.collecting  # A new album, still collecting.
+    assert turn_for(ctx, 8) is None  # The old one left: nothing waits for it.
+    assert len(held) == 2
+    await asyncio.wait_for(asyncio.gather(*held, *taker), 10)
 
     assert not old.message.shown() and not middle.message.shown()
     assert [photo.message.shown() for photo in kept] == [["Answer"], []]
@@ -3177,6 +3642,8 @@ async def test_album_edit_restart_judges_the_album_by_all_its_captions(
     await until(lambda: original.superseded)
     release.set()
     await asyncio.wait_for(asyncio.gather(album, restarting), 10)
+    for leftover in held:  # The album the /clear forgot: it saves nothing.
+        await asyncio.wait_for(leftover, 10)
 
     if clear:
         assert reset.message.shown() == [CLEARED]

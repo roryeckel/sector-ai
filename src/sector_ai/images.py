@@ -729,6 +729,16 @@ async def handle_photo(update, context) -> None:
     key = (chat, group)
     pending = context.bot_data.setdefault("pending_albums", {})
     album = pending.get(key)
+    if album is not None and debounce.retired(album["turn"], context):
+        # Every photo of the album still collecting is before a reset that has
+        # run since: this one is new conversation after it (rules 1 and 6). It
+        # starts an album of its own, at its own place in arrival order, which
+        # later photos of the group join. The old album no longer holds the
+        # group and will never store anything: it leaves now, so nothing waits
+        # for it or takes it over (its flush finds every photo processed).
+        del pending[key]
+        debounce.leave(context, album["turn"])
+        album = None
     if album is not None:
         # A redelivered item must not be stored (and pictured) twice.
         if type(getattr(message, "message_id", None)) is not int or all(
@@ -816,9 +826,12 @@ async def handle_photo(update, context) -> None:
                 if remaining <= 0:
                     break
                 await asyncio.sleep(remaining)
-            pending.pop(key, None)
-            flushed[key] = loop.time()
-            album_turns[key] = turn
+            if pending.get(key) is album:
+                pending.pop(key)
+                flushed[key] = loop.time()
+                album_turns[key] = turn
+            # Otherwise a reset retired all of it and a newer album of the
+            # group holds the group now: this one saves nothing, and records nothing.
             # Collected: a /clear arriving from now on cancels its answer like any other.
             turn.collecting = False
             updates = sorted(

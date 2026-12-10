@@ -42,7 +42,7 @@ from sector_ai.poll import stop_poll_cmd
 from sector_ai.poll_tracking import find_open_poll
 from sector_ai.sector_context import SectorContext
 from sector_ai.storage.codec import encode_message, unpack
-from sector_ai.storage.hooks import bind_update, load_topic, persist
+from sector_ai.storage.hooks import bind_update, changing, load_topic, persist
 from sector_ai.storage.migrate import upgrade
 from sector_ai.storage.store import ChatStore
 from tests.test_additional_events import (
@@ -123,9 +123,11 @@ async def test_clear_discards_earlier_album_even_on_redelivery(boot, make_update
     await handle_edited_message(edit, SectorContext(first.application, chat_id=1))
     await clear_cmd(make_update(text="/clear", message_id=27, thread_id=7), SectorContext(first.application, chat_id=1))
     # The original turn still exists, but cannot ingest after the clear.
-    # Its unchanged snapshot must advance the durable receipt directly.
-    await handle_edited_message(unchanged, SectorContext(first.application, chat_id=1))
+    # Its unchanged snapshot must advance the durable receipt directly, in its
+    # place: once that album, sent before it, has flushed (storing nothing).
+    snapshot = asyncio.create_task(handle_edited_message(unchanged, SectorContext(first.application, chat_id=1)))
     await asyncio.wait_for(held.pop(), 5)
+    await asyncio.wait_for(snapshot, 5)
     fresh = await boot()
     await handle_photo(original, fresh)
     assert fresh.is_processed(unchanged)
@@ -473,7 +475,6 @@ async def test_edit_during_ingestion_commit_answers_only_the_new_mention(
     boot, make_update, monkeypatch, texts, answers, queue_behind_usage
 ):
     from sector_ai.__main__ import handle_message
-    from sector_ai.admin import usage_cmd
 
     ctx = await boot("Answer to the corrected question.")
     ctx.settings.debounce_max_restarts = 1
@@ -510,17 +511,19 @@ async def test_edit_during_ingestion_commit_answers_only_the_new_mention(
     await asyncio.sleep(0)
     usage_release = asyncio.Event()
     if queue_behind_usage:
-        # /usage queues after the first edit's correction but before its
-        # replacement takes the lock. Later corrections queue behind that turn.
+        # Something takes the lock after the first edit's correction but
+        # before its replacement does (a control no longer can: it waits for
+        # that earlier turn). Later corrections queue behind that turn.
         usage_entered = asyncio.Event()
+        holder = SectorContext(ctx.application, chat_id=1)
 
-        async def slow_reply(*args, **kwargs):
-            usage_entered.set()
-            await usage_release.wait()
+        async def hold_the_lock():
+            await bind_update(holder, original)
+            async with changing(holder):
+                usage_entered.set()
+                await usage_release.wait()
 
-        usage = make_update(text="/usage", message_id=26, thread_id=7)
-        usage.message.reply_text = slow_reply
-        editing.append(asyncio.create_task(usage_cmd(usage, SectorContext(ctx.application, chat_id=1))))
+        editing.append(asyncio.create_task(hold_the_lock()))
         await asyncio.sleep(0)
         release.set()
         await asyncio.wait_for(usage_entered.wait(), 5)

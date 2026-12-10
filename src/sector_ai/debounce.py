@@ -81,6 +81,10 @@ class Turn:
     retired_ids: set[int] = field(default_factory=set, repr=False)
     #: Its update's place at the reset barrier (``SectorContext.wait_for_resets``).
     ticket: int | None = None
+    #: A place in line, not a message's turn (``register_place``): a command's
+    #: or a button press's answer, or a control's, event's or edit's place. It holds no
+    #: message, never takes over, is never taken over or restarted by an edit.
+    command: bool = False
     #: The turn started a Telegram write or a tool; it can no longer be cancelled.
     committed: bool = False
     #: A newer message took over; this turn only records its message.
@@ -107,9 +111,11 @@ class Turn:
     #: On ingestion these are the edits to acknowledge with the stored input;
     #: on an edit replacement they are corrections still waiting to commit.
     edit_updates: list = field(default_factory=list, repr=False)
-    #: Unchanged snapshots waiting for a running turn's lock. An intervening
-    #: edit cannot decide whether to cancel the answer until its watermark commits or is withdrawn.
-    pending_watermarks: dict[asyncio.Event, tuple[int, str, int]] = field(default_factory=dict, repr=False)
+    #: Unchanged snapshots waiting for a running turn's lock: message ID, edit
+    #: order (``at``, update sequence), and the snapshot's place in line. An
+    #: intervening edit sent after it cannot decide whether to cancel the
+    #: answer until its watermark commits or is withdrawn.
+    pending_watermarks: dict[asyncio.Event, tuple[int, str, int, int]] = field(default_factory=dict, repr=False)
     #: The media message this turn's user replied to, if any. Carried across
     #: takeovers and edit restarts so compaction cannot lose it.
     reply_target: object | None = field(default=None, repr=False)
@@ -226,8 +232,92 @@ def commit_or_stop(context) -> None:
 
 
 def live_turns(context, before: "Turn") -> list[Turn]:
-    """Uncommitted turns that arrived before ``before``."""
-    return [turn for turn in context.conversation_data.get(TURNS, []) if turn.sequence < before.sequence and turn.live]
+    """Uncommitted turns that arrived before ``before``: what it may take over (never a command's answer)."""
+    return [
+        turn
+        for turn in context.conversation_data.get(TURNS, [])
+        if turn.sequence < before.sequence and turn.live and not turn.command
+    ]
+
+
+def register_place(update, context, *, answers: bool) -> Turn:
+    """Hold an update's place in line among the topic's turns, once it has passed the reset barrier.
+
+    For an update that is not a message's turn: a content command's or button
+    press's answer (``answers``), or a control, chat event, poll update,
+    reaction, Delete receipt or edit. Later turns, and later places, wait until it is
+    stored (``wait_for_earlier``): for an answer, once it saved its input; for
+    the rest, once it holds the conversation lock. It holds no message, so
+    nothing takes it over or restarts it. A /clear arriving before an answer
+    has sent anything cancels it (rule 1); the rest is committed from the
+    start, and never cancelled. Synchronous: the caller leaves it in ``finally``.
+    """
+    data = context.conversation_data
+    turns = data.setdefault(TURNS, [])
+    sequence = data.get(SEQUENCE, 0) + 1
+    data[SEQUENCE] = sequence
+    message = getattr(update, "effective_message", None)
+    turn = Turn(
+        message_ids=set(),
+        sender_id=_sender_id(message) if message is not None else None,
+        sequence=sequence,
+        committed=not answers,
+        command=True,
+        ticket=context.reset_ticket(update) if hasattr(context, "reset_ticket") else None,
+        # The update it holds the place of (an answer replaces it once it saved its input).
+        filed_update=update,
+    )
+    turns.append(turn)
+    return turn
+
+
+class _GatedMessage:
+    """A message whose replies first claim the answering turn's first visible effect.
+
+    A content command (``/code``, ``/emoji``, ...) sends through its message's
+    ``reply_*`` shortcuts. Each claims the turn (``commit_or_stop``) first, so a
+    /clear that cancelled it before it sent anything stops it there (rule 1).
+    The typing indicator is not an answer.
+    """
+
+    def __init__(self, message, context):
+        self._message, self._context = message, context
+
+    def __getattr__(self, name):
+        value = getattr(self._message, name)
+        if name.startswith("reply_") and name != "reply_chat_action" and callable(value):
+
+            async def claimed(*args, **kwargs):
+                commit_or_stop(self._context)
+                return await value(*args, **kwargs)
+
+            return claimed
+        return value
+
+
+class _GatedUpdate:
+    """An update whose message is a ``_GatedMessage``; everything else is the update's."""
+
+    def __init__(self, update, context):
+        self._update = update
+        message = getattr(update, "effective_message", None)
+        self._message = _GatedMessage(message, context) if message is not None else None
+
+    @property
+    def message(self):
+        return self._message if getattr(self._update, "message", None) is not None else None
+
+    @property
+    def effective_message(self):
+        return self._message
+
+    def __getattr__(self, name):
+        return getattr(self._update, name)
+
+
+def gated_update(update, context):
+    """``update`` as a content command answers it: its replies claim the turn first (``_GatedMessage``)."""
+    return _GatedUpdate(update, context)
 
 
 async def addressed_to_bot(update, context) -> bool:
@@ -269,11 +359,14 @@ async def _relevance(update, context, targets: list[Turn]) -> str | None:
     return "decided" if await should_respond(update, context) else None
 
 
-def register(update, context, *, photos=None, restarts: int = 0, edited: bool = False) -> Turn | None:
+def register(update, context, *, photos=None, restarts: int = 0, edited: bool = False, place=None) -> Turn | None:
     """Track this message's turn. Synchronous, so the caller can clean it up in ``finally``.
 
     Returns ``None`` for a duplicate delivery, which must never take over the
-    turn it duplicates.
+    turn it duplicates. ``place``: the edit's place in line (``register_place``)
+    that an edit restart answers from. The restart takes its sequence, right
+    after it, so it keeps the edit's place in arrival order however long the
+    edit waited before restarting.
     """
     data = context.conversation_data
     turns = data.setdefault(TURNS, [])
@@ -285,8 +378,12 @@ def register(update, context, *, photos=None, restarts: int = 0, edited: bool = 
     # stored its message yet.
     if any(turn.message_ids & identifiers for turn in turns if not (edited and turn.superseded)):
         return None
-    sequence = data.get(SEQUENCE, 0) + 1
-    data[SEQUENCE] = sequence
+    if place is not None and place in turns:
+        sequence = place.sequence
+    else:
+        place = None
+        sequence = data.get(SEQUENCE, 0) + 1
+        data[SEQUENCE] = sequence
     turn = Turn(
         message_ids=identifiers,
         sender_id=_sender_id(update.effective_message),
@@ -295,7 +392,10 @@ def register(update, context, *, photos=None, restarts: int = 0, edited: bool = 
         ingests=not edited,
         ticket=context.reset_ticket(update) if hasattr(context, "reset_ticket") else None,
     )
-    turns.append(turn)
+    if place is not None:
+        turns.insert(turns.index(place) + 1, turn)
+    else:
+        turns.append(turn)
     return turn
 
 
@@ -464,18 +564,23 @@ def settle_takeover(turn: Turn, epoch: int) -> bool:
     return any(_owed(item, epoch) for item in (turn, *survivors(turn, epoch)))
 
 
-async def wait_for_earlier(context, turn: Turn) -> None:
+async def wait_for_earlier(context, turn: Turn, *, ahead=None) -> None:
     """Store messages in arrival order: wait until every earlier turn stored its own.
 
     This covers turns this one took over and turns it did not (an earlier
     message still being checked, while this one was judged irrelevant to it).
     Earlier turns never wait on a later one, so this cannot deadlock.
+    ``ahead``: which turns to wait for instead of every earlier one, for an
+    edit that becomes part of an earlier turn's input (it waits for what is
+    ahead of that turn, never for what waits behind it).
     """
     while True:
         pending = [
             item
             for item in context.conversation_data.get(TURNS, [])
-            if item.sequence < turn.sequence and not item.stored
+            if item is not turn
+            and not item.stored
+            and (ahead(item) if ahead is not None else item.sequence < turn.sequence)
         ]
         if not pending:
             return

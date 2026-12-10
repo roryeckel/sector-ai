@@ -140,9 +140,9 @@ async def run_agent(
         return
     if not topic_bound:
         await bind_update(context, update)
-    # A command (/chat, /summarize, /topic, an artifact command) registers no
-    # turn and only queues on the lock; no reset forgets it. A button press's
-    # follow-up is not one: it answers about a reply a clear forgets.
+    # A content-producing command (/chat, /summarize, /topic, an artifact
+    # command) only queues on the lock; its answer is a turn of its own that
+    # takes over nothing and that nothing takes over.
     from_command = turn is None and not edited and interaction is None and (command is not None or bool(force))
     if turn is None and not edited:
         # The reset barrier: input that arrives while a reset is queued in
@@ -159,6 +159,10 @@ async def run_agent(
         turn = debounce_turns.register(update, context, photos=photos, restarts=restarts, edited=edited)
         if turn is None:
             return
+    elif from_command:
+        # Its place in line, and its answer, which a /clear arriving before it
+        # has sent anything cancels (rule 1), as a message's.
+        turn = debounce_turns.register_place(update, context, answers=True)
     with contextlib.ExitStack() as cleanup:
         if turn is not None:
             cleanup.callback(debounce_turns.leave, context, turn)
@@ -168,10 +172,9 @@ async def run_agent(
                 # what it copied: engagement passed along to it is not owned.
                 turn.owns_engagement = bool(force)
         if ingest:
-            cleanup.enter_context(
-                context.pending_message_routes(album_updates or [update], turn=turn, command=from_command)
-            )
-        if turn is not None and can_restart:
+            cleanup.enter_context(context.pending_message_routes(album_updates or [update], turn=turn))
+        # A command's or a button press's answer combines with nothing.
+        if turn is not None and can_restart and not turn.command:
             candidate = update
             if album_updates:
                 remaining = [member for member in album_updates if not context.is_processed(member)]
@@ -199,6 +202,10 @@ async def run_agent(
                 and await debounce_turns.take_over(candidate, context, turn)
             ):
                 turn.engaged = True
+        if turn is not None:
+            # Arrival order, with combining disabled too: every earlier turn,
+            # and every earlier place in line (a control, a reaction, a button
+            # press), is stored first.
             await debounce_turns.wait_for_earlier(context, turn)
         await _run_turn(
             update,
@@ -1072,13 +1079,13 @@ def _answered_message_ids(turn, update, photos, animations, extra=(), *, epoch=0
     """Messages a delivered reply can be said to have answered.
 
     A turn owns its trigger messages and everything it superseded, directly or
-    through a chain of takeovers, that a /clear left standing. Direct command
-    turns have no Turn object, so their own message and explicit media inputs
-    stand in for that set. ``extra`` covers a replied-to media message that was
+    through a chain of takeovers, that a /clear left standing. A command's (or
+    button press's) turn holds no message, so its own message and explicit
+    media inputs stand in for that set. ``extra`` covers a replied-to media message that was
     re-downloaded for this turn.
     """
     identifiers: set[int] = set(identifier for identifier in extra if type(identifier) is int)
-    if turn is not None:
+    if turn is not None and not turn.command:
         identifiers.update(turn.message_ids)
         for replaced in debounce_turns.survivors(turn, epoch):
             identifiers.update(replaced.message_ids)

@@ -69,7 +69,7 @@ def without_reset_barrier(monkeypatch):
     barrier ticket, so only the arrival boundary places it.
     """
 
-    async def go_on(self, update, *, edit_version=None, queues_on_lock=False):
+    async def go_on(self, update, *, edit_version=None, queues_on_lock=False, forgettable=True):
         return True
 
     monkeypatch.setattr(SectorContext, "wait_for_resets", go_on)
