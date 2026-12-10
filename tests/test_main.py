@@ -303,8 +303,30 @@ class FakeBuilder:
         self.application.post_init_callback = callback
         return self
 
+    def post_shutdown(self, callback):
+        self.application.post_shutdown_callback = callback
+        return self
+
     def build(self):
         return self.application
+
+
+def test_main_exits_non_zero_after_the_chat_store_stops_polling(tmp_path, monkeypatch):
+    application = FakeApplication()
+
+    def stopped_by_store(bootstrap_retries=0, allowed_updates=None):
+        # What stop_storage leaves behind when a write failed or another process took over.
+        application.bot_data[entrypoint.STORAGE_STOPPED] = True
+
+    application.run_polling = stopped_by_store
+    monkeypatch.setattr(entrypoint, "Application", SimpleNamespace(builder=lambda: FakeBuilder(application)))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("SECTOR_AI_DATABASE_URL", "sqlite:///chat.db")
+    with pytest.raises(SystemExit) as stopped:
+        entrypoint.main([])
+    assert stopped.value.code not in (0, None)
+    assert application.post_shutdown_callback is entrypoint.stop_storage
 
 
 def test_main_registers_every_command(tmp_path, monkeypatch):

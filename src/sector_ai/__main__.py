@@ -227,6 +227,9 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
     return Settings(**overrides)
 
 
+STORAGE_STOPPED = "chat_store_stopped"
+
+
 async def start_storage(application):
     from .storage.migrate import SchemaMismatch
     from .storage.store import ChatStore
@@ -252,6 +255,10 @@ async def start_storage(application):
 async def stop_storage(application):
     store = application.bot_data.pop("chat_store", None)
     if store is not None:
+        if store.failed:
+            # Polling returns normally after the store stops it; main() turns
+            # this marker into a failure exit so any supervisor restarts it.
+            application.bot_data[STORAGE_STOPPED] = True
         await store.engine.dispose()
 
 
@@ -442,6 +449,10 @@ def main(argv: list[str] | None = None) -> None:
     # Retry bootstrapping forever: a network blip during get_me() must not
     # kill the process before polling even starts.
     application.run_polling(bootstrap_retries=-1, allowed_updates=allowed_updates(settings))
+    if application.bot_data.get(STORAGE_STOPPED):
+        # A database error or a takeover (another process, sector-ai-erase-chat)
+        # stopped the bot: exit non-zero so restart-on-failure policies apply.
+        raise SystemExit("Stopped by the chat database (write failure or takeover); see the log above.")
 
 
 if __name__ == "__main__":

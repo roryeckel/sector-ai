@@ -238,28 +238,44 @@ Operating notes:
   supervised deployments share a database, each restart takes over again, so
   they keep stopping each other; that log message means one must be removed.
 - **Failures stop the bot.** If a database write fails, the bot stops rather
-  than keep answering with state it could not save, and reloads the last
-  committed state when it starts again. Compose restarts it automatically;
-  elsewhere, run it under a supervisor such as systemd.
-- **What the database holds.** Retained message text, edit corrections,
-  summaries, poll questions, and photos that are still attached (base64 JPEG;
-  compaction detaches all but `SECTOR_AI_IMAGE_HISTORY_LIMIT` per topic). Treat
-  the database and its backups accordingly.
+  than keep answering with state it could not save, exits with a non-zero
+  status, and reloads the last committed state when it starts again. Any
+  restart policy brings it back: Compose's `unless-stopped`, or systemd's
+  `Restart=on-failure`.
+- **What the database holds.** Everything the bot retains for a conversation:
+  message text and edit corrections, extracted document text and voice
+  transcripts, generated SVG/HTML/code source on recent entries, sender names,
+  usernames and IDs, chat and topic titles, summaries, polls (including quiz
+  answers), reply-button prompts, and photos that are still attached (base64
+  JPEG). Compaction detaches all but `SECTOR_AI_IMAGE_HISTORY_LIMIT` earlier
+  photos per topic; the newest photo message and media still awaiting an answer
+  stay attached. Treat the database and its backups accordingly.
 - **Erasing a chat.** `/clear` removes a topic's history, summary, polls and
-  buttons and resets its system prompt, but keeps settings such as autoreply
-  and content-free edit hashes; nothing is removed when the bot leaves a chat.
-  To erase everything stored about a chat, run `sector-ai-erase-chat CHAT_ID`
-  (with the same database URL; add `--bot-id` to limit it to one bot). With
-  Docker Compose: `docker compose run --rm --no-deps --entrypoint
-  sector-ai-erase-chat sector-ai -1001234567890`. A bot running on that database
-  stops at its next write, since its memory still holds the chat; restart it
-  (Compose does) and it reloads without the chat.
+  buttons and returns it to the default system prompt. It keeps settings such as
+  autoreply, and SHA-256 hashes of edited messages' text (enough to confirm a
+  guessed short message); nothing is removed when the bot leaves a chat. To
+  erase everything stored for a chat, run `sector-ai-erase-chat CHAT_ID` with the
+  same database URL (`--bot-id` limits it to one bot). With Docker Compose:
+  `docker compose run --rm --no-deps --entrypoint sector-ai-erase-chat sector-ai
+  -1001234567890`. It removes that chat's own records; other chats' history,
+  such as a group's forward of a channel post or a user's join event in another
+  group, belongs to those chats and stays. A bot running on that database stops
+  at its next write, since its memory still holds the chat, and reloads without
+  it when restarted. Don't run it while a bot is starting for the first time on
+  that database: on PostgreSQL that bot might not be stopped.
 - **Backups.** For SQLite, use `sqlite3 sector-ai.db ".backup backup.db"` (or
   stop the bot) rather than copying a file that is being written. For PostgreSQL,
   use `pg_dump`.
 - **Memory and throughput.** Persistence restores state after a restart; it does
-  not unload idle chats, so memory use is the same as without it. Database
-  operations for one bot run one at a time.
+  not unload idle chats, and each loaded topic also keeps an encoded copy used to
+  detect changes, so memory use is higher than without it. Writes and topic
+  loads for one bot run one at a time.
+- **Known limits.** An update that arrives right after a reaction, as the first
+  updates after a restart, can be answered before the reaction is recorded. A
+  command cancelled mid-run, or a button click still waiting behind another
+  answer when the bot stops, is not run again after a restart. A photo that
+  joins an album after `/clear` interrupted it does not start a new turn, even
+  if it mentions the bot.
 
 For schema changes in a checkout, update `src/sector_ai/storage/schema.py`,
 generate and review an `alembic revision --autogenerate -m "..."` against a

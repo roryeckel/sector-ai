@@ -2040,6 +2040,86 @@ def test_erase_chat_cli_takes_negative_ids_and_requires_a_migrated_database(monk
     assert "Erased chat -1001234567890: 0 sector_messages" in capsys.readouterr().out
 
 
+async def test_concurrent_migrations_of_one_sqlite_file_both_succeed(tmp_path):
+    """Two deployments sharing a database may migrate at once: the second must wait, not fail."""
+    import sys
+
+    from alembic import command
+
+    from sector_ai.storage.migrate import config, engine_for
+
+    url = f"sqlite:///{tmp_path / 'shared.db'}"
+    engine = engine_for(url)
+    try:
+        async with engine.begin() as conn:
+
+            def first_revision(connection):
+                cfg = config()
+                cfg.attributes["connection"] = connection
+                command.upgrade(cfg, "0001_chat")
+
+            await conn.run_sync(first_revision)
+    finally:
+        await engine.dispose()
+    # Each process pauses after first reading the revision until the other has
+    # read it too. Without an up-front write lock both read, then one fails to
+    # upgrade its read lock; with it, the second waits at BEGIN (so the pause
+    # times out) and then finds the schema at head.
+    script = """
+import sys, time
+from pathlib import Path
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
+from sector_ai.storage.migrate import main
+
+paused = []
+
+@event.listens_for(Engine, "after_cursor_execute")
+def overlap(conn, cursor, statement, *args):
+    if not paused and "alembic_version" in statement and statement.lstrip().upper().startswith("SELECT"):
+        paused.append(True)
+        Path(sys.argv[1]).touch()
+        deadline = time.monotonic() + 1.5
+        while not Path(sys.argv[2]).exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+main([])
+"""
+
+    async def migrate(own, other):
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            script,
+            str(tmp_path / own),
+            str(tmp_path / other),
+            cwd=tmp_path,
+            env={**os.environ, "SECTOR_AI_DATABASE_URL": url},
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, error = await process.communicate()
+        return process.returncode, error.decode()
+
+    assert await asyncio.gather(migrate("a", "b"), migrate("b", "a")) == [(0, ""), (0, "")]
+
+
+@pytest.mark.parametrize("command", ["/clear", "/system"])
+async def test_resetting_the_prompt_follows_a_later_default_after_restart(boot, make_update, command):
+    first = await boot()
+    first.settings.admin_user_ids = [99]
+    await system_prompt_cmd(make_update(text="/system Be terse.", message_id=39, thread_id=7), first)
+    reset = clear_cmd if command == "/clear" else system_prompt_cmd
+    await reset(make_update(text=command, message_id=40, thread_id=7), first)
+    # The operator (or a release) changes the default, then restarts.
+    settings = first.settings
+    settings.system_prompts = settings.system_prompts.model_copy(update={"default": "New default prompt."})
+    second = await boot()
+    await load_topic(second, 7)
+    second.bind_topic(7)
+    assert second.chat_system_prompt == "New default prompt."
+
+
 async def test_schema_module_matches_migrations(database_url):
     """schema.py and the Alembic revisions are written separately; autogenerate relies on them agreeing."""
     from alembic.autogenerate import compare_metadata
@@ -2314,7 +2394,7 @@ async def test_managed_postgres_url_passes_tls_verification_mode_to_driver():
 
 
 async def test_application_lifecycle_and_secret_safe_startup(tmp_path, make_context, make_settings, monkeypatch):
-    from sector_ai.__main__ import start_storage, stop_storage
+    from sector_ai.__main__ import STORAGE_STOPPED, start_storage, stop_storage
 
     profile = AsyncMock()
     monkeypatch.setattr("sector_ai.__main__.schedule_bot_profile", profile)
@@ -2328,6 +2408,12 @@ async def test_application_lifecycle_and_secret_safe_startup(tmp_path, make_cont
     assert app.bot_data["chat_store"].bot_id == app.bot.id
     await stop_storage(app)
     assert "chat_store" not in app.bot_data
+    assert STORAGE_STOPPED not in app.bot_data
+    # A store that stopped polling leaves a marker so main() exits non-zero.
+    await start_storage(app)
+    app.bot_data["chat_store"].failed = True
+    await stop_storage(app)
+    assert app.bot_data[STORAGE_STOPPED] is True
     invalid = make_context(settings=make_settings(database_url="postgresql://user:private@host:private/db"))
     with pytest.raises(RuntimeError, match="SECTOR_AI_DATABASE_URL") as error:
         await start_storage(invalid.application)

@@ -295,8 +295,8 @@ class ChatStore:
             self.failed = True
             if isinstance(error, OwnershipLost):
                 logger.error(
-                    "Another sector-ai process started with this bot's chat database; this process is stopping. "
-                    "Run one process per bot token."
+                    "Another process (a newer sector-ai, or sector-ai-erase-chat) claimed this bot's chat database; "
+                    "this process is stopping. Run one bot process per token."
                 )
             else:
                 logger.error(

@@ -19,6 +19,9 @@ class SchemaMismatch(RuntimeError):
     pass
 
 
+BEGIN_IMMEDIATE = "sector_begin_immediate"
+
+
 def config():
     cfg = Config()
     cfg.set_main_option("script_location", "sector_ai.storage:migrations")
@@ -54,7 +57,10 @@ def engine_for(value):
 
         @event.listens_for(engine.sync_engine, "begin")
         def begin(connection):
-            connection.exec_driver_sql("BEGIN")
+            # A transaction that reads before it writes (a migration) takes the
+            # write lock up front, so a concurrent one waits instead of failing.
+            immediate = connection.get_execution_options().get(BEGIN_IMMEDIATE)
+            connection.exec_driver_sql("BEGIN IMMEDIATE" if immediate else "BEGIN")
 
     return engine
 
@@ -68,14 +74,18 @@ def check_schema(connection):
 async def upgrade(url):
     engine = engine_for(url)
     try:
-        async with engine.begin() as conn:
+        async with engine.connect() as conn:
+            # Two deployments sharing a database may migrate at once: on SQLite
+            # the second waits for the first, then finds the schema at head.
+            await conn.execution_options(**{BEGIN_IMMEDIATE: True})
+            async with conn.begin():
 
-            def migrate(connection):
-                cfg = config()
-                cfg.attributes["connection"] = connection
-                command.upgrade(cfg, "head")
+                def migrate(connection):
+                    cfg = config()
+                    cfg.attributes["connection"] = connection
+                    command.upgrade(cfg, "head")
 
-            await conn.run_sync(migrate)
+                await conn.run_sync(migrate)
     finally:
         await engine.dispose()
 

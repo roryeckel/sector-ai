@@ -965,7 +965,8 @@ conversation lock mid-transaction. `save()` snapshots the chat body and bindings
 and creates its write task with no await in between; tasks start in creation
 order and the store lock wakes waiters first-come, first-served, so an older
 chat-body snapshot never commits after a newer one. Any failure or cancellation
-in a write or in load recovery trips `_guard_write`, which stops the application;
+in a write or in load recovery trips `_guard_write`, which stops the application
+(`stop_storage` then leaves a marker that makes `main()` exit non-zero);
 `check()` then refuses all work, since memory is already ahead of the database.
 Every write transaction first locks and checks the bot's `sector_owners` row
 (`_fence`); a store claims that row in `start()`, as the first statement of the
@@ -1023,7 +1024,10 @@ Invariants:
   choosing a caption. With no collector left, it is applied as a correction.
 - Recheck after waiting: code that read state before the lock compares
   `clear_epoch` afterwards (reactions, `accepted_epoch`, `Turn.clear_epoch`) or
-  rechecks `is_processed`.
+  rechecks `is_processed`. An ingesting turn that took over others decides that
+  takeover outside the lock; under the lock, if `separated_by_clear` holds, it
+  keeps its own message (post-clear input) but drops the inherited reply target
+  and engagement (`forget_takeover`) and decides for itself.
 
 Edit receipts. `_edit_version` records `at` (`edit_date` as a seconds-resolution
 UTC string), `sequence` (`update_id`) and `digest` (SHA-256 of text or caption and
@@ -1059,6 +1063,7 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_multiple_queued_edits_commit_with_the_winning_version`,
   `test_edit_arriving_during_ingestion_commit_is_not_lost`,
   `test_cancelled_photo_remains_retryable_after_waiting_reaction`.
+- Takeovers, edit restarts and album edits: `tests/test_restart_ordering.py`.
 - `/clear`, `_clear_inputs` or anything new that holds input outside the lock:
   `test_queued_clear_keeps_later_message_and_its_reaction`,
   `test_collecting_album_edit_after_queued_clear_has_its_own_receipt`,
@@ -1072,9 +1077,11 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
 - Store errors (never continue after a failed `persist()`):
   `test_concurrent_topics_and_failed_write`,
   `test_newer_process_fences_out_an_older_writer`,
-  `test_takeover_waits_for_an_in_flight_write`.
+  `test_takeover_waits_for_an_in_flight_write`, and in `tests/test_main.py`
+  `test_main_exits_non_zero_after_the_chat_store_stops_polling`.
 - Tables or migrations: `test_schema_module_matches_migrations`,
   `test_upgrade_from_first_revision_keeps_history`,
+  `test_concurrent_migrations_of_one_sqlite_file_both_succeed`,
   `test_erase_chat_leaves_nothing_of_that_chat_and_fences_the_running_bot`
   (a new binding kind or table must stay erasable by `sector-ai-erase-chat`).
 

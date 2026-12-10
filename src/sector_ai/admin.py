@@ -58,7 +58,8 @@ async def clear_cmd(update: Update, context: SectorContext, *, pending_before_cl
     if not context.accept_update(update):
         return
     context.clear_history(pending_before_clear=pending_before_clear)
-    context.chat_system_prompt = context.settings.system_prompts.default
+    # Follow the configured default rather than saving today's text into the topic.
+    context.conversation_data.pop("system_prompt", None)
     await persist(context)
     await update.message.reply_text("Cleared context and set the default system prompt.")
 
@@ -288,6 +289,7 @@ async def system_prompt_cmd(update: Update, context: SectorContext) -> None:
         await persist(context)
         await update.message.reply_text("Updated the system prompt.")
     else:
-        context.chat_system_prompt = context.settings.system_prompts.default
+        # Follow the configured default, including after it changes and the bot restarts.
+        context.conversation_data.pop("system_prompt", None)
         await persist(context)
         await update.message.reply_text("Reset the system prompt to default.")
