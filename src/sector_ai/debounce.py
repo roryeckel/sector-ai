@@ -38,17 +38,23 @@ class Turn:
     #: True once an answer is promised; False for explicit context-only turns.
     #: None lets the engagement decision consider the current message.
     engaged: bool | None = None
-    #: Why a takeover engaged it, checked under the lock (``settle_takeover``):
-    #: its caller asked for an answer or it was settled under the lock ...
+    #: Its caller asked for an answer, whatever its messages say.
     owns_engagement: bool = False
-    #: ... these messages of its own (an album's) are addressed to the bot,
-    #: recorded at the takeover and when it stores them; a turn that took it
-    #: over owes them an answer ...
+    #: The clear_epoch in which it saved its input to history; None if it never
+    #: did (cancelled, or retired before it could). Unsaved input owes nothing.
+    saved_epoch: int | None = None
+    #: Its saved messages, as last edited, that mention or reply to the bot
+    #: (any caption of an album). Never recorded for context-only turns.
     addressed_ids: set[int] = field(default_factory=set, repr=False)
-    #: ... or the engagement decision judged this message relevant, on the
-    #: history of this clear_epoch. A same-sender match rests on the turn it took over.
-    decided_on: int | None = None
+    #: A decision that it is relevant, its takeover's or its own under the
+    #: lock: the clear_epoch of the history it read (-1 if it read both sides
+    #: of a /clear), the message it judged, and how many edits the turn had
+    #: then. Edited since, it no longer counts.
     decided_epoch: int | None = None
+    decided_on: int | None = None
+    decided_edits: int = 0
+    #: Changed edits of its input, before it saved it or after, until answered.
+    edit_count: int = 0
     #: Its message IDs whose input a /clear retired.
     retired_ids: set[int] = field(default_factory=set, repr=False)
     #: The turn started a Telegram write or a tool; it can no longer be cancelled.
@@ -63,8 +69,8 @@ class Turn:
     ingests: bool = True
     #: Most recent applied update for an edit replacement waiting to run.
     latest_edit: object | None = field(default=None, repr=False)
-    #: An album's caption-bearing item, in its latest version: what it is
-    #: judged by and replies to, whichever member's edit restarts it.
+    #: An album, as one message (``AlbumMessage``) in its latest version: what
+    #: it is judged by and replies to, whichever member's edit restarts it.
     filed_update: object | None = field(default=None, repr=False)
     clear_epoch: int = 0
     task: asyncio.Task | None = field(default=None, repr=False)
@@ -93,6 +99,36 @@ class Turn:
 
     def replied_itself(self) -> bool:
         return self.reply_target is not None and self.reply_target_owner is self
+
+
+def message_text(message) -> str:
+    text = getattr(message, "text", None) or getattr(message, "caption", None) or ""
+    return text if isinstance(text, str) else ""
+
+
+class AlbumMessage:
+    """An album as one message: its caption-bearing item, with every caption.
+
+    Everything else is read from the caption-bearing item (``primary``). The
+    reply is its reply, else the first among the other items. Judging,
+    storing and answering an album all go through this view, so every caption
+    counts and the model sees them all.
+    """
+
+    def __init__(self, primary, members):
+        self._primary = primary
+        self.album_messages = list(members)
+        self.caption = "\n".join(text for member in self.album_messages if (text := message_text(member)).strip())
+        self.text = None
+        self.reply_to_message = getattr(primary, "reply_to_message", None) or next(
+            (reply for member in self.album_messages if (reply := getattr(member, "reply_to_message", None))),
+            None,
+        )
+
+    def __getattr__(self, name):
+        if name.startswith("__") or name == "_primary":
+            raise AttributeError(name)
+        return getattr(self._primary, name)
 
 
 def _sender_id(message) -> int | None:
@@ -141,7 +177,12 @@ async def addressed_to_bot(update, context) -> bool:
 
 
 def mentions_bot(message, context, username: str | None) -> bool:
-    """``addressed_to_bot`` without awaiting; ``username`` is needed while autoreply is on."""
+    """``addressed_to_bot`` without awaiting; ``username`` is needed while autoreply is on.
+
+    An album is addressed by any of its items.
+    """
+    if isinstance(message, AlbumMessage):
+        return any(mentions_bot(member, context, username) for member in message.album_messages)
     reply = getattr(message, "reply_to_message", None)
     if reply and getattr(getattr(reply, "from_user", None), "id", None) == context.bot.id:
         return True
@@ -198,12 +239,12 @@ def register(update, context, *, photos=None, restarts: int = 0, edited: bool = 
     return turn
 
 
-async def take_over(update, context, turn: Turn, members=()) -> bool:
+async def take_over(update, context, turn: Turn) -> bool:
     """Supersede older unanswered turns if this message is relevant.
 
     Returns whether it did, in which case the turn answers without deciding
-    again, unless a /clear retired what it took over (``settle_takeover``).
-    ``members`` are an album's messages, ``update`` among them.
+    again, unless a /clear touched the takeover (``settle_takeover``). An
+    album's ``update`` is the album as one message (``AlbumMessage``).
     """
     limit = context.settings.debounce_max_restarts
     if turn.superseded:
@@ -213,17 +254,12 @@ async def take_over(update, context, turn: Turn, members=()) -> bool:
     if limit <= 0 or not targets or max(item.restarts for item in targets) >= limit:
         return False
     epoch = context.conversation_data.get("clear_epoch", 0)
+    edits = turn.edit_count
     try:
         # A /clear can run while the decision waits; what counts is the
         # history it read.
         with context.history_reads() as epochs:
             reason = await _relevance(update, context, targets)
-        addressed = set()
-        if reason == "addressed":
-            # Each addressed member counts: a /clear may retire some of an album.
-            for member in members or (update,):
-                if await addressed_to_bot(member, context):
-                    addressed.add(member.effective_message.message_id)
     except Exception as error:
         logger.warning("Debounce relevance check failed: %s", error)
         return False
@@ -234,11 +270,11 @@ async def take_over(update, context, turn: Turn, members=()) -> bool:
     if not targets:
         return False
     supersede(targets)
-    turn.addressed_ids |= addressed
     if reason == "decided":
         # History read on both sides of a /clear decides nothing.
-        turn.decided_epoch = None if len(epochs) > 1 else next(iter(epochs), epoch)
+        turn.decided_epoch = -1 if len(epochs) > 1 else next(iter(epochs), epoch)
         turn.decided_on = getattr(update.effective_message, "message_id", None)
+        turn.decided_edits = edits
     turn.replaced.extend(targets)
     turn.restarts = max(turn.restarts, *(item.restarts + 1 for item in targets))
     logger.info(
@@ -287,52 +323,65 @@ def survivors(turn: Turn, epoch: int):
             yield from survivors(item, epoch)
 
 
-def touched_by_clear(turn: Turn, epoch: int) -> bool:
-    """Whether a /clear ran since this turn registered, or retired anything it took over."""
+def inherit_reply_target(turn: Turn, epoch: int) -> None:
+    """A takeover's reply target: the latest one a surviving turn's own message replied to.
 
-    def lineage(item):
-        for taken in item.replaced:
-            yield taken
-            yield from lineage(taken)
-
-    return turn.clear_epoch != epoch or any(_retired(item, epoch) for item in lineage(turn))
-
-
-def keeps_engagement(turn: Turn, epoch: int) -> bool:
-    """Whether its engagement stands on the conversation as it is now; mirrors ``_relevance``.
-
-    Nothing from retired input counts, nor a decision that read history a
-    /clear has since erased or judged a message it retired. A message the
-    /clear kept that is addressed to the bot, here or anywhere in what this
-    turn took over, is owed an answer.
-    """
-    if _retired(turn, epoch) or not turn.engaged:
-        return False
-    if turn.owns_engagement:
-        return True
-    if turn.decided_epoch == epoch and turn.decided_on not in turn.retired_ids:
-        return True
-    if any(item.addressed_ids - item.retired_ids for item in (turn, *survivors(turn, epoch))):
-        return True
-    return turn.sender_id is not None and any(
-        item.sender_id == turn.sender_id and keeps_engagement(item, epoch) for item in turn.replaced
-    )
-
-
-def settle_takeover(turn: Turn, epoch: int) -> bool:
-    """Settle a takeover under the lock; return whether its engagement stands.
-
-    A takeover is decided outside the lock, possibly on turns or history a
-    queued /clear then retires. Here, every reset that arrived before this
-    message has run, and the turns it took over have stored their messages.
-    Its reply target is the latest one a surviving turn's own message replied
-    to; its engagement stands only for a reason that still holds. The caller
-    marks it owned once its own stored messages confirm that (``_run_turn``).
+    Under the lock, the turns it took over have stored their messages and
+    learned their own reply targets; nothing from retired input is kept.
     """
     replied = [item for item in survivors(turn, epoch) if item.replied_itself()]
     owner = max(replied, key=lambda item: item.sequence, default=None)
     turn.reply_target, turn.reply_target_owner = (owner.reply_target, owner) if owner else (None, None)
-    return keeps_engagement(turn, epoch)
+
+
+def _lineage(turn: Turn):
+    for item in turn.replaced:
+        yield item
+        yield from _lineage(item)
+
+
+def _touched_by_clear(turn: Turn, epoch: int) -> bool:
+    """Whether a /clear falls inside this takeover, or ran after one of its decisions.
+
+    The line falls inside it if a /clear retired any of its input, even part
+    of an album. A /clear that ran before every message of it, retiring
+    nothing it rests on, leaves it as it would be without the /clear.
+    """
+    return any(
+        item.retired_ids or _retired(item, epoch) or (item.decided_epoch is not None and item.decided_epoch != epoch)
+        for item in (turn, *_lineage(turn))
+    )
+
+
+def _owed(turn: Turn, epoch: int) -> bool:
+    """Whether this turn is owed an answer on the conversation as it is now, judged on what it saved.
+
+    Its caller asked for an answer; its message, as edited, mentions or
+    replies to the bot; or a decision (its takeover's, or its own under the
+    lock) judged it relevant on this history, with no edit of it since.
+    """
+    if turn.saved_epoch is None or _retired(turn, epoch):
+        return False
+    if turn.owns_engagement or turn.addressed_ids - turn.retired_ids:
+        return True
+    return (
+        turn.decided_epoch == epoch
+        and turn.decided_on not in turn.retired_ids
+        and turn.decided_edits == turn.edit_count
+    )
+
+
+def settle_takeover(turn: Turn, epoch: int) -> bool:
+    """Whether a takeover still answers, once it saved its own input; under the lock.
+
+    Without a /clear inside it, it answers as before. Otherwise combining stops
+    at the /clear: what the /clear retired is dropped, and the takeover answers
+    only if it or a turn it took over that the /clear kept is owed an answer.
+    Else it decides for itself, on the conversation it replies from.
+    """
+    if not _touched_by_clear(turn, epoch):
+        return True
+    return any(_owed(item, epoch) for item in (turn, *survivors(turn, epoch)))
 
 
 async def wait_for_earlier(context, turn: Turn) -> None:
@@ -380,6 +429,26 @@ def turn_for_message(context, message_id: int) -> Turn | None:
         if turn.live and message_id in turn.message_ids:
             return turn
     return None
+
+
+def saved_turns_for_message(context, message_id: int) -> list[Turn]:
+    """Turns that saved ``message_id`` and may still be owed an answer for it.
+
+    Registered turns and every turn in their lineage, superseded ones
+    included: a turn that takes one over owes what its messages say as
+    edited (``settle_takeover``). Context-only turns (``engaged`` False) owe nothing.
+    """
+    found = []
+    for turn in context.conversation_data.get(TURNS, []):
+        for item in (turn, *_lineage(turn)):
+            if (
+                item.saved_epoch is not None
+                and item.engaged is not False
+                and message_id in item.message_ids
+                and all(item is not other for other in found)
+            ):
+                found.append(item)
+    return found
 
 
 def unstored_turn_for_message(context, message_id: int) -> Turn | None:

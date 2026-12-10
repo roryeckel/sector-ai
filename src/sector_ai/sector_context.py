@@ -38,6 +38,7 @@ from .chat_metadata import (
     utc_timestamp,
 )
 from .debounce import TURNS, Turn, retire_lineage
+from .debounce import message_text as debounce_message_text
 from .documents import document_record, document_summary
 from .errors import UserFacingError
 from .generation import GenerationRequest
@@ -639,7 +640,11 @@ class SectorContext(CallbackContext):
         turn never ingests, so its derived records are marked failed with
         that reason instead of staying pending forever.
         """
-        text = message.text or getattr(message, "caption", None) or ""
+        if album and len(album) > 1:
+            # An album is one message with every caption, in order.
+            text = "\n".join(caption for item in album if (caption := debounce_message_text(item)).strip())
+        else:
+            text = message.text or getattr(message, "caption", None) or ""
         if not isinstance(text, str):
             text = ""
         if not images:
@@ -685,12 +690,7 @@ class SectorContext(CallbackContext):
             if len(parts) < 2 and not images and not audio_records and not document_records and not sticker_records:
                 return None
             text = parts[1] if len(parts) > 1 else ""
-        user = getattr(message, "from_user", None)
-        sender = actor_metadata(user)
-        if not sender:
-            sender = actor_metadata(getattr(message, "sender_chat", None))
-        name = sender.get("username") or f"user_{sender.get('id', 'unknown')}"
-        label = sender.get("username") or sender.get("display_name") or str(sender.get("id", "unknown"))
+        name, label = SectorContext._sender_names(message)
         additional_kwargs = {"telegram": message_metadata(message)}
         album_ids = [item.message_id for item in album or [] if type(getattr(item, "message_id", None)) is int]
         if len(album_ids) > 1:
@@ -698,6 +698,9 @@ class SectorContext(CallbackContext):
             # can be matched to this entry. Kept out of the "telegram" envelope:
             # it is internal routing, not something the model should read.
             additional_kwargs["album_message_ids"] = album_ids
+            if len(album_ids) == len(album):
+                # Each item's caption, so an edit of one keeps the others.
+                additional_kwargs["album_captions"] = [debounce_message_text(item) for item in album]
         if images:
             additional_kwargs["images"] = images
             # Until a turn that owns this message delivers a reply, the media
@@ -713,6 +716,32 @@ class SectorContext(CallbackContext):
             name=name,
             content=f"{label}: {text}" if text.strip() else f"{label}:",
             additional_kwargs=additional_kwargs,
+        )
+
+    @staticmethod
+    def _sender_names(message) -> tuple[str, str]:
+        """A message entry's name and the label its content starts with."""
+        sender = actor_metadata(getattr(message, "from_user", None))
+        if not sender:
+            sender = actor_metadata(getattr(message, "sender_chat", None))
+        name = sender.get("username") or f"user_{sender.get('id', 'unknown')}"
+        label = sender.get("username") or sender.get("display_name") or str(sender.get("id", "unknown"))
+        return name, label
+
+    def with_album_caption(self, entry, message):
+        """An album's entry with ``message``'s caption, as edited; every other caption stays."""
+        ids = entry.additional_kwargs.get("album_message_ids") or []
+        captions = list(entry.additional_kwargs.get("album_captions") or [])
+        if message.message_id not in ids or len(captions) != len(ids):
+            return entry  # Stored before every caption was kept.
+        captions[ids.index(message.message_id)] = debounce_message_text(message)
+        text = "\n".join(caption for caption in captions if caption.strip())
+        _, label = SectorContext._sender_names(message)
+        return entry.model_copy(
+            update={
+                "content": f"{label}: {text}" if text.strip() else f"{label}:",
+                "additional_kwargs": {**entry.additional_kwargs, "album_captions": captions},
+            }
         )
 
     def save_assistant_message(
@@ -1039,6 +1068,9 @@ class SectorContext(CallbackContext):
             "started_tool_call_ids",
             "interrupted_delivery",
             "ingested_messages",
+            # An album answered before the /clear is forgotten with it; a later
+            # photo of it is new conversation.
+            "album_expiries",
             "reaction_count_state",
             "deferred_poll_events",
             "turn_system_suffix",

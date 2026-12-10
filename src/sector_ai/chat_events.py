@@ -20,7 +20,15 @@ from .chat_metadata import (
     utc_now,
     utc_timestamp,
 )
-from .debounce import leave, register, supersede, turn_for_message, unstored_turn_for_message
+from .debounce import (
+    addressed_to_bot,
+    leave,
+    register,
+    saved_turns_for_message,
+    supersede,
+    turn_for_message,
+    unstored_turn_for_message,
+)
 from .documents import document_record, load_documents, message_document_records
 from .gifs import animation_record, load_animations
 from .history import scoped_control
@@ -242,6 +250,7 @@ def _queue_unstored_edit(update, context, version, waiting):
     message = update.effective_message
     if status == "changed":
         waiting.edits[message.message_id] = message
+        waiting.edit_count += 1
         logger.info("Edit of message %s will be stored before its turn answers", message.message_id)
     waiting.edit_versions[message.message_id] = version
     waiting.edit_updates.append(update)
@@ -335,7 +344,11 @@ async def handle_edited_message(update, context):
         # restarted turn, its answer also covers what that turn took over.
         replacement.message_ids |= turn.message_ids
         replacement.replaced = [turn]
-        replacement.filed_update = turn.filed_update
+        # What the restarted turn saved and decided; the edit below updates it.
+        replacement.filed_update, replacement.saved_epoch = turn.filed_update, turn.saved_epoch
+        replacement.addressed_ids = set(turn.addressed_ids)
+        replacement.decided_epoch, replacement.decided_on = turn.decided_epoch, turn.decided_on
+        replacement.decided_edits, replacement.edit_count = turn.decided_edits, turn.edit_count
     logger.info("Edit of message %s restarted its unanswered turn", message_id)
     try:
         applied = await _apply_bound_edit(update, context, version, replacement=replacement)
@@ -399,11 +412,19 @@ async def _apply_bound_edit(update, context, version, *, replacement=None):
         async with changing(context):
             applied = await _apply_edit(update, context, version)
             if applied and replacement is not None:
+                from .agent import album_with_edit
+
                 replacement.latest_edit = update
-                filed = replacement.filed_update
-                if filed is not None and filed.effective_message.message_id == message_id:
-                    # The edit is of the album's caption-bearing item itself.
-                    replacement.filed_update = update
+                if replacement.filed_update is not None:
+                    replacement.filed_update = album_with_edit(replacement.filed_update, update.effective_message)
+            if applied and (holders := saved_turns_for_message(context, message_id)):
+                # A saved message counts only in its edited form, for every
+                # unanswered turn that holds it: a decision on an earlier
+                # version no longer counts (debounce.settle_takeover).
+                addressed = await addressed_to_bot(update, context)
+                for holder in holders:
+                    holder.edit_count += 1
+                    (holder.addressed_ids.add if addressed else holder.addressed_ids.discard)(message_id)
             return applied
     finally:
         if done is not None:
@@ -467,13 +488,15 @@ async def _apply_edit(update, context, version) -> bool:
         if images != stored_images:
             event["photo_replaced"] = True
         if original.get("message_id") != message_id:
-            # Another item of an album: the entry holds the album's caption, so
-            # keep it; the edit event below carries this item's new text.
+            # Another item of an album: the entry holds every caption, so only
+            # this item's changes; the edit event below says what changed.
             event["album_message_id"] = original.get("message_id")
+            updated = context.with_album_caption(item, message)
             if images != stored_images:
-                context.chat_message_history[index] = item.model_copy(
-                    update={"additional_kwargs": {**item.additional_kwargs, "images": images}}
+                updated = updated.model_copy(
+                    update={"additional_kwargs": {**updated.additional_kwargs, "images": images}}
                 )
+            context.chat_message_history[index] = updated
             break
         event["previous_excerpt"] = item.content[:600]
         stored_documents = message_document_records(item)
@@ -511,6 +534,10 @@ async def _apply_edit(update, context, version) -> bool:
             )
         if album_ids:
             replacement.additional_kwargs["album_message_ids"] = album_ids
+            if "album_captions" in item.additional_kwargs:
+                # Rebuilt from this item alone: put back every other caption.
+                replacement.additional_kwargs["album_captions"] = item.additional_kwargs["album_captions"]
+                replacement = context.with_album_caption(replacement, message)
         context.chat_message_history[index] = replacement
         break
     event["original_in_recent_history"] = found

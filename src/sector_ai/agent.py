@@ -149,22 +149,18 @@ async def run_agent(
         if ingest:
             cleanup.enter_context(context.pending_message_routes(album_updates or [update], turn=turn))
         if turn is not None and can_restart:
-            candidate, members = update, ()
+            candidate = update
             if album_updates:
                 remaining = [member for member in album_updates if not context.is_processed(member)]
                 if not remaining:
                     return
+                # The album as one message, with every caption.
                 candidate = _album_primary(remaining, turn.edits)
-                members = [_edited_update(member, turn.edits) for member in remaining]
             # A silent straggler never takes over. An edit replacement also
             # keeps its place: it inherits or decides engagement on the corrected input.
             # The caller's engage stays as it was: _run_turn answers on the
-            # takeover unless a /clear retired what its engagement rests on.
-            if (
-                turn.ingests
-                and engage is not False
-                and await debounce_turns.take_over(candidate, context, turn, members)
-            ):
+            # takeover unless a /clear touched it (debounce.settle_takeover).
+            if turn.ingests and engage is not False and await debounce_turns.take_over(candidate, context, turn):
                 turn.engaged = True
             await debounce_turns.wait_for_earlier(context, turn)
         await _run_turn(
@@ -223,23 +219,16 @@ async def _run_turn(
 ) -> None:
     async with _changing_turn(context, turn):
         epoch = context.conversation_data.get("clear_epoch", 0)
-        requested, settled = engage, False
-        if turn is not None and turn.ingests and turn.replaced:
-            settled = debounce_turns.settle_takeover(turn, epoch)
-            if settled:
-                engage = True
-            else:
-                # Its engagement rested on input a /clear retired, or on history
-                # it erased. This message arrived after that /clear (or it is
-                # retired too), so it is kept and decides for itself.
-                turn.engaged = True if force else engage
+        took_over = turn is not None and turn.ingests and bool(turn.replaced)
+        if took_over:
+            debounce_turns.inherit_reply_target(turn, epoch)
         if turn is not None and not turn.ingests:
             if turn.clear_epoch != epoch:
                 return  # /clear ran before the replacement could answer the edit.
             # No accepted correction can slip between choosing the winning
             # update and marking it stored: both run under this lock, without awaiting.
-            # An album is judged by its caption-bearing item, whichever member
-            # was edited.
+            # An album is judged as one message, with every caption as edited,
+            # whichever member was edited.
             update = turn.filed_update or turn.latest_edit or update
             debounce_turns.mark_stored(turn)
         if album_updates:
@@ -335,7 +324,7 @@ async def _run_turn(
                 # Read after the last download. An edit may have moved the
                 # album's only caption to a different photo while it waited.
                 update = _album_primary(album_updates, edits) if album_updates else _edited_update(update, edits)
-                if turn is not None and album_updates:
+                if turn is not None and isinstance(update.effective_message, debounce_turns.AlbumMessage):
                     turn.filed_update = update
             message = update.effective_message
             reply = getattr(message, "reply_to_message", None)
@@ -404,19 +393,12 @@ async def _run_turn(
                     context.accept_update(member)
                 accept_queued_edits(context, turn, album_updates)
                 if turn is not None:
-                    # What it stored decides its own messages' mentions, not the
-                    # versions its takeover saw. Only the stored text counts: an
-                    # album is filed under its caption-bearing item. A turn that
-                    # takes this one over owes it an answer (debounce.settle_takeover),
-                    # never for context its caller ruled out answering.
-                    stored = album_updates or [original_update]
-                    turn.addressed_ids -= {getattr(member.effective_message, "message_id", None) for member in stored}
-                    if (
-                        engage is not False
-                        and type(getattr(message, "message_id", None)) is int
-                        and debounce_turns.mentions_bot(message, context, username)
-                    ):
-                        turn.addressed_ids.add(message.message_id)
+                    turn.saved_epoch = epoch
+                    if engage is not False:
+                        # What it saved, as edited, is what a turn that takes
+                        # this one over owes an answer to (debounce.settle_takeover);
+                        # never context its caller ruled out answering.
+                        turn.addressed_ids = _addressed_ids(message, context, username)
             if turn is None or turn.ingests:
                 # An edit replacement's input was already committed by its
                 # edit handler; it only needs to run the graph on that input.
@@ -432,8 +414,13 @@ async def _run_turn(
                 if turn.superseded:
                     return {"engage": False}
                 if result:
-                    # Decided under the lock, on the current conversation.
-                    turn.engaged = turn.owns_engagement = True
+                    # Decided under the lock, on the current conversation and
+                    # this version of the message; an edit since undoes it for
+                    # a turn that takes this one over (debounce.settle_takeover).
+                    turn.engaged = True
+                    turn.decided_epoch = epoch
+                    turn.decided_on = getattr(update.effective_message, "message_id", None)
+                    turn.decided_edits = turn.edit_count
             if result and reply_target is not None:
                 # Only an answering turn may give the reply target priority in
                 # the image cap; a silent turn must not evict its own incoming
@@ -886,14 +873,16 @@ async def _run_turn(
         # Ingest runs outside the cancellable graph task: a turn superseded by a
         # newer message still leaves its own message in history.
         await ingest_message()
-        if settled:
-            if debounce_turns.touched_by_clear(turn, epoch) and not debounce_turns.keeps_engagement(turn, epoch):
-                # A mention of its own kept it across a /clear, but what it
-                # stored no longer makes it (an edit withdrew it). It decides
-                # for itself, on the stored version.
-                engage = turn.engaged = True if force else requested
+        if took_over:
+            # Settled once its own input is saved, as edited.
+            if debounce_turns.settle_takeover(turn, epoch):
+                # Not owned: a turn that takes this one over judges the same
+                # reasons again, as they stand then.
+                engage = turn.engaged = True
             else:
-                turn.owns_engagement = True
+                # A /clear stopped the combining: it decides for itself, on the
+                # conversation it replies from.
+                turn.engaged = True if force else engage
 
         builder = StateGraph(AgentState)
         builder.add_node("should_respond", engagement_node)
@@ -1042,8 +1031,34 @@ def _edited_update(update, edits):
 
 
 def _album_primary(updates, edits):
+    """The album as one message, each item as edited: its caption-bearing item with every caption."""
     latest = [_edited_update(item, edits) for item in updates]
-    return next((item for item in latest if item.effective_message.caption), latest[0])
+    primary = next((item for item in latest if item.effective_message.caption), latest[0])
+    if len(latest) < 2:
+        return primary
+    return _WithMessage(
+        primary, debounce_turns.AlbumMessage(primary.effective_message, [item.effective_message for item in latest])
+    )
+
+
+def album_with_edit(update, message):
+    """An album update with ``message``, an edit of one of its items, in place of that item."""
+    album = update.effective_message
+    if not isinstance(album, debounce_turns.AlbumMessage):
+        return update
+    members = [message if item.message_id == message.message_id else item for item in album.album_messages]
+    primary = next((item for item in members if item.caption), members[0])
+    return _WithMessage(update, debounce_turns.AlbumMessage(primary, members))
+
+
+def _addressed_ids(message, context, username) -> set[int]:
+    """Its saved messages (each item of an album, as edited) that mention or reply to the bot."""
+    items = message.album_messages if isinstance(message, debounce_turns.AlbumMessage) else [message]
+    return {
+        item.message_id
+        for item in items
+        if type(getattr(item, "message_id", None)) is int and debounce_turns.mentions_bot(item, context, username)
+    }
 
 
 async def _load_turn_media(settings, edits, messages, *, album=False):

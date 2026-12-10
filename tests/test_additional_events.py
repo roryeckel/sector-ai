@@ -554,7 +554,8 @@ async def test_reaction_to_an_album_sibling_reaches_the_album_entry(make_context
     event = event_payload(context.chat_message_history[-1])
     assert event["target"]["in_recent_history"] is True
     assert event["target"]["album_message_id"] == 10
-    assert event["target"]["excerpt"] == "alice: first"
+    # The album's entry holds every caption.
+    assert event["target"]["excerpt"] == "alice: first\nsecond"
 
 
 async def test_reaction_to_a_bot_message_uses_the_sent_route(make_context):

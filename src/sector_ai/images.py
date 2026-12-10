@@ -737,16 +737,23 @@ async def handle_photo(update, context) -> None:
         return
 
     flushed = context.bot_data.setdefault("flushed_albums", {})
+    # The clear_epoch each flushed album saved its photos in.
+    saved_in = context.bot_data.setdefault("flushed_album_epochs", {})
     for stale in [item for item, at in flushed.items() if loop.time() - at > ALBUM_STRAGGLER_WINDOW]:
         del flushed[stale]
+        saved_in.pop(stale, None)
     expiries = context.conversation_data.get("album_expiries", {})
     now = time()
     for expired in [name for name, end in expiries.items() if end <= now]:
         del expiries[expired]
-    if key in flushed or group in expiries:
+    epoch = context.conversation_data.get("clear_epoch", 0)
+    answered = (key in flushed and saved_in.get(key, epoch) == epoch) or group in expiries
+    if answered and not context.conversation_data.get("pending_history_resets"):
         # The album was already answered; a late photo is context, not a new
         # question. Register its turn now; re-entering topic admission would
         # let a queued reaction pass before the message has a pending route.
+        # A /clear since, or queued, puts the album before the line: the photo
+        # is new conversation.
         logger.info("A photo arrived after its album was answered; storing it as context")
         await run_agent(update, context, photos=[message], engage=False, debounce=True, topic_bound=True)
         return
@@ -794,5 +801,12 @@ async def handle_photo(update, context) -> None:
                 pending.pop(key, None)
                 if turn is not None:
                     debounce.leave(context, turn)
+            if turn.saved_epoch is None:
+                # Nothing of it was saved (a /clear retired it, or it was
+                # cancelled): it counts for nothing, and a later photo of it
+                # starts its own album.
+                flushed.pop(key, None)
+            else:
+                saved_in[key] = turn.saved_epoch
 
     context.application.create_task(flush(), update=update)

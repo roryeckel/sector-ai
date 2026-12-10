@@ -269,9 +269,9 @@ dispatch. Live-location updates, which Telegram sends as a stream of edits, are
 not edits of anything said and are ignored, as is any textless edit of a message
 that was never stored. A caption edit keeps the photos already stored with the
 message; a photo the edit replaced is downloaded again and the event says so. An
-edit of any item of an album matches the album's entry; editing an item other
-than the one holding the caption leaves the entry as is and the event carries
-the item's new text. If the original is retained, its current text/caption is replaced and
+edit of any item of an album matches the album's entry, which holds every
+item's caption: the edit replaces that item's caption there, and the event
+carries the item's new text. If the original is retained, its current text/caption is replaced and
 a correction event records its ID, edit time and bounded before/after excerpts.
 If the original has been compacted or was never seen, the event records the
 available updated content without pretending the original is known. Stale edits
@@ -403,6 +403,32 @@ bypass this model decision as before.
 
 ### Debouncing
 
+A newer message can *combine* with an unanswered turn: it supersedes the turn,
+and one reply covers both (a debounce takeover, described below). Around
+`/clear` and albums, combining follows these rules:
+
+1. `/clear` is a line in time. Everything sent before it is forgotten,
+   including messages still waiting for a reply. Everything sent after it, even
+   while the `/clear` waits its turn, is new conversation.
+2. Combining never crosses the line. If a `/clear` falls between two messages,
+   the earlier one is dropped and the later one is handled on its own, keeping
+   nothing from it: not its photo, not the bot's obligation to answer it.
+3. Without a `/clear`, nothing changes. Combining works exactly as it does
+   without one.
+4. Decisions use the conversation the bot replies from. If a `/clear` happened
+   after the bot decided whether to reply, it decides again.
+5. Edits and cancellations. A message edited before the bot replies counts only
+   in its edited form. A message that was cancelled or never saved counts for
+   nothing.
+6. An album is one message with all its captions. Every caption is saved in
+   history, and a mention of the bot in any caption addresses the bot (the
+   model sees all captions).
+7. Post-clear messages to the bot always get answered. A message after the
+   `/clear` that mentions or replies to the bot always gets a reply, combined
+   with later messages where possible.
+
+The mechanics:
+
 Every update is handled concurrently, so a command, event or poll vote waiting
 on one conversation's lock never stalls other chats. Each turn still holds the
 conversation lock, as do commands, controls and events. A turn is *committed* from
@@ -413,7 +439,7 @@ take it over:
 
 - A message arriving while an older turn is uncommitted (running, or waiting
   for the lock) is checked for relevance. It is relevant if it replies to or
-  @mentions the bot, comes from the same sender as an older turn that has
+  @mentions the bot (an album, on any item), comes from the same sender as an older turn that has
   already decided to answer, or the normal engagement decision says to respond.
   That decision reads history plus the new message, without writing to history.
 - If it is relevant and the older turns are still uncommitted, they are
@@ -429,6 +455,17 @@ take it over:
   decides on and answers the edited text, with no separate edit event.
 - Otherwise, including any message after the bot has replied or acted, the new
   message waits and runs as its own turn, with its own engagement decision.
+- A takeover is decided outside the lock, and is settled under it once the new
+  turn has saved its own message. If a `/clear` falls inside the takeover (it
+  retired a message the takeover covers) or ran after one of its relevance
+  decisions read the history, combining stops at the `/clear` (rules 2 and 4):
+  nothing it retired counts, and the turn answers only if a message the
+  `/clear` kept is still owed an answer, judged on what was saved, as edited
+  (rule 5): it mentions or replies to the bot, the bot decided on the current
+  conversation to answer it and it has not been edited since, or its caller
+  asked for an answer. Otherwise the turn
+  makes its own decision. A `/clear` that retired nothing the takeover rests on
+  changes nothing (rule 3).
 
 A turn only supersedes turns that arrived before it. Every turn waits until all
 earlier turns have stored their messages before it takes the lock, whether or
@@ -486,19 +523,28 @@ stalling the chat.
 
 Album items arrive as separate updates. The first one starts a
 `SECTOR_AI_ALBUM_WAIT` timer that restarts with each new item, and the album is
-answered as one message holding every photo, with the caption-bearing item as
-the reply target. Engagement judges the caption-bearing item, the only caption
-the album's history entry keeps; a mention in another item's caption does not
-address the bot. An edit of any item restarts an album answer that has not been
-sent yet; the restarted answer is still judged by, and replies to, the
-caption-bearing item, in its latest edited form. The wait is capped at 10 seconds after the first photo, or at
+answered as one message holding every photo and every caption (rule 6 under
+[Debouncing](#debouncing)), with the first caption-bearing item as the reply
+target. The album's history entry keeps all captions, in message order, one per
+line; engagement and the model see them all. A mention of the bot in any item's
+caption, or any item's reply to the bot, addresses the album; a reply on another
+item also brings the replied-to media into the answer, as it does for one
+message (if items reply to different messages, the first caption-bearing
+item's reply counts, else the first reply among the other items). An
+edit of any item restarts an album answer that has not been sent yet; the
+restarted answer is judged on all captions as edited, and replies to the first
+caption-bearing item, which an edit can change. The wait is capped at 10 seconds after the first photo, or at
 the configured wait if that is longer (up to its 30-second maximum): while the
 album waits, later turns in the chat queue behind it. The album claims its place
 in arrival order when its first photo arrives, so a text sent right after it is
 stored after the album and answers both. A photo that arrives after its album
 was answered is stored as context without starting another turn, in arrival
 order like any other message, and a mention in its caption is not answered. A
-redelivered album item is stored once.
+`/clear` puts the answered album before the line (rule 1): a photo of it that
+arrives after the `/clear`, or while one is queued, is new conversation and
+starts an album of its own. So does a photo of an album that saved nothing,
+because it was cancelled (a cancelled download, say) or a `/clear` retired all
+of it. A redelivered album item is stored once.
 
 Image tokens are estimated as `ceil(w/p) * ceil(h/p) + 4` with
 `p = SECTOR_AI_IMAGE_PATCH_PX`, so compaction triggers on time. The exact
@@ -1096,38 +1142,56 @@ Invariants:
   choosing a caption. With no collector left, it is applied as a correction.
 - Recheck after waiting: code that read state before the lock compares
   `clear_epoch` afterwards (reactions, `accepted_epoch`, `Turn.clear_epoch`) or
-  rechecks `is_processed`. An ingesting turn that took over others decides that
-  takeover outside the lock and records why it engaged: its messages addressed to
-  the bot (`addressed_ids`, recorded at a takeover judged "addressed" and
-  replaced for the turn's own messages by what it stores: only the stored
-  caption-bearing item counts, and nothing for a turn whose caller ruled out
-  answering, such as a context-only straggler), the engagement
-  decision judged a message relevant (`decided_on`, with `decided_epoch`: the
-  `clear_epoch` of the history that decision actually read, collected by
-  `SectorContext.history_reads`; it counts only if both survive the `/clear`, and
-  a decision that read history on both sides of a `/clear` is stale), the same
-  sender's engaged turn (resting on that turn), or its caller required an answer
-  (`owns_engagement`). Engagement also stands if any message the `/clear` kept and
-  that is addressed to the bot is in the surviving lineage (past retired turns
-  too): the turn that took it over owes it an answer. A takeover kept at
-  settlement is checked again after the turn stores its messages if a `/clear`
-  touched it (`touched_by_clear`): if what it stored no longer keeps it (an edit
-  withdrew the mention), it decides for itself. Only then is its engagement
-  marked owned. An album's edit restart carries `filed_update`, its
-  caption-bearing item in its latest version; an applied edit of that item
-  replaces it. `clear_history` records the
+  rechecks `is_processed`. A takeover (rules 1 to 7 under
+  [Debouncing](#debouncing)) is decided outside the lock and settled once, under
+  it, after the new turn has saved its own input: `settle_takeover`, called in
+  `_run_turn` right after `ingest_message`. A relevance decision, a "decided"
+  takeover's or the turn's own engagement decision under the lock, records the
+  message it judged (`decided_on`), the `clear_epoch` of the history the decision
+  actually read (`decided_epoch`; for a takeover, collected by
+  `SectorContext.history_reads`, -1 if it read both sides of a `/clear`) and the
+  turn's `edit_count` at the time (`decided_edits`). Every changed edit of the
+  turn's input until it answers increments `edit_count`: one queued before
+  storage, or one applied to a saved message (`saved_turns_for_message` finds each
+  registered turn, or turn in a registered turn's lineage, that saved it).
+  Ingestion records the epoch it saved in (`saved_epoch`) and, unless the caller
+  ruled out answering (a context-only straggler), `addressed_ids`: the saved
+  messages, as edited, that mention or reply to the bot, every album item
+  included (`_addressed_ids`); an edit applied after storage updates them on
+  each turn that saved the message. Settlement first asks whether a `/clear` touched
+  the takeover (`_touched_by_clear`): it retired input of the turn or of any turn
+  in its lineage (`retired_ids`, even one album item), or a decision in the
+  lineage read another epoch's history. If not, the takeover answers as it would
+  without the `/clear` (rule 3). If so, it answers only if the turn or a turn in
+  its surviving lineage is owed an answer (`_owed`): that turn saved its input
+  and is not retired, and either its caller required an answer
+  (`owns_engagement`), or a saved message of it that the `/clear` kept is
+  addressed to the bot, or a decision judged it on this epoch's history, on a
+  message the `/clear` kept, with no edit since. Otherwise the turn decides for
+  itself (rules 2, 4, 5 and 7). A same-sender takeover has no reason of its own:
+  it stands on what it took over. Settling marks nothing as owned: a turn that
+  later takes this one over judges the same reasons again, as they stand then. An
+  edit restart carries what the turn it restarts saved and decided: `saved_epoch`,
+  `addressed_ids`, the decision fields with `edit_count`, and for an album
+  `filed_update` (the album as one `AlbumMessage`, in its latest version: an
+  applied edit of any item replaces that item). `clear_history` records the
   message IDs it retires on each turn (`retired_ids`) and retires every finished
   turn a retired turn took over (`retire_lineage`); a turn is retired only when
-  all its IDs are. Under the lock, `settle_takeover` always rechecks the reason:
-  nothing from a retired turn counts, and a history-based decision stands only
-  if no `/clear` ran since. If nothing stands, the turn decides for itself. The
-  reply target is rebuilt there from the latest surviving turn whose own message
+  all its IDs are. The reply target is rebuilt under the lock, before ingestion
+  (`inherit_reply_target`), from the latest surviving turn whose own message
   replied to media. The survivor walk continues past turns retired with their
   input (an album may keep collecting after the `/clear`) but stops at an edit
   restart retired by epoch. Answered media cover the whole surviving lineage; an
   edit restart's lineage is the turn it restarted. An album turn narrows
   `message_ids` to the members it ingests, so a member the reset retired cannot
   reach its answer or an edit restart of it.
+- An album straggler is judged by the epoch its album saved in. `flushed_albums`
+  remembers a flushed album for the straggler window, and `flushed_album_epochs`
+  the `clear_epoch` it saved its photos in. A late photo is context only if its
+  album saved in the current epoch (or is still being stored) and no reset is
+  pending. A flush that saved nothing (cancelled, or emptied by a `/clear`)
+  forgets its album in its `finally`, and `clear_history` drops the persisted
+  windows (`album_expiries`), so a later photo starts an album of its own.
 
 Edit receipts. `_edit_version` records `at` (`edit_date` as a seconds-resolution
 UTC string), `sequence` (`update_id`) and `digest` (SHA-256 of text or caption and
@@ -1181,26 +1245,47 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_edit_without_its_own_edit_date_sets_no_labels`,
   `test_a_single_chat_label_marker_from_before_orders_every_field` and
   `test_click_waiting_behind_an_answer_runs_once_when_redelivered_after_a_restart`.
-- Takeovers, edit restarts and album edits: `tests/test_restart_ordering.py`,
-  in particular `test_takeover_keeps_engagement_owed_to_input_after_the_clear`,
-  `test_takeover_after_a_clear_queued_before_all_of_it_loses_nothing`,
-  `test_takeover_decided_on_cleared_history_decides_again`,
+- The combining rules under [Debouncing](#debouncing), in
+  `tests/test_restart_ordering.py`:
+  - Rule 1 (`/clear` is a line): `test_takeover_inherits_nothing_across_a_queued_clear`,
+    `test_late_photo_of_an_album_answered_before_a_clear_is_new_conversation`,
+    `test_album_emptied_by_a_clear_lets_a_later_photo_start_its_own_turn`.
+  - Rule 2 (no combining across it):
+    `test_album_straddling_clear_keeps_only_engagement_its_kept_member_earned`,
+    `test_takeover_through_a_retired_turn_reaches_nothing_from_before_the_clear`,
+    `test_album_member_retired_by_clear_cannot_restart_the_survivors_answer`.
+  - Rule 3 (nothing changes without one):
+    `test_takeover_after_a_clear_queued_before_all_of_it_loses_nothing`,
+    `test_takeover_is_unchanged_by_a_clear_that_retires_nothing_it_rests_on`,
+    `test_late_photo_of_an_answered_album_stays_context_without_a_clear`.
+  - Rule 4 (decisions are redone): `test_takeover_decided_on_cleared_history_decides_again`,
+    `test_takeover_decision_that_read_the_cleared_history_stands`,
+    `test_takeover_decision_that_read_history_on_both_sides_of_a_clear_decides_again`,
+    `test_album_decision_stands_only_if_the_caption_it_judged_was_kept`.
+  - Rule 5 (edited form; cancelled counts for nothing):
+    `test_mention_withdrawn_before_storage_cannot_outlive_a_clear`,
+    `test_edit_of_a_saved_superseded_message_counts_in_its_edited_form`,
+    `test_album_decision_is_redone_when_an_edit_moves_its_caption`,
+    `test_cancelled_album_owes_nothing_after_a_clear`,
+    `test_album_retried_after_a_cancelled_download_is_answered`.
+  - Rule 6 (an album is one message with all its captions):
+    `test_album_is_addressed_by_any_of_its_captions`,
+    `test_album_decision_sees_every_caption`,
+    `test_album_mentioning_the_bot_on_a_later_caption_takes_over`,
+    `test_album_reply_to_the_bot_on_a_later_item_addresses_it_and_brings_the_target`,
+    `test_album_edit_restart_judges_the_album_by_all_its_captions`, and in
+    `tests/test_images.py` `test_editing_a_later_album_photo_matches_the_album`.
+  - Rule 7 (a post-clear message to the bot is answered):
+    `test_takeover_keeps_engagement_owed_to_input_after_the_clear`,
+    `test_album_owes_an_answer_to_a_kept_caption_mention_whatever_its_takeover_judged`,
+    `test_superseded_collecting_album_owes_an_answer_to_a_caption_mention_after_the_clear`,
+    `test_follow_up_answers_an_album_addressed_on_a_later_caption_after_a_clear`.
+- Other takeover, edit restart and album edit mechanics, in the same file:
   `test_follow_up_keeps_engagement_decided_on_the_cleared_history`,
   `test_follow_up_answers_about_the_media_its_question_replied_to`,
-  `test_album_straddling_clear_keeps_only_engagement_its_kept_member_earned`,
-  `test_album_member_retired_by_clear_cannot_restart_the_survivors_answer`,
-  `test_takeover_decision_that_read_the_cleared_history_stands`,
-  `test_takeover_decision_that_read_history_on_both_sides_of_a_clear_decides_again`,
   `test_edit_restart_answer_covers_what_its_turn_took_over`,
   `test_retired_middle_turn_does_not_hide_an_album_member_kept_after_the_clear`,
-  `test_takeover_through_a_retired_turn_reaches_nothing_from_before_the_clear`,
-  `test_album_decision_stands_only_if_the_caption_it_judged_was_kept`,
-  `test_album_owes_an_answer_to_a_kept_caption_mention_whatever_its_takeover_judged` and
-  `test_superseded_collecting_album_owes_an_answer_to_a_caption_mention_after_the_clear`,
-  `test_context_only_straggler_cannot_cause_a_reply_after_a_clear`,
-  `test_mention_withdrawn_before_storage_cannot_outlive_a_clear`,
-  `test_album_is_judged_by_its_caption_bearing_item` and
-  `test_album_edit_restart_is_judged_by_its_caption_bearing_item`.
+  `test_album_answer_restarted_by_a_member_edit_owns_sibling_edits`.
 - `/clear`, `_clear_inputs` or anything new that holds input outside the lock:
   `test_queued_clear_keeps_later_message_and_its_reaction`,
   `test_collecting_album_edit_after_queued_clear_has_its_own_receipt`,

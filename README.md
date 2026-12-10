@@ -139,7 +139,7 @@ Photos are ordinary messages in the conversation. They go through the same autor
 - **Describe**: with `SECTOR_AI_DEFAULT_MODEL_VISION=false` and `SECTOR_AI_VISION_MODEL` set, the vision model describes each photo the first time a reply needs it. The description replaces the photo in the user's message, labelled as coming from that model.
 - **Off**: with neither, the conversation records `[photo …: image input is unavailable for this model]` so the model knows a photo was sent.
 
-An album is collected until no new photo has arrived for `SECTOR_AI_ALBUM_WAIT` seconds, capped at 10 seconds after its first photo (or the configured wait, if longer), and answered as one turn. An album is judged and stored by its caption-bearing photo; a mention in another photo's caption does not address the bot. Photos count toward the context window by size (about one token per `SECTOR_AI_IMAGE_PATCH_PX`² pixels), so compaction triggers on time. Media the bot has not answered yet is kept ahead of the ordinary image-history budget, so another member's photo does not evict a pending question while it is still in history. The hard request cap can still reduce it to a still, or detach it when even one frame does not fit. Compaction keeps `SECTOR_AI_IMAGE_HISTORY_LIMIT` earlier photos attached and turns older ones into text markers; the model's earlier replies about them remain. `SECTOR_AI_IMAGE_MAX_ATTACHED` caps attached photos per request, for servers that limit images per prompt. If the hard cap forces a pending GIF down, it keeps one still frame when the cap has room. An explicitly replied-to media message is re-inserted after compaction, subject to the same image and token limits. Tools that call a model themselves, such as `generate_svg`, see the photo marker and the conversation, not the pixels.
+An album is collected until no new photo has arrived for `SECTOR_AI_ALBUM_WAIT` seconds, capped at 10 seconds after its first photo (or the configured wait, if longer), and answered as one turn. An album is one message with all its captions: every caption is kept in history, so the model sees them all, and a mention of the bot in any caption, or any photo's reply to the bot, addresses the bot. A photo that arrives after its album was answered is kept as context without a reply, unless a `/clear` came in between. Photos count toward the context window by size (about one token per `SECTOR_AI_IMAGE_PATCH_PX`² pixels), so compaction triggers on time. Media the bot has not answered yet is kept ahead of the ordinary image-history budget, so another member's photo does not evict a pending question while it is still in history. The hard request cap can still reduce it to a still, or detach it when even one frame does not fit. Compaction keeps `SECTOR_AI_IMAGE_HISTORY_LIMIT` earlier photos attached and turns older ones into text markers; the model's earlier replies about them remain. `SECTOR_AI_IMAGE_MAX_ATTACHED` caps attached photos per request, for servers that limit images per prompt. If the hard cap forces a pending GIF down, it keeps one still frame when the cap has room. An explicitly replied-to media message is re-inserted after compaction, subject to the same image and token limits. Tools that call a model themselves, such as `generate_svg`, see the photo marker and the conversation, not the pixels.
 
 ### GIFs
 
@@ -278,11 +278,6 @@ Operating notes:
   not unload idle chats, and each loaded topic also keeps an encoded copy used to
   detect changes, so memory use is higher than without it. Writes and topic
   loads for one bot run one at a time.
-- **Known limits.** A photo that joins an album after `/clear` interrupted it
-  does not start a new turn, even if it mentions the bot. Around a queued
-  `/clear`, a few rare combinations of follow-up messages, album edits that move
-  the caption, and cancelled albums can miss an answer or answer about the wrong
-  caption.
 
 For schema changes in a checkout, update `src/sector_ai/storage/schema.py`,
 generate and review an `alembic revision --autogenerate -m "..."` against a
@@ -390,7 +385,7 @@ Below is a summary of each command:
 - **Usage**: `/autoreply` to toggle the feature
 
 ### Reset Chat Context (`/clear`)
-- **Description**: Resets the context of the conversation, effectively starting a new chat from scratch.
+- **Description**: Resets the context of the conversation, effectively starting a new chat from scratch. Everything sent before `/clear` is forgotten, including messages still waiting for a reply; everything sent after it, even while it waits its turn, is new conversation, and a message to the bot after it always gets a reply. See [combining around `/clear`](docs/agent.md#debouncing).
 - **Usage**: `/clear`
 
 ### Set System Prompt (Admin Only) (`/system`)
