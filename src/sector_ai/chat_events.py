@@ -35,7 +35,7 @@ from .poll_tracking import (
 )
 from .sector_context import SectorContext
 from .stickers import message_sticker_records, sticker_record
-from .storage.hooks import bind_update, changing, load_topic
+from .storage.hooks import bind_update, changing, chat_admission, load_topic
 
 logger = logging.getLogger(__name__)
 
@@ -920,6 +920,12 @@ def _record_reaction_counts(context, counts, message_id: int, at: str, source: s
     return True
 
 
+async def _load_route(target, route, message_id, *, admitted=False):
+    await load_topic(target, route, admitted=admitted)
+    # Recheck against loaded state: /clear could have run during the SQL lookup.
+    return target.message_route(message_id)
+
+
 async def handle_message_reaction(update, context):
     """Record reaction updates as context, never as a turn.
 
@@ -951,31 +957,41 @@ async def handle_message_reaction(update, context):
     if type(message_id) is not int:
         return
     target = SectorContext(context.application, chat_id=chat_id)
-    await load_topic(target, 0)
-    # Chat labels are recorded by accept_update below: a redelivered reaction
-    # must not copy its older chat title over a later rename.
-    route = target.message_route(message_id)
-    pending = target.chat_data.get("pending_message_routes", {}).get(message_id)
+    store = target.bot_data.get("chat_store")
+    # The root load, route lookup and routed load hold one place in the chat's
+    # load order, so a handler for the routed topic that arrived after this
+    # reaction cannot load that topic and queue on its lock first. Nothing
+    # here waits on a conversation lock.
+    async with chat_admission(target):
+        await load_topic(target, 0, admitted=True)
+        # Chat labels are recorded by accept_update below: a redelivered reaction
+        # must not copy its older chat title over a later rename.
+        route = target.message_route(message_id)
+        pending = target.chat_data.get("pending_message_routes", {}).get(message_id)
+        if route is None and pending is None and store is not None:
+            route = await store.route(chat_id, message_id)
+        if route is not None and store is not None:
+            route = await _load_route(target, route, message_id, admitted=True)
     if route is None and pending is not None:
+        # Its handler loaded that topic and registered ahead of this reaction.
+        # Wait outside the admission: every handler in the chat needs it to load.
         await pending.ready.wait()
         target.bind_topic(pending.topic)
         if target.conversation_data.get("clear_epoch", 0) != pending.accepted_epoch:
             return
         route = target.message_route(message_id)
-    store = target.bot_data.get("chat_store")
-    if route is None and store is not None:
-        route = await store.route(chat_id, message_id)
-    if route is not None and store is not None:
-        await load_topic(target, route)
-        # Recheck against loaded state: /clear could have run during the SQL lookup.
-        route = target.message_route(message_id)
+        if route is None and store is not None:
+            route = await store.route(chat_id, message_id)
+            if route is not None:
+                route = await _load_route(target, route, message_id)
     if route is None:
         # Guessing would put a forum reaction in the root conversation.
         logger.debug("Ignoring reaction for message %s with no retained route", message_id)
         return
     target.bind_topic(route)
-    # The route lookup and topic binding above are synchronous, so the epoch
-    # must be read from the routed conversation before the only await.
+    # Nothing awaits between the routed load and queueing on the lock below:
+    # the epoch is read from the routed conversation as loaded, and a handler
+    # woken by the released admission queues behind this reaction.
     epoch = target.conversation_data.get("clear_epoch", 0)
     sequence = getattr(update, "update_id", None)
     sequence = sequence if type(sequence) is int else -1

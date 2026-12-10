@@ -168,7 +168,10 @@ picker keeps every non-`sector:` callback.
 
 The callback is answered before any model work. Repeated deliveries of the
 same `(token, index)` while it is in flight are ignored, so a double click
-does not run a follow-up twice. Presses share a per-user, per-chat cooldown
+does not run a follow-up twice. A follow-up spends its button when it records
+the press, so with SQL a click acknowledged but stopped while it waits behind
+another answer runs if Telegram redelivers it after a restart, and a
+redelivery after the press was recorded runs nothing. Presses share a per-user, per-chat cooldown
 (`SECTOR_AI_INTERACTION_COOLDOWN_SEC`, default 2 seconds; 0 disables it).
 Every follow-up action removes the clicked keyboard before running, so one
 button press cannot chain indefinitely. `delete` is allowed only for the user
@@ -957,10 +960,14 @@ chat/topic, is taken through `changing()` (which saves on a normal exit) by ever
 handler that changes a conversation, and a turn holds it across model and Telegram
 calls. Waiters wake in FIFO order, so lock order is arrival order; the exception
 is `_changing_turn`, where an edit replacement requeues behind a correction
-announced in `turn.edit_updates`. `ChatStore.chat_admission[chat]` is taken only
-by `ChatStore.load`, warm or cold, and keeps one chat's loads in arrival order, so
+announced in `turn.edit_updates`. `ChatStore.chat_admission[chat]` is taken by
+`ChatStore.load`, warm or cold, and keeps one chat's loads in arrival order, so
 a reaction's root-topic load cannot overtake a cold handler before it registers
-its pending route. The bot-wide `ChatStore.lock` wraps every cold load and every
+its pending route. A reaction holds it (`hooks.chat_admission`, loads with
+`admitted=True`) across its root load, route lookup and routed load, then queues
+on the routed topic's lock without awaiting, so a handler for that topic that
+arrived after the reaction cannot load and answer first. It waits for a pending
+route outside the admission. The bot-wide `ChatStore.lock` wraps every cold load and every
 save, so none overlap in any chat (only `ChatStore.route`, the cold fallback for
 an evicted reaction route, reads outside it). That deliberately trades throughput
 for consistent shared diff baselines (`binding_rows`, chat bodies): one slow write
@@ -979,6 +986,12 @@ transaction that then reads bindings, so a newer process fences out an older one
 still running instead of letting the two overwrite each other's diff baselines.
 Because the fence is a row-locking `UPDATE`, a claim waits for a write already in
 flight and then reads its result (`test_takeover_waits_for_an_in_flight_write`).
+`sector-ai-erase-chat` fences by replacing owners the same way. On PostgreSQL it
+first takes `LOCK TABLE sector_owners IN SHARE ROW EXCLUSIVE MODE`: its `UPDATE`
+cannot see an owner row that a first claim commits after the statement starts,
+while its `DELETE`s would remove what that unfenced bot wrote next. The lock makes
+claims and writes in flight commit first and new ones wait for the erase; SQLite
+already admits one writer at a time.
 
 Process-local structures, lost on restart:
 
@@ -1012,7 +1025,12 @@ Invariants:
   runs `accept_queued_edits`, marks the turn stored and persists without awaiting,
   so keys, receipts and content share one transaction; a cancelled download leaves
   the input retryable. A queued edit changes only its `Turn`, and `_apply_edit`
-  writes key, receipt and correction after its last await.
+  writes key, receipt and correction after its last await. `/characterize` and
+  `/compact` check `is_processed` first and `accept_update` only after their model
+  or token-count awaits, so a cancelled run leaves no key for a later save to
+  commit. A reply-button follow-up marks its state `used` where it records the
+  press, saved in the same commit; until then the callback's in-memory claim
+  (`InteractionRegistry.begin`) stops a second click.
 - A reset has an arrival boundary. `pending_history_reset` snapshots the topic's
   pending inputs and waiting edits with their current receipts (`_clear_inputs`);
   `clear_history` retires exactly those in its own commit (discarded, keys
@@ -1090,12 +1108,17 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
 
 - Registration and admission order:
   `test_cold_and_warm_commands_cannot_pass_each_other`,
-  `test_reaction_to_a_queued_topic_message_survives_restart`.
+  `test_reaction_to_a_queued_topic_message_survives_restart`, and in
+  `tests/test_restart_edges.py` `test_question_right_after_a_cold_reaction_sees_it`.
 - Ingestion, `accept_update` or receipts:
   `test_queued_edit_is_checkpointed_only_with_its_text`,
   `test_multiple_queued_edits_commit_with_the_winning_version`,
   `test_edit_arriving_during_ingestion_commit_is_not_lost`,
-  `test_cancelled_photo_remains_retryable_after_waiting_reaction`.
+  `test_cancelled_photo_remains_retryable_after_waiting_reaction`, and in
+  `tests/test_restart_edges.py`
+  `test_cancelled_characterize_runs_when_redelivered_after_a_restart`,
+  `test_cancelled_compact_runs_when_redelivered_after_a_restart` and
+  `test_click_waiting_behind_an_answer_runs_once_when_redelivered_after_a_restart`.
 - Takeovers, edit restarts and album edits: `tests/test_restart_ordering.py`,
   in particular `test_takeover_keeps_engagement_owed_to_input_after_the_clear`,
   `test_takeover_after_a_clear_queued_before_all_of_it_loses_nothing`,
@@ -1135,7 +1158,9 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_upgrade_from_first_revision_keeps_history`,
   `test_concurrent_migrations_of_one_sqlite_file_both_succeed`,
   `test_erase_chat_leaves_nothing_of_that_chat_and_fences_the_running_bot`
-  (a new binding kind or table must stay erasable by `sector-ai-erase-chat`).
+  (a new binding kind or table must stay erasable by `sector-ai-erase-chat`), and
+  in `tests/test_restart_edges.py` (PostgreSQL)
+  `test_erase_fences_a_bot_that_starts_for_the_first_time_during_it`.
 
 ## Limits and failures
 

@@ -359,8 +359,11 @@ async def _run_turn(
                 reply_text = interaction.reply_text
                 if interaction.token:
                     state = interaction_registry(context).get(interaction.token)
-                    if state is not None and state.reply_text:
-                        reply_text = state.reply_text
+                    if state is not None:
+                        # Spent with the press it records: both commit in the persist below.
+                        state.used = True
+                        if state.reply_text:
+                            reply_text = state.reply_text
                 context.save_interaction_event(
                     action=interaction.action,
                     label=interaction.label,

@@ -91,7 +91,10 @@ async def usage_cmd(update: Update, context: SectorContext) -> None:
 @admin_only
 @scoped_control
 async def compact_cmd(update: Update, context: SectorContext) -> None:
-    if not context.accept_update(update):
+    # Accepted only with its outcome: a run cancelled while counting or
+    # summarizing must not leave a processed key for the next save to commit,
+    # or a redelivery after a restart would be skipped.
+    if context.is_processed(update):
         return
     # The count and the summary are both model/HTTP calls; show that a reply is coming.
     async with typing(update.message):
@@ -100,8 +103,11 @@ async def compact_cmd(update: Update, context: SectorContext) -> None:
             result = await context.compact()
         except Exception:
             logger.exception("Manual compaction failed")
+            context.accept_update(update)
             await update.message.reply_text("Compaction failed; the history was left unchanged. Check the logs.")
             return
+        # compact() changed the history without awaiting after its summary; the key commits with it.
+        context.accept_update(update)
         if not result["compacted"]:
             await update.message.reply_text("Not enough history to compact yet.")
             return

@@ -26,6 +26,14 @@ async def erase_chat(url, chat_id, bot_id=None):
             # make it stop at its next one, since its memory still holds the chat.
             # A restarted bot reloads from the database without it.
             owners = schema.owners
+            if conn.dialect.name == "postgresql":
+                # Under READ COMMITTED the fence below misses an owner row a
+                # bot's first claim commits after it starts, while the DELETEs
+                # would still remove what that unfenced bot writes next. This
+                # mode conflicts with every INSERT and UPDATE of the table:
+                # claims and writes in flight commit first, and new ones wait
+                # for this transaction. SQLite already admits one writer at a time.
+                await conn.exec_driver_sql(f"LOCK TABLE {owners.name} IN SHARE ROW EXCLUSIVE MODE")
             fence = owners.update().values(owner=uuid4().hex)
             if bot_id is not None:
                 fence = fence.where(owners.c.bot_id == bot_id)
