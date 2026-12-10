@@ -1,8 +1,11 @@
 import asyncio
+import dataclasses
 import json
 import logging
 import math
 import re
+from collections.abc import Callable
+from contextlib import contextmanager
 from time import monotonic, time
 from typing import Optional
 from urllib.parse import urlsplit
@@ -25,6 +28,7 @@ from .chat_metadata import (
     actor_metadata,
     context_message,
     context_messages,
+    edit_text_and_digest,
     is_message_edit,
     message_metadata,
     render_prompt_message,
@@ -32,6 +36,7 @@ from .chat_metadata import (
     text_value,
     utc_now,
 )
+from .debounce import TURNS, Turn, retire_lineage
 from .documents import document_record, document_summary
 from .errors import UserFacingError
 from .generation import GenerationRequest
@@ -75,6 +80,18 @@ MAX_COMPACTION_SPLITS = 3
 # Full artifact sources are not in normal prompts, so token pressure cannot
 # bound their memory use.
 MAX_RETAINED_ARTIFACT_CHARS = 1_000_000
+
+
+@dataclasses.dataclass
+class PendingMessage:
+    update: object
+    topic: int
+    turn: Turn | None
+    ready: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    accepted_epoch: int | None = None
+    discarded: bool = False
+    edit_version: dict | None = None
+    on_reset_finished: Callable[[object], None] | None = None
 
 
 class _SummaryOutputLimit(RuntimeError):
@@ -199,23 +216,37 @@ class SectorContext(CallbackContext):
         self._context_time = None
         # The debounced turn this context is running, if any.
         self._turn = None
+        # Collects the clear_epoch of each history read (``history_reads``).
+        self._history_epochs = None
 
-    def bind_update(self, update) -> None:
+    @staticmethod
+    def update_topic(update) -> int:
         message = update.effective_message
         # Replies in ordinary supergroups carry a thread ID too, naming the
         # reply chain. Only a forum (or private-chat) topic is a conversation.
         thread = getattr(message, "message_thread_id", None)
-        self.bind_topic(thread if getattr(message, "is_topic_message", False) is True else None)
-        chat = getattr(update, "effective_chat", None) or getattr(update.effective_message, "chat", None)
+        return thread if type(thread) is int and getattr(message, "is_topic_message", False) is True else 0
+
+    def bind_update(self, update) -> None:
+        self.bind_topic(self.update_topic(update))
+        self._observe_chat_labels(update)
+
+    def _observe_chat_labels(self, update) -> None:
+        message = getattr(update, "effective_message", None)
+        chat = getattr(update, "effective_chat", None) or getattr(message, "chat", None)
         self.bind_chat(chat)
-        new_title = text_value(getattr(update.effective_message, "new_chat_title", None))
+        new_title = text_value(getattr(message, "new_chat_title", None))
         if new_title:
             self.chat_data.setdefault("chat_metadata", {})["title"] = new_title
+
+    def observe_update(self, update) -> None:
+        """Publish observed metadata only after a handler accepts this update."""
+        self._observe_chat_labels(update)
         if not is_message_edit(update):
             # An edit of a message sent before /clear must not recreate a route
             # that /clear removed. An applied correction remains findable in
             # history; an unstored, textless edit changes nothing.
-            self.remember_message_route(getattr(message, "message_id", None))
+            self.remember_message_route(getattr(getattr(update, "effective_message", None), "message_id", None))
 
     def bind_chat(self, chat) -> None:
         """Record observed chat labels, including for updates without a message."""
@@ -228,18 +259,98 @@ class SectorContext(CallbackContext):
             if value:
                 metadata[key] = value
 
+    @contextmanager
+    def pending_message_routes(self, updates, *, turn=None):
+        """Let reactions wait for queued messages without checkpointing unaccepted routes."""
+        pending = self.chat_data.setdefault("pending_message_routes", {})
+        claimed = []
+        try:
+            for update in updates:
+                message_id = getattr(update.effective_message, "message_id", None)
+                if type(message_id) is int and message_id not in pending and not self.is_processed(update):
+                    pending[message_id] = PendingMessage(update, self._message_thread_id, turn)
+                    claimed.append(message_id)
+            yield
+        finally:
+            for message_id in claimed:
+                pending.pop(message_id).ready.set()
+
+    def _clear_inputs(self):
+        """Freeze the edit receipts each pending input owns at the reset's arrival."""
+        messages = [
+            item
+            for item in self.chat_data.get("pending_message_routes", {}).values()
+            if item.topic == self._message_thread_id
+        ]
+        inputs = []
+        for pending in messages + self.conversation_data.get("waiting_edits", []):
+            keys = [self._update_key(pending.update)]
+            version = pending.edit_version
+            if pending.turn is not None:
+                message_id = pending.update.effective_message.message_id
+                keys.extend(
+                    self._update_key(edit)
+                    for edit in pending.turn.edit_updates
+                    if edit.effective_message.message_id == message_id
+                )
+                if not pending.turn.stored:
+                    version = pending.turn.edit_versions.get(message_id)
+            inputs.append((pending, keys, version))
+        return inputs
+
+    @contextmanager
+    def pending_history_reset(self):
+        inputs = self._clear_inputs()
+        # A cancelled collector can be redelivered while the reset is queued.
+        # The arrival boundary belongs to its message ID, not its live Turn.
+        identifiers = {pending.update.effective_message.message_id for pending, _, _ in inputs}
+        resets = self.conversation_data.setdefault("pending_history_resets", {})
+        reset = object()
+        resets[reset] = identifiers
+        try:
+            yield inputs
+        finally:
+            del resets[reset]
+            # Synchronous even on cancellation: a flush already in the lock
+            # queue must see the returned edits before it chooses its caption.
+            for edit in self.conversation_data.get("waiting_edits", ()):
+                if edit.on_reset_finished is not None:
+                    edit.on_reset_finished(reset)
+
+    def pending_resets_for(self, message_id: int) -> set:
+        return {
+            reset
+            for reset, identifiers in self.conversation_data.get("pending_history_resets", {}).items()
+            if message_id in identifiers
+        }
+
+    @contextmanager
+    def waiting_edit(self, update, version):
+        """Include an edit waiting outside the lock in a subsequent /clear's arrival snapshot."""
+        waiting = self.conversation_data.setdefault("waiting_edits", [])
+        pending = PendingMessage(update, self._message_thread_id, None, edit_version=version)
+        waiting.append(pending)
+        try:
+            yield pending
+        finally:
+            pending.on_reset_finished = None
+            waiting.remove(pending)
+
     def remember_message_route(self, message_id) -> None:
         """Remember which conversation saw a message, for reaction updates.
 
         Reaction updates name a chat and message but no forum topic. The route
-        is recorded when a message is first seen, stored or sent. Bounded and
-        process-local like the transcript it serves.
+        is recorded when a message is first seen, stored or sent.
         """
         if type(message_id) is not int:
             return
         if not (self.settings.observe_reactions or self.settings.observe_reaction_counts):
             return
         self._store_message_route(message_id, self._message_thread_id)
+        pending = self.chat_data.get("pending_message_routes", {}).get(message_id)
+        if pending is not None:
+            pending.accepted_epoch = self.conversation_data.get("clear_epoch", 0)
+            pending.ready.set()
 
     def _store_message_route(self, message_id: int, thread_id: int) -> None:
         routes = self.chat_data.setdefault("message_routes", {})
@@ -442,12 +553,12 @@ class SectorContext(CallbackContext):
         self._enforce_history_cap()
 
     def make_user_message(
-        self, message, *, include_command=False, album=None, audios=None, documents=None, stickers=None
+        self, message, *, include_command=False, album=None, images=None, audios=None, documents=None, stickers=None
     ):
-        """Build the transcript entry; ``album`` lists every message whose photo belongs to it.
+        """Build the transcript entry; ``album`` lists its Telegram members in order.
 
-        Photos and GIFs are recorded as metadata only. Ingestion replaces the
-        records with downloaded ones; other callers just need the markers.
+        Ingestion passes the final ordered image records. Other callers only
+        need metadata markers.
         Voice/audio records arrive already transcribed (or marked unavailable);
         when none are passed, a metadata-only record with an explicit "not
         transcribed yet" status is derived, so a marker is never silently
@@ -462,10 +573,16 @@ class SectorContext(CallbackContext):
         text = message.text or getattr(message, "caption", None) or ""
         if not isinstance(text, str):
             text = ""
-        images = photo_records(album if album is not None else [message], self.settings.image_max_side)
-        animation = animation_record(message)
-        if animation is not None:
-            images.append(animation)
+        if not images:
+            images = []
+            for member in album or [message]:
+                photos = photo_records([member], self.settings.image_max_side)
+                if photos:
+                    images.extend(photos)
+                elif animation := animation_record(member):
+                    images.append(animation)
+                elif album and len(album) > 1:
+                    images.append({"type": "non_image"})
         if stickers is None:
             derived_sticker = sticker_record(message)
             sticker_records = [derived_sticker] if derived_sticker else []
@@ -508,7 +625,7 @@ class SectorContext(CallbackContext):
         additional_kwargs = {"telegram": message_metadata(message)}
         album_ids = [item.message_id for item in album or [] if type(getattr(item, "message_id", None)) is int]
         if len(album_ids) > 1:
-            # Every item of an album, in photo order, so an edit of any of them
+            # Every item of an album, in member order, so an edit of any of them
             # can be matched to this entry. Kept out of the "telegram" envelope:
             # it is internal routing, not something the model should read.
             additional_kwargs["album_message_ids"] = album_ids
@@ -536,6 +653,7 @@ class SectorContext(CallbackContext):
         *,
         artifact: ArtifactSource | None = None,
         kind: str | None = None,
+        filename: str | None = None,
         source_truncated: bool = False,
     ) -> None:
         metadata = message_metadata(message) if message is not None else {}
@@ -543,6 +661,8 @@ class SectorContext(CallbackContext):
         metadata["sender"] = {"is_bot": True}
         if kind is not None:
             metadata["kind"] = kind
+        if filename is not None:
+            metadata["filename"] = filename
         if source_truncated:
             metadata["source_truncated"] = True
         if message is not None:
@@ -604,14 +724,13 @@ class SectorContext(CallbackContext):
         identifiers = [value for value in message_ids if type(value) is int]
         if not identifiers:
             return
-        self.chat_message_history.append(
-            HumanMessage(
-                name="telegram_event",
-                content="Telegram event (observed data): "
-                + json.dumps({"event": "message_deleted", "message_ids": identifiers}, ensure_ascii=False),
-                additional_kwargs={"telegram": {"kind": "chat_event", "at": utc_now()}},
-            )
+        event = HumanMessage(
+            name="telegram_event",
+            content="Telegram event (observed data): "
+            + json.dumps({"event": "message_deleted", "message_ids": identifiers}, ensure_ascii=False),
+            additional_kwargs={"telegram": {"kind": "chat_event", "at": utc_now()}},
         )
+        self.chat_message_history.append(event)
         self._enforce_history_cap()
 
     def mark_media_answered(self, message_ids) -> None:
@@ -655,7 +774,19 @@ class SectorContext(CallbackContext):
     def is_processed(self, update) -> bool:
         """Whether ``accept_update`` already took this update, without recording it."""
         key = self._update_key(update)
-        return key is not None and key in self.conversation_data.get("processed_updates", [])
+        if key is not None and key in self.conversation_data.get("processed_updates", []):
+            return True
+        message = getattr(update, "effective_message", None)
+        pending = self.chat_data.get("pending_message_routes", {}).get(getattr(message, "message_id", None))
+        return pending is not None and pending.discarded and pending.update is update
+
+    def has_ingested_album_member(self, message_id) -> bool:
+        if type(message_id) is not int:
+            return False
+        return message_id in self.conversation_data.get("ingested_messages", ()) or any(
+            message_id in item.additional_kwargs.get("album_message_ids", ())
+            for item in self.conversation_data.get("message_history", ())
+        )
 
     def remember_sent(self, message) -> None:
         """Record a message the bot sent, independent of retained history."""
@@ -671,17 +802,32 @@ class SectorContext(CallbackContext):
     def sent_by_bot(self, message_id) -> bool:
         return message_id in self.conversation_data.get("sent_message_ids", [])
 
+    def _mark_processed_key(self, key) -> bool:
+        if key is not None:
+            seen = self.conversation_data.setdefault("processed_updates", [])
+            if key in seen:
+                return False
+            seen.append(key)
+            del seen[:-512]
+        return True
+
     def accept_update(self, update) -> bool:
         """Deduplicate known Telegram updates, including ones with uncertain sends."""
-        key = self._update_key(update)
-        if key is None:
-            return True
-        seen = self.conversation_data.setdefault("processed_updates", [])
-        if key in seen:
+        if not self._mark_processed_key(self._update_key(update)):
             return False
-        seen.append(key)
-        del seen[:-512]
+        self.observe_update(update)
         return True
+
+    def record_edit_version(self, message_id: int, version: dict) -> None:
+        """Keep a bounded ordering receipt, without retaining the edited text."""
+        versions = self.conversation_data.setdefault("message_edits", {})
+        previous = versions.get(message_id)
+        if previous and (version["at"], version["sequence"]) < (previous["at"], previous["sequence"]):
+            return
+        versions.pop(message_id, None)
+        versions[message_id] = {key: version[key] for key in ("at", "sequence", "digest")}
+        while len(versions) > 512:
+            versions.pop(next(iter(versions)))
 
     # Settings
 
@@ -737,9 +883,27 @@ class SectorContext(CallbackContext):
     def chat_autoreply_mode(self, mode: bool) -> None:
         self.conversation_data["autoreply_mode"] = mode
 
+    @contextmanager
+    def history_reads(self):
+        """Collect the clear_epoch of every history read inside, by a decision made outside the lock.
+
+        A /clear can run while such a decision awaits; the epoch that matters
+        is the one of the history it actually read.
+        """
+        epochs = self._history_epochs = set()
+        try:
+            yield epochs
+        finally:
+            self._history_epochs = None
+
+    def _note_history_read(self) -> None:
+        if self._history_epochs is not None:
+            self._history_epochs.add(self.conversation_data.get("clear_epoch", 0))
+
     @property
     def chat_message_history(self) -> list:
         """The recent transcript, compacted before it can outgrow the server's window."""
+        self._note_history_read()
         try:
             return self.conversation_data["message_history"]
         except KeyError:
@@ -753,6 +917,7 @@ class SectorContext(CallbackContext):
     @property
     def context_summary(self) -> str:
         """A terse summary of messages that were compacted out of the history."""
+        self._note_history_read()
         summary = self.conversation_data.get("context_summary")
         return summary if isinstance(summary, str) else ""
 
@@ -763,8 +928,33 @@ class SectorContext(CallbackContext):
         else:
             self.conversation_data.pop("context_summary", None)
 
-    def clear_history(self) -> None:
+    def clear_history(self, *, pending_before_clear=None) -> None:
         """Drop the transcript, its summary, and anything counted from them."""
+        # An album can be collecting, or a turn checking relevance, outside
+        # the lock. Retire only arrivals preceding the clear, in its own commit.
+        inputs = self._clear_inputs() if pending_before_clear is None else pending_before_clear
+        retired = set()
+        for pending, keys, version in inputs:
+            if pending.discarded:
+                continue
+            pending.discarded = True
+            pending.ready.set()
+            for key in keys:
+                self._mark_processed_key(key)
+            message_id = pending.update.effective_message.message_id
+            retired.add(message_id)
+            if version is not None:
+                self.record_edit_version(message_id, version)
+            if pending.turn is not None:
+                pending.turn.retired_ids.add(message_id)
+                retire_lineage(pending.turn)
+        # A takeover must not carry what these turns owe to retired input
+        # (debounce.settle_takeover). This includes a retry of a retired
+        # message, whose turn its PendingMessage no longer names.
+        for turn in self.conversation_data.get(TURNS, ()):
+            turn.retired_ids |= turn.message_ids & retired
+        # Keep edit ordering receipts alongside processed update IDs: a
+        # delayed intermediate snapshot must not recreate cleared content.
         for key in (
             "message_history",
             "context_summary",
@@ -776,7 +966,6 @@ class SectorContext(CallbackContext):
             "started_tool_call_ids",
             "interrupted_delivery",
             "ingested_messages",
-            "message_edits",
             "reaction_count_state",
             "deferred_poll_events",
             "turn_system_suffix",
@@ -785,15 +974,19 @@ class SectorContext(CallbackContext):
             self.conversation_data.pop(key, None)
         # Buttons from before a clear must not repopulate the emptied conversation.
         self.conversation_data["interaction_generation"] = self.conversation_data.get("interaction_generation", 0) + 1
+        registry = self.bot_data.get("interaction_registry")
+        if registry is not None:
+            registry.clear_topic(self._chat_id, self._message_thread_id)
         self.conversation_data["shared_events_after"] = self.chat_data.get("chat_event_sequence", 0)
         # A monotonic marker lets a reaction that arrived before this clear
         # detect it after waiting for the conversation lock. Ordinary history
         # trimming does not bump it.
         self.conversation_data["clear_epoch"] = self.conversation_data.get("clear_epoch", 0) + 1
-        polls = self.bot_data.get("tracked_polls", {})
-        for poll_id, origin in list(polls.items()):
-            if origin["chat_id"] == self._chat_id and origin["thread_id"] == self._message_thread_id:
-                polls.pop(poll_id, None)
+        for registry_key in ("tracked_polls", "delete_receipts"):
+            records = self.bot_data.get(registry_key, {})
+            for identifier, origin in list(records.items()):
+                if origin["chat_id"] == self._chat_id and origin["thread_id"] == self._message_thread_id:
+                    del records[identifier]
         routes = self.chat_data.get("message_routes")
         if isinstance(routes, dict):
             for message_id, thread_id in list(routes.items()):
@@ -802,12 +995,9 @@ class SectorContext(CallbackContext):
 
     @property
     def chat_svg_size(self) -> int:
-        try:
-            return self.chat_data["svg_size"]
-        except KeyError:
-            default_svg_size = self.settings.default_svg_size
-            self.chat_data["svg_size"] = default_svg_size
-            return default_svg_size
+        # Never store the default: the chat body persists svg_size, so a stored
+        # default would hide a later change of the configured one.
+        return self.chat_data.get("svg_size", self.settings.default_svg_size)
 
     @chat_svg_size.setter
     def chat_svg_size(self, size: int) -> None:
@@ -1950,8 +2140,9 @@ class SectorContext(CallbackContext):
             album_ids = item.additional_kwargs.get("album_message_ids") or []
             images = message_images(item)
             if identifier in album_ids:
-                position = album_ids.index(identifier)
-                return position < len(images) and bool(record_data(images[position]))
+                # Older entries can be missing a non-image member's slot. None
+                # of their remaining images can be safely attributed by index.
+                return len(album_ids) == len(images) and bool(record_data(images[album_ids.index(identifier)]))
             if metadata.get("message_id") == identifier:
                 return any(record_data(image) for image in images)
         return False
@@ -1985,6 +2176,12 @@ class SectorContext(CallbackContext):
             # The real entry exists but could not be refreshed; inserting a
             # second copy would duplicate the same message ID.
             return False
+        receipt = self.conversation_data.get("message_edits", {}).get(identifier)
+        if receipt:
+            # The target can be evicted while a reply quoting its old version waits.
+            _, quoted_digest = edit_text_and_digest(reply)
+            if quoted_digest != receipt["digest"]:
+                return False
         event = self.make_user_message(reply, include_command=True)
         if event is None:
             return False
@@ -2015,8 +2212,8 @@ class SectorContext(CallbackContext):
         so this is the one case where a detached file can be restored without
         an extra tool.
         """
-        from .gifs import load_animations, message_animation, record_data
-        from .images import image_mode, load_photos, message_images, with_images
+        from .gifs import load_animations, message_animation
+        from .images import load_photos, message_photos
 
         identifier = getattr(reply, "message_id", None)
         if type(identifier) is not int:
@@ -2026,41 +2223,39 @@ class SectorContext(CallbackContext):
             metadata = item.additional_kwargs.get("telegram") or {}
             if metadata.get("kind") == "chat_event":
                 continue
-            album_ids = item.additional_kwargs.get("album_message_ids") or []
-            if metadata.get("message_id") != identifier and identifier not in album_ids:
+            member_ids = item.additional_kwargs.get("album_message_ids") or [metadata.get("message_id")]
+            if identifier not in member_ids:
                 continue
             images = message_images(item)
-            if not images:
+            if len(images) != len(member_ids):
                 return False
-            # Judge only the exact replied-to member. A failed sibling must not
-            # force a download or replace this member's usable description.
-            if identifier in album_ids and len(album_ids) == len(images):
-                positions = [album_ids.index(identifier)]
-            else:
-                positions = list(range(len(images)))
-            target_images = [images[position] for position in positions if position < len(images)]
-            if not target_images:
+            position = member_ids.index(identifier)
+            target = images[position]
+            animation = message_animation(reply)
+            quoted = [animation] if animation is not None else message_photos(reply)
+            if not quoted or target.get("type") == "non_image" or is_gif(target) != (animation is not None):
                 return False
-            if any(image.get("description") or record_data(image) for image in target_images):
-                # Attached pixels or a text description are already usable.
+            # The reply can predate a media edit. Match any quoted rendition:
+            # a different image_max_side at restart can select another size of
+            # the same photo. Older records without either ID can only match by kind.
+            stored_id = target.get("id") or target.get("file_id")
+            if stored_id and not any(
+                stored_id in (getattr(media, "file_unique_id", None), getattr(media, "file_id", None))
+                for media in quoted
+            ):
+                return False
+            if target.get("description") or record_data(target):
                 return True
-            refresh = any(not record_data(image) for image in target_images)
-            if not refresh:
-                return False
-            if message_animation(reply) is not None:
+            if animation is not None:
                 records = await load_animations([reply], self.settings, image_mode(self.settings))
             else:
-                records = await load_photos([reply], self.settings)
+                siblings = images[:position] + images[position + 1 :]
+                records = await load_photos([reply], self.settings, retained=siblings)
             if not records or not any(record_data(record) for record in records):
                 # A failed/off-mode refresh must not overwrite a usable still or
                 # description with an empty failure marker.
                 return False
-            if len(images) > 1 and identifier in album_ids:
-                position = album_ids.index(identifier)
-                if position >= len(images):
-                    return False
-                records = [*images[:position], *records, *images[position + 1 :]]
-            updated = with_images(item, records)
+            updated = with_images(item, [*images[:position], *records, *images[position + 1 :]])
             updated.additional_kwargs["media_pending"] = True
             history[index] = updated
             self.conversation_data.pop("token_count", None)
@@ -2086,14 +2281,13 @@ class SectorContext(CallbackContext):
             message,
             include_command=include_command,
             album=album,
+            images=images,
             audios=audios,
             documents=documents,
             stickers=stickers,
         )
         if event is None:
             return False
-        if images:
-            event = with_images(event, images)
         seen = self.conversation_data.setdefault("ingested_messages", [])
         message_id = getattr(message, "message_id", None)
         for item in album or [message]:
@@ -2111,6 +2305,9 @@ class SectorContext(CallbackContext):
             # putting chat text or pixels in the journal.
             media = []
             for image in images:
+                if image.get("type") == "non_image":
+                    media.append("non-image album member")
+                    continue
                 kind = "gif" if is_gif(image) else "photo"
                 size = f"{image.get('width')}x{image.get('height')}"
                 frames = len(record_data(image))

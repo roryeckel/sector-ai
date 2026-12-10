@@ -1,4 +1,4 @@
-"""Bounded, process-local routing for polls this bot actually delivered."""
+"""Bounded routing for polls this bot actually delivered."""
 
 from datetime import timedelta
 from time import time

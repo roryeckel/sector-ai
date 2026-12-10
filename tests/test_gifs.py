@@ -303,6 +303,9 @@ async def test_replying_to_a_detached_gif_restores_its_frames(
     }
     loader = AsyncMock(return_value=[restored])
     monkeypatch.setattr("sector_ai.gifs.load_animations", loader)
+    stale = make_update(text=None, animation=make_animation(file_unique_id="old-gif"), message_id=7).message
+    assert not await context.refresh_replied_media(stale)
+    loader.assert_not_awaited()
     reply = make_update(text=None, animation=make_animation(file_unique_id="g"), message_id=7).message
 
     assert await context.refresh_replied_media(reply) is True

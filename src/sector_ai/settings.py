@@ -38,6 +38,7 @@ from .prompts import (
 
 LOG_LEVELS = ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG")
 LLM_PROVIDERS = ("ollama", "openai")
+MIN_INTERACTION_TTL_SEC = 60
 #: Response formats accepted by OpenAI's ``/audio/speech`` endpoint. Telegram
 #: can take ``opus`` and ``mp3`` directly; other formats need ffmpeg.
 SPEECH_FORMATS = ("opus", "mp3", "aac", "flac", "wav", "pcm")
@@ -117,6 +118,7 @@ class Settings(BaseSettings):
         default=SecretStr(""),
         validation_alias=AliasChoices("TELEGRAM_BOT_TOKEN", "SECTOR_AI_TELEGRAM_BOT_TOKEN"),
     )
+    database_url: SecretStr = SecretStr("")
     default_model: str = "llama3.2-vision:11b-instruct-fp16"
     # Photos join the normal transcript. When the default model reads images
     # they are sent inline; otherwise an optional vision model describes them,
@@ -218,9 +220,8 @@ class Settings(BaseSettings):
     # Inline action buttons under agent replies. The model decides when to offer
     # them with offer_actions; False removes the tool and any buttons entirely.
     reply_buttons: bool = True
-    # Callback state is process-local. Old entries expire, and the registry
-    # evicts its oldest entry at the cap so a busy bot cannot grow unbounded.
-    interaction_ttl_sec: int = Field(default=86400, ge=60, le=172800)
+    # At the cap the registry evicts spent keyboards first, then the oldest live one.
+    interaction_ttl_sec: int = Field(default=86400, ge=MIN_INTERACTION_TTL_SEC, le=172800)
     interaction_max: int = Field(default=512, ge=1, le=10000)
     # Per-chat, per-user cooldown between button presses; 0 disables it.
     interaction_cooldown_sec: float = Field(default=2.0, ge=0, le=60)

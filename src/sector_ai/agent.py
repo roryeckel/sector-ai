@@ -21,16 +21,16 @@ from telegram.error import NetworkError, TelegramError
 
 from . import debounce as debounce_turns
 from .artifacts import ARTIFACT_SOURCE, reply_artifact
-from .audio import load_audios
+from .audio import audio_record, load_audios
 from .autoreply import should_respond
 from .capabilities import builtin_tools
-from .chat_events import flush_deferred_poll_events
+from .chat_events import accept_queued_edits, flush_deferred_poll_events
 from .chat_metadata import is_message_edit, message_metadata, utc_now
 from .documents import document_record, load_documents
 from .errors import UserFacingError
 from .generation import closing_stream
-from .gifs import load_animations, message_animation
-from .images import describe_pending_images, image_mode, load_photos
+from .gifs import animation_record, load_animations, message_animation
+from .images import describe_pending_images, image_mode, load_photos, photo_records, remember_ingested_album
 from .interactions import (
     clear_pending_actions,
     interaction_answered_instruction,
@@ -44,6 +44,7 @@ from .logging_utils import log_prompt, user_error_text
 from .mcp_tools import MCPRegistry
 from .prompts import agent_system_prompt
 from .stickers import sticker_record
+from .storage.hooks import bind_update, changing, persist
 from .streaming_handler import LazyReply, handle_streaming_response
 from .tools import result_content
 from .typing_indicator import typing
@@ -64,7 +65,6 @@ PRESS_NEUTRAL_TOOLS = frozenset({"react_to_message", "offer_actions"})
 
 class AgentState(TypedDict, total=False):
     conversation: dict
-    accepted: bool
     engage: bool
     pending: list[dict]
     iterations: int
@@ -103,6 +103,7 @@ async def run_agent(
     system_prompt=None,
     save_ai_message=True,
     photos=None,
+    album_updates=None,
     animations=None,
     audios=None,
     documents=None,
@@ -113,6 +114,7 @@ async def run_agent(
     restarts=0,
     turn=None,
     interaction=None,
+    topic_bound=False,
 ) -> None:
     """Run one turn. ``photos`` lists the messages whose photos belong to it (an album).
 
@@ -131,20 +133,39 @@ async def run_agent(
 
         await handle_message_edit(update, context)
         return
-    context.bind_update(update)
-    if turn is None and debounce and context.settings.debounce_max_restarts > 0 and not command:
-        # Synchronous, so the finally below always unregisters it. A caller
-        # may register earlier to claim its place in arrival order.
+    if not topic_bound:
+        await bind_update(context, update)
+    can_restart = context.settings.debounce_max_restarts > 0
+    if turn is None and debounce and (can_restart or photos) and not command:
+        # A caller may register earlier to claim its place in arrival order.
         turn = debounce_turns.register(update, context, photos=photos, restarts=restarts, edited=edited)
-    try:
+        if turn is None:
+            return
+    with contextlib.ExitStack() as cleanup:
         if turn is not None:
-            # ``engage=False`` means "store this, stay silent" (an album
-            # straggler): it keeps its place in arrival order but never takes
-            # over a turn that would otherwise answer.
-            if engage is not False and await debounce_turns.take_over(update, context, turn):
-                engage = True
-            # Every earlier message is stored first, so history keeps arrival
-            # order and the answer reads everything it supersedes.
+            cleanup.callback(debounce_turns.leave, context, turn)
+            turn.engaged = True if force else engage
+            turn.owns_engagement = turn.engaged is True
+        if ingest:
+            cleanup.enter_context(context.pending_message_routes(album_updates or [update], turn=turn))
+        if turn is not None and can_restart:
+            candidate, members = update, ()
+            if album_updates:
+                remaining = [member for member in album_updates if not context.is_processed(member)]
+                if not remaining:
+                    return
+                candidate = _album_primary(remaining, turn.edits)
+                members = [_edited_update(member, turn.edits) for member in remaining]
+            # A silent straggler never takes over. An edit replacement also
+            # keeps its place: it inherits or decides engagement on the corrected input.
+            # The caller's engage stays as it was: _run_turn answers on the
+            # takeover unless a /clear retired what its engagement rests on.
+            if (
+                turn.ingests
+                and engage is not False
+                and await debounce_turns.take_over(candidate, context, turn, members)
+            ):
+                turn.engaged = True
             await debounce_turns.wait_for_earlier(context, turn)
         await _run_turn(
             update,
@@ -157,6 +178,7 @@ async def run_agent(
             system_prompt=system_prompt,
             save_ai_message=save_ai_message,
             photos=photos,
+            album_updates=album_updates,
             animations=animations,
             audios=audios,
             documents=documents,
@@ -164,9 +186,19 @@ async def run_agent(
             engage=engage,
             interaction=interaction,
         )
-    finally:
-        if turn is not None:
-            debounce_turns.leave(context, turn)
+
+
+@contextlib.asynccontextmanager
+async def _changing_turn(context, turn):
+    while True:
+        async with changing(context):
+            if turn is None or turn.ingests or not turn.edit_updates:
+                yield
+                return
+        # A correction announced itself while the replacement waited for the
+        # lock. Let its handler validate and commit it in queue order. Yield
+        # even if the handler was cancelled so its finally can release the claim.
+        await asyncio.sleep(0)
 
 
 async def _run_turn(
@@ -181,6 +213,7 @@ async def _run_turn(
     system_prompt,
     save_ai_message,
     photos,
+    album_updates,
     animations,
     audios,
     documents,
@@ -188,7 +221,48 @@ async def _run_turn(
     engage,
     interaction,
 ) -> None:
-    async with context.conversation_lock:
+    async with _changing_turn(context, turn):
+        epoch = context.conversation_data.get("clear_epoch", 0)
+        requested, settled = engage, False
+        if turn is not None and turn.ingests and turn.replaced:
+            settled = debounce_turns.settle_takeover(turn, epoch)
+            if settled:
+                engage = True
+            else:
+                # Its engagement rested on input a /clear retired, or on history
+                # it erased. This message arrived after that /clear (or it is
+                # retired too), so it is kept and decides for itself.
+                turn.engaged = True if force else engage
+        if turn is not None and not turn.ingests:
+            if turn.clear_epoch != epoch:
+                return  # /clear ran before the replacement could answer the edit.
+            # No accepted correction can slip between choosing the winning
+            # update and marking it stored: both run under this lock, without awaiting.
+            # An album is judged by its caption-bearing item, whichever member
+            # was edited.
+            update = turn.filed_update or turn.latest_edit or update
+            debounce_turns.mark_stored(turn)
+        if album_updates:
+            # A clear can fall between two members of an album still collecting.
+            album_updates = [
+                member
+                for member in album_updates
+                if not context.is_processed(member)
+                and not context.has_ingested_album_member(member.effective_message.message_id)
+            ]
+            if not album_updates:
+                return
+            update = album_updates[0]
+            photos = [member.effective_message for member in album_updates]
+            if turn is not None:
+                # It answers only these: a member /clear retired must not
+                # reach it, or an edit restart of it, through its message IDs.
+                turn.message_ids &= {member.effective_message.message_id for member in album_updates}
+        if ingest and context.is_processed(update):
+            return
+        if ingest and photos and getattr(update.effective_message, "media_group_id", None):
+            if context.has_ingested_album_member(getattr(update.effective_message, "message_id", None)):
+                return
         if interaction is not None and interaction.generation is not None:
             current_generation = context.conversation_data.get("interaction_generation")
             if interaction.generation != (current_generation if type(current_generation) is int else 0):
@@ -244,8 +318,25 @@ async def _run_turn(
             answered_extra.add(getattr(reply_target, "message_id", None))
         context.conversation_data.pop("reply_target", None)
 
-        async def ingest_node(state):
+        async def ingest_message():
             nonlocal update, reply_target
+            edits = turn.edits if turn is not None else {}
+            original_update = update
+            if ingest:
+                # Before the last await: the stored messages are checked for
+                # mentions without awaiting, below.
+                username = await context.get_username() if turn is not None and context.chat_autoreply_mode else None
+                media = [*(photos or ()), *(animations or ()), *(audios or ()), *(documents or ()), *(stickers or ())]
+                if not media and getattr(update.effective_message, "message_id", None) in edits:
+                    media = [update.effective_message]
+                images, audio_records, document_records = await _load_turn_media(
+                    context.settings, edits, media, album=bool(album_updates) or len(photos or ()) > 1
+                )
+                # Read after the last download. An edit may have moved the
+                # album's only caption to a different photo while it waited.
+                update = _album_primary(album_updates, edits) if album_updates else _edited_update(update, edits)
+                if turn is not None and album_updates:
+                    turn.filed_update = update
             message = update.effective_message
             reply = getattr(message, "reply_to_message", None)
             has_reply_media = reply is not None and (
@@ -258,10 +349,13 @@ async def _run_turn(
                 # command is not an answer about the replied-to media.
                 reply_target = reply
                 answered_extra.add(reply.message_id)
+                if turn is not None:
+                    turn.reply_target_owner = turn
             if turn is not None and reply_target is not None:
                 turn.reply_target = reply_target
-            accepted = context.accept_update(update) if ingest else True
-            if accepted and interaction is not None:
+            if not ingest:
+                context.observe_update(update)
+            if interaction is not None:
                 reply_text = interaction.reply_text
                 if interaction.token:
                     state = interaction_registry(context).get(interaction.token)
@@ -274,77 +368,8 @@ async def _run_turn(
                     reply_text=reply_text,
                     message_id=interaction.message_id,
                 )
-            if accepted and ingest:
+            if ingest:
                 include_command = bool(command) or bool(system_prompt)
-                images = []
-                audios_records = []
-                documents_records = []
-                if photos or animations or audios or documents:
-                    # A replaced photo is downloaded in its edited version.
-                    early = turn.edits if turn is not None else {}
-                    if photos:
-                        images.extend(
-                            await load_photos(
-                                [early.get(getattr(item, "message_id", None), item) for item in photos],
-                                context.settings,
-                            )
-                        )
-                    if animations:
-                        images.extend(
-                            await load_animations(
-                                [early.get(getattr(item, "message_id", None), item) for item in animations],
-                                context.settings,
-                                image_mode(context.settings),
-                            )
-                        )
-                    if audios:
-                        audios_records.extend(
-                            await load_audios(
-                                [early.get(getattr(item, "message_id", None), item) for item in audios],
-                                context.settings,
-                            )
-                        )
-                    if documents:
-                        documents_records.extend(
-                            await load_documents(
-                                [early.get(getattr(item, "message_id", None), item) for item in documents],
-                                context.settings,
-                            )
-                        )
-                # Read after the last await: an edit that arrived before this
-                # point is stored instead of the original. A re-extraction
-                # below is itself an await, so the read repeats until no edit
-                # changed the document meanwhile.
-                edits = turn.edits if turn is not None else {}
-                latest = edits.get(getattr(message, "message_id", None), message)
-                while latest is not message:
-                    # Decide and answer on the edited text, too.
-                    message = latest
-                    update = _WithMessage(update, latest)
-                    if documents:
-                        # The loads above can take a while; an edit that
-                        # replaced the file during extraction must not leave
-                        # the old text under the new file's name. Positions
-                        # match by message id: an edit is not equal to the
-                        # message it replaced.
-                        message_id = getattr(latest, "message_id", None)
-                        position = next(
-                            (
-                                index
-                                for index, item in enumerate(documents)
-                                if getattr(item, "message_id", None) == message_id
-                            ),
-                            None,
-                        )
-                        if position is not None and position < len(documents_records):
-                            fresh = document_record(latest) or {}
-                            if fresh.get("id") != (documents_records[position] or {}).get("id"):
-                                loaded = await load_documents([latest], context.settings)
-                                # A dropped record keeps its slot (None) so
-                                # positions stay aligned for a later edit.
-                                documents_records[position] = loaded[0] if loaded else None
-                    edits = turn.edits if turn is not None else {}
-                    latest = edits.get(getattr(message, "message_id", None), message)
                 sticker_records = []
                 if stickers:
                     # No download: a sticker's marker is built from the message
@@ -364,12 +389,36 @@ async def _run_turn(
                     images=images,
                     # Only kinds this turn ingested pass records; for the
                     # rest, None keeps the derived metadata-only marker.
-                    audios=audios_records if audios else None,
-                    documents=[record for record in documents_records if record is not None] if documents else None,
+                    audios=audio_records,
+                    documents=document_records,
                     stickers=sticker_records or None,
                 )
-            debounce_turns.mark_stored(turn)
-            return {"accepted": accepted}
+                if photos:
+                    remember_ingested_album(context, message)
+                # Nothing above the final media await publishes a deduplication
+                # key or wakes a reaction. Cancellation leaves this input retryable.
+                for member in album_updates or [original_update]:
+                    context.accept_update(member)
+                accept_queued_edits(context, turn, album_updates)
+                if turn is not None:
+                    # What it stored decides its own messages' mentions, not the
+                    # versions its takeover saw. Only the stored text counts: an
+                    # album is filed under its caption-bearing item. A turn that
+                    # takes this one over owes it an answer (debounce.settle_takeover),
+                    # never for context its caller ruled out answering.
+                    stored = album_updates or [original_update]
+                    turn.addressed_ids -= {getattr(member.effective_message, "message_id", None) for member in stored}
+                    if (
+                        engage is not False
+                        and type(getattr(message, "message_id", None)) is int
+                        and debounce_turns.mentions_bot(message, context, username)
+                    ):
+                        turn.addressed_ids.add(message.message_id)
+            if turn is None or turn.ingests:
+                # An edit replacement's input was already committed by its
+                # edit handler; it only needs to run the graph on that input.
+                debounce_turns.mark_stored(turn)
+                await persist(context)
 
         async def engagement_node(state):
             if turn is not None and turn.superseded:
@@ -379,7 +428,9 @@ async def _run_turn(
             if turn is not None:
                 if turn.superseded:
                     return {"engage": False}
-                turn.engaged = result
+                if result:
+                    # Decided under the lock, on the current conversation.
+                    turn.engaged = turn.owns_engagement = True
             if result and reply_target is not None:
                 # Only an answering turn may give the reply target priority in
                 # the image cap; a silent turn must not evict its own incoming
@@ -462,6 +513,7 @@ async def _run_turn(
                     additional_kwargs={"origin": f"/{command}", "telegram": {"kind": "tool_call", "at": utc_now()}},
                 )
                 context.chat_message_history.append(pending_message)
+                await persist(context)
                 return {"pending": [call]}
             return {}
 
@@ -535,6 +587,7 @@ async def _run_turn(
             needs_post_tool_check = False
             await context.ensure_reply_target()
             await describe_pending_images(context)
+            await persist(context)
             budget = await context.get_context_budget()
             messages = context.get_templated_messages(tool_history=True).format_messages(
                 **await context.get_system_template_dict()
@@ -596,6 +649,7 @@ async def _run_turn(
                     # the plain retry post its own message instead of editing it.
                     if delivered_text and save_ai_message:
                         context.save_assistant_message(delivered_text, placeholder.message)
+                        await persist(context)
                     placeholder = LazyReply(context, update.effective_message, allow_buttons=placeholder.allow_buttons)
                 return await model_node(state)
             if not complete:
@@ -643,9 +697,11 @@ async def _run_turn(
                     placeholder = LazyReply(context, update.effective_message, allow_buttons=placeholder.allow_buttons)
                 context.chat_message_history.append(response)
                 pending_message = response
+                await persist(context)
                 return {"pending": response.tool_calls, "iterations": state.get("iterations", 0) + 1}
             if delivered_text and save_ai_message:
                 context.save_assistant_message(delivered_text, placeholder.message)
+                await persist(context)
             elif (
                 not state.get("delivered")
                 and not delivered_any
@@ -708,6 +764,7 @@ async def _run_turn(
                             started.append(call["id"])
                         if tool.marks_side_effects:
                             context.conversation_data.setdefault("marked_tool_call_ids", []).append(call["id"])
+                        await persist(context)
                         try:
                             async with asyncio.timeout(tool.timeout):
                                 result = await tool.invoke(call["args"])
@@ -792,6 +849,7 @@ async def _run_turn(
                         additional_kwargs=kwargs,
                     )
                 )
+                await persist(context)
             # A tool may have staged a poll-closed event; it belongs after the
             # whole batch's tool results, never between a call and its result.
             flush_deferred_poll_events(context)
@@ -821,8 +879,15 @@ async def _run_turn(
 
         # Ingest runs outside the cancellable graph task: a turn superseded by a
         # newer message still leaves its own message in history.
-        if not (await ingest_node({}))["accepted"]:
-            return
+        await ingest_message()
+        if settled:
+            if debounce_turns.touched_by_clear(turn, epoch) and not debounce_turns.keeps_engagement(turn, epoch):
+                # A mention of its own kept it across a /clear, but what it
+                # stored no longer makes it (an edit withdrew it). It decides
+                # for itself, on the stored version.
+                engage = turn.engaged = True if force else requested
+            else:
+                turn.owns_engagement = True
 
         builder = StateGraph(AgentState)
         builder.add_node("should_respond", engagement_node)
@@ -909,6 +974,7 @@ async def _run_turn(
         except asyncio.CancelledError:
             if pending_message is not None:
                 _close_pending(context, pending_message)
+                await persist(context)
             raise
         finally:
             if not graph_task.done():
@@ -919,7 +985,9 @@ async def _run_turn(
             if placeholder is not None and placeholder.delivered:
                 delivered_any = True
             if delivered_any:
-                context.mark_media_answered(_answered_message_ids(turn, update, photos, animations, answered_extra))
+                context.mark_media_answered(
+                    _answered_message_ids(turn, update, photos, animations, answered_extra, epoch=epoch)
+                )
             context.conversation_data.pop("reply_target", None)
             context.conversation_data.pop("turn_system_suffix", None)
             context.conversation_data.pop("interaction_source_user_id", None)
@@ -934,18 +1002,19 @@ async def _run_turn(
             context._request_model_name = None
 
 
-def _answered_message_ids(turn, update, photos, animations, extra=()) -> set[int]:
+def _answered_message_ids(turn, update, photos, animations, extra=(), *, epoch=0) -> set[int]:
     """Messages a delivered reply can be said to have answered.
 
-    A turn owns its trigger messages and everything it superseded. Direct
-    command turns have no Turn object, so their own message and explicit media
-    inputs stand in for that set. ``extra`` covers a replied-to media message
-    that was re-downloaded for this turn.
+    A turn owns its trigger messages and everything it superseded, directly or
+    through a chain of takeovers, that a /clear left standing. Direct command
+    turns have no Turn object, so their own message and explicit media inputs
+    stand in for that set. ``extra`` covers a replied-to media message that was
+    re-downloaded for this turn.
     """
     identifiers: set[int] = set(identifier for identifier in extra if type(identifier) is int)
     if turn is not None:
         identifiers.update(turn.message_ids)
-        for replaced in turn.replaced:
+        for replaced in debounce_turns.survivors(turn, epoch):
             identifiers.update(replaced.message_ids)
     else:
         message_id = getattr(getattr(update, "effective_message", None), "message_id", None)
@@ -956,6 +1025,77 @@ def _answered_message_ids(turn, update, photos, animations, extra=()) -> set[int
         if type(message_id) is int:
             identifiers.add(message_id)
     return identifiers
+
+
+def _edited_update(update, edits):
+    message = edits.get(getattr(update.effective_message, "message_id", None))
+    return _WithMessage(update, message) if message is not None else update
+
+
+def _album_primary(updates, edits):
+    latest = [_edited_update(item, edits) for item in updates]
+    return next((item for item in latest if item.effective_message.caption), latest[0])
+
+
+async def _load_turn_media(settings, edits, messages, *, album=False):
+    """Load one coherent version of the attachments, respecting album-wide limits."""
+    loaded = {}
+    previous = {}
+    while True:
+        batches = {}
+        versions = {}
+        member_kinds = []
+        for original in messages:
+            message = edits.get(getattr(original, "message_id", None), original)
+            photos = photo_records([message], settings.image_max_side)
+            if photos:
+                kind, record = "photo", photos[0]
+            elif record := animation_record(message):
+                kind = "gif"
+            elif record := audio_record(message):
+                kind = "audio"
+            elif record := document_record(message):
+                kind = "document"
+            else:
+                kind = None
+            member_kinds.append(kind)
+            if kind is not None:
+                batches.setdefault(kind, []).append(message)
+                versions.setdefault(kind, []).append(record)
+
+        # A caption-only edit keeps the bytes already loaded. If Telegram
+        # replaced the attachment, dispatch the new kind just like a fresh upload.
+        if versions == previous:
+            break
+        for removed in previous.keys() - versions.keys():
+            del loaded[removed]
+        for kind, batch in batches.items():
+            if versions[kind] == previous.get(kind):
+                continue
+            if kind == "photo":
+                if kind in loaded and len(messages) > 1:
+                    loaded[kind] = await load_photos(batch, settings, previous=loaded[kind])
+                else:
+                    loaded[kind] = await load_photos(batch, settings)
+            elif kind == "gif":
+                loaded[kind] = await load_animations(batch, settings, image_mode(settings))
+            elif kind == "audio":
+                loaded[kind] = await load_audios(batch, settings)
+            else:
+                loaded[kind] = await load_documents(batch, settings)
+        previous = versions
+        if not edits:
+            break
+    # Keep using one budgeted photo batch, but store its results in Telegram
+    # member order. An edited-away photo must not shift the next member's bytes.
+    by_kind = {kind: iter(loaded[kind]) for kind in ("photo", "gif") if kind in loaded}
+    images = []
+    for kind in member_kinds:
+        if kind in by_kind:
+            images.append(next(by_kind[kind]))
+        elif album:
+            images.append({"type": "non_image"})
+    return images, loaded.get("audio"), loaded.get("document")
 
 
 class _WithMessage:
@@ -1070,10 +1210,12 @@ def _close_pending(context, message):
         logger.error("Could not find the interrupted tool transaction in history")
         return
     completed = set()
+    insert_at = start + 1
     for item in history[start + 1 :]:
         if not isinstance(item, ToolMessage):
             break
         completed.add(item.tool_call_id)
+        insert_at += 1
     interrupted = context.conversation_data.pop("interrupted_delivery", None)
     if isinstance(interrupted, dict) and not isinstance(interrupted.get("tool_call_id"), str):
         interrupted = None
@@ -1102,15 +1244,17 @@ def _close_pending(context, message):
                     "status": "not_executed",
                     "error": "Run interrupted before this tool started; no side effect occurred. Do not automatically retry.",
                 }
-            context.chat_message_history.append(
+            history.insert(
+                insert_at,
                 ToolMessage(
                     name=call["name"],
                     tool_call_id=call["id"],
                     status="error",
                     content=result_content(result, context.settings),
                     additional_kwargs={"telegram": {"kind": "tool_result", "at": utc_now()}},
-                )
+                ),
             )
+            insert_at += 1
     # An interrupted batch may have staged a poll-closed event before the
     # run was cut off; only after every call has its result may it follow.
     flush_deferred_poll_events(context)

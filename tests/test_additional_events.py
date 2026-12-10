@@ -1,5 +1,6 @@
 """Passive edits, known-poll finals, reaction observations, and chat-wide bot permissions."""
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -25,6 +26,34 @@ from sector_ai.sector_context import SectorContext
 CHAT = {"id": 1, "type": "supergroup", "title": "Design club"}
 USER = {"id": 99, "first_name": "Alice", "username": "alice", "is_bot": False}
 BOT = {"id": 42, "first_name": "Sector", "username": "testbot", "is_bot": True}
+
+
+@pytest.mark.parametrize("cancel_message", (False, True))
+async def test_memory_only_reaction_waits_for_queued_message_acceptance(make_context, cancel_message):
+    ctx = make_context()
+    original = text_update(thread=7)
+    ctx.bind_topic(7)
+    async with ctx.conversation_lock:
+        queued = asyncio.create_task(run_agent(original, ctx, engage=False))
+        await asyncio.sleep(0)
+        reaction = asyncio.create_task(
+            handle_message_reaction(reaction_count_update(message_id=10, reactions=[("👍", 1)]), ctx)
+        )
+        await asyncio.sleep(0)
+        if cancel_message:
+            queued.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await queued
+    if not cancel_message:
+        await queued
+    await asyncio.wait_for(reaction, 5)
+    if cancel_message:
+        assert ctx.message_route(10) is None
+        assert ctx.chat_message_history == []
+    else:
+        original, observed = ctx.chat_message_history
+        assert original.content == "alice: original"
+        assert event_payload(observed)["total_count"] == 1
 
 
 def text_update(

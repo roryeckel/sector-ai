@@ -486,6 +486,63 @@ async def test_a_redelivered_edit_does_not_restart_the_turn(chat, make_update, r
     assert edited.texts("reply_text") == ["answer to the edit"]
 
 
+@pytest.mark.parametrize("outcome", ["commit", "cancel", "cancel with clear queued"])
+async def test_pending_unchanged_edit_protects_running_answer_until_committed_or_cancelled(
+    chat, make_update, recording_message, outcome
+):
+    from sector_ai.admin import clear_cmd
+
+    gate = asyncio.Event()
+    model, (first, second, third, fourth) = chat(
+        (AIMessage(content="original answer"), gate), (AIMessage(content="restarted answer"), None)
+    )
+    original = make_update(text="original", message_id=10)
+
+    def edit(sequence, text):
+        message = recording_message(text=text)
+        message.message_id = 10
+        message.edit_date = original.message.date
+        return edit_update(message, update_id=sequence, like=original)
+
+    corrected = edit(102, "@testbot corrected")
+    unchanged = edit(104, "@testbot corrected")
+    intervening = edit(103, "intervening correction")
+    async with first.conversation_lock:
+        answering = asyncio.create_task(run_agent(original, first, debounce=True))
+        await asyncio.sleep(0)
+        await handle_edited_message(corrected, second)
+    await until(lambda: len(model.received) == 1)
+
+    advancing = asyncio.create_task(handle_edited_message(unchanged, third))
+    await asyncio.sleep(0)
+    editing = asyncio.create_task(handle_edited_message(intervening, fourth))
+    await asyncio.sleep(0)
+    clearing = None
+    if outcome == "cancel with clear queued":
+        clear_context = SectorContext(first.application, chat_id=1)
+        clearing = asyncio.create_task(clear_cmd(make_update(text="/clear", message_id=11), clear_context))
+        await asyncio.sleep(0)
+    if outcome != "commit":
+        advancing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await advancing
+        if clearing is None:
+            await until(lambda: len(model.received) == 2)
+    gate.set()
+    await finish(answering, editing)
+    if clearing is not None:
+        await settle(clearing)
+        assert not first.chat_message_history and first.is_processed(intervening)
+    elif outcome == "cancel":
+        assert intervening.effective_message.texts("reply_text") == ["restarted answer"]
+        assert not first.is_processed(unchanged)
+    else:
+        await settle(advancing)
+        assert corrected.effective_message.texts("reply_text") == ["original answer"]
+        assert len(model.received) == 1
+        assert first.is_processed(unchanged)
+
+
 async def test_a_redelivery_of_a_superseded_unstored_update_is_ignored(make_context, make_update):
     context = make_context()
     update = make_update(text="hello", message_id=10)

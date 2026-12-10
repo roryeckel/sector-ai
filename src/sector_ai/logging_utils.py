@@ -21,7 +21,7 @@ import logging
 import re
 import secrets as secrets_module
 from collections.abc import Iterable
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 
 from .settings import Settings
 from .tools import ARTIFACT_SOURCE_KEYS
@@ -51,7 +51,14 @@ def settings_secrets(settings: Settings | None) -> set[str]:
         settings.openai_api_key.get_secret_value(),
         settings.transcription_api_key.get_secret_value(),
         settings.speech_api_key.get_secret_value(),
+        settings.database_url.get_secret_value(),
     }
+    try:
+        password = urlsplit(settings.database_url.get_secret_value()).password
+    except ValueError:
+        password = None
+    if password:
+        secrets.add(unquote(password))
     for name, value in settings.llm_headers.items():
         if any(word in name.lower() for word in CREDENTIAL_HEADER_WORDS):
             if value.lower().startswith("bearer "):

@@ -42,8 +42,8 @@ the PNG. Confirmed SVG, HTML, and `/code` deliveries keep full source verbatim
 on the recent transcript entry. A direct reply to
 the delivered Telegram message includes that source in the model request if it
 fits alongside the rest of the prompt. Ordinary prompts use bounded excerpts.
-There is no artifact database: when history is cleared, compacted past the
-entry, or lost on restart, the bot no longer has the full source. Compaction and
+Full source follows its retained history entry, including across restarts with
+SQL persistence. Clearing or compacting past it removes it. Compaction and
 history limits keep tool call/result groups together. Completed tool batches
 and `/code` deliveries can trigger compaction. Full source also counts toward a
 one-million-character cap per conversation, enforced as each artifact is
@@ -102,8 +102,8 @@ topic has its own. A stored prompt is plain text: braces in it are literal
 (only `{USERNAME}` and `{MAX_LEN}` are substituted), so a prompt containing
 JSON or code cannot break every later turn.
 `/clear` resets the current conversation's transcript, summary, tool context
-and system prompt, in that topic only. All history is lost when the process
-exits, as before this uplift.
+and system prompt, in that topic only. Without `SECTOR_AI_DATABASE_URL`, history
+is lost when the process exits. See [SQL persistence](../README.md#optional-sql-persistence).
 
 `/usage` lists each model and workload separately. Its cache hit rate counts
 only requests whose backend reported cache use, and says "no cache data" when
@@ -148,12 +148,19 @@ an earlier response. There are no URL buttons.
 The callback data is `sector:<random token>:<index>`. The token is generated
 with `secrets`, never derived from a chat, user, message or prompt, and the
 whole value stays under Telegram's 64-byte limit. The token maps, in a
-process-local registry in `bot_data`, to the stored chat, forum topic, message
+bounded registry in `bot_data` (restored when SQL is enabled), to the stored chat, forum topic, message
 and action list. `SECTOR_AI_INTERACTION_TTL_SEC` (default 86400, capped at
 172800 because Telegram hides callbacks older than about 48 hours) expires an
-entry and `SECTOR_AI_INTERACTION_MAX` (default 512) evicts the oldest entry at
-the cap. The registry is not persisted: after a restart, old buttons expire
-with the "These buttons expired. Ask again." alert. A callback cannot choose
+entry. At `SECTOR_AI_INTERACTION_MAX` (default 512), registration and SQL restore
+evict spent keyboards first: a used follow-up or a Delete with no parts left
+to attempt. In-flight clicks and Deletes with retryable parts keep their place
+among live keyboards. Within each group the oldest keyboard goes first.
+Without SQL, restarting expires old buttons. With SQL, a shorter TTL
+can bring a saved deadline forward; a longer TTL cannot extend it. On the
+first restore of an older SQL record without a deadline, the bot uses 60 seconds
+from the button's original creation, the shortest supported TTL. Buttons already
+that old expire immediately. Starting with `SECTOR_AI_REPLY_BUTTONS=false` expires
+previously delivered buttons, including Delete. A callback cannot choose
 a different action index or prompt; it is rejected if its message's chat,
 forum topic, message ID or `/clear` generation differs from the stored state.
 The interaction handler is registered before the `/models` callback, so the
@@ -166,8 +173,13 @@ does not run a follow-up twice. Presses share a per-user, per-chat cooldown
 Every follow-up action removes the clicked keyboard before running, so one
 button press cannot chain indefinitely. `delete` is allowed only for the user
 who asked for the reply that carries the buttons, removes every recorded part
-of a split reply, and records a `message_deleted` observed event. Its toast
-reports success or failure; a failed delete leaves the state for a later try.
+of a split reply, and answers the click without waiting for the model turn's
+lock. With SQL enabled, each part is claimed before the delete request and
+confirmed IDs are saved before the click is answered. If Telegram says a part
+is already gone, Delete continues with the other parts and leaves that ID out
+of the bot's deletion receipt. If Telegram refuses to delete an existing part,
+the keyboard stays on the last part so a new click can retry. A restart never
+retries a deletion whose outcome is unknown.
 
 `more` and `again` run a real follow-up agent turn through the normal graph,
 with the conversation lock, retained chat/topic history, tools, streaming and
@@ -290,8 +302,8 @@ records the snapshot. Bookkeeping after
 Telegram confirmed a close never turns the receipt into a failure.
 Results and votes go only to the
 originating conversation and do not automatically close other polls. Repeated
-updates are deduplicated by update ID. The process-local registry retains the most recent 512
-polls; restart/eviction loses that routing. `/clear` unregisters polls for the
+updates are deduplicated by update ID. The registry retains the most recent 512
+polls; eviction loses that routing, as does restarting without SQL. `/clear` unregisters polls for the
 cleared conversation and discards any staged poll event, so later votes or
 results cannot repopulate its history.
 The Bot API has no method to fetch votes that were not delivered as updates,
@@ -314,8 +326,8 @@ bots, so observation is inherently per-chat and incomplete. Reaction updates
 carry no forum-topic ID, so the bot routes them by the conversation that saw the
 target message, keeps at most 2048 such routes per chat, and drops a reaction whose
 target is neither routed nor retained in message history rather than guessing a
-topic. Routes and retained history are process-local, so reactions to messages
-seen before a restart are dropped; most short command replies are sent outside
+topic. SQL restores routes and retained history; without SQL, reactions to messages
+seen before a restart are dropped. Most short command replies are sent outside
 the retained transcript and are likewise unroutable. `/clear` forgets that
 conversation's routes so later reactions cannot repopulate it. There is no
 backfill for reactions made while the bot was offline or before it became an
@@ -452,13 +464,18 @@ stalling the chat.
 Album items arrive as separate updates. The first one starts a
 `SECTOR_AI_ALBUM_WAIT` timer that restarts with each new item, and the album is
 answered as one message holding every photo, with the caption-bearing item as
-the reply target. The wait is capped at 10 seconds after the first photo, or at
+the reply target. Engagement judges the caption-bearing item, the only caption
+the album's history entry keeps; a mention in another item's caption does not
+address the bot. An edit of any item restarts an album answer that has not been
+sent yet; the restarted answer is still judged by, and replies to, the
+caption-bearing item, in its latest edited form. The wait is capped at 10 seconds after the first photo, or at
 the configured wait if that is longer (up to its 30-second maximum): while the
 album waits, later turns in the chat queue behind it. The album claims its place
 in arrival order when its first photo arrives, so a text sent right after it is
 stored after the album and answers both. A photo that arrives after its album
 was answered is stored as context without starting another turn, in arrival
-order like any other message. A redelivered album item is stored once.
+order like any other message, and a mention in its caption is not answered. A
+redelivered album item is stored once.
 
 Image tokens are estimated as `ceil(w/p) * ceil(h/p) + 4` with
 `p = SECTOR_AI_IMAGE_PATCH_PX`, so compaction triggers on time. The exact
@@ -480,7 +497,9 @@ detached. Replying to a detached message restores its frames before that turn
 because Telegram includes the media object in `reply_to_message`; an
 explicitly replied-to target gets cap priority and is re-inserted even if
 compaction removed it, though it remains subject to the prompt's token
-budget. Very old pending media with no explicit reply can still be summarized
+budget. If the topic still has an edit receipt for the removed target, only
+a matching snapshot is restored. Without a receipt, Telegram's quoted
+snapshot is used. Very old pending media with no explicit reply can still be summarized
 away, so the explicit reply is the durable recovery path.
 
 ## GIFs
@@ -928,6 +947,196 @@ The configuration is validated at startup. Discovery is lazy and serialized per
 server; failed discovery is retried after 60 seconds without disabling chat.
 Successful discovery is cached until restart. Restart after editing the file.
 
+## Update ordering and persistence internals
+
+This section is for contributors. Ordering depends on several structures, each
+commented where it lives; this is the whole protocol, and the tests at the end pin it.
+
+Three locks order the work. `conversation_lock`, an in-process `asyncio.Lock` per
+chat/topic, is taken through `changing()` (which saves on a normal exit) by every
+handler that changes a conversation, and a turn holds it across model and Telegram
+calls. Waiters wake in FIFO order, so lock order is arrival order; the exception
+is `_changing_turn`, where an edit replacement requeues behind a correction
+announced in `turn.edit_updates`. `ChatStore.chat_admission[chat]` is taken only
+by `ChatStore.load`, warm or cold, and keeps one chat's loads in arrival order, so
+a reaction's root-topic load cannot overtake a cold handler before it registers
+its pending route. The bot-wide `ChatStore.lock` wraps every cold load and every
+save, so none overlap in any chat (only `ChatStore.route`, the cold fallback for
+an evicted reaction route, reads outside it). That deliberately trades throughput
+for consistent shared diff baselines (`binding_rows`, chat bodies): one slow write
+delays every chat. No transaction spans a model or Telegram call. `save()` shields
+its write, so a cancelled caller waits for the commit and never releases the
+conversation lock mid-transaction. `save()` snapshots the chat body and bindings
+and creates its write task with no await in between; tasks start in creation
+order and the store lock wakes waiters first-come, first-served, so an older
+chat-body snapshot never commits after a newer one. Any failure or cancellation
+in a write or in load recovery trips `_guard_write`, which stops the application
+(`stop_storage` then leaves a marker that makes `main()` exit non-zero);
+`check()` then refuses all work, since memory is already ahead of the database.
+Every write transaction first locks and checks the bot's `sector_owners` row
+(`_fence`); a store claims that row in `start()`, as the first statement of the
+transaction that then reads bindings, so a newer process fences out an older one
+still running instead of letting the two overwrite each other's diff baselines.
+Because the fence is a row-locking `UPDATE`, a claim waits for a write already in
+flight and then reads its result (`test_takeover_waits_for_an_in_flight_write`).
+
+Process-local structures, lost on restart:
+
+- `pending_message_routes` (chat-wide, since reactions name no topic): message ID
+  → `PendingMessage(update, topic, turn)` from registration until its handler
+  exits. A reaction waits on `ready`, set when the input is accepted and its route
+  recorded (with `accepted_epoch`), when `/clear` marks it `discarded`, or on exit.
+- `turns`: `Turn`s in arrival order. Until `stored`, `edits` holds each message's
+  newest changed version, `edit_versions` its newest receipt (with text) and
+  `edit_updates` the edit updates to accept with it; on an edit replacement,
+  `edit_updates` holds announced corrections not yet committed.
+- `waiting_edits`: edits waiting outside the lock. `pending_history_resets`: each
+  queued `/clear` or `/characterize` with the message IDs pending at its arrival.
+
+Persisted: in the topic body, `clear_epoch` (bumped by every `clear_history`),
+`processed_updates` (`("update", id)`, or `("message", id)` without an update ID;
+newest 512) and `message_edits` (message ID → `{at, sequence, digest}`; 512 most
+recently written); in the chat body, `message_routes` (message ID → topic, 2048,
+refreshed on lookup, falling back to loaded histories, then the `addresses` table).
+
+Invariants:
+
+- Register before any await. Between `bind_update` and its first wait, a handler
+  makes itself visible: `run_agent` and the album collector `register` a turn and
+  enter `pending_message_routes`, an edit restart registers its replacement, an
+  edit for an unstored replacement joins `turn.edit_updates`, an edit waiting
+  outside the lock joins `waiting_edits`, and `resetting_control` enters
+  `pending_history_reset`.
+- A dedup key commits with its content. After its last download, ingestion picks
+  the newest queued edit, stores the message, accepts it and its album members,
+  runs `accept_queued_edits`, marks the turn stored and persists without awaiting,
+  so keys, receipts and content share one transaction; a cancelled download leaves
+  the input retryable. A queued edit changes only its `Turn`, and `_apply_edit`
+  writes key, receipt and correction after its last await.
+- A reset has an arrival boundary. `pending_history_reset` snapshots the topic's
+  pending inputs and waiting edits with their current receipts (`_clear_inputs`);
+  `clear_history` retires exactly those in its own commit (discarded, keys
+  processed, receipts recorded). It is keyed by message ID, so a retry of a
+  cancelled pre-clear input is covered. An edit of an unstored input under a
+  queued reset (`pending_resets_for`) waits behind it in `_edit_after_resets` and,
+  after a clear, becomes a standalone correction with its own receipt.
+- A reset that does not clear (a redelivered command, cancellation, a
+  `/characterize` that stops early) hands edits back synchronously: its `finally`
+  calls each waiting edit's `on_reset_finished`, even when cancelled. After the
+  last covering reset, unless the edit's task is being cancelled,
+  `collect_if_unstored` queues it on the still-unstored collector without awaiting,
+  because an album flush already ahead in the lock queue must see it before
+  choosing a caption. With no collector left, it is applied as a correction.
+- Recheck after waiting: code that read state before the lock compares
+  `clear_epoch` afterwards (reactions, `accepted_epoch`, `Turn.clear_epoch`) or
+  rechecks `is_processed`. An ingesting turn that took over others decides that
+  takeover outside the lock and records why it engaged: its messages addressed to
+  the bot (`addressed_ids`, recorded at a takeover judged "addressed" and
+  replaced for the turn's own messages by what it stores: only the stored
+  caption-bearing item counts, and nothing for a turn whose caller ruled out
+  answering, such as a context-only straggler), the engagement
+  decision judged a message relevant (`decided_on`, with `decided_epoch`: the
+  `clear_epoch` of the history that decision actually read, collected by
+  `SectorContext.history_reads`; it counts only if both survive the `/clear`, and
+  a decision that read history on both sides of a `/clear` is stale), the same
+  sender's engaged turn (resting on that turn), or its caller required an answer
+  (`owns_engagement`). Engagement also stands if any message the `/clear` kept and
+  that is addressed to the bot is in the surviving lineage (past retired turns
+  too): the turn that took it over owes it an answer. A takeover kept at
+  settlement is checked again after the turn stores its messages if a `/clear`
+  touched it (`touched_by_clear`): if what it stored no longer keeps it (an edit
+  withdrew the mention), it decides for itself. Only then is its engagement
+  marked owned. An album's edit restart carries `filed_update`, its
+  caption-bearing item in its latest version; an applied edit of that item
+  replaces it. `clear_history` records the
+  message IDs it retires on each turn (`retired_ids`) and retires every finished
+  turn a retired turn took over (`retire_lineage`); a turn is retired only when
+  all its IDs are. Under the lock, `settle_takeover` always rechecks the reason:
+  nothing from a retired turn counts, and a history-based decision stands only
+  if no `/clear` ran since. If nothing stands, the turn decides for itself. The
+  reply target is rebuilt there from the latest surviving turn whose own message
+  replied to media. The survivor walk continues past turns retired with their
+  input (an album may keep collecting after the `/clear`) but stops at an edit
+  restart retired by epoch. Answered media cover the whole surviving lineage; an
+  edit restart's lineage is the turn it restarted. An album turn narrows
+  `message_ids` to the members it ingests, so a member the reset retired cannot
+  reach its answer or an edit restart of it.
+
+Edit receipts. `_edit_version` records `at` (`edit_date` as a seconds-resolution
+UTC string), `sequence` (`update_id`) and `digest` (SHA-256 of text or caption and
+attachment identity), compared with the waiting `Turn`'s receipt, else the stored
+one. `_edit_status` returns `ignored` for a processed update, an update older by
+`(at, sequence)`, one with the same `at` and digest and no higher sequence, or a
+textless edit of something never stored; `advance` for the same `at` and digest
+with a higher sequence (accept the key and move the receipt, leave history and
+turns alone); otherwise `changed`. An `advance` still committing for a stored live
+turn is a watermark in `pending_watermarks`, and a `changed` edit ordered at or
+before it waits for it before deciding whether to cancel the answer. Receipts never
+hold the edited text. `at` is compared first, so `update_id` only orders snapshots
+from the same second, and Telegram picking a random `update_id` after a week
+without updates cannot reorder edits. Receipts and processed keys keep 512 per
+topic; once a receipt is evicted, a new snapshot of that older, still-retained
+message is `changed`. `_apply_edit` still refuses one older than the entry's
+`edited_at`, but a same-second reorder, or a redelivery whose key was evicted
+too, is applied again as a correction. That edge is accepted.
+
+Write cost. Saves diff message and address rows against the last `TopicSnapshot`,
+but the topic body is one JSON value and `processed_updates` changes with every
+accepted update, so nearly every save rewrites it whole, with up to 512 keys and
+512 receipts; the chat body, whose routes reorder on lookup, is rewritten whenever
+it changes. This is a known cost; if it matters, move receipts and keys to rows.
+
+When changing this code, run the matching tests in `tests/test_persistence.py`:
+
+- Registration and admission order:
+  `test_cold_and_warm_commands_cannot_pass_each_other`,
+  `test_reaction_to_a_queued_topic_message_survives_restart`.
+- Ingestion, `accept_update` or receipts:
+  `test_queued_edit_is_checkpointed_only_with_its_text`,
+  `test_multiple_queued_edits_commit_with_the_winning_version`,
+  `test_edit_arriving_during_ingestion_commit_is_not_lost`,
+  `test_cancelled_photo_remains_retryable_after_waiting_reaction`.
+- Takeovers, edit restarts and album edits: `tests/test_restart_ordering.py`,
+  in particular `test_takeover_keeps_engagement_owed_to_input_after_the_clear`,
+  `test_takeover_after_a_clear_queued_before_all_of_it_loses_nothing`,
+  `test_takeover_decided_on_cleared_history_decides_again`,
+  `test_follow_up_keeps_engagement_decided_on_the_cleared_history`,
+  `test_follow_up_answers_about_the_media_its_question_replied_to`,
+  `test_album_straddling_clear_keeps_only_engagement_its_kept_member_earned`,
+  `test_album_member_retired_by_clear_cannot_restart_the_survivors_answer`,
+  `test_takeover_decision_that_read_the_cleared_history_stands`,
+  `test_takeover_decision_that_read_history_on_both_sides_of_a_clear_decides_again`,
+  `test_edit_restart_answer_covers_what_its_turn_took_over`,
+  `test_retired_middle_turn_does_not_hide_an_album_member_kept_after_the_clear`,
+  `test_takeover_through_a_retired_turn_reaches_nothing_from_before_the_clear`,
+  `test_album_decision_stands_only_if_the_caption_it_judged_was_kept`,
+  `test_album_owes_an_answer_to_a_kept_caption_mention_whatever_its_takeover_judged` and
+  `test_superseded_collecting_album_owes_an_answer_to_a_caption_mention_after_the_clear`,
+  `test_context_only_straggler_cannot_cause_a_reply_after_a_clear`,
+  `test_mention_withdrawn_before_storage_cannot_outlive_a_clear`,
+  `test_album_is_judged_by_its_caption_bearing_item` and
+  `test_album_edit_restart_is_judged_by_its_caption_bearing_item`.
+- `/clear`, `_clear_inputs` or anything new that holds input outside the lock:
+  `test_queued_clear_keeps_later_message_and_its_reaction`,
+  `test_collecting_album_edit_after_queued_clear_has_its_own_receipt`,
+  `test_retry_of_cancelled_pre_clear_input_cannot_claim_post_clear_edit`,
+  `test_waiting_edit_replacement_respects_clear_order`.
+- Reset exit paths (never await in `on_reset_finished`, `collect_if_unstored` or
+  `_queue_unstored_edit`): `test_collector_keeps_edits_when_reset_does_not_clear`.
+- `_edit_status` or watermarks:
+  `test_edit_during_ingestion_commit_answers_only_the_new_mention`,
+  `test_passive_unchanged_edit_blocks_intervening_snapshot_after_restart_and_clear`.
+- Store errors (never continue after a failed `persist()`):
+  `test_concurrent_topics_and_failed_write`,
+  `test_newer_process_fences_out_an_older_writer`,
+  `test_takeover_waits_for_an_in_flight_write`, and in `tests/test_main.py`
+  `test_main_exits_non_zero_after_the_chat_store_stops_polling`.
+- Tables or migrations: `test_schema_module_matches_migrations`,
+  `test_upgrade_from_first_revision_keeps_history`,
+  `test_concurrent_migrations_of_one_sqlite_file_both_succeed`,
+  `test_erase_chat_leaves_nothing_of_that_chat_and_fences_the_running_bot`
+  (a new binding kind or table must stay erasable by `sector-ai-erase-chat`).
+
 ## Limits and failures
 
 - `SECTOR_AI_AGENT_TOOLS_ENABLED=false` disables autonomous tools, not commands.
@@ -943,7 +1152,9 @@ Successful discovery is cached until restart. Restart after editing the file.
   the excerpt itself is shortened while its source length and truncation flag
   stay in the structured receipt. Neither limit truncates the full source on
   the transcript entry; `SECTOR_AI_ARTIFACT_HISTORY_MAX_CHARS=0` opts out of both
-  the excerpt and full source.
+  the excerpt and full source. With SQL enabled, loading a topic with this
+  setting at zero also removes its previously retained artifact copies and
+  excerpts before the first request uses them.
 
 The bot serializes work within a conversation and deduplicates the most recent
 512 identifiable updates. Repeated identical tool calls in one run reuse their

@@ -19,6 +19,7 @@ from .history import record_content_command
 from .logging_utils import log_prompt
 from .message_text import message_refused, message_text, output_was_truncated
 from .sector_context import SectorContext
+from .storage.hooks import persist
 from .telegram_format import MESSAGE_LIMIT, utf16_len
 from .typing_indicator import typing
 from .usage import record_usage
@@ -121,8 +122,9 @@ async def _remember_code(context: SectorContext, sent, source: str, *, filename:
     if notes:
         excerpt = "\n\n".join(filter(None, [" ".join(notes), excerpt]))
     context.save_assistant_message(
-        excerpt, sent, artifact=artifact, kind=CODE_ARTIFACT_KIND, source_truncated=truncated
+        excerpt, sent, artifact=artifact, kind=CODE_ARTIFACT_KIND, filename=filename, source_truncated=truncated
     )
+    await persist(context)
     await context.maybe_compact(for_chat=False)
 
 
