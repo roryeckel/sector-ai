@@ -145,6 +145,7 @@ async def run_agent(
         if turn is not None:
             cleanup.callback(debounce_turns.leave, context, turn)
             turn.engaged = True if force else engage
+            turn.owns_engagement = turn.engaged is True
         if ingest:
             cleanup.enter_context(context.pending_message_routes(album_updates or [update], turn=turn))
         if turn is not None and can_restart:
@@ -157,7 +158,7 @@ async def run_agent(
             # A silent straggler never takes over. An edit replacement also
             # keeps its place: it inherits or decides engagement on the corrected input.
             # The caller's engage stays as it was: _run_turn answers on the
-            # takeover only if no /clear separated it from what it took over.
+            # takeover unless a /clear retired what its engagement rests on.
             if turn.ingests and engage is not False and await debounce_turns.take_over(candidate, context, turn):
                 turn.engaged = True
             await debounce_turns.wait_for_earlier(context, turn)
@@ -217,18 +218,14 @@ async def _run_turn(
 ) -> None:
     async with _changing_turn(context, turn):
         epoch = context.conversation_data.get("clear_epoch", 0)
-        if turn is not None and turn.ingests:
-            if turn.replaced:
-                if debounce_turns.separated_by_clear(turn, epoch):
-                    # This message arrived after the /clear (an earlier one was
-                    # retired by it), so it is kept; but the reply target and
-                    # engagement it took over stay on the cleared side.
-                    debounce_turns.forget_takeover(turn)
-                    turn.engaged = True if force else engage
-                else:
-                    engage = True
-            # Its engagement and reply target are now judged against this epoch.
-            turn.clear_epoch = epoch
+        if turn is not None and turn.ingests and turn.replaced:
+            if debounce_turns.settle_takeover(turn, epoch):
+                engage = True
+            else:
+                # Its engagement came from input a /clear retired. This message
+                # arrived after that /clear (or it is retired too), so it is
+                # kept and decides for itself.
+                turn.engaged = True if force else engage
         if turn is not None and not turn.ingests:
             if turn.clear_epoch != epoch:
                 return  # /clear ran before the replacement could answer the edit.
@@ -248,6 +245,10 @@ async def _run_turn(
                 return
             update = album_updates[0]
             photos = [member.effective_message for member in album_updates]
+            if turn is not None:
+                # It answers only these: a member /clear retired must not
+                # reach it, or an edit restart of it, through its message IDs.
+                turn.message_ids &= {member.effective_message.message_id for member in album_updates}
         if ingest and context.is_processed(update):
             return
         if ingest and photos and getattr(update.effective_message, "media_group_id", None):
@@ -334,6 +335,8 @@ async def _run_turn(
                 # command is not an answer about the replied-to media.
                 reply_target = reply
                 answered_extra.add(reply.message_id)
+                if turn is not None:
+                    turn.reply_target_owner = turn
             if turn is not None and reply_target is not None:
                 turn.reply_target = reply_target
             if not ingest:
@@ -383,6 +386,10 @@ async def _run_turn(
                 for member in album_updates or [original_update]:
                     context.accept_update(member)
                 accept_queued_edits(context, turn, album_updates)
+                if turn is not None:
+                    # What it stored came after any /clear that retired part
+                    # of its input (an album straddling the /clear).
+                    turn.retired = False
             if turn is None or turn.ingests:
                 # An edit replacement's input was already committed by its
                 # edit handler; it only needs to run the graph on that input.
@@ -398,7 +405,8 @@ async def _run_turn(
                 if turn.superseded:
                     return {"engage": False}
                 if result:
-                    turn.engaged = True
+                    # Decided under the lock, on the current conversation.
+                    turn.engaged = turn.owns_engagement = True
             if result and reply_target is not None:
                 # Only an answering turn may give the reply target priority in
                 # the image cap; a silent turn must not evict its own incoming

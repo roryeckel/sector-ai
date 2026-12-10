@@ -327,10 +327,12 @@ async def handle_edited_message(update, context):
     # Registered before any await, so it keeps this edit's place in arrival order.
     replacement = register(update, context, restarts=turn.restarts + 1, edited=True)
     if replacement is not None:
-        replacement.engaged = turn.engaged
-        replacement.reply_target = turn.reply_target
-        # It answers everything the restarted turn did: an edit of another
-        # album member must update or restart it, not wait as a correction.
+        replacement.engaged, replacement.owns_engagement = turn.engaged, turn.owns_engagement
+        # The restarted turn stored its message, so its reply target is settled.
+        replacement.reply_target, replacement.reply_target_owner = turn.reply_target, replacement
+        # It answers everything the restarted turn did (never an album member
+        # /clear retired: ingestion dropped those): an edit of another member
+        # must update or restart it, not wait as a correction.
         replacement.message_ids |= turn.message_ids
     logger.info("Edit of message %s restarted its unanswered turn", message_id)
     try:

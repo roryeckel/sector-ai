@@ -1025,9 +1025,14 @@ Invariants:
 - Recheck after waiting: code that read state before the lock compares
   `clear_epoch` afterwards (reactions, `accepted_epoch`, `Turn.clear_epoch`) or
   rechecks `is_processed`. An ingesting turn that took over others decides that
-  takeover outside the lock; under the lock, if `separated_by_clear` holds, it
-  keeps its own message (post-clear input) but drops the inherited reply target
-  and engagement (`forget_takeover`) and decides for itself.
+  takeover outside the lock. `clear_history` marks every turn whose input it
+  retires (`Turn.retired`); under the lock, `settle_takeover` drops only what the
+  takeover owes to retired turns: a reply target whose owner (`reply_target_owner`)
+  is reachable only through a retired turn, and engagement that rests on one
+  (`owns_engagement` records engagement a turn earned itself). Input that arrived
+  after the reset keeps what it is owed; if nothing stands, the turn decides for
+  itself. An album turn narrows `message_ids` to the members it ingests, so a
+  member the reset retired cannot reach its answer or an edit restart of it.
 
 Edit receipts. `_edit_version` records `at` (`edit_date` as a seconds-resolution
 UTC string), `sequence` (`update_id`) and `digest` (SHA-256 of text or caption and
@@ -1063,7 +1068,10 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_multiple_queued_edits_commit_with_the_winning_version`,
   `test_edit_arriving_during_ingestion_commit_is_not_lost`,
   `test_cancelled_photo_remains_retryable_after_waiting_reaction`.
-- Takeovers, edit restarts and album edits: `tests/test_restart_ordering.py`.
+- Takeovers, edit restarts and album edits: `tests/test_restart_ordering.py`,
+  in particular `test_takeover_keeps_engagement_owed_to_input_after_the_clear`,
+  `test_takeover_after_a_clear_queued_before_all_of_it_loses_nothing` and
+  `test_album_member_retired_by_clear_cannot_restart_the_survivors_answer`.
 - `/clear`, `_clear_inputs` or anything new that holds input outside the lock:
   `test_queued_clear_keeps_later_message_and_its_reaction`,
   `test_collecting_album_edit_after_queued_clear_has_its_own_receipt`,

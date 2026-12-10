@@ -239,17 +239,19 @@ Operating notes:
   they keep stopping each other; that log message means one must be removed.
 - **Failures stop the bot.** If a database write fails, the bot stops rather
   than keep answering with state it could not save, exits with a non-zero
-  status, and reloads the last committed state when it starts again. Any
-  restart policy brings it back: Compose's `unless-stopped`, or systemd's
-  `Restart=on-failure`.
+  status, and reloads the last committed state when it starts again. A policy
+  that restarts on failure brings it back: Compose's `unless-stopped`, Docker's
+  `on-failure`, or systemd's `Restart=on-failure` or `always`.
 - **What the database holds.** Everything the bot retains for a conversation:
   message text and edit corrections, extracted document text and voice
   transcripts, generated SVG/HTML/code source on recent entries, sender names,
   usernames and IDs, chat and topic titles, summaries, polls (including quiz
   answers), reply-button prompts, and photos that are still attached (base64
-  JPEG). Compaction detaches all but `SECTOR_AI_IMAGE_HISTORY_LIMIT` earlier
-  photos per topic; the newest photo message and media still awaiting an answer
-  stay attached. Treat the database and its backups accordingly.
+  JPEG). Compaction replaces older messages with a summary, deleting their
+  photos, and among the messages it keeps detaches all but
+  `SECTOR_AI_IMAGE_HISTORY_LIMIT` earlier photos (a kept newest photo message or
+  media still awaiting an answer stays attached). Treat the database and its
+  backups accordingly.
 - **Erasing a chat.** `/clear` removes a topic's history, summary, polls and
   buttons and returns it to the default system prompt. It keeps settings such as
   autoreply, and SHA-256 hashes of edited messages' text (enough to confirm a

@@ -36,7 +36,7 @@ from .chat_metadata import (
     text_value,
     utc_now,
 )
-from .debounce import Turn
+from .debounce import TURNS, Turn
 from .documents import document_record, document_summary
 from .errors import UserFacingError
 from .generation import GenerationRequest
@@ -912,6 +912,7 @@ class SectorContext(CallbackContext):
         # An album can be collecting, or a turn checking relevance, outside
         # the lock. Retire only arrivals preceding the clear, in its own commit.
         inputs = self._clear_inputs() if pending_before_clear is None else pending_before_clear
+        retired = set()
         for pending, keys, version in inputs:
             if pending.discarded:
                 continue
@@ -919,8 +920,18 @@ class SectorContext(CallbackContext):
             pending.ready.set()
             for key in keys:
                 self._mark_processed_key(key)
+            message_id = pending.update.effective_message.message_id
+            retired.add(message_id)
             if version is not None:
-                self.record_edit_version(pending.update.effective_message.message_id, version)
+                self.record_edit_version(message_id, version)
+            if pending.turn is not None:
+                pending.turn.retired = True
+        # A takeover must not carry what these turns owe to retired input
+        # (debounce.settle_takeover). This includes a retry of a retired
+        # message, whose turn its PendingMessage no longer names.
+        for turn in self.conversation_data.get(TURNS, ()):
+            if turn.message_ids & retired:
+                turn.retired = True
         # Keep edit ordering receipts alongside processed update IDs: a
         # delayed intermediate snapshot must not recreate cleared content.
         for key in (
