@@ -1025,19 +1025,25 @@ Invariants:
 - Recheck after waiting: code that read state before the lock compares
   `clear_epoch` afterwards (reactions, `accepted_epoch`, `Turn.clear_epoch`) or
   rechecks `is_processed`. An ingesting turn that took over others decides that
-  takeover outside the lock and records why it engaged: its own message is
-  addressed to the bot (`addressed_by`), the engagement decision judged it
-  relevant on the history of a given `clear_epoch` (`decided_epoch`, read before
-  that decision awaits), the same sender's engaged turn (resting on that turn),
-  or its caller required an answer (`owns_engagement`). `clear_history` records
-  the message IDs it retires on each turn (`retired_ids`); a turn is retired only
-  when all its IDs are. Under the lock, `settle_takeover` always rechecks the
-  reason: nothing from a retired turn counts, and a history-based decision stands
-  only if no `/clear` ran since. If nothing stands, the turn decides for itself.
-  The reply target is rebuilt there from the latest surviving turn whose own
-  message replied to media, and answered media cover the whole surviving
-  lineage. An album turn narrows `message_ids` to the members it ingests, so a
-  member the reset retired cannot reach its answer or an edit restart of it.
+  takeover outside the lock and records why it engaged: its own messages (every
+  album member) addressed to the bot (`addressed_ids`; engagement stands if any
+  survived), the engagement decision judged it relevant (`decided_epoch`: the
+  `clear_epoch` of the history that decision actually read, collected by
+  `SectorContext.history_reads`; a decision that read history on both sides of a
+  `/clear` is stale), the same sender's engaged turn (resting on that turn), or
+  its caller required an answer (`owns_engagement`). `clear_history` records the
+  message IDs it retires on each turn (`retired_ids`) and retires every finished
+  turn a retired turn took over (`retire_lineage`); a turn is retired only when
+  all its IDs are. Under the lock, `settle_takeover` always rechecks the reason:
+  nothing from a retired turn counts, and a history-based decision stands only
+  if no `/clear` ran since. If nothing stands, the turn decides for itself. The
+  reply target is rebuilt there from the latest surviving turn whose own message
+  replied to media. The survivor walk continues past turns retired with their
+  input (an album may keep collecting after the `/clear`) but stops at an edit
+  restart retired by epoch. Answered media cover the whole surviving lineage; an
+  edit restart's lineage is the turn it restarted. An album turn narrows
+  `message_ids` to the members it ingests, so a member the reset retired cannot
+  reach its answer or an edit restart of it.
 
 Edit receipts. `_edit_version` records `at` (`edit_date` as a seconds-resolution
 UTC string), `sequence` (`update_id`) and `digest` (SHA-256 of text or caption and
@@ -1079,8 +1085,13 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_takeover_decided_on_cleared_history_decides_again`,
   `test_follow_up_keeps_engagement_decided_on_the_cleared_history`,
   `test_follow_up_answers_about_the_media_its_question_replied_to`,
-  `test_album_straddling_clear_keeps_only_engagement_its_kept_member_earned` and
-  `test_album_member_retired_by_clear_cannot_restart_the_survivors_answer`.
+  `test_album_straddling_clear_keeps_only_engagement_its_kept_member_earned`,
+  `test_album_member_retired_by_clear_cannot_restart_the_survivors_answer`,
+  `test_takeover_decision_that_read_the_cleared_history_stands`,
+  `test_takeover_decision_that_read_history_on_both_sides_of_a_clear_decides_again`,
+  `test_edit_restart_answer_covers_what_its_turn_took_over`,
+  `test_retired_middle_turn_does_not_hide_an_album_member_kept_after_the_clear` and
+  `test_takeover_through_a_retired_turn_reaches_nothing_from_before_the_clear`.
 - `/clear`, `_clear_inputs` or anything new that holds input outside the lock:
   `test_queued_clear_keeps_later_message_and_its_reaction`,
   `test_collecting_album_edit_after_queued_clear_has_its_own_receipt`,

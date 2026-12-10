@@ -36,7 +36,7 @@ from .chat_metadata import (
     text_value,
     utc_now,
 )
-from .debounce import TURNS, Turn
+from .debounce import TURNS, Turn, retire_lineage
 from .documents import document_record, document_summary
 from .errors import UserFacingError
 from .generation import GenerationRequest
@@ -216,6 +216,8 @@ class SectorContext(CallbackContext):
         self._context_time = None
         # The debounced turn this context is running, if any.
         self._turn = None
+        # Collects the clear_epoch of each history read (``history_reads``).
+        self._history_epochs = None
 
     @staticmethod
     def update_topic(update) -> int:
@@ -881,9 +883,27 @@ class SectorContext(CallbackContext):
     def chat_autoreply_mode(self, mode: bool) -> None:
         self.conversation_data["autoreply_mode"] = mode
 
+    @contextmanager
+    def history_reads(self):
+        """Collect the clear_epoch of every history read inside, by a decision made outside the lock.
+
+        A /clear can run while such a decision awaits; the epoch that matters
+        is the one of the history it actually read.
+        """
+        epochs = self._history_epochs = set()
+        try:
+            yield epochs
+        finally:
+            self._history_epochs = None
+
+    def _note_history_read(self) -> None:
+        if self._history_epochs is not None:
+            self._history_epochs.add(self.conversation_data.get("clear_epoch", 0))
+
     @property
     def chat_message_history(self) -> list:
         """The recent transcript, compacted before it can outgrow the server's window."""
+        self._note_history_read()
         try:
             return self.conversation_data["message_history"]
         except KeyError:
@@ -897,6 +917,7 @@ class SectorContext(CallbackContext):
     @property
     def context_summary(self) -> str:
         """A terse summary of messages that were compacted out of the history."""
+        self._note_history_read()
         summary = self.conversation_data.get("context_summary")
         return summary if isinstance(summary, str) else ""
 
@@ -926,6 +947,7 @@ class SectorContext(CallbackContext):
                 self.record_edit_version(message_id, version)
             if pending.turn is not None:
                 pending.turn.retired_ids.add(message_id)
+                retire_lineage(pending.turn)
         # A takeover must not carry what these turns owe to retired input
         # (debounce.settle_takeover). This includes a retry of a retired
         # message, whose turn its PendingMessage no longer names.

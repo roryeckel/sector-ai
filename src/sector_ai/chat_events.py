@@ -332,8 +332,10 @@ async def handle_edited_message(update, context):
         replacement.reply_target, replacement.reply_target_owner = turn.reply_target, replacement
         # It answers everything the restarted turn did (never an album member
         # /clear retired: ingestion dropped those): an edit of another member
-        # must update or restart it, not wait as a correction.
+        # must update or restart it, not wait as a correction. Through the
+        # restarted turn, its answer also covers what that turn took over.
         replacement.message_ids |= turn.message_ids
+        replacement.replaced = [turn]
     logger.info("Edit of message %s restarted its unanswered turn", message_id)
     try:
         applied = await _apply_bound_edit(update, context, version, replacement=replacement)

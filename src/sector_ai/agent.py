@@ -149,17 +149,22 @@ async def run_agent(
         if ingest:
             cleanup.enter_context(context.pending_message_routes(album_updates or [update], turn=turn))
         if turn is not None and can_restart:
-            candidate = update
+            candidate, members = update, ()
             if album_updates:
                 remaining = [member for member in album_updates if not context.is_processed(member)]
                 if not remaining:
                     return
                 candidate = _album_primary(remaining, turn.edits)
+                members = [_edited_update(member, turn.edits) for member in remaining]
             # A silent straggler never takes over. An edit replacement also
             # keeps its place: it inherits or decides engagement on the corrected input.
             # The caller's engage stays as it was: _run_turn answers on the
             # takeover unless a /clear retired what its engagement rests on.
-            if turn.ingests and engage is not False and await debounce_turns.take_over(candidate, context, turn):
+            if (
+                turn.ingests
+                and engage is not False
+                and await debounce_turns.take_over(candidate, context, turn, members)
+            ):
                 turn.engaged = True
             await debounce_turns.wait_for_earlier(context, turn)
         await _run_turn(

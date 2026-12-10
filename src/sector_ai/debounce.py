@@ -41,8 +41,8 @@ class Turn:
     #: Why a takeover engaged it, checked under the lock (``settle_takeover``):
     #: its caller asked for an answer or it was settled under the lock ...
     owns_engagement: bool = False
-    #: ... this message of its own is addressed to the bot ...
-    addressed_by: int | None = None
+    #: ... these messages of its own (an album's) are addressed to the bot ...
+    addressed_ids: set[int] = field(default_factory=set, repr=False)
     #: ... or the engagement decision judged it relevant, on the history of
     #: this clear_epoch. A same-sender match rests on the turn it took over.
     decided_epoch: int | None = None
@@ -188,11 +188,12 @@ def register(update, context, *, photos=None, restarts: int = 0, edited: bool = 
     return turn
 
 
-async def take_over(update, context, turn: Turn) -> bool:
+async def take_over(update, context, turn: Turn, members=()) -> bool:
     """Supersede older unanswered turns if this message is relevant.
 
     Returns whether it did, in which case the turn answers without deciding
     again, unless a /clear retired what it took over (``settle_takeover``).
+    ``members`` are an album's messages, ``update`` among them.
     """
     limit = context.settings.debounce_max_restarts
     if turn.superseded:
@@ -201,10 +202,18 @@ async def take_over(update, context, turn: Turn) -> bool:
     targets = live_turns(context, turn)
     if limit <= 0 or not targets or max(item.restarts for item in targets) >= limit:
         return False
-    # Read before the decision reads history: a /clear can run while it waits.
     epoch = context.conversation_data.get("clear_epoch", 0)
     try:
-        reason = await _relevance(update, context, targets)
+        # A /clear can run while the decision waits; what counts is the
+        # history it read.
+        with context.history_reads() as epochs:
+            reason = await _relevance(update, context, targets)
+        addressed = set()
+        if reason == "addressed":
+            # Each addressed member counts: a /clear may retire some of an album.
+            for member in members or (update,):
+                if await addressed_to_bot(member, context):
+                    addressed.add(member.effective_message.message_id)
     except Exception as error:
         logger.warning("Debounce relevance check failed: %s", error)
         return False
@@ -215,10 +224,10 @@ async def take_over(update, context, turn: Turn) -> bool:
     if not targets:
         return False
     supersede(targets)
-    if reason == "addressed":
-        turn.addressed_by = update.effective_message.message_id
-    elif reason == "decided":
-        turn.decided_epoch = epoch
+    turn.addressed_ids |= addressed
+    if reason == "decided":
+        # History read on both sides of a /clear decides nothing.
+        turn.decided_epoch = None if len(epochs) > 1 else next(iter(epochs), epoch)
     turn.replaced.extend(targets)
     turn.restarts = max(turn.restarts, *(item.restarts + 1 for item in targets))
     logger.info(
@@ -239,14 +248,31 @@ def _retired(turn: Turn, epoch: int) -> bool:
     return bool(turn.retired_ids) and turn.message_ids <= turn.retired_ids
 
 
-def survivors(turn: Turn, epoch: int):
-    """Turns it took over, directly or not, reached without passing one a /clear retired.
+def retire_lineage(turn: Turn) -> None:
+    """At a /clear, retire what a retired turn took over that has already left.
 
-    Whatever a retired turn took over arrived before it, so before the /clear too.
+    It arrived before that turn, so before the /clear. A turn still running was
+    in the /clear's own snapshot; an album among them may keep collecting
+    photos after it, and those stay.
     """
     for item in turn.replaced:
-        if not _retired(item, epoch):
+        if item.done:
+            item.retired_ids |= item.message_ids
+        retire_lineage(item)
+
+
+def survivors(turn: Turn, epoch: int):
+    """Turns it took over, directly or not, that a /clear left standing.
+
+    A turn retired with its input is skipped, not what it took over (an album
+    collecting after the /clear; see ``retire_lineage``). An edit restart
+    retired by epoch ends the walk: what it restarted is not in the snapshot.
+    """
+    for item in turn.replaced:
+        retired = _retired(item, epoch)
+        if not retired:
             yield item
+        if item.ingests or not retired:
             yield from survivors(item, epoch)
 
 
@@ -260,7 +286,7 @@ def _keeps_engagement(turn: Turn, epoch: int) -> bool:
         return False
     if turn.owns_engagement or turn.decided_epoch == epoch:
         return True
-    if turn.addressed_by is not None and turn.addressed_by not in turn.retired_ids:
+    if turn.addressed_ids - turn.retired_ids:
         return True
     return turn.sender_id is not None and any(
         item.sender_id == turn.sender_id and _keeps_engagement(item, epoch) for item in turn.replaced
