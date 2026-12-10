@@ -5,7 +5,7 @@ from telegram import Update
 from .audio import message_voice
 from .decision import make_decision
 from .gifs import message_animation
-from .history import scoped_control
+from .history import settings_control
 from .retry import retry_on_network_error
 from .sector_context import SectorContext
 from .stickers import message_sticker
@@ -56,7 +56,7 @@ async def should_respond(update: Update, context: SectorContext) -> bool | str:
         return should_respond
 
 
-@scoped_control
+@settings_control
 async def autoreply_cmd(update: Update, context: SectorContext) -> None:
     """Toggle autoreply for this conversation (this forum topic only)."""
     if not context.accept_update(update):

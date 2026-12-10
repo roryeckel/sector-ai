@@ -156,7 +156,9 @@ async def _answer_content_command(function, update, context, turn, *args, **kwar
         context._turn = None
 
 
-def scoped_control(function, *, resets_history=False, cancels_answers=False, conversation=False):
+def scoped_control(
+    function, *, resets_history=False, cancels_answers=False, conversation=False, changes_settings=False
+):
     """Serialize conversation controls without adding them to model history.
 
     Every control runs in its place in arrival order: after everything sent
@@ -175,7 +177,10 @@ def scoped_control(function, *, resets_history=False, cancels_answers=False, con
     be stored before it queues on the lock. A settings or report control's
     effect outlasts a reset after it; ``conversation`` marks an event recorded
     into history (a chat event), which that reset then forgets with the
-    conversation.
+    conversation. ``changes_settings`` marks a settings control, which may
+    change what a relevance decision reads (``debounce.DECISION_SETTINGS``):
+    a message sent after it never takes over what was sent before it until
+    it applied (``debounce.across_pending_settings``).
     """
 
     @wraps(function)
@@ -212,7 +217,7 @@ def scoped_control(function, *, resets_history=False, cancels_answers=False, con
                     debounce.leave(context, place)
 
         await context.wait_for_resets(update, queues_on_lock=True)
-        place = debounce.register_place(update, context, answers=False)
+        place = debounce.register_place(update, context, answers=False, changes_settings=changes_settings)
         async with in_place(context, place, incoming=update, command=not conversation):
             settings = debounce.topic_settings(context)
             try:
@@ -257,6 +262,8 @@ async def in_place(context, place, *, incoming=None, command=False):
 resetting_control = partial(scoped_control, resets_history=True)
 #: /clear: a line in time from its arrival (rule 1).
 clearing_control = partial(scoped_control, resets_history=True, cancels_answers=True)
+#: A control that changes what relevance decisions read (/autoreply, /system).
+settings_control = partial(scoped_control, changes_settings=True)
 #: An event recorded into history (a chat event, the bot's membership): it adds
 #: to the conversation, so a reset after it forgets it.
 conversation_event = partial(scoped_control, conversation=True)

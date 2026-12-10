@@ -227,7 +227,9 @@ async def run_agent(
             await debounce_turns.wait_for_earlier(context, turn)
             # A takeover it declined outside the lock is decided again if what
             # it read changed since (a reset, a settings control, an edit of
-            # what it judged), while something before it is still unanswered.
+            # what it judged), while something before it is still unanswered;
+            # one put off for a settings control before it is decided now
+            # that the control applied.
             while combines and await debounce_turns.reconsider_declined(context, turn):
                 await debounce_turns.wait_for_earlier(context, turn)
         await _run_turn(

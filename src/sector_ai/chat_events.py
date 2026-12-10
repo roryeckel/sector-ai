@@ -628,10 +628,10 @@ async def _apply_edit(update, context, version) -> bool:
             )
         if album_ids:
             replacement.additional_kwargs["album_message_ids"] = album_ids
-            if "album_captions" in item.additional_kwargs:
-                # Rebuilt from this item alone: put back every other caption.
-                replacement.additional_kwargs["album_captions"] = item.additional_kwargs["album_captions"]
-                replacement = context.with_album_caption(replacement, message)
+            # Rebuilt from this item alone: put back every other caption (an
+            # entry stored before every caption was kept is upgraded).
+            replacement.additional_kwargs["album_captions"] = context.album_captions_of(item)
+            replacement = context.with_album_caption(replacement, message)
             telegram = replacement.additional_kwargs.get("telegram", {})
             if original.get("reply_to") is not None and telegram.get("reply_to") is None:
                 # The album's reply may be another item's; an edit cannot change

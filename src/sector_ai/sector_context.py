@@ -1139,12 +1139,40 @@ class SectorContext(CallbackContext):
         label = sender.get("username") or sender.get("display_name") or str(sender.get("id", "unknown"))
         return name, label
 
+    @staticmethod
+    def album_captions_of(entry) -> list[str] | None:
+        """Each item's caption of an album's entry, in member order; None if it is no album's.
+
+        An entry stored before every caption was kept (``album_message_ids``
+        without ``album_captions``) holds only its caption-bearing item's
+        caption (the entry's ``message_id``): that one, the rest empty. So an
+        edit of any item upgrades it and keeps what it had.
+        """
+        kwargs = entry.additional_kwargs
+        ids = kwargs.get("album_message_ids") or []
+        if not ids:
+            return None
+        captions = kwargs.get("album_captions")
+        if isinstance(captions, list) and len(captions) == len(ids):
+            return list(captions)
+        content = entry.content if isinstance(entry.content, str) else ""
+        sender = kwargs.get("telegram", {}).get("sender") or {}
+        label = sender.get("username") or sender.get("display_name") or str(sender.get("id", "unknown"))
+        if content.startswith(label + ":"):
+            text = content[len(label) + 1 :]
+        else:
+            text = content.partition(":")[2]
+        captions = [""] * len(ids)
+        primary = kwargs.get("telegram", {}).get("message_id")
+        captions[ids.index(primary) if primary in ids else 0] = text.removeprefix(" ")
+        return captions
+
     def with_album_caption(self, entry, message):
         """An album's entry with ``message``'s caption, as edited; every other caption stays."""
         ids = entry.additional_kwargs.get("album_message_ids") or []
-        captions = list(entry.additional_kwargs.get("album_captions") or [])
-        if message.message_id not in ids or len(captions) != len(ids):
-            return entry  # Stored before every caption was kept.
+        captions = self.album_captions_of(entry)
+        if message.message_id not in ids or captions is None:
+            return entry
         captions[ids.index(message.message_id)] = debounce_message_text(message)
         text = "\n".join(caption for caption in captions if caption.strip())
         _, label = SectorContext._sender_names(message)

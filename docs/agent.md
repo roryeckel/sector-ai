@@ -588,9 +588,20 @@ take it over:
   again. A takeover the message declined is decided again if any of them
   changed while something before it is still unanswered: before the message
   queues on the lock, and while it waits there, as soon as the message is
-  edited. A message edited to mention the bot while it was judged, or while
-  it waited behind an answer still preparing, takes the earlier question
-  over, for one combined answer.
+  edited, and again for an edit that arrives while that decision runs. A
+  message edited to mention the bot while it was judged, or while it waited
+  behind an answer still preparing (once or several times), takes the
+  earlier question over, for one combined answer.
+- A message never takes over across a settings control (`/autoreply`,
+  `/system`) that has not applied yet: if one was sent after something the
+  message would take over and before the message, the takeover is put off,
+  undecided. The message waits in its place; the answer owed before the
+  control is given as it would be without the message, and once the control
+  applied the message decides under the new settings, taking over only what
+  is then still unanswered (sent after the control). A control sent before
+  everything the message would take over changes nothing: what it would take
+  over has saved nothing yet, and every owed answer is settled under the new
+  settings.
 - Bot-wide settings (`/temperature`, the model picker) are not ordered within
   a topic: they apply at once, without the topic's lock, so a message already
   waiting (at the barrier or behind another answer) is answered with them.
@@ -665,7 +676,10 @@ Album items arrive as separate updates. The first one starts a
 answered as one message holding every photo and every caption (rule 6 under
 [Debouncing](#debouncing)), with the first caption-bearing item as the reply
 target. The album's history entry keeps all captions, in message order, one per
-line; engagement and the model see them all. A caption is never a command: one
+line; engagement and the model see them all. An entry stored before every
+caption was kept (it holds only the caption-bearing item's caption) is
+upgraded by the first edit of any of its items: that caption stays, the
+other items start empty, and the edited caption is saved in full. A caption is never a command: one
 starting with "/" is kept whole and judged like any other text, for an album or
 a single photo. A mention of the bot in any item's
 caption, or any item's reply to the bot, addresses the album; a reply on another
@@ -1510,7 +1524,9 @@ Invariants:
   watermark when its edit commits or exits (`_apply_bound_edit`'s `finally`).
   A redone takeover decision (`reconsider_declined`) loops only while what it
   read keeps changing: each pass clears the record and records it again only
-  if it declines again. An edit handler that redoes it holds nothing: it has
+  if it declines again, and a takeover put off for a settings control
+  (`Turn.deferred`) is due only while no pending control is crossed, so a
+  decision that puts it off again ends the loop. An edit handler that redoes it holds nothing: it has
   left its place (the turn carries its edit) before it awaits the decision.
   A control's place stored only after its work is done delays nothing it
   could deadlock with: nothing in a control's work waits for a turn.
@@ -1570,11 +1586,25 @@ Invariants:
   the turn queues on the lock, and by the edit handler as soon as an edit
   reaches the waiting turn (`_queue_unstored_edit`), since an answer still
   preparing holds the lock and the turn would look again only once it was
-  sent. It clears the record before it awaits, so two callers never both
-  decide. Neither the decision nor the takeover happens for a message already
-  past the staleness cutoff (`debounce.waited_too_long`, checked by
-  `take_over` before deciding and again before it supersedes). An answer that
-  was asked for, owed to a mention, or passed along records none. `edit_counts` counts every changed edit by message ID
+  sent. It clears the record before each decision, so two callers never both
+  decide: an edit arriving while one runs finds nothing to decide, and the
+  caller deciding loops while the record its decision made is already stale
+  (it read the counts before that edit). Neither the decision nor the
+  takeover happens for a message already past the staleness cutoff
+  (`debounce.waited_too_long`, checked by `take_over` before deciding and
+  again before it supersedes). A settings control's place is marked
+  (`Turn.changes_settings`, set by `history.settings_control`: `/autoreply`,
+  `/system`); `take_over` decides nothing while one that is not stored yet
+  lies after the first turn it would take over and before the message
+  (`across_pending_settings`, checked before deciding and again before it
+  supersedes), and puts it off (`Turn.deferred`) instead.
+  `reconsider_declined` decides a put-off takeover once no such control is
+  pending and something before the message is still live (`_deferral_over`):
+  in practice by `run_agent` after `wait_for_earlier`, the control's place
+  stored only once its change applied, by which time every answer before
+  the control has finished. An edit while the control is pending finds
+  nothing to decide; the later decision reads the message as edited. An
+  answer that was asked for, owed to a mention, or passed along records none. `edit_counts` counts every changed edit by message ID
   until the turn answers: one queued before storage, or one applied to a saved
   message (`saved_turns_for_message` finds each registered turn, or turn in a
   registered turn's lineage, that saved it). Ingestion records the epoch it
@@ -1809,7 +1839,14 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_a_chat_wide_event_recorded_after_a_clear_it_preceded_stays_hidden_after_a_restart`
   and `test_a_chat_wide_event_sent_after_a_queued_clear_reaches_that_topic_after_a_restart_too`;
   a declined takeover decided again while waiting for the lock,
-  `test_a_declined_takeover_is_decided_again_when_edited_while_waiting_for_the_lock`;
+  `test_a_declined_takeover_is_decided_again_when_edited_while_waiting_for_the_lock`
+  and, for an edit made while that decision runs,
+  `test_an_edit_made_while_an_edit_decides_a_takeover_again_is_judged_too`;
+  no takeover across a pending settings control,
+  `test_a_message_never_takes_over_across_a_settings_control_that_has_not_applied`
+  and `test_a_takeover_put_off_for_a_settings_control_is_decided_once_it_applied`;
+  an album entry stored before every caption was kept, upgraded by an edit,
+  `test_an_album_stored_before_every_caption_was_kept_keeps_an_edited_caption_in_full`;
   the staleness cutoff before a takeover,
   `test_a_stale_message_never_takes_over_a_fresh_one` and
   `test_staleness_cutoff_applies_to_every_answer_not_asked_for`; a control's

@@ -37,7 +37,10 @@ CLEAR_LINES = "pending_clear_lines"
 #: A topic's settings version (in memory): bumped whenever a settings control
 #: (/autoreply, /system, ...) changes what a relevance decision reads.
 SETTINGS_VERSION = "settings_version"
-#: What a relevance decision reads besides the history: those settings.
+#: What a relevance decision reads besides the history: those settings. A
+#: control that may change them is a settings control
+#: (``history.settings_control``): no message takes over across it before it
+#: applied (``Turn.changes_settings``).
 DECISION_SETTINGS = ("autoreply_mode", "system_prompt")
 
 
@@ -120,6 +123,14 @@ class Turn:
     #: many edits that had. If any of that changes while something before it
     #: is still unanswered, it is decided again (``reconsider_declined``).
     declined: tuple | None = field(default=None, repr=False)
+    #: Its takeover was put off, undecided: a settings control after something
+    #: it would take over, and before it, had not applied yet
+    #: (``across_pending_settings``). It is decided once that control applied
+    #: (``reconsider_declined``), on what is then still unanswered.
+    deferred: bool = False
+    #: A settings control's place (``history.settings_control``): it may change
+    #: what a relevance decision reads (``DECISION_SETTINGS``).
+    changes_settings: bool = False
     #: Decides its takeover again, on its message as edited now, with the
     #: given context (``agent.run_agent`` sets it for a turn that may combine).
     reconsider: Callable[[object], Awaitable[None]] | None = field(default=None, repr=False)
@@ -302,22 +313,51 @@ def declined_is_stale(context, turn: "Turn") -> bool:
     return changed and bool(live_turns(context, turn))
 
 
+def across_pending_settings(context, turn: "Turn", targets: list["Turn"]) -> bool:
+    """Whether a settings control between ``targets`` and ``turn`` has not applied yet.
+
+    A takeover across it would judge ``turn`` on settings that control is
+    about to change, and cancel an answer owed to what was sent before it:
+    ``turn`` waits in its place instead, and decides once the control applied
+    (``Turn.deferred``). A control before every target is not crossed: what it
+    would take over has not saved anything yet, and is settled under the new
+    settings (``settle_takeover``).
+    """
+    first = min(item.sequence for item in targets)
+    return any(
+        item.changes_settings and not item.stored and first < item.sequence < turn.sequence
+        for item in context.conversation_data.get(TURNS, [])
+    )
+
+
+def _deferral_over(context, turn: "Turn") -> bool:
+    """Whether a takeover put off for a settings control (``Turn.deferred``) can be decided now."""
+    if not turn.deferred or turn.superseded:
+        return False
+    targets = live_turns(context, turn)
+    return bool(targets) and not across_pending_settings(context, turn, targets)
+
+
 async def reconsider_declined(context, turn: "Turn") -> bool:
-    """Decide a declined takeover again, now, if it is stale (``declined_is_stale``).
+    """Decide a takeover again, now, if a declined decision is stale (``declined_is_stale``) or one was put off.
 
     Run by the turn itself before it queues on the lock, and by whatever made
     it stale while the turn waits for the lock: an edit of its message, which
     may now mention the bot while the answer before it is still unsent (that
     answer holds the lock, so the turn would only reach the lock once it was
-    sent). It clears the record synchronously first, so only one caller
-    decides again; another records it again only if it declines again.
-    Returns whether it decided again.
+    sent). A takeover put off for a settings control (``Turn.deferred``) is
+    decided once the control applied. It clears the record synchronously
+    before each decision, so only one caller decides; another finds nothing
+    to decide. It decides again while what it read went stale during the
+    decision (an edit that arrived meanwhile, whose handler found nothing to
+    decide). Returns whether it decided.
     """
-    if turn.reconsider is None or not declined_is_stale(context, turn):
-        return False
-    turn.declined = None
-    await turn.reconsider(context)
-    return True
+    decided = False
+    while turn.reconsider is not None and (_deferral_over(context, turn) or declined_is_stale(context, turn)):
+        turn.declined, turn.deferred = None, False
+        await turn.reconsider(context)
+        decided = True
+    return decided
 
 
 def try_commit(context) -> bool:
@@ -350,7 +390,7 @@ def live_turns(context, before: "Turn") -> list[Turn]:
     ]
 
 
-def register_place(update, context, *, answers: bool) -> Turn:
+def register_place(update, context, *, answers: bool, changes_settings: bool = False) -> Turn:
     """Hold an update's place in line among the topic's turns, once it has passed the reset barrier.
 
     For an update that is not a message's turn: a content command's or button
@@ -361,7 +401,9 @@ def register_place(update, context, *, answers: bool) -> Turn:
     the rest, once it holds the conversation lock. It holds no message, so
     nothing takes it over or restarts it. A /clear arriving before an answer
     has sent anything cancels it (rule 1); the rest is committed from the
-    start, and never cancelled. Synchronous: the caller leaves it in ``finally``.
+    start, and never cancelled. ``changes_settings``: a settings control's
+    place, which no message takes over across before it applied
+    (``across_pending_settings``). Synchronous: the caller leaves it in ``finally``.
     """
     data = context.conversation_data
     turns = data.setdefault(TURNS, [])
@@ -373,6 +415,7 @@ def register_place(update, context, *, answers: bool) -> Turn:
         sequence=sequence,
         committed=not answers,
         command=True,
+        changes_settings=changes_settings,
         ticket=context.reset_ticket(update) if hasattr(context, "reset_ticket") else None,
         # The update it holds the place of (an answer replaces it once it saved its input).
         filed_update=update,
@@ -525,7 +568,14 @@ async def take_over(update, context, turn: Turn) -> bool:
         return False
     targets = live_turns(context, turn)
     epoch = context.conversation_data.get("clear_epoch", 0)
-    if limit <= 0 or not targets or restarts_through(targets, epoch) > limit:
+    if limit <= 0 or not targets:
+        return False
+    if across_pending_settings(context, turn, targets):
+        # Not across a settings control that has not applied: decided once it
+        # has, on what is then still unanswered (``reconsider_declined``).
+        turn.declined, turn.deferred = None, True
+        return False
+    if restarts_through(targets, epoch) > limit:
         return False
     # The state it decides on, read before it awaits: what changes while it
     # decides already makes its verdict stale.
@@ -543,8 +593,8 @@ async def take_over(update, context, turn: Turn) -> bool:
     # History read on both sides of a /clear decides nothing.
     read = -1 if len(epochs) > 1 else next(iter(epochs), epoch)
     if reason is None:
-        # Declined, on this state: decided again if it changes before the turn
-        # queues on the lock (agent.run_agent, ``declined_is_stale``).
+        # Declined, on this state: decided again if it changes while something
+        # before the turn is still unanswered (``reconsider_declined``).
         turn.declined = (read, settings, judged, sum(edits.get(identifier, 0) for identifier in judged))
         return False
     turn.declined = None
@@ -554,6 +604,9 @@ async def take_over(update, context, turn: Turn) -> bool:
     # Re-check: a turn may have committed while the decision ran.
     targets = live_turns(context, turn)
     if not targets:
+        return False
+    if across_pending_settings(context, turn, targets):
+        turn.deferred = True
         return False
     supersede(targets)
     if reason == "decided":

@@ -3413,6 +3413,197 @@ async def test_a_turn_after_a_settings_control_resumes_only_once_its_change_is_a
     assert seen and seen[0] == 1  # It looked only once the toggle had moved the version.
 
 
+async def test_a_message_never_takes_over_across_a_settings_control_that_has_not_applied(
+    boot, make_update, monkeypatch
+):
+    """A message sent after a settings control takes nothing sent before it over until it applied (rule 4, arrival order).
+
+    A question to the bot is being answered (nothing sent yet) when /autoreply
+    turns autoreply off, and another member then mentions the bot. Judged
+    before the control applied, the mention would take the question over and
+    be answered under the old setting. It waits in its place instead: the
+    question is answered, and the mention, judged once autoreply is off, is not.
+    """
+    ctx = await boot("Answer", "Another answer")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 3
+    one = make_update(text="@testbot first", message_id=10, thread_id=7)
+    switch = make_update(text="/autoreply", message_id=11, thread_id=7)
+    two = make_update(text="@testbot after the switch", message_id=12, thread_id=7, username="other")
+    two.message.from_user.id = 333
+    one.update_id, switch.update_id, two.update_id = 110, 111, 112
+    await bind_update(ctx, one)
+    entered, release = hold_first_answer(monkeypatch, keep_lock=True)
+    tasks = [asyncio.create_task(handle_message(one, handler(ctx)))]
+    await asyncio.wait_for(entered.wait(), 5)  # Answering the question: nothing sent yet.
+    tasks.append(asyncio.create_task(autoreply_cmd(switch, handler(ctx))))
+    await until(lambda: queued(ctx, switch))
+    tasks.append(asyncio.create_task(handle_message(two, handler(ctx))))
+    await until(lambda: turn_for(ctx, 12) is not None)
+    await settle_loop()
+    assert not turn_for(ctx, 10).superseded and turn_for(ctx, 12).deferred
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert switch.message.shown() == ["Autoreply mode is now disabled."]
+    assert (one.message.shown(), two.message.shown()) == (["Answer"], [])
+
+
+async def test_a_takeover_put_off_for_a_settings_control_is_decided_once_it_applied(boot, make_update, monkeypatch):
+    """A takeover put off for a settings control before it is decided once that control applied (rules 4 and 5).
+
+    A question is being answered when /system changes the system prompt, and
+    two mentions follow it. Neither takes the question over across the
+    control. Once it applied, the question answered, the last mention takes
+    over the one before it, which has sent nothing yet: one combined answer.
+    """
+    ctx = await boot("First answer", "Combined answer", "Spare answer")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 3
+    ctx.settings.admin_user_ids = [99]
+    one = make_update(text="@testbot first", message_id=10, thread_id=7)
+    control = make_update(text="/system Be brief.", message_id=11, thread_id=7)
+    three = make_update(text="@testbot second", message_id=12, thread_id=7, username="other")
+    two = make_update(text="@testbot third", message_id=13, thread_id=7, username="third")
+    three.message.from_user.id, two.message.from_user.id = 333, 444
+    one.update_id, control.update_id, three.update_id, two.update_id = 110, 111, 112, 113
+    await bind_update(ctx, one)
+    # The answers to the question and to the first mention wait, before their
+    # first visible effect, until released (a cancelled one keeps the lock).
+    entered, release = asyncio.Event(), {10: asyncio.Event(), 12: asyncio.Event()}
+    compact = SectorContext.maybe_compact
+
+    async def held(self, *args, **kwargs):
+        answering = getattr(getattr(self, "_turn", None), "message_ids", set())
+        for identifier, gate in release.items():
+            if identifier in answering:
+                entered.set()
+                try:
+                    await gate.wait()
+                except asyncio.CancelledError:
+                    await gate.wait()
+                    raise
+        return await compact(self, *args, **kwargs)
+
+    monkeypatch.setattr(SectorContext, "maybe_compact", held)
+    tasks = [asyncio.create_task(handle_message(one, handler(ctx)))]
+    await asyncio.wait_for(entered.wait(), 5)  # Answering the question: nothing sent yet.
+    tasks.append(asyncio.create_task(system_prompt_cmd(control, handler(ctx))))
+    await until(lambda: queued(ctx, control))
+    for later in (three, two):
+        tasks.append(asyncio.create_task(handle_message(later, handler(ctx))))
+        identifier = later.message.message_id
+        await until(lambda identifier=identifier: turn_for(ctx, identifier) is not None)
+        await settle_loop()
+    first_mention = turn_for(ctx, 12)
+    assert not turn_for(ctx, 10).superseded  # Neither mention took the question over.
+    release[10].set()
+    # The question answered and the control applied: the last mention takes
+    # over the first, which has not sent anything (held, if it got that far).
+    await until(lambda: first_mention.superseded)
+    release[12].set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert ctx.chat_system_prompt == "Be brief."
+    assert (one.message.shown(), three.message.shown(), two.message.shown()) == (
+        ["First answer"],
+        [],
+        ["Combined answer"],
+    )
+
+
+async def test_an_edit_made_while_an_edit_decides_a_takeover_again_is_judged_too(boot, make_update, monkeypatch):
+    """An edit that arrives while another edit's redone takeover decision runs is judged too (rules 5 and 7).
+
+    A message that declined to take over a question still being answered is
+    edited twice: the first edit's decision is still running when the second
+    adds a mention. The first decision, made on the text before the second
+    edit, is stale as it ends: it is decided again on the message as edited
+    now, which takes the question over, for one combined answer.
+    """
+    ctx = await boot("Answer", "Another answer")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 3
+    one = make_update(text="@testbot first", message_id=10, thread_id=7)
+    two = make_update(text="background", message_id=11, thread_id=7, username="other")
+    reworded = edit_of(make_update, 11, 112, "background, reworded")
+    mention = edit_of(make_update, 11, 113, "@testbot include this detail")
+    mention.edited_message.edit_date = reworded.edited_message.edit_date + timedelta(seconds=1)
+    one.update_id, two.update_id = 110, 111
+    for item in (two, reworded, mention):
+        item.effective_message.from_user.id = 333
+    await bind_update(ctx, one)
+    entered, release = hold_first_answer(monkeypatch)
+    judging, finish = asyncio.Event(), asyncio.Event()
+    judged = []
+
+    async def decline(update, context):
+        judged.append(update.effective_message.text)
+        if update.effective_message.text == "background, reworded":
+            judging.set()
+            await finish.wait()  # The decision the first edit started is slow.
+        return False
+
+    monkeypatch.setattr(autoreply_module, "should_respond", decline)
+    tasks = [asyncio.create_task(handle_message(one, handler(ctx)))]
+    await asyncio.wait_for(entered.wait(), 5)  # Answering the question: nothing sent yet.
+    tasks.append(asyncio.create_task(handle_message(two, handler(ctx))))
+    await until(lambda: (turn := turn_for(ctx, 11)) is not None and turn.declined is not None)
+    first = asyncio.create_task(handle_edited_message(reworded, handler(ctx)))
+    await asyncio.wait_for(judging.wait(), 5)
+    await asyncio.wait_for(handle_edited_message(mention, handler(ctx)), 5)  # Meanwhile.
+    finish.set()
+    await asyncio.wait_for(first, 5)
+    assert turn_for(ctx, 10).superseded  # Taken over on the message as edited last.
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert judged == ["background", "background, reworded"]  # The mention needs no decision.
+    assert (one.message.shown(), mention.effective_message.shown()) == ([], ["Answer"])
+
+
+@pytest.mark.parametrize("edited", ["another item", "the caption-bearing item first"])
+async def test_an_album_stored_before_every_caption_was_kept_keeps_an_edited_caption_in_full(boot, topic_photo, edited):
+    """An album entry stored before each caption was kept is upgraded when an edit touches it (rule 6).
+
+    Stored by the code before this (``album_message_ids`` without
+    ``album_captions``), the entry holds its caption-bearing photo's caption
+    only. A caption added to another photo by an edit after the upgrade is
+    saved in full, beside the caption it had, not only as the edit's excerpt;
+    so is one added after the caption-bearing photo's own caption was edited.
+    """
+    ctx = await boot()
+    ctx.settings.album_wait = 0
+    ctx.settings.agent_tools_enabled = False
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    first = topic_photo(10, 110, "a", "first photo", album="g")
+    second = topic_photo(11, 111, "b", album="g")
+    await bind_update(ctx, first)
+    ctx.chat_autoreply_mode = False
+    await handle_photo(first, handler(ctx))
+    await handle_photo(second, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+    entry = ctx.chat_message_history[0]
+    assert entry.additional_kwargs["album_message_ids"] == [10, 11]
+    del entry.additional_kwargs["album_captions"]  # As stored before every caption was kept.
+    await persist(ctx)
+
+    upgraded = await boot()  # The new code, loading the old entry.
+    caption = "detail " * 100 + "END-OF-CAPTION"
+    kept = "first photo"
+    if edited != "another item":
+        kept = "first photo, corrected"
+        await handle_edited_message(topic_photo(10, 112, "a", kept, album="g", edited=True), handler(upgraded))
+    await handle_edited_message(topic_photo(11, 113, "b", caption, album="g", edited=True), handler(upgraded))
+    restored = await boot()
+    await bind_update(restored, first)
+
+    entry = restored.chat_message_history[0]
+    assert entry.content.endswith(": " + kept + "\n" + caption)
+    assert entry.additional_kwargs["album_captions"] == [kept, caption]
+
+
 async def test_a_photo_after_a_reset_starts_its_album_at_its_own_place(boot, make_update, topic_photo, monkeypatch):
     """A photo of an album still collecting when a /clear arrived starts a new album, in its place after the /clear.
 
