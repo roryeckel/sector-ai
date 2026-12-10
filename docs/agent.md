@@ -968,9 +968,11 @@ chat-body snapshot never commits after a newer one. Any failure or cancellation
 in a write or in load recovery trips `_guard_write`, which stops the application;
 `check()` then refuses all work, since memory is already ahead of the database.
 Every write transaction first locks and checks the bot's `sector_owners` row
-(`_fence`); a store claims that row in `start()` before reading anything, so a
-newer process fences out an older one still running instead of letting the two
-overwrite each other's diff baselines.
+(`_fence`); a store claims that row in `start()`, as the first statement of the
+transaction that then reads bindings, so a newer process fences out an older one
+still running instead of letting the two overwrite each other's diff baselines.
+Because the fence is a row-locking `UPDATE`, a claim waits for a write already in
+flight and then reads its result (`test_takeover_waits_for_an_in_flight_write`).
 
 Process-local structures, lost on restart:
 
@@ -1069,7 +1071,8 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_passive_unchanged_edit_blocks_intervening_snapshot_after_restart_and_clear`.
 - Store errors (never continue after a failed `persist()`):
   `test_concurrent_topics_and_failed_write`,
-  `test_newer_process_fences_out_an_older_writer`.
+  `test_newer_process_fences_out_an_older_writer`,
+  `test_takeover_waits_for_an_in_flight_write`.
 - Tables or migrations: `test_schema_module_matches_migrations`,
   `test_upgrade_from_first_revision_keeps_history`.
 

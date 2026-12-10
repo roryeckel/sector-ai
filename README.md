@@ -234,7 +234,9 @@ Operating notes:
 
 - **One process per bot token.** A newly started process takes over the
   database, and an older one still running stops at its next write instead of
-  overwriting newer state (its log says another process took over).
+  overwriting newer state (its log says another process took over). If two
+  supervised deployments share a database, each restart takes over again, so
+  they keep stopping each other; that log message means one must be removed.
 - **Failures stop the bot.** If a database write fails, the bot stops rather
   than keep answering with state it could not save, and reloads the last
   committed state when it starts again. Compose restarts it automatically;
@@ -243,11 +245,24 @@ Operating notes:
   summaries, poll questions, and photos that are still attached (base64 JPEG;
   compaction detaches all but `SECTOR_AI_IMAGE_HISTORY_LIMIT` per topic). Treat
   the database and its backups accordingly.
-  Nothing is removed when the bot leaves a chat; `/clear` erases a topic while
-  the bot is present. To erase a chat afterwards, stop the bot and delete its
-  rows (`bot_id` and `chat_id`) from `sector_chats`, `sector_topics`,
-  `sector_messages`, and `sector_message_topics`; its poll and button records in
-  `sector_bindings` age out through the normal caps and expiry.
+- **Erasing a chat.** `/clear` removes a topic's history, summary, polls and
+  buttons, but keeps its settings (such as a custom system prompt) and
+  content-free edit hashes, and nothing is removed when the bot leaves a chat. To
+  erase a chat completely, stop the bot and run the statements below. `:bot` is
+  the bot's numeric ID (the token's part before `:`); set the values with
+  `.param set :bot 123` in `sqlite3` or `\set bot 123` in `psql`.
+
+  ```sql
+  DELETE FROM sector_messages WHERE bot_id = :bot AND chat_id = :chat;
+  DELETE FROM sector_message_topics WHERE bot_id = :bot AND chat_id = :chat;
+  DELETE FROM sector_topics WHERE bot_id = :bot AND chat_id = :chat;
+  DELETE FROM sector_chats WHERE bot_id = :bot AND chat_id = :chat;
+  -- Polls, buttons and Delete receipts name the chat inside their JSON body.
+  -- SQLite:
+  DELETE FROM sector_bindings WHERE bot_id = :bot AND json_extract(body, '$.data.chat_id') = :chat;
+  -- PostgreSQL:
+  DELETE FROM sector_bindings WHERE bot_id = :bot AND (body::json -> 'data' ->> 'chat_id')::bigint = :chat;
+  ```
 - **Backups.** For SQLite, use `sqlite3 sector-ai.db ".backup backup.db"` (or
   stop the bot) rather than copying a file that is being written. For PostgreSQL,
   use `pg_dump`.

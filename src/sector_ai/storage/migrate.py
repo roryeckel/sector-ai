@@ -80,8 +80,15 @@ async def upgrade(url):
         await engine.dispose()
 
 
+def _database_url(values):
+    # Like the bot's settings, accept the variable name in any case.
+    return next((value for key, value in values.items() if key.upper() == "SECTOR_AI_DATABASE_URL"), None)
+
+
 def configured_url(*, required=True):
-    url = os.environ.get("SECTOR_AI_DATABASE_URL", dotenv_values(".env").get("SECTOR_AI_DATABASE_URL"))
+    url = _database_url(os.environ)
+    if url is None:
+        url = _database_url(dotenv_values(".env"))
     if not url and required:
         raise SystemExit("Set SECTOR_AI_DATABASE_URL before running sector-ai-migrate.")
     return url or None

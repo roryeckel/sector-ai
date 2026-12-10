@@ -9,6 +9,8 @@ from dataclasses import asdict, dataclass, field
 from uuid import uuid4
 
 import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from ..chat_events import flush_deferred_poll_events
 from ..history import history_groups
@@ -73,6 +75,12 @@ def _binding_snapshot(bot_data, scope=None, buttons_only=False):
     return present, owned
 
 
+def _claim(dialect, bot_id, owner):
+    insert = {"sqlite": sqlite_insert, "postgresql": postgresql_insert}[dialect]
+    statement = insert(schema.owners).values(bot_id=bot_id, owner=owner)
+    return statement.on_conflict_do_update(index_elements=["bot_id"], set_={"owner": statement.excluded.owner})
+
+
 def _where(table, keys):
     return sa.and_(*(table.c[key] == value for key, value in keys.items()))
 
@@ -120,14 +128,15 @@ class ChatStore:
         polls = {}
         receipts = {}
         buttons = []
-        async with self.engine.begin() as conn:
+        async with self.engine.connect() as conn:
             await conn.run_sync(check_schema)
+        async with self.engine.begin() as conn:
             # Claim before reading: an older writer's commit either lands first
             # (and is read below) or fails its fence after this one commits.
-            owners = schema.owners
-            claimed = await conn.execute(owners.update().where(owners.c.bot_id == self.bot_id).values(owner=self.owner))
-            if claimed.rowcount == 0:
-                await conn.execute(owners.insert().values(bot_id=self.bot_id, owner=self.owner))
+            # Writing first also lets SQLite wait for a running writer instead of
+            # refusing a read lock's upgrade with SQLITE_BUSY, and the upsert
+            # lets two simultaneous first starts both succeed (the later wins).
+            await conn.execute(_claim(conn.dialect.name, self.bot_id, self.owner))
             rows = await conn.execute(
                 sa.select(schema.bindings).where(schema.bindings.c.bot_id == self.bot_id).order_by(schema.bindings.c.id)
             )

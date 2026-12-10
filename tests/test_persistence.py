@@ -2015,6 +2015,10 @@ def test_migration_cli_uses_dotenv_or_environment_without_leaking_credentials(mo
     with sqlite3.connect("file:chat.db?mode=ro", uri=True) as conn:
         assert conn.execute("select version_num from alembic_version").fetchone() == ("0002_owner",)
     main([])
+    # The bot's settings accept the name in any case, so the migrator must too.
+    (tmp_path / ".env").write_text("sector_ai_database_url=sqlite:///lower.db\n")
+    main(["--if-configured"])
+    assert (tmp_path / "lower.db").exists()
     monkeypatch.setenv("SECTOR_AI_DATABASE_URL", "mysql://user:private@host/chat")
     with pytest.raises(SystemExit, match="Chat database migration failed") as error:
         main([])
@@ -2100,6 +2104,109 @@ async def test_newer_process_fences_out_an_older_writer(boot, buttons_only):
     await load_topic(third, 7)
     third.bind_topic(7)
     assert [m.content for m in third.chat_message_history] == ["alice: original", "alice: current"]
+
+
+async def test_takeover_waits_for_an_in_flight_write(boot, monkeypatch):
+    """The fence locks the owner row, so a claim cannot slip between an old writer's check and its commit."""
+    first = await boot()
+    await bind_update(first, text_update(thread=7))
+    store = first.bot_data["chat_store"]
+    inside, release = asyncio.Event(), asyncio.Event()
+    save_bindings = store._save_bindings
+
+    async def paused(*args, **kwargs):
+        inside.set()
+        await release.wait()
+        return await save_bindings(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_save_bindings", paused)
+    first.chat_message_history.append(HumanMessage(content="in flight"))
+    writing = asyncio.create_task(persist(first))
+    await inside.wait()  # Fenced, rows written, not yet committed.
+    starting = asyncio.create_task(boot())
+    await asyncio.sleep(0.3)
+    assert not starting.done()
+    release.set()
+    await writing
+    second = await starting
+    await load_topic(second, 7)
+    second.bind_topic(7)
+    assert [m.content for m in second.chat_message_history] == ["in flight"]
+    first.chat_message_history.append(HumanMessage(content="after takeover"))
+    with pytest.raises(RuntimeError, match="another process"):
+        await persist(first)
+
+
+async def test_simultaneous_first_starts_both_succeed_and_the_later_claim_wins(database_url, make_context):
+    await upgrade(database_url)
+    bot_id = uuid4().int % (1 << 60)
+    contexts = [make_context(), make_context()]
+    stores = [ChatStore(database_url, bot_id), ChatStore(database_url, bot_id)]
+    try:
+        await asyncio.gather(*(store.start(ctx.bot_data) for store, ctx in zip(stores, contexts, strict=True)))
+        outcomes = []
+        for store, ctx in zip(stores, contexts, strict=True):
+            ctx.bot_data["chat_store"] = store
+            await store.load(ctx, 0)
+            ctx.chat_message_history.append(HumanMessage(content="write"))
+            try:
+                await store.save(ctx)
+                outcomes.append("saved")
+            except RuntimeError as error:
+                assert "another process" in str(error)
+                outcomes.append("fenced")
+        assert sorted(outcomes) == ["fenced", "saved"]
+    finally:
+        for store in stores:
+            await store.engine.dispose()
+
+
+ERASE_CHAT = [
+    "DELETE FROM sector_messages WHERE bot_id = :bot AND chat_id = :chat",
+    "DELETE FROM sector_message_topics WHERE bot_id = :bot AND chat_id = :chat",
+    "DELETE FROM sector_topics WHERE bot_id = :bot AND chat_id = :chat",
+    "DELETE FROM sector_chats WHERE bot_id = :bot AND chat_id = :chat",
+]
+ERASE_CHAT_BINDINGS = {
+    "sqlite": "DELETE FROM sector_bindings WHERE bot_id = :bot AND json_extract(body, '$.data.chat_id') = :chat",
+    "postgresql": (
+        "DELETE FROM sector_bindings WHERE bot_id = :bot AND (body::json -> 'data' ->> 'chat_id')::bigint = :chat"
+    ),
+}
+
+
+async def test_documented_chat_erasure_leaves_nothing_of_that_chat(boot):
+    """Keep in sync with the README's "Erasing a chat" statements."""
+    import sqlalchemy as sa
+
+    first = await boot()
+    await run_agent(text_update(thread=7), first, engage=False)
+    first.bot_data["tracked_polls"]["erased"] = {"chat_id": 1, "thread_id": 7, "question": "private question"}
+    interaction_registry(first).add(state_for(thread_id=7))
+    await persist(first)
+    other = SectorContext(first.application, chat_id=2)
+    await load_topic(other, 0)
+    other.bind_topic(0)
+    other.chat_message_history.append(HumanMessage(content="other chat"))
+    other.bot_data["tracked_polls"]["kept"] = {"chat_id": 2, "thread_id": 0, "question": "other poll"}
+    await persist(other)
+    store = first.bot_data["chat_store"]
+    async with store.engine.begin() as conn:
+        params = {"bot": store.bot_id, "chat": 1}
+        for statement in [*ERASE_CHAT, ERASE_CHAT_BINDINGS[conn.dialect.name]]:
+            await conn.execute(sa.text(statement), params)
+
+    fresh = await boot()
+    assert list(fresh.bot_data["tracked_polls"]) == ["kept"]
+    assert not interaction_registry(fresh).delivered_states()
+    await load_topic(fresh, 7)
+    fresh.bind_topic(7)
+    assert not fresh.chat_message_history
+    assert not fresh.chat_data.get("message_routes")
+    kept = SectorContext(fresh.application, chat_id=2)
+    await load_topic(kept, 0)
+    kept.bind_topic(0)
+    assert [m.content for m in kept.chat_message_history] == ["other chat"]
 
 
 async def test_payloads_round_trip_any_unicode_and_non_finite_metadata(boot):

@@ -63,5 +63,11 @@ jobs:
       - name: Compose migration step succeeds in memory-only mode
         run: |
           touch .env
-          docker compose config --quiet
+          docker compose config --format json | python3 -c '
+          import json, sys
+          services = json.load(sys.stdin)["services"]
+          assert services["sector-ai"]["depends_on"]["migrate"]["condition"] == "service_completed_successfully"
+          assert services["migrate"]["entrypoint"] == ["sector-ai-migrate", "--if-configured"]
+          assert services["migrate"]["extra_hosts"] == services["sector-ai"]["extra_hosts"]
+          '
           docker run --rm --entrypoint sector-ai-migrate sector-ai:pr --if-configured
