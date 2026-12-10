@@ -250,14 +250,15 @@ on their own, even with autoreply enabled.
 
 The chat's labels in the snapshot (title, type, username) come from the newest
 update that carried them, ordered like edit receipts: by Telegram's time for the
-update's event (send, edit or reaction time), then by update ID. An update with no
-event time of its own, such as a button tap (its message is the keyboard, sent
-earlier) or a poll answer, is ordered by when the bot received it, so a tap's
-current labels apply; it still loses to an update with a higher update ID, so a
-tap redelivered after a restart cannot undo a rename that came after it. An
-update handled later, because it waited behind another answer or was redelivered
-after a restart, cannot bring back labels that a newer one replaced; a title
-change is ordered the same way.
+update's event (send, edit or reaction time), then by update ID. An update handled
+later, because it waited behind another answer or was redelivered after a
+restart, cannot bring back labels that a newer one replaced; a title change is
+ordered the same way. Only an update with its own Telegram time that carries
+labels takes part. A button tap (its message is the keyboard, sent earlier), a
+poll answer or a poll result never sets labels or moves this order: when the bot
+handles one says nothing about when the chat looked like that, and could drop a
+rename Telegram dated earlier. Labels a tap shows are picked up by the next dated
+update instead.
 
 Message and channel-post edits are intercepted before command or photo
 dispatch. Live-location updates, which Telegram sends as a stream of edits, are
@@ -1002,9 +1003,10 @@ chat-body snapshot never commits after a newer one. Any failure or cancellation
 in a write or in load recovery trips `_guard_write`, which stops the application
 (`stop_storage` then leaves a marker that makes `main()` exit non-zero);
 `check()` then refuses all work, since memory is already ahead of the database.
-Both raise `StoreStopped` (a `RuntimeError`). Nothing more is said in Telegram for
-the update that hit it: `error_handler` logs it without replying, answering or
-apologizing, and the catch-alls that would turn an error into a reply, an error
+Both raise `StoreStopped` (a `RuntimeError`). Once a process finds out, it makes no
+further Telegram call for that update (what it did before, such as answering a
+tap that passed its fence earlier, stays done): `error_handler` logs it without
+replying, answering or apologizing, and the catch-alls that would turn an error into a reply, an error
 notice or a tool result (the turn, the tool loop, `stream_chat`, streaming)
 re-raise it, so a turn never continues after a failed write.
 Every write transaction first locks and checks the bot's `sector_owners` row
@@ -1042,7 +1044,8 @@ newest 512) and `message_edits` (message ID → `{at, sequence, digest}`; 512 mo
 recently written); in the chat body, `message_routes` (message ID → topic, 2048,
 refreshed on lookup, falling back to loaded histories, then the `addresses` table)
 and `chat_labels_seen` (`{at, sequence}` of the update whose chat labels were
-recorded last; `_observe_chat_labels` ignores labels from an older one).
+recorded last; `_observe_chat_labels` ignores labels from an older one, and only an
+update with its own Telegram time that carries labels sets it).
 
 Invariants:
 
@@ -1163,7 +1166,8 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_rename_while_a_command_runs_is_kept`,
   `test_command_sent_before_a_rename_cannot_restore_the_old_title`,
   `test_message_sent_before_a_rename_cannot_restore_the_old_title`,
-  `test_tap_records_its_current_labels_unless_issued_before_newer_ones` and
+  `test_tap_never_sets_chat_labels`,
+  `test_poll_update_cannot_hide_a_rename_waiting_behind_an_answer` and
   `test_click_waiting_behind_an_answer_runs_once_when_redelivered_after_a_restart`.
 - Takeovers, edit restarts and album edits: `tests/test_restart_ordering.py`,
   in particular `test_takeover_keeps_engagement_owed_to_input_after_the_clear`,

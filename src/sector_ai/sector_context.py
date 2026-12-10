@@ -89,26 +89,20 @@ CHAT_LABELS_SEEN = "chat_labels_seen"
 _DATED_EVENTS = ("message_reaction", "message_reaction_count", "my_chat_member", "chat_member", "chat_join_request")
 
 
-def _update_order(update) -> tuple[str, int, bool]:
-    """Telegram's time for an update's event (seconds), its update ID, and whether that time is the event's own.
+def _event_time(update) -> str | None:
+    """Telegram's time (seconds) for the event an update reports, or None if it carries none of its own.
 
-    Time comes first, as for edit receipts: Telegram restarts update IDs at a
-    random value after a week without updates. An update without its own event
-    time is ordered by when it was received: a callback query's message is the
-    keyboard's, sent long before the tap, and a poll answer has no date.
+    A callback query's message is the keyboard's, sent before the tap; poll
+    answers and poll results have no date.
     """
-    when = None
-    if getattr(update, "callback_query", None) is None:
-        message = getattr(update, "effective_message", None)
-        if message is not None:
-            edited = getattr(message, "edit_date", None) if is_message_edit(update) else None
-            when = edited or getattr(message, "date", None)
-        else:
-            events = (getattr(update, name, None) for name in _DATED_EVENTS)
-            when = getattr(next((event for event in events if event is not None), None), "date", None)
-    sequence = getattr(update, "update_id", None)
-    at = utc_timestamp(when)
-    return at or utc_now(), sequence if type(sequence) is int else -1, at is not None
+    if getattr(update, "callback_query", None) is not None:
+        return None
+    message = getattr(update, "effective_message", None)
+    if message is not None:
+        edited = getattr(message, "edit_date", None) if is_message_edit(update) else None
+        return utc_timestamp(edited or getattr(message, "date", None))
+    events = (getattr(update, name, None) for name in _DATED_EVENTS)
+    return utc_timestamp(getattr(next((event for event in events if event is not None), None), "date", None))
 
 
 @dataclasses.dataclass
@@ -261,24 +255,29 @@ class SectorContext(CallbackContext):
         self._observe_chat_labels(update)
 
     def _observe_chat_labels(self, update) -> None:
-        # An update handled after a newer one (it waited for a lock, or was
-        # redelivered after a restart) must not bring back labels the newer one
-        # replaced. A rename is just another update in this order.
-        at, sequence, own_time = _update_order(update)
-        seen = self.chat_data.get(CHAT_LABELS_SEEN)
-        if isinstance(seen, dict):
-            newest = seen.get("at", ""), seen.get("sequence", -1)
-            if (at, sequence) < newest:
-                return
-            if not own_time and 0 <= sequence < newest[1]:
-                # Received now, but issued before the update that set them:
-                # a tap redelivered after a restart.
-                return
-        self.chat_data[CHAT_LABELS_SEEN] = {"at": at, "sequence": sequence}
+        # Labels are ordered by Telegram's time for each update's event, then
+        # its update ID (time first, as for edit receipts: Telegram restarts
+        # update IDs at a random value after a week without updates). An update
+        # handled after a newer one, because it waited for a lock or was
+        # redelivered after a restart, cannot bring back labels the newer one
+        # replaced; a rename is just another update in this order. An update
+        # without a time of its own (a tap, a poll answer or result) never sets
+        # labels or moves this order: the time it is handled says nothing about
+        # when the chat looked like that. The next dated update refreshes them.
         message = getattr(update, "effective_message", None)
         chat = getattr(update, "effective_chat", None) or getattr(message, "chat", None)
-        self.bind_chat(chat)
         new_title = text_value(getattr(message, "new_chat_title", None))
+        labels = new_title or any(text_value(getattr(chat, key, None)) for key in ("title", "type", "username"))
+        at = _event_time(update)
+        if at is None or not labels:
+            return
+        sequence = getattr(update, "update_id", None)
+        sequence = sequence if type(sequence) is int else -1
+        seen = self.chat_data.get(CHAT_LABELS_SEEN)
+        if isinstance(seen, dict) and (at, sequence) < (seen.get("at", ""), seen.get("sequence", -1)):
+            return
+        self.chat_data[CHAT_LABELS_SEEN] = {"at": at, "sequence": sequence}
+        self.bind_chat(chat)
         if new_title:
             self.chat_data.setdefault("chat_metadata", {})["title"] = new_title
 

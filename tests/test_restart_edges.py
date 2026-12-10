@@ -25,7 +25,12 @@ from sector_ai.__main__ import error_handler, handle_message
 from sector_ai.admin import clear_cmd, compact_cmd
 from sector_ai.agent import run_agent
 from sector_ai.characterize import characterize_cmd
-from sector_ai.chat_events import handle_chat_event, handle_message_reaction
+from sector_ai.chat_events import (
+    handle_chat_event,
+    handle_message_reaction,
+    handle_poll_answer,
+    handle_poll_result,
+)
 from sector_ai.chat_metadata import utc_timestamp
 from sector_ai.errors import StoreStopped
 from sector_ai.images import handle_photo
@@ -35,7 +40,15 @@ from sector_ai.storage.hooks import bind_update, load_topic, persist
 from sector_ai.storage.migrate import engine_for, upgrade
 from sector_ai.storage.store import ChatStore
 from tests.conftest import TEST_TOKEN
-from tests.test_additional_events import CHAT, USER, event_payload, reaction_count_update, text_update
+from tests.test_additional_events import (
+    CHAT,
+    USER,
+    event_payload,
+    poll_answer_update,
+    poll_update,
+    reaction_count_update,
+    text_update,
+)
 from tests.test_agent import POLL, agent_context, tool_call
 from tests.test_interactions import callback_message, callback_update, state_for
 from tests.test_persistence import boot, database_url, topic_photo
@@ -302,33 +315,74 @@ async def test_message_sent_before_a_rename_cannot_restore_the_old_title(boot):
     assert await saved_title(boot) == "Newest title"
 
 
-async def test_tap_records_its_current_labels_unless_issued_before_newer_ones(boot, recording_message, monkeypatch):
-    """A callback query has no event time of its own: it is ordered by when it was received, then update ID."""
-    received = {"at": datetime.fromtimestamp(1795348900, UTC)}
-    monkeypatch.setattr(sector_context_module, "utc_now", lambda: utc_timestamp(received["at"]))
-    first = await boot("More detail.", "Even more.")
+def handled_at(monkeypatch, timestamp):
+    """Pin the clock that stamps what the bot records; Telegram's own times are in the updates."""
+    monkeypatch.setattr(sector_context_module, "utc_now", lambda: utc_timestamp(datetime.fromtimestamp(timestamp, UTC)))
+
+
+async def test_tap_never_sets_chat_labels(boot, recording_message, monkeypatch):
+    """A tap has no event time of its own; when it is handled says nothing about when the chat looked like that."""
+    handled_at(monkeypatch, 1795348940)  # Backlogged: handled after the rename below was sent (…910).
+    first = await boot("More detail.")
     await run_agent(text_update(chat={**CHAT, "username": "oldname"}, thread=7), first, engage=False)  # Sent at …800.
-    registry = interaction_registry(first)
-    states = [registry.add(state_for(thread_id=7, message_id=50 + i, created_at=time.time())) for i in range(2)]
+    state = interaction_registry(first).add(state_for(thread_id=7, created_at=time.time()))
     await persist(first)
-
-    def tap(state, update_id, **labels):
-        message = callback_message(recording_message, message_id=state.message_id, thread_id=7)
-        message.chat = SimpleNamespace(**{**CHAT, **labels})
-        message.date = datetime.fromtimestamp(1795348700, UTC)  # The keyboard is older than the stored message.
-        update = callback_update(message, encode_callback(state.token, 0))
-        update.update_id = update_id
-        return update
-
-    await handle_interaction_callback(tap(states[0], 502, username="newname"), handler(first))
+    message = callback_message(recording_message, thread_id=7)
+    message.chat = SimpleNamespace(**{**CHAT, "title": "Title at the tap", "username": "newname"})
+    tap = callback_update(message, encode_callback(state.token, 0))
+    tap.update_id = 601
+    await handle_interaction_callback(tap, handler(first))
+    tap.callback_query.answer.assert_awaited_once()
+    await handle_chat_event(rename("Renamed"), handler(first))  # Update 602, sent at …910.
     fresh = await boot()
     await load_topic(fresh, 0)
+    labels = fresh.chat_data["chat_metadata"]
+    assert (labels["title"], labels["username"]) == ("Renamed", "oldname")
+    # The next update with its own time refreshes them.
+    later = Update.de_json(
+        {
+            "update_id": 603,
+            "message": {
+                "message_id": 25,
+                "from": USER,
+                "chat": {**CHAT, "title": "Renamed", "username": "newname"},
+                "date": 1795348920,
+                "text": "after",
+            },
+        },
+        None,
+    )
+    await run_agent(later, fresh, engage=False)
+    await load_topic(fresh, 0)
     assert fresh.chat_data["chat_metadata"]["username"] == "newname"
-    # Renamed at …910 (update 602); a tap issued before that, handled at …1000, keeps the rename.
-    await handle_chat_event(rename("Renamed"), handler(fresh))
-    received["at"] = datetime.fromtimestamp(1795349000, UTC)
-    await handle_interaction_callback(tap(states[1], 503, title="Design club"), handler(fresh))
-    assert await saved_title(boot) == "Renamed"
+
+
+@pytest.mark.parametrize("kind", ["answer", "closed"])
+async def test_poll_update_cannot_hide_a_rename_waiting_behind_an_answer(boot, monkeypatch, kind):
+    """A poll answer or result carries no chat and no time of its own, so it never moves the labels' order."""
+    handled_at(monkeypatch, 1795348940)
+    first = await boot()
+    await run_agent(text_update(chat={**CHAT, "title": "Old title"}, thread=7), first, engage=False)
+    first.bot_data["tracked_polls"]["our-poll"] = {
+        "chat_id": 1,
+        "thread_id": 7,
+        "message_id": 55,
+        "question": "Color?",
+        "options": [{"text": "Blue"}, {"text": "Green"}],
+    }
+    await persist(first)
+    busy = handler(first)
+    await load_topic(busy, 0)
+    busy.bind_topic(0)
+    async with busy.conversation_lock:  # An answer in the general topic is running.
+        renaming = asyncio.create_task(handle_chat_event(rename(), handler(first)))  # 602, sent at …910.
+        await until(lambda: registered(first, 24))
+        if kind == "answer":
+            await handle_poll_answer(poll_answer_update(update_id=603), handler(first))
+        else:
+            await handle_poll_result(poll_update(update_id=603), handler(first))
+    await renaming
+    assert await saved_title(boot) == "New title"
 
 
 @pytest.mark.parametrize("name", ["compact", "characterize"])
@@ -626,6 +680,8 @@ async def test_store_stopped_at_a_tool_start_ends_the_turn(agent_context, make_u
     assert len(context.bot_llm.received) == 1
     assert update.message.calls_to("reply_poll") == []
     assert update.message.shown() == []
+    # The failed write is not turned into a tool result for the model to read.
+    assert [message.type for message in context.chat_message_history if message.type == "tool"] == []
 
 
 async def test_erase_fences_a_bot_that_starts_for_the_first_time_during_it(
