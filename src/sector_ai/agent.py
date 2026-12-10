@@ -141,8 +141,10 @@ async def run_agent(
     if not topic_bound:
         await bind_update(context, update)
     can_restart = context.settings.debounce_max_restarts > 0
-    if turn is None and debounce and (can_restart or photos) and not command:
+    if turn is None and debounce and not command:
         # A caller may register earlier to claim its place in arrival order.
+        # Registered even with combining disabled: a /clear arriving before
+        # its first Telegram write must still be able to cancel it (rule 1).
         turn = debounce_turns.register(update, context, photos=photos, restarts=restarts, edited=edited)
         if turn is None:
             return
@@ -162,14 +164,27 @@ async def run_agent(
                 remaining = [member for member in album_updates if not context.is_processed(member)]
                 if not remaining:
                     return
-                # The album as one message, with every caption.
-                candidate = _album_primary(remaining, turn.edits)
+                # The album as one message, with every caption: every caption
+                # a queued /clear leaves. What it will retire (caption, reply,
+                # photo) never reaches the decision (rule 1); if a reset that
+                # retires one of them only runs later, that decision is stale.
+                kept = [
+                    member
+                    for member in remaining
+                    if not debounce_turns.before_a_queued_clear(context, member.effective_message.message_id)
+                ]
+                candidate = _album_primary(kept, turn.edits) if kept else None
             # A silent straggler never takes over. An edit replacement also
             # keeps its place: it inherits or decides engagement on the corrected input.
             # The caller's engage stays as it was: _run_turn answers on the
             # takeover only while what made it relevant is still owed, as
             # saved and edited (debounce.settle_takeover).
-            if turn.ingests and engage is not False and await debounce_turns.take_over(candidate, context, turn):
+            if (
+                candidate is not None
+                and turn.ingests
+                and engage is not False
+                and await debounce_turns.take_over(candidate, context, turn)
+            ):
                 turn.engaged = True
             await debounce_turns.wait_for_earlier(context, turn)
         await _run_turn(
@@ -238,8 +253,11 @@ async def _run_turn(
             # that saved nothing: new conversation, judged for itself (rule 1).
             engage = turn.engaged = None
         if turn is not None and not turn.ingests:
-            if turn.clear_epoch != epoch:
-                return  # /clear ran before the replacement could answer the edit.
+            if debounce_turns.retired(turn, context):
+                # A reset retired all it answers (it restarted an answer to
+                # messages before the reset). One that kept a message sent
+                # after it still answers that (rules 2 and 7).
+                return
             # No accepted correction can slip between choosing the winning
             # update and marking it stored: both run under this lock, without awaiting.
             # It answers what the restarted turn answered, as edited, whichever
@@ -1069,10 +1087,13 @@ STALE_AFTER = timedelta(minutes=2)
 def _waited_too_long(update, turn) -> bool:
     """Whether the newest message this turn answers has waited past the staleness cutoff.
 
-    It is measured from when the message was sent; for an edit restart, from
-    the edit that restarted it, the user's latest word on the batch.
+    It is measured from when the message was sent (an album, judged as one
+    message: its newest item); for an edit restart, from the edit that
+    restarted it, the user's latest word on the batch.
     """
-    moments = [getattr(update.effective_message, "date", None)]
+    message = update.effective_message
+    items = message.album_messages if isinstance(message, debounce_turns.AlbumMessage) else [message]
+    moments = [getattr(item, "date", None) for item in items]
     if turn is not None and not turn.ingests and turn.latest_edit is not None:
         moments.append(getattr(turn.latest_edit.effective_message, "edit_date", None))
     moments = [moment for moment in moments if isinstance(moment, datetime)]

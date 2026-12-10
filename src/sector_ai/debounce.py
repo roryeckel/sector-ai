@@ -23,9 +23,20 @@ logger = logging.getLogger(__name__)
 
 TURNS = "turns"
 SEQUENCE = "turn_sequence"
-#: Queued resets that will clear if they run (not redeliveries): the message
-#: IDs pending at each one's arrival, before its line.
+#: Queued /clear commands, which clear once they run (not redeliveries, nor a
+#: /characterize that may not): for each, the message IDs pending at its
+#: arrival and the last turn sequence registered before it. Both are before its line.
 CLEAR_LINES = "pending_clear_lines"
+
+
+def before_a_queued_clear(context, message_id) -> bool:
+    """Whether a queued /clear arrived after this message: it will be retired."""
+    return any(message_id in identifiers for identifiers, _ in context.conversation_data.get(CLEAR_LINES, {}).values())
+
+
+def queued_clear_after(context, sequence: int) -> bool:
+    """Whether a /clear queued now arrived after the turn registered with ``sequence``."""
+    return any(sequence <= arrival for _, arrival in context.conversation_data.get(CLEAR_LINES, {}).values())
 
 
 class Superseded(asyncio.CancelledError):
@@ -52,9 +63,9 @@ class Turn:
     #: A relevance decision (``should_respond``), its takeover's or its own
     #: under the lock: the clear_epoch of the history it read (-1 if it read
     #: both sides of a /clear), the message it judged (an album's
-    #: caption-bearing item: it counts while a /clear keeps that item), every
-    #: item it judged, and how many edits they had then. Once one of them is
-    #: edited it no longer counts. Engagement passed along is not a decision.
+    #: caption-bearing item), every item it judged, and how many edits they
+    #: had then. Once one of them is edited or retired by a reset it no longer
+    #: counts. Engagement passed along is not a decision.
     decided_epoch: int | None = None
     decided_on: int | None = None
     decided_ids: frozenset = frozenset()
@@ -84,7 +95,6 @@ class Turn:
     #: ``AlbumMessage``): what an edit restart is judged by and replies to,
     #: whichever message of the batch was edited.
     filed_update: object | None = field(default=None, repr=False)
-    clear_epoch: int = 0
     task: asyncio.Task | None = field(default=None, repr=False)
     #: Older turns this one took over.
     replaced: list["Turn"] = field(default_factory=list, repr=False)
@@ -272,7 +282,6 @@ def register(update, context, *, photos=None, restarts: int = 0, edited: bool = 
         sequence=sequence,
         restarts=restarts,
         ingests=not edited,
-        clear_epoch=data.get("clear_epoch", 0),
     )
     turns.append(turn)
     return turn
@@ -290,9 +299,9 @@ async def take_over(update, context, turn: Turn) -> bool:
         # Taken over while it waited (an album collecting its photos).
         return False
     targets = live_turns(context, turn)
-    if limit <= 0 or not targets or _restarts(context, targets) > limit:
-        return False
     epoch = context.conversation_data.get("clear_epoch", 0)
+    if limit <= 0 or not targets or restarts_through(targets, epoch) > limit:
+        return False
     edits = dict(turn.edit_counts)
     try:
         # A /clear can run while the decision waits; what counts is the
@@ -315,7 +324,7 @@ async def take_over(update, context, turn: Turn) -> bool:
             turn, update.effective_message, -1 if len(epochs) > 1 else next(iter(epochs), epoch), counts=edits
         )
     turn.replaced.extend(targets)
-    turn.restarts = max(turn.restarts, _restarts(context, targets))
+    turn.restarts = max(turn.restarts, restarts_through(targets, epoch))
     logger.info(
         "Message %s superseded %d unanswered turn(s); restart %d",
         sorted(turn.message_ids),
@@ -325,31 +334,42 @@ async def take_over(update, context, turn: Turn) -> bool:
     return True
 
 
-def _restarts(context, targets: list[Turn]) -> int:
-    """The restart count of taking over ``targets``: one more than the longest chain among them.
+def restarts_through(items: list[Turn], epoch: int) -> int:
+    """The restart count of combining ``items``: one more than the longest chain among them.
 
-    A turn before a /clear's line, retired or about to be, passes on nothing:
-    not even its restart allowance (rule 2).
+    Counted only through input no reset has retired (rule 2): a turn a reset
+    retired passes on no restart allowance of its own, only that of what it
+    took over and the reset kept. A reset still queued retires nothing yet: it
+    may not clear (rule 3).
     """
-    lines = context.conversation_data.get(CLEAR_LINES, {}).values()
-    return max(
-        (
-            item.restarts + 1
-            for item in targets
-            if not (item.retired_ids and item.message_ids <= item.retired_ids)
-            and not any(item.message_ids <= identifiers for identifiers in lines)
-        ),
-        default=0,
-    )
+    best = 0
+    for item in items:
+        if not _retired(item, epoch):
+            best = max(best, chain_restarts(item, epoch) + 1)
+        elif item.ingests:
+            best = max(best, restarts_through(item.replaced, epoch))
+    return best
+
+
+def chain_restarts(turn: Turn, epoch: int) -> int:
+    """How many takeovers and edit restarts led to ``turn``: as recorded, unless a
+    reset has since retired part of what led to it, which then counts for nothing."""
+    if any(_retired(item, epoch) for item in _lineage(turn)):
+        return restarts_through(turn.replaced, epoch)
+    return turn.restarts
 
 
 def _retired(turn: Turn, epoch: int) -> bool:
-    # An edit restart holds no pending input; like its own check in _run_turn,
-    # any /clear after it registered retires it. An album keeps the members
-    # that arrived after the /clear.
-    if not turn.ingests:
-        return turn.clear_epoch != epoch
+    # Retired once all its message IDs are: an album keeps the members that
+    # arrived after the reset. An edit restart registered before the reset
+    # arrived has all its IDs retired with it (SectorContext.clear_history);
+    # one registered after keeps the post-reset input of the batch it answers.
     return bool(turn.retired_ids) and turn.message_ids <= turn.retired_ids
+
+
+def retired(turn: Turn, context) -> bool:
+    """Whether a reset retired all of this turn's input."""
+    return _retired(turn, context.conversation_data.get("clear_epoch", 0))
 
 
 def retire_lineage(turn: Turn) -> None:
@@ -369,8 +389,9 @@ def survivors(turn: Turn, epoch: int):
     """Turns it took over, directly or not, that a /clear left standing.
 
     A turn retired with its input is skipped, not what it took over (an album
-    collecting after the /clear; see ``retire_lineage``). An edit restart
-    retired by epoch ends the walk: what it restarted is not in the snapshot.
+    collecting after the /clear; see ``retire_lineage``). A retired edit
+    restart ends the walk: it registered before the reset arrived, so all it
+    restarted is before the line, though maybe not in the snapshot.
     """
     for item in turn.replaced:
         retired = _retired(item, epoch)
@@ -408,10 +429,12 @@ def _owed(turn: Turn, epoch: int) -> bool:
         return False
     if turn.owns_engagement or turn.addressed_ids - turn.retired_ids:
         return True
+    # A decision that saw anything a reset then retired (any item of an album:
+    # caption, reply or photo) is stale (rules 1 and 4).
     return (
         turn.decided_epoch == epoch
         and turn.decided_on is not None
-        and turn.decided_on not in turn.retired_ids
+        and not turn.decided_ids & turn.retired_ids
         and edits_of(turn, turn.decided_ids) == turn.decided_edits
     )
 

@@ -22,6 +22,7 @@ from .chat_metadata import (
 )
 from .debounce import (
     addressed_to_bot,
+    chain_restarts,
     count_edit,
     leave,
     register,
@@ -327,16 +328,19 @@ async def handle_edited_message(update, context):
     if (
         turn is None
         or turn.engaged is False
-        or turn.restarts >= limit
+        or (restarts := chain_restarts(turn, context.conversation_data.get("clear_epoch", 0))) >= limit
         or _edit_status(update, context, version) != "changed"
     ):
         await _apply_bound_edit(update, context, version)
         return
     supersede([turn])
     # Registered before any await, so it keeps this edit's place in arrival order.
-    replacement = register(update, context, restarts=turn.restarts + 1, edited=True)
+    replacement = register(update, context, restarts=restarts + 1, edited=True)
     if replacement is not None:
         replacement.engaged, replacement.owns_engagement = turn.engaged, turn.owns_engagement
+        # It answers the restarted turn's message, whoever edited which message
+        # of the batch: a follow-up from that sender may take it over.
+        replacement.sender_id = turn.sender_id
         # The restarted turn stored its message, so its reply target is settled.
         replacement.reply_target, replacement.reply_target_owner = turn.reply_target, replacement
         # It answers everything the restarted turn did (never an album member
@@ -374,7 +378,7 @@ async def handle_edited_message(update, context):
         debounce=True,
         engage=turn.engaged,
         edited=True,
-        restarts=turn.restarts + 1,
+        restarts=restarts + 1,
         turn=replacement,
         topic_bound=True,
     )
@@ -547,6 +551,11 @@ async def _apply_edit(update, context, version) -> bool:
                 # Rebuilt from this item alone: put back every other caption.
                 replacement.additional_kwargs["album_captions"] = item.additional_kwargs["album_captions"]
                 replacement = context.with_album_caption(replacement, message)
+            telegram = replacement.additional_kwargs.get("telegram", {})
+            if original.get("reply_to") is not None and telegram.get("reply_to") is None:
+                # The album's reply may be another item's; an edit cannot change
+                # what any item replies to, so the album keeps it.
+                replacement.additional_kwargs["telegram"] = {**telegram, "reply_to": original["reply_to"]}
         context.chat_message_history[index] = replacement
         break
     event["original_in_recent_history"] = found

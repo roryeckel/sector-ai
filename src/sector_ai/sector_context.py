@@ -37,7 +37,7 @@ from .chat_metadata import (
     utc_now,
     utc_timestamp,
 )
-from .debounce import CLEAR_LINES, TURNS, Turn, cancel_answers_before_clear, retire_lineage
+from .debounce import CLEAR_LINES, SEQUENCE, TURNS, Turn, cancel_answers_before_clear, retire_lineage
 from .debounce import message_text as debounce_message_text
 from .documents import document_record, document_summary
 from .errors import UserFacingError
@@ -121,6 +121,13 @@ class PendingMessage:
     discarded: bool = False
     edit_version: dict | None = None
     on_reset_finished: Callable[[object], None] | None = None
+
+
+class ResetSnapshot(list):
+    """A reset's arrival boundary: (pending input, update keys, edit receipt) for each
+    input pending then, and ``arrival``, the last turn sequence registered by then."""
+
+    arrival: int = 0
 
 
 class _SummaryOutputLimit(RuntimeError):
@@ -346,13 +353,19 @@ class SectorContext(CallbackContext):
                 pending.pop(message_id).ready.set()
 
     def _clear_inputs(self):
-        """Freeze the edit receipts each pending input owns at the reset's arrival."""
+        """Freeze the edit receipts each pending input owns at the reset's arrival.
+
+        The snapshot also keeps the arrival point (``arrival``: the last turn
+        sequence registered by then), so an edit restart can be placed on
+        either side of the reset's line.
+        """
         messages = [
             item
             for item in self.chat_data.get("pending_message_routes", {}).values()
             if item.topic == self._message_thread_id
         ]
-        inputs = []
+        inputs = ResetSnapshot()
+        inputs.arrival = self.conversation_data.get(SEQUENCE, 0)
         for pending in messages + self.conversation_data.get("waiting_edits", []):
             keys = [self._update_key(pending.update)]
             version = pending.edit_version
@@ -389,10 +402,10 @@ class SectorContext(CallbackContext):
         duplicate = key is not None and (self.is_processed(update) or key in claims.values())
         lines = self.conversation_data.setdefault(CLEAR_LINES, {})
         if not duplicate:
-            lines[reset] = identifiers
             if key is not None:
                 claims[reset] = key
             if cancels_answers:
+                lines[reset] = (identifiers, inputs.arrival)
                 cancel_answers_before_clear(self)
         try:
             yield inputs
@@ -1075,8 +1088,14 @@ class SectorContext(CallbackContext):
         # A takeover must not carry what these turns owe to retired input
         # (debounce.settle_takeover). This includes a retry of a retired
         # message, whose turn its PendingMessage no longer names.
+        arrival = getattr(inputs, "arrival", self.conversation_data.get(SEQUENCE, 0))
         for turn in self.conversation_data.get(TURNS, ()):
             turn.retired_ids |= turn.message_ids & retired
+            if not turn.ingests and turn.sequence <= arrival:
+                # An edit restart registered before the reset arrived holds
+                # no pending input of its own, and all of its batch is before
+                # the line. One registered after keeps what came after it.
+                turn.retired_ids |= turn.message_ids
         # Keep edit ordering receipts alongside processed update IDs: a
         # delayed intermediate snapshot must not recreate cleared content.
         for key in (

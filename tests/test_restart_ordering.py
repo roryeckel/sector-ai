@@ -812,61 +812,76 @@ async def test_takeover_through_a_retired_turn_reaches_nothing_from_before_the_c
     assert "PRE-CLEAR" not in stored_image_ids(restored.chat_message_history)
 
 
-@pytest.mark.parametrize("judged_member_kept", [False, True], ids=["judged-caption-cleared", "judged-caption-kept"])
-async def test_album_decision_stands_only_if_the_caption_it_judged_was_kept(
-    boot, make_update, topic_photo, monkeypatch, judged_member_kept
+@pytest.mark.parametrize("carried", ["caption", "reply"])
+@pytest.mark.parametrize("reset_kind", ["clear", "characterize"])
+async def test_nothing_from_a_retired_album_item_reaches_a_decision_or_an_answer(
+    boot, make_update, make_photo, recording_message, topic_photo, monkeypatch, reset_kind, carried
 ):
-    """An album's takeover decision, made on the cleared history, stands only on a caption the /clear kept.
+    """Nothing from an album item a reset retires reaches a decision or answer after it; a decision that saw it is stale.
 
-    The album is judged by its first caption while the /clear is queued; the
-    decision waits for its budget while the /clear runs, so it reads the
-    cleared history. If the caption it judged was on the photo the /clear
-    retired, the album decides again, on the photo it kept.
+    An album straddles the reset: its first photo, sent before it, carries a
+    caption or a reply to an earlier message; its kept photo says only "nice".
+    The album's takeover decision is made while the reset is queued. A queued
+    /clear will retire the first photo, so the decision never sees it, and its
+    verdict on the kept photo stands (rules 1 and 4). A /characterize may not
+    clear, so the decision sees the whole album; once it does clear, that
+    decision is stale and the album decides again on what it kept.
     """
-    ctx = await boot('{"result": true}', *(["Answer"] * 4))
+    ctx = await boot(*(["Answer"] * 6))
     ctx.settings.agent_tools_enabled = False
     ctx.settings.default_model_vision = True
     ctx.settings.debounce_max_restarts = 4
     ctx.settings.album_wait = 0
     held = []
     ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
-    judged = "Please explain this picture"
+    secret = "forgotten-sensitive-excerpt"
     older = topic_photo(8, 108, "older", None, album="first")
-    before = topic_photo(9, 109, "old", None if judged_member_kept else judged, album="second")
-    reset = make_update(text="/clear", message_id=10, thread_id=7)
-    reset.update_id = 110
-    after = topic_photo(11, 111, "kept", judged if judged_member_kept else "never mind", album="second")
+    before = topic_photo(9, 109, "old", secret if carried == "caption" else None, album="second")
+    if carried == "reply":
+        quoted = recording_message(photos=[make_photo(file_unique_id="quoted")], caption=secret)
+        quoted.message_id, quoted.message_thread_id = 4, 7
+        before.message.reply_to_message = quoted
+    after = topic_photo(11, 111, "kept", "nice", album="second")
+    if reset_kind == "clear":
+        reset, command = make_update(text="/clear", message_id=10, thread_id=7), clear_cmd
+        reset.update_id = 110
+    else:
+        reset, command = characterize(ctx, make_update, 10, 110), characterize_cmd
     await bind_update(ctx, reset)
+    judged = []
+
+    async def takeover_decision(update, context):
+        message = update.effective_message
+        reply = getattr(message, "reply_to_message", None)
+        judged.append(f"{message.caption} | {getattr(reply, 'caption', None)} | {getattr(reply, 'message_id', None)}")
+        # It resumes after the reset ran, and reads the cleared conversation.
+        while not context.conversation_data.get("clear_epoch", 0):
+            await asyncio.sleep(0.001)
+        message_ids(context.chat_message_history)
+        return True
+
+    monkeypatch.setattr(autoreply_module, "should_respond", takeover_decision)
     decisions = record_decisions(monkeypatch, False)  # Only decisions under the lock.
-    budgeting, release = asyncio.Event(), asyncio.Event()
-    budget = SectorContext.get_context_budget
-
-    async def delay_first_budget(self):
-        if not budgeting.is_set():
-            budgeting.set()
-            await release.wait()
-        return await budget(self)
-
-    monkeypatch.setattr(SectorContext, "get_context_budget", delay_first_budget)
     async with ctx.conversation_lock:
         await handle_photo(older, handler(ctx))
         await handle_photo(before, handler(ctx))
-        clearing = asyncio.create_task(clear_cmd(reset, handler(ctx)))
+        resetting = asyncio.create_task(command(reset, handler(ctx)))
         await until(lambda: ctx.conversation_data.get("pending_history_resets"))
         await handle_photo(after, handler(ctx))
         album = asyncio.create_task(held.pop())
-        await asyncio.wait_for(budgeting.wait(), 5)
-    await clearing
-    assert reset.message.shown() == [CLEARED]
-    release.set()
+        await until(lambda: judged)
+    # The reset runs; then the decision resumes and the album takes the older one over.
     await until(lambda: (turn := turn_for(ctx, 11)) is not None and turn.engaged)
-    assert judged in str(ctx.bot_llm.received[0][-1])
-    await asyncio.wait_for(asyncio.gather(held.pop(), album), 10)
+    await asyncio.wait_for(asyncio.gather(resetting, held.pop(), album), 10)
 
+    stale = reset_kind == "characterize"
+    assert (secret in judged[0]) == stale  # Only a reset that may not clear lets the decision see it.
     assert not before.message.shown()
-    assert after.message.shown() == (["Answer"] if judged_member_kept else [])
-    assert decisions == ([] if judged_member_kept else [[11]])
+    assert after.message.shown() == ([] if stale else ["Answer"])
+    assert decisions == ([[11]] if stale else [])
     assert message_ids(ctx.chat_message_history) == [11]
+    assert "reply_to" not in ctx.chat_message_history[0].additional_kwargs["telegram"]
+    assert not any(secret in str(messages) for messages in ctx.bot_llm.received)
 
 
 @pytest.mark.parametrize("kept_member_addressed", [True, False], ids=["kept-caption-mentions", "kept-caption-plain"])
@@ -1104,9 +1119,9 @@ async def test_late_photo_of_an_album_answered_before_a_clear_is_new_conversatio
     """A /clear forgets an album answered before it: a later photo of that album is new conversation.
 
     It is no longer context of the forgotten album. Addressed to the bot, it is
-    answered; otherwise it decides for itself, like any new message. After the
-    /clear has run it starts an album of its own; while the /clear is still
-    queued, it is settled once the /clear has run (it might not clear).
+    answered; otherwise it decides for itself, like any new message. Whether
+    the /clear has run or is still queued (it always clears), it starts an
+    album of its own.
     """
     ctx = await boot(*(["Answer"] * 6))
     ctx.settings.agent_tools_enabled = False
@@ -1134,11 +1149,9 @@ async def test_late_photo_of_an_album_answered_before_a_clear_is_new_conversatio
             await until(lambda: ctx.conversation_data.get("pending_history_resets"))
             tasks.append(asyncio.create_task(handle_photo(late, handler(ctx))))
             await until(lambda: turn_for(ctx, 11) is not None)
-    if arrives == "after-clear":
-        assert turn_for(ctx, 11).engaged is None  # Not context only: an album of its own.
+    assert turn_for(ctx, 11).engaged is None  # Not context only: an album of its own.
     await asyncio.wait_for(asyncio.gather(*tasks), 10)
-    if arrives == "after-clear":
-        await asyncio.wait_for(held.pop(), 10)
+    await asyncio.wait_for(held.pop(), 10)
     assert not held
 
     assert reset.message.shown() == [CLEARED]
@@ -1852,15 +1865,18 @@ async def test_late_photo_stays_context_unless_a_clear_ran_since_its_album(
     assert message_ids(ctx.chat_message_history) == [10, 11]
 
 
-@pytest.mark.parametrize("reset_kind", ["clear", "characterize"])
-async def test_restart_allowance_is_not_passed_on_across_a_reset_line(boot, make_update, reset_kind):
-    """A takeover after a reset's line inherits no restarts from what is before it (rule 2).
+@pytest.mark.parametrize("reset_kind", ["clear", "characterize", "characterize-that-fails"])
+async def test_restart_allowance_is_not_passed_on_across_a_reset_line(boot, make_update, monkeypatch, reset_kind):
+    """A takeover after a reset's line inherits no restarts from what the reset retired (rule 2), and only that.
 
     With one restart allowed, a question to the bot sent after the reset is
-    taken over by a clarification. An older message waited before the line: a
-    /clear cancels its answer at arrival, so the question cannot take it over;
-    /characterize does not, so the question takes it over, but that costs none
-    of the allowance once the reset retires it.
+    taken over by a clarification, once the reset has run. An older message
+    waited before the line: a /clear cancels its answer at arrival, so the
+    question cannot take it over; /characterize does not, so the question
+    takes it over, which costs none of the allowance once the reset retires the
+    older message. A /characterize that fails retires nothing: the takeover
+    used the one restart allowed, and the clarification is answered on its own
+    (rule 3).
     """
     ctx = await boot(*(["Answer"] * 6))
     ctx.settings.agent_tools_enabled = False
@@ -1874,7 +1890,10 @@ async def test_restart_allowance_is_not_passed_on_across_a_reset_line(boot, make
         reset.update_id = 110
     else:
         reset, command = characterize(ctx, make_update, 10, 110), characterize_cmd
+        if reset_kind == "characterize-that-fails":
+            reset.message.text = "/characterize"
     await bind_update(ctx, old)
+    entered, release = hold_first_answer(monkeypatch)
     async with ctx.conversation_lock:
         tasks = [asyncio.create_task(handle_message(old, handler(ctx)))]
         await until(lambda: turn_for(ctx, 8) is not None)
@@ -1882,15 +1901,28 @@ async def test_restart_allowance_is_not_passed_on_across_a_reset_line(boot, make
         await until(lambda: ctx.conversation_data.get("pending_history_resets"))
         tasks.append(asyncio.create_task(handle_message(first, handler(ctx))))
         await until(lambda: turn_for(ctx, 11) is not None)
-        if reset_kind == "characterize":
+        if reset_kind != "clear":
             await until(lambda: turn_for(ctx, 11).engaged)  # It took the older message over.
-        assert turn_for(ctx, 11).restarts == 0
-        await send_engaged(ctx, tasks, handle_message, last)
+    await asyncio.wait_for(entered.wait(), 5)  # The reset has run; the question's answer is preparing.
+    question = turn_for(ctx, 11)
+    tasks.append(asyncio.create_task(handle_message(last, handler(ctx))))
+    await until(lambda: turn_for(ctx, 12) is not None)
+    cleared = reset_kind != "characterize-that-fails"
+    if cleared:
+        await until(lambda: question.superseded)
+    else:
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert not question.superseded  # The cap: one restart, already used.
+    release.set()
     await asyncio.wait_for(asyncio.gather(*tasks), 10)
 
-    assert not old.message.shown() and not first.message.shown()
+    assert not old.message.shown()
+    assert first.message.shown() == ([] if cleared else ["Answer"])
     assert last.message.shown() == ["Answer"]
-    assert message_ids(ctx.chat_message_history) == [11, 12]
+    assert message_ids(ctx.chat_message_history) == ([11, 12] if cleared else [8, 11, 12])
+    if reset_kind == "characterize-that-fails":
+        assert reset.message.shown() == ["No prompt provided."]
 
 
 @pytest.mark.parametrize("shape", ["album", "single-photo"])
@@ -1966,11 +1998,13 @@ async def test_staleness_cutoff_applies_to_every_answer_not_asked_for(boot, make
     assert message_ids(ctx.chat_message_history) == ([9, 11] if case == "takeover" else [11])
 
 
-async def test_an_edit_restart_waits_from_the_edit(boot, make_update, monkeypatch):
-    """An edit restart's staleness is measured from the edit: the user just spoke (rule 7's cutoff).
+@pytest.mark.parametrize("edited", ["just-now", "long-ago"])
+async def test_an_edit_restart_waits_from_the_edit(boot, make_update, monkeypatch, edited):
+    """An edit restart's staleness is measured from the edit: the user's latest word (rule 7's cutoff).
 
     A question's answer is preparing when it is edited, by then over two
-    minutes after it was sent: the restart still answers.
+    minutes after it was sent: the restart still answers. An edit made over
+    two minutes ago (delivered late) is stale too: the restart does not.
     """
     ctx = await boot(*(["Answer"] * 6))
     ctx.settings.agent_tools_enabled = False
@@ -1983,13 +2017,237 @@ async def test_an_edit_restart_waits_from_the_edit(boot, make_update, monkeypatc
     tasks = [asyncio.create_task(handle_message(question, handler(ctx)))]
     await asyncio.wait_for(entered.wait(), 5)
     sent = datetime.now(UTC) - timedelta(minutes=3)
-    question.message.date = edit.edited_message.date = sent  # Sent long ago, edited just now.
+    question.message.date = edit.edited_message.date = sent  # Sent long ago.
+    if edited == "long-ago":
+        edit.edited_message.edit_date = sent + timedelta(seconds=10)
     tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
     await until(lambda: restarts_of(ctx))
     release.set()
     await asyncio.wait_for(asyncio.gather(*tasks), 10)
 
-    assert question.message.shown() + edit.effective_message.shown() == ["Answer"]
+    assert question.message.shown() + edit.effective_message.shown() == (["Answer"] if edited == "just-now" else [])
+
+
+@pytest.mark.parametrize("arrival", ["preparing", "waiting"])
+async def test_clear_cancels_an_unsent_answer_with_combining_disabled(boot, make_update, monkeypatch, arrival):
+    """Rule 1 holds whether or not combining is enabled: a /clear cancels an answer that has sent nothing yet."""
+    ctx = await boot(*(["Pre-clear answer"] * 6))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 0
+    question = make_update(text="@testbot private question", message_id=8, thread_id=7)
+    reset = make_update(text="/clear", message_id=9, thread_id=7)
+    question.update_id, reset.update_id = 108, 109
+    await bind_update(ctx, question)
+    entered, release = hold_first_answer(monkeypatch)
+    if arrival == "waiting":
+        async with ctx.conversation_lock:
+            answering = asyncio.create_task(handle_message(question, handler(ctx)))
+            await until(lambda: turn_for(ctx, 8) is not None)
+            clearing = asyncio.create_task(clear_cmd(reset, handler(ctx)))
+            await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+    else:
+        answering = asyncio.create_task(handle_message(question, handler(ctx)))
+        await asyncio.wait_for(entered.wait(), 5)
+        clearing = asyncio.create_task(clear_cmd(reset, handler(ctx)))
+        await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+    release.set()
+    await asyncio.wait_for(asyncio.gather(answering, clearing), 10)
+
+    assert not question.message.shown()
+    assert reset.message.shown() == [CLEARED]
+    assert not ctx.chat_message_history
+
+
+async def test_edit_restart_answers_the_input_a_reset_kept(boot, make_update, monkeypatch):
+    """An edit restart that crossed a reset still answers what came after it (rules 2, 5 and 7).
+
+    A question's answer is preparing when /characterize is queued; a mention
+    sent after it takes the question over (/characterize cancels nothing at its
+    arrival). The question is then edited, restarting the combined answer.
+    /characterize succeeds and retires the question, but the mention after it
+    is kept: the restart answers it.
+    """
+    ctx = await boot(*(["Answer"] * 6))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 5
+    old = make_update(text="@testbot old", message_id=8, thread_id=7)
+    ask = make_update(text="@testbot new question", message_id=11, thread_id=7)
+    old.update_id, ask.update_id = 108, 111
+    reset = characterize(ctx, make_update, 10, 110)
+    edit = edit_of(make_update, 8, 112, "old correction")
+    await bind_update(ctx, old)
+    entered, release = hold_first_answer(monkeypatch, keep_lock=True)
+    tasks = [asyncio.create_task(handle_message(old, handler(ctx)))]
+    await asyncio.wait_for(entered.wait(), 5)
+    tasks.append(asyncio.create_task(characterize_cmd(reset, handler(ctx))))
+    await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+    await send_engaged(ctx, tasks, handle_message, ask)
+    tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
+    await until(lambda: restarts_of(ctx))
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert characterized(reset)
+    assert ctx.conversation_data["clear_epoch"] == 1
+    assert message_ids(ctx.chat_message_history) == [11]
+    assert not old.message.shown() and not edit.effective_message.shown()
+    assert ask.message.shown() == ["Answer"]
+
+
+@pytest.mark.parametrize("arrives", ["while-clear-queued", "after-clear"])
+@pytest.mark.parametrize("before", ["nothing", "a-question"])
+async def test_late_photos_of_a_forgotten_album_are_one_post_clear_album(
+    boot, make_update, topic_photo, monkeypatch, arrives, before
+):
+    """Late photos of an album answered before a /clear form one new album, combined like any post-clear message.
+
+    Whether the /clear has run or is still queued (it always clears), they are
+    new conversation (rule 1): they collect into one album (rule 6), which
+    takes over a question sent after the /clear (rule 7). One answer either way.
+    """
+    ctx = await boot(*(["Answer"] * 6))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.default_model_vision = True
+    ctx.settings.debounce_max_restarts = 3
+    ctx.settings.album_wait = 0
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    original = topic_photo(5, 105, "original", "@testbot photo", album="answered")
+    await bind_update(ctx, original)
+    await handle_photo(original, handler(ctx))
+    await held.pop()
+    reset = make_update(text="/clear", message_id=10, thread_id=7)
+    question = make_update(text="@testbot look at the next photos", message_id=11, thread_id=7)
+    reset.update_id, question.update_id = 110, 111
+    late = [
+        topic_photo(12, 112, "late1", "@testbot this one", album="answered"),
+        topic_photo(13, 113, "late2", "and this one", album="answered"),
+    ]
+    seen = judge(monkeypatch, lambda message_id, history: False)
+    tasks = []
+    if arrives == "after-clear":
+        await clear_cmd(reset, handler(ctx))
+    async with ctx.conversation_lock:  # A busy topic.
+        if arrives == "while-clear-queued":
+            tasks.append(asyncio.create_task(clear_cmd(reset, handler(ctx))))
+            await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+        if before == "a-question":
+            tasks.append(asyncio.create_task(handle_message(question, handler(ctx))))
+            await until(lambda: turn_for(ctx, 11) is not None)
+        for photo in late:
+            tasks.append(asyncio.create_task(handle_photo(photo, handler(ctx))))
+            await until(lambda: turn_for(ctx, photo.message.message_id) is not None)
+        assert len(held) == 1  # One album, still collecting.
+        tasks.append(asyncio.create_task(held.pop()))  # Its flush: one album, judged as one message.
+        if before == "a-question":
+            await until(lambda: turn_for(ctx, 11).superseded)
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert reset.message.shown() == [CLEARED]
+    shown = [update.effective_message.shown() for update in (question, *late)]
+    assert shown == [[], ["Answer"], []]
+    assert seen == []
+    assert message_ids(ctx.chat_message_history) == ([11, 12] if before == "a-question" else [12])
+    album = next(item for item in ctx.chat_message_history if item.additional_kwargs.get("album_message_ids"))
+    assert album.additional_kwargs["album_message_ids"] == [12, 13]
+    assert album.content.endswith("@testbot this one\nand this one")
+
+
+async def test_edit_restart_keeps_the_sender_it_answers(boot, make_update, monkeypatch):
+    """An edit restart answers the restarted turn's sender, whoever edited which message (rules 3 and 5).
+
+    Alice gives context, Bob asks the bot; Alice edits her context while Bob's
+    answer is preparing. The restart still answers Bob, so Bob's own
+    clarification takes it over as a same-sender follow-up.
+    """
+    ctx = await boot(*(["Answer"] * 6))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 5
+    context_message = make_update(text="some context", message_id=8, thread_id=7)
+    question = make_update(text="@testbot a question", message_id=9, thread_id=7)
+    follow = make_update(text="one more detail", message_id=10, thread_id=7)
+    question.message.from_user.id = follow.message.from_user.id = 200  # Bob; Alice is 99.
+    context_message.update_id, question.update_id, follow.update_id = 108, 109, 110
+    edit = edit_of(make_update, 8, 111, "corrected context")
+    await bind_update(ctx, context_message)
+    seen = judge(monkeypatch, lambda message_id, history: False)
+    entered, release = hold_first_answer(monkeypatch, keep_lock=True)
+    async with ctx.conversation_lock:
+        tasks = [asyncio.create_task(handle_message(context_message, handler(ctx)))]
+        await until(lambda: turn_for(ctx, 8) is not None)
+        await send_engaged(ctx, tasks, handle_message, question)
+    await asyncio.wait_for(entered.wait(), 5)
+    tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
+    await until(lambda: restarts_of(ctx))
+    assert restarts_of(ctx)[0].sender_id == 200
+    await send_engaged(ctx, tasks, handle_message, follow)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert (question.message.shown(), follow.message.shown()) == ([], ["Answer"])
+    assert seen == []
+    assert ctx.chat_message_history[0].content.endswith("corrected context")
+
+
+@pytest.mark.parametrize(
+    ("first_age", "second_age", "answered"),
+    [
+        pytest.param(121, 119, True, id="newest-photo-in-time"),
+        pytest.param(125, 121, False, id="every-photo-too-old"),
+    ],
+)
+async def test_album_staleness_counts_from_its_newest_photo(
+    boot, make_update, topic_photo, first_age, second_age, answered
+):
+    """An album, judged as one message, has waited since its newest photo (rules 6 and 7)."""
+    ctx = await boot(*(["Answer"] * 6))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.default_model_vision = True
+    ctx.settings.album_wait = 0
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    first = topic_photo(11, 111, "a", "one", album="g")
+    second = topic_photo(12, 112, "b", "@testbot two", album="g")
+    reset = make_update(text="/clear", message_id=9, thread_id=7)
+    reset.update_id = 109
+    await bind_update(ctx, reset)
+    await clear_cmd(reset, handler(ctx))
+    now = datetime.now(UTC)
+    first.message.date = now - timedelta(seconds=first_age)
+    second.message.date = now - timedelta(seconds=second_age)
+    await handle_photo(first, handler(ctx))
+    await handle_photo(second, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+
+    assert first.message.shown() + second.message.shown() == (["Answer"] if answered else [])
+    assert message_ids(ctx.chat_message_history) == [11]
+
+
+async def test_editing_an_album_caption_keeps_the_album_reply(boot, make_update, topic_photo):
+    """An album's reply, from any of its photos, survives an edit of its caption-bearing photo (rules 5 and 6)."""
+    ctx = await boot(*(["Answer"] * 8))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.album_wait = 0
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    first = topic_photo(10, 110, "a", "@testbot question", album="g")
+    second = topic_photo(11, 111, "b", "see reply", album="g")
+    second.message.reply_to_message = make_update(text="the reference", message_id=7, thread_id=7).message
+    await bind_update(ctx, first)
+    await handle_photo(first, handler(ctx))
+    await handle_photo(second, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+    stored = ctx.chat_message_history[0].additional_kwargs["telegram"]["reply_to"]
+    assert stored["message_id"] == 7
+    edit = topic_photo(10, 112, "a", "@testbot corrected question", album="g", edited=True)
+    await handle_edited_message(edit, handler(ctx))
+
+    entry = ctx.chat_message_history[0]
+    assert entry.content.endswith("@testbot corrected question\nsee reply")
+    assert entry.additional_kwargs["telegram"].get("reply_to") == stored
+    restored = await boot()
+    await bind_update(restored, first)
+    assert restored.chat_message_history[0].additional_kwargs["telegram"].get("reply_to") == stored
 
 
 @pytest.mark.parametrize(

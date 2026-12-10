@@ -748,20 +748,25 @@ async def handle_photo(update, context) -> None:
         del expiries[expired]
     epoch = context.conversation_data.get("clear_epoch", 0)
     album_turn = album_turns.get(key) if key in flushed else None
+    answered = key in flushed or group in expiries
     if album_turn is not None and album_turn.saved_epoch not in (None, epoch):
         # A /clear ran since the album was saved: it is before the line, and
         # this photo is new conversation. It starts an album of its own.
         answered = False
-    else:
-        answered = key in flushed or group in expiries
+    elif answered and debounce.queued_clear_after(context, album_turn.sequence if album_turn else 0):
+        # A /clear queued after the album will forget it: the photo is already
+        # after its line, new conversation as it would be once the /clear has
+        # run, so it starts an album of its own too (rule 1).
+        answered = False
     if answered:
         # The album was answered, or is being stored; a late photo is context,
         # not a new question. Register its turn now; re-entering topic
         # admission would let a queued reaction pass before the message has a
         # pending route. Whether its album is still in this conversation is
-        # settled under the lock, once any /clear queued meanwhile has run or
-        # not (a redelivered /clear clears nothing): an album a /clear put
-        # before its line, or that saved nothing, makes it new conversation.
+        # settled under the lock, once any reset queued meanwhile has run or
+        # not (a redelivered /clear, or a /characterize, may clear nothing):
+        # an album a reset put before its line, or that saved nothing, makes
+        # it new conversation.
         def still_context(current):
             if album_turn is not None:
                 return album_turn.saved_epoch == current
