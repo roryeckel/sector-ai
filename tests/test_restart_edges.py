@@ -27,6 +27,7 @@ from sector_ai.agent import run_agent
 from sector_ai.characterize import characterize_cmd
 from sector_ai.chat_events import (
     handle_chat_event,
+    handle_edited_message,
     handle_message_reaction,
     handle_poll_answer,
     handle_poll_result,
@@ -229,14 +230,14 @@ async def test_rename_while_a_command_runs_is_kept(boot, make_update, monkeypatc
     assert await saved_title(boot) == "New title"
 
 
-def rename(title="New title"):
+def rename(title="New title", **chat):
     return Update.de_json(
         {
             "update_id": 602,
             "message": {
                 "message_id": 24,
                 "from": USER,
-                "chat": {**CHAT, "title": title},
+                "chat": {**CHAT, "title": title, **chat},
                 "date": 1795348910,
                 "new_chat_title": title,
             },
@@ -333,7 +334,8 @@ async def test_tap_never_sets_chat_labels(boot, recording_message, monkeypatch):
     tap.update_id = 601
     await handle_interaction_callback(tap, handler(first))
     tap.callback_query.answer.assert_awaited_once()
-    await handle_chat_event(rename("Renamed"), handler(first))  # Update 602, sent at …910.
+    # Update 602, sent at …910; the chat still has its username.
+    await handle_chat_event(rename("Renamed", username="oldname"), handler(first))
     fresh = await boot()
     await load_topic(fresh, 0)
     labels = fresh.chat_data["chat_metadata"]
@@ -383,6 +385,104 @@ async def test_poll_update_cannot_hide_a_rename_waiting_behind_an_answer(boot, m
             await handle_poll_result(poll_update(update_id=603), handler(first))
     await renaming
     assert await saved_title(boot) == "New title"
+
+
+def dated(update_id, title, *, username=None, thread=0, kind="message", edit_date=None):
+    """A real update with Telegram's full Chat, sent at …800 plus its update ID."""
+    chat = {**CHAT, "title": title, "type": "channel" if "channel" in kind else "supergroup"}
+    if username:
+        chat["username"] = username
+    message = {"message_id": update_id, "chat": chat, "from": USER, "text": "hi", "date": 1795348800 + update_id}
+    if thread:
+        message.update(message_thread_id=thread, is_topic_message=True)
+    if edit_date is not None:
+        message["edit_date"] = edit_date
+    return Update.de_json({"update_id": update_id, kind: message}, None)
+
+
+async def restarted(boot):
+    """A new process (it takes over the database) and the chat labels it loaded."""
+    fresh = await boot()
+    await load_topic(fresh, 0)
+    return fresh, fresh.chat_data["chat_metadata"]
+
+
+async def saved_labels(boot):
+    return (await restarted(boot))[1]
+
+
+async def test_each_label_is_ordered_on_its_own(boot, make_update):
+    """An update carrying only some labels cannot hold back another field from an update handled after it."""
+    first = await boot()
+    await run_agent(dated(10, "A", username="first_handle"), first, engage=False)
+    # Sent at …830, but its object carries no username: not one of Telegram's full Chats.
+    partial = make_update(text="hi", message_id=30, date=datetime.fromtimestamp(1795348830, UTC))
+    partial.update_id = 30
+    partial.effective_chat = SimpleNamespace(id=1, type="supergroup", title="C")
+    await load_topic(first, 7)
+    first.bind_topic(7)
+    async with first.conversation_lock:  # Update 20 (…820) waits in topic 7 while 30 is handled.
+        waiting = asyncio.create_task(
+            run_agent(dated(20, "B", username="second_handle", thread=7), handler(first), engage=False)
+        )
+        await until(lambda: registered(first, 20))
+        await run_agent(partial, handler(first), engage=False)
+    await waiting
+    labels = await saved_labels(boot)
+    assert (labels["title"], labels["username"]) == ("C", "second_handle")
+
+
+async def test_a_dropped_username_is_cleared_in_order(boot, make_update):
+    """Telegram's full Chat without a username means the chat has none now; an older one cannot bring it back."""
+    first = await boot()
+    await run_agent(dated(10, "Club", username="old_handle"), first, engage=False)
+    await load_topic(first, 7)
+    first.bind_topic(7)
+    async with first.conversation_lock:  # Update 15 (…815, still with the username) waits in topic 7.
+        waiting = asyncio.create_task(
+            run_agent(dated(15, "Club", username="old_handle", thread=7), handler(first), engage=False)
+        )
+        await until(lambda: registered(first, 15))
+        await run_agent(dated(20, "Club"), handler(first), engage=False)  # …820, the username dropped.
+    await waiting
+    assert "username" not in await saved_labels(boot)
+    # An object that is not this chat's full Chat says nothing about the username.
+    second = await boot()
+    await run_agent(dated(30, "Club", username="new_handle"), second, engage=False)
+    partial = make_update(text="hi", message_id=40, date=datetime.fromtimestamp(1795348840, UTC))
+    partial.update_id = 40
+    partial.effective_chat = SimpleNamespace(id=1, type="supergroup", title="Club")
+    await run_agent(partial, second, engage=False)
+    assert (await saved_labels(boot))["username"] == "new_handle"
+
+
+@pytest.mark.parametrize("kind", ["edited_message", "edited_channel_post"])
+async def test_edit_without_its_own_edit_date_sets_no_labels(boot, kind):
+    """Without ``edit_date`` an edit has only the original send time, not the time it saw the chat."""
+    first = await boot()
+    await run_agent(dated(10, "Last dated", kind=kind.removeprefix("edited_")), first, engage=False)
+    edit = dated(20, "Undated edit", kind=kind)
+    assert edit.effective_message.edit_date is None
+    await handle_edited_message(edit, first)
+    second, labels = await restarted(boot)
+    assert labels["title"] == "Last dated"
+    await handle_edited_message(dated(21, "Dated edit", kind=kind, edit_date=1795348900), second)
+    assert (await saved_labels(boot))["title"] == "Dated edit"
+
+
+async def test_a_single_chat_label_marker_from_before_orders_every_field(boot):
+    """A chat body stored with one marker for all labels seeds each field's own marker."""
+    first = await boot()
+    await run_agent(dated(10, "Club", username="old_handle"), first, engage=False)
+    first.chat_data["chat_labels_seen"] = {"at": "2026-11-22T12:01:40Z", "sequence": 100}  # …900, as first stored.
+    await persist(first)
+    second = await boot()
+    await run_agent(dated(50, "Older", username="older_handle"), second, engage=False)  # …850: before it.
+    third, labels = await restarted(boot)
+    assert (labels["title"], labels["username"]) == ("Club", "old_handle")
+    await run_agent(dated(150, "Newer", username="newer_handle"), third, engage=False)  # …950: after it.
+    labels = await saved_labels(boot)
+    assert (labels["title"], labels["username"]) == ("Newer", "newer_handle")
 
 
 @pytest.mark.parametrize("name", ["compact", "characterize"])

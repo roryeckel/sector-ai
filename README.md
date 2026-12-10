@@ -243,9 +243,10 @@ Operating notes:
 - **Failures stop the bot.** If a database write fails, the bot stops rather
   than keep answering with state it could not save, exits with a non-zero
   status, and reloads the last committed state when it starts again. Whether a
-  write failed or another process took over, it makes no further Telegram call
-  once it finds out: no error notice, reply or button answer (a button it already
-  answered stays answered). A policy
+  write failed or another process took over, the update that finds out gets no
+  further Telegram call (no error notice, reply or button answer; a button it
+  already answered stays answered), and every later save or load is refused. A
+  reply another update was already about to send may still go out. A policy
   that restarts on failure brings it back: Compose's `unless-stopped`, Docker's
   `on-failure`, or systemd's `Restart=on-failure` or `always`.
 - **What the database holds.** Everything the bot retains for a conversation:
