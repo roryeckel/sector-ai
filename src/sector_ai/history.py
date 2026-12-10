@@ -232,11 +232,13 @@ async def in_place(context, place, *, incoming=None, command=False):
     """Hold the conversation lock in ``place``'s turn (``debounce.register_place``), then leave it.
 
     Queues on the lock once every earlier turn is stored, so it never
-    overtakes what was sent before it; from then on, what came after it may
-    queue behind it. ``incoming``'s pending route is registered at once,
-    before that wait, so a reset that runs meanwhile finds it (``command``: a
-    settings or report control's, which no reset forgets). Always leaves the
-    place, so nothing waits for it after.
+    overtakes what was sent before it. The place counts as stored once its
+    work under the lock is done (a settings control's change applied, and
+    the settings version moved): what came after it, waiting for it, resumes
+    only then, and queues behind it. ``incoming``'s pending route is
+    registered at once, before that wait, so a reset that runs meanwhile
+    finds it (``command``: a settings or report control's, which no reset
+    forgets). Always leaves the place, so nothing waits for it after.
     """
     from . import debounce
 
@@ -245,8 +247,8 @@ async def in_place(context, place, *, incoming=None, command=False):
         with routes:
             await debounce.wait_for_earlier(context, place)
             async with changing(context):
-                debounce.mark_stored(place)
                 yield
+                debounce.mark_stored(place)
     finally:
         debounce.leave(context, place)
 

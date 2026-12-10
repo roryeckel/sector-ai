@@ -17,9 +17,14 @@ order and an answer always reads what it supersedes.
 import asyncio
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 
 logger = logging.getLogger(__name__)
+
+#: A message that waited longer than this before its turn engaged is not answered.
+STALE_AFTER = timedelta(minutes=2)
 
 TURNS = "turns"
 #: A topic's own sequence counter, for a context without the chat's arrival
@@ -112,9 +117,12 @@ class Turn:
     decided_settings: int | None = None
     #: A takeover decision made outside the lock that declined: the clear_epoch
     #: of the history it read, the settings version, what it judged and how
-    #: many edits that had. If any of that changes before the turn queues on
-    #: the lock, it is decided again (``declined_is_stale``).
+    #: many edits that had. If any of that changes while something before it
+    #: is still unanswered, it is decided again (``reconsider_declined``).
     declined: tuple | None = field(default=None, repr=False)
+    #: Decides its takeover again, on its message as edited now, with the
+    #: given context (``agent.run_agent`` sets it for a turn that may combine).
+    reconsider: Callable[[object], Awaitable[None]] | None = field(default=None, repr=False)
     #: Changed edits of each of its messages (and of messages in what it took
     #: over), by message ID, before they were saved or after, until answered.
     edit_counts: dict = field(default_factory=dict, repr=False)
@@ -207,6 +215,22 @@ class AlbumMessage:
         return getattr(self._primary, name)
 
 
+def waited_too_long(update, turn) -> bool:
+    """Whether the newest message this turn answers has waited past the staleness cutoff.
+
+    It is measured from when the message was sent (an album, judged as one
+    message: its newest item); for an edit restart, from the edit that
+    restarted it, the user's latest word on the batch.
+    """
+    message = update.effective_message
+    items = message.album_messages if isinstance(message, AlbumMessage) else [message]
+    moments = [getattr(item, "date", None) for item in items]
+    if turn is not None and not turn.ingests and turn.latest_edit is not None:
+        moments.append(getattr(turn.latest_edit.effective_message, "edit_date", None))
+    moments = [moment for moment in moments if isinstance(moment, datetime)]
+    return bool(moments) and datetime.now(UTC) - max(moments) > STALE_AFTER
+
+
 def _sender_id(message) -> int | None:
     identifier = getattr(getattr(message, "from_user", None), "id", None)
     if type(identifier) is int:
@@ -276,6 +300,24 @@ def declined_is_stale(context, turn: "Turn") -> bool:
         or edits_of(turn, identifiers) != edits
     )
     return changed and bool(live_turns(context, turn))
+
+
+async def reconsider_declined(context, turn: "Turn") -> bool:
+    """Decide a declined takeover again, now, if it is stale (``declined_is_stale``).
+
+    Run by the turn itself before it queues on the lock, and by whatever made
+    it stale while the turn waits for the lock: an edit of its message, which
+    may now mention the bot while the answer before it is still unsent (that
+    answer holds the lock, so the turn would only reach the lock once it was
+    sent). It clears the record synchronously first, so only one caller
+    decides again; another records it again only if it declines again.
+    Returns whether it decided again.
+    """
+    if turn.reconsider is None or not declined_is_stale(context, turn):
+        return False
+    turn.declined = None
+    await turn.reconsider(context)
+    return True
 
 
 def try_commit(context) -> bool:
@@ -477,6 +519,10 @@ async def take_over(update, context, turn: Turn) -> bool:
     if turn.superseded:
         # Taken over while it waited (an album collecting its photos).
         return False
+    if waited_too_long(update, turn):
+        # Past the staleness cutoff it will not be answered (rule 7): it must
+        # not silence an answer still owed to what it would take over.
+        return False
     targets = live_turns(context, turn)
     epoch = context.conversation_data.get("clear_epoch", 0)
     if limit <= 0 or not targets or restarts_through(targets, epoch) > limit:
@@ -502,7 +548,8 @@ async def take_over(update, context, turn: Turn) -> bool:
         turn.declined = (read, settings, judged, sum(edits.get(identifier, 0) for identifier in judged))
         return False
     turn.declined = None
-    if turn.superseded:
+    if turn.superseded or waited_too_long(update, turn):
+        # Taken over meanwhile, or the decision ran past the staleness cutoff.
         return False
     # Re-check: a turn may have committed while the decision ran.
     targets = live_turns(context, turn)

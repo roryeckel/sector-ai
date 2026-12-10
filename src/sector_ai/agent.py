@@ -8,7 +8,6 @@ import asyncio
 import contextlib
 import json
 import logging
-from datetime import UTC, datetime, timedelta
 from typing import TypedDict
 from uuid import uuid4
 
@@ -181,7 +180,9 @@ async def run_agent(
         # A command's or a button press's answer combines with nothing.
         combines = turn is not None and can_restart and not turn.command
 
-        async def take_over() -> None:
+        async def take_over(judging=context) -> None:
+            # ``judging``: the context of the handler deciding (this one, or
+            # the handler of an edit that made a declined decision stale).
             candidate = update
             if album_updates:
                 # The album as one message, with every caption: every caption
@@ -191,8 +192,8 @@ async def run_agent(
                 kept = [
                     member
                     for member in album_updates
-                    if not context.is_processed(member)
-                    and not debounce_turns.before_a_queued_clear(context, member.effective_message.message_id)
+                    if not judging.is_processed(member)
+                    and not debounce_turns.before_a_queued_clear(judging, member.effective_message.message_id)
                 ]
                 candidate = _album_primary(kept, turn.edits) if kept else None
             elif turn.edits:
@@ -207,13 +208,17 @@ async def run_agent(
                 candidate is not None
                 and turn.ingests
                 and engage is not False
-                and await debounce_turns.take_over(candidate, context, turn)
+                and await debounce_turns.take_over(candidate, judging, turn)
             ):
                 turn.engaged = True
 
         if combines:
             if album_updates and all(context.is_processed(member) for member in album_updates):
                 return
+            # A declined takeover can be decided again, while it waits, by
+            # what makes it stale (``debounce.reconsider_declined``).
+            turn.reconsider = take_over
+            cleanup.callback(setattr, turn, "reconsider", None)
             await take_over()
         if turn is not None:
             # Arrival order, with combining disabled too: every earlier turn,
@@ -223,10 +228,7 @@ async def run_agent(
             # A takeover it declined outside the lock is decided again if what
             # it read changed since (a reset, a settings control, an edit of
             # what it judged), while something before it is still unanswered.
-            while combines and debounce_turns.declined_is_stale(context, turn):
-                # Decided once more: recorded again only if it declines again.
-                turn.declined = None
-                await take_over()
+            while combines and await debounce_turns.reconsider_declined(context, turn):
                 await debounce_turns.wait_for_earlier(context, turn)
         await _run_turn(
             update,
@@ -538,7 +540,7 @@ async def _run_turn(
                 return True
             if engage is False:
                 return False
-            if _waited_too_long(update, turn):
+            if debounce_turns.waited_too_long(update, turn):
                 # The staleness cutoff applies to everything not asked for
                 # explicitly: an answer passed along by a takeover or an edit
                 # restart, and a message to the bot after a /clear (rule 7).
@@ -1137,26 +1139,6 @@ def _answered_message_ids(turn, update, photos, animations, extra=(), *, epoch=0
 def _edited_update(update, edits):
     message = edits.get(getattr(update.effective_message, "message_id", None))
     return _WithMessage(update, message) if message is not None else update
-
-
-#: A message that waited longer than this before its turn engaged is not answered.
-STALE_AFTER = timedelta(minutes=2)
-
-
-def _waited_too_long(update, turn) -> bool:
-    """Whether the newest message this turn answers has waited past the staleness cutoff.
-
-    It is measured from when the message was sent (an album, judged as one
-    message: its newest item); for an edit restart, from the edit that
-    restarted it, the user's latest word on the batch.
-    """
-    message = update.effective_message
-    items = message.album_messages if isinstance(message, debounce_turns.AlbumMessage) else [message]
-    moments = [getattr(item, "date", None) for item in items]
-    if turn is not None and not turn.ingests and turn.latest_edit is not None:
-        moments.append(getattr(turn.latest_edit.effective_message, "edit_date", None))
-    moments = [moment for moment in moments if isinstance(moment, datetime)]
-    return bool(moments) and datetime.now(UTC) - max(moments) > STALE_AFTER
 
 
 def _album_primary(updates, edits):

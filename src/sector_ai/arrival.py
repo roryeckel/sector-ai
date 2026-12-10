@@ -29,6 +29,17 @@ ARRIVALS = "arrival_counter"
 
 #: Where a chat-wide event keeps the arrival number of the update that produced it.
 CHAT_ARRIVAL = "chat_arrival"
+#: This process's run: arrival numbers compare only within one run. A
+#: bot_data key (the run's token) and the event key that names its run.
+ARRIVAL_RUN = "arrival_run"
+#: chat_data key (in memory): topic → arrival number of its last clear in this run.
+TOPIC_CLEARS = "topic_clears"
+#: On a chat-wide event (persisted with it): topics whose /clear it arrived
+#: before but was recorded after, which never show it; and topics whose
+#: /clear it arrived after but was recorded before it ran, which show it
+#: although their recorded-sequence cutoff (``shared_events_after``) is past it.
+HIDDEN_IN = "hidden_in_topics"
+SHOWN_IN = "shown_in_topics"
 
 
 def current_arrival() -> int | None:

@@ -573,18 +573,24 @@ take it over:
   conversation admits it only if that update arrived after the conversation's
   last reset that cleared. So no path, present or future, can record
   something sent before a `/clear` after it. A chat-wide event is judged in
-  each topic by that topic's last clear: a membership change sent before a
-  topic's `/clear` never appears there, even when recorded after it.
+  each topic by when it was sent against that topic's last clear, not by when
+  it was recorded, durably: a membership change sent before a topic's
+  `/clear` never appears there, even when recorded after it; one sent after a
+  topic's queued `/clear` appears there, even when recorded before that
+  `/clear` ran; and both stay so after a restart.
 - Decisions are checked against what arrived before them. A relevance
   decision made outside the lock (a takeover's, positive or negative)
   records what it read: the conversation's clear epoch, the topic's settings
   version (moved by `/autoreply`, `/system`, any settings control that changes
-  what a decision reads), and the edits of the messages it judged. Under the
-  lock, a takeover answers on its decision only if none of these changed
-  since; otherwise it decides again. A takeover the message declined is
-  decided again before the message queues on the lock if any of them changed:
-  a message edited to mention the bot while it was judged still takes the
-  earlier question over.
+  what a decision reads, before anything sent after that control goes on),
+  and the edits of the messages it judged. Under the lock, a takeover answers
+  on its decision only if none of these changed since; otherwise it decides
+  again. A takeover the message declined is decided again if any of them
+  changed while something before it is still unanswered: before the message
+  queues on the lock, and while it waits there, as soon as the message is
+  edited. A message edited to mention the bot while it was judged, or while
+  it waited behind an answer still preparing, takes the earlier question
+  over, for one combined answer.
 - Bot-wide settings (`/temperature`, the model picker) are not ordered within
   a topic: they apply at once, without the topic's lock, so a message already
   waiting (at the barrier or behind another answer) is answered with them.
@@ -594,6 +600,9 @@ take it over:
   an answer was owed to it, by a mention after a `/clear` or by a takeover.
   Commands and button presses are exempt. An album is measured from its newest
   photo, like the one message it is judged as; an edit restart from the edit.
+  A message already past the cutoff takes nothing over: it will not be
+  answered, so the message before it answers for itself (a delayed delivery
+  never silences a fresh question).
 
 A turn only supersedes turns that arrived before it. Every turn waits until all
 earlier turns have stored their messages before it takes the lock, whether or
@@ -1257,10 +1266,19 @@ Process-local structures, lost on restart:
   right after it in `turns`.
 - `message_history` is an `arrival.HistoryList`: `cleared`, the arrival number
   of the topic's last clear when it was created (`clear_history` drops it, so
-  the next one starts from the new number). Shared chat-wide events carry the
-  number of the update that produced them (`chat_arrival`, outside the
-  rendered `telegram` metadata). `settings_version`: the topic's settings
-  version (`debounce.SETTINGS_VERSION`).
+  the next one starts from the new number). `topic_clears` (chat-wide): topic
+  → arrival number of its last clear in this run. `arrival_run` (in
+  `bot_data`): this process's run token; arrival numbers compare only within
+  a run. `settings_version`: the topic's settings version
+  (`debounce.SETTINGS_VERSION`).
+
+Persisted on each chat-wide event (`shared_chat_events`, chat body, outside
+the rendered `telegram` metadata): the arrival number and run of the update
+that produced it (`chat_arrival`, `arrival_run`), and the topics it is
+settled for: `hidden_in_topics`, those whose `/clear` it arrived before but
+which had already run when it was recorded; `shown_in_topics`, those whose
+`/clear` it arrived after but was recorded before, while that `/clear` was
+queued (their `shared_events_after` cutoff is past it).
 
 Persisted: in the topic body, `clear_epoch` (bumped by every `clear_history`),
 `processed_updates` (`("update", id)`, or `("message", id)` without an update ID;
@@ -1393,9 +1411,12 @@ Invariants:
   other place (a control, a chat event, a poll update, a reaction, a Delete
   event, an edit) is committed from the start, never cancelled. Every turn
   and place waits for each earlier one to be stored (`wait_for_earlier`,
-  combining disabled or not) before it queues on the lock; a place is stored once it
-  holds the lock (`history.in_place`, `chat_events._apply_bound_edit`), an
-  answer's once its input is saved.
+  combining disabled or not) before it queues on the lock. A place is stored
+  once it holds the lock and its work there is done (`history.in_place`: a
+  settings control's change applied and the settings version moved, so what
+  waits for it never looks at the old settings), an edit's once it holds the
+  lock (`chat_events._apply_bound_edit`), a reset's once it holds the lock,
+  an answer's once its input is saved.
   So nothing overtakes what was sent before it, whatever it awaits first (a
   reaction its message's acceptance, a button press its acknowledgement, a
   Delete its deletions, an edit an earlier snapshot's watermark), and a
@@ -1440,9 +1461,20 @@ Invariants:
   if the update it was produced for (`arrival.ARRIVAL` of the writing task)
   arrived before the topic's last clearing reset (`HistoryList.cleared`).
   Replacing an entry already admitted (an edit's correction, compaction)
-  adds nothing and is not checked. `shared_chat_events` leaves out, in each
-  topic, a chat-wide event whose `chat_arrival` is older than that topic's
-  last clear, besides the persisted `shared_events_after`. The per-route
+  adds nothing and is not checked. A chat-wide event shows in a topic only if
+  it was sent after the topic's last clear (`_shows_shared_event`): in the run
+  that cleared the topic, by arrival numbers alone (`chat_arrival` against
+  `HistoryList.cleared`, both of this run); otherwise by what is persisted.
+  When an event is recorded, every topic whose clear in this run has a higher
+  number (`topic_clears`) is added to its `hidden_in_topics`; when a topic
+  clears (`_clear_shared_events`), it moves its `shared_events_after` cutoff
+  past every event recorded so far, takes itself out of both lists, and adds
+  itself to `shown_in_topics` of each event of this run with a higher number
+  (sent after it while it was queued). So the persisted rule (`hidden_in`,
+  else `shown_in`, else recorded after the cutoff) gives the same answer
+  after a restart; the cutoff alone decides only for an event recorded
+  without an arrival number. The chat body carrying these marks is saved
+  with the write that recorded the event or ran the clear. The per-route
   retirement (snapshot, `discarded`, superseded turns) still cancels what it
   can; the choke point is the guarantee. A write with no number (a test
   helper, store recovery while loading) is not checked; after a restart the
@@ -1476,9 +1508,12 @@ Invariants:
   it leaves; a turn's or place's `stored_event` when it is stored or leaves
   (`debounce.leave`, in every handler's `finally`, a reset's place included); a
   watermark when its edit commits or exits (`_apply_bound_edit`'s `finally`).
-  A redone takeover decision (`declined_is_stale`) loops only while what it
+  A redone takeover decision (`reconsider_declined`) loops only while what it
   read keeps changing: each pass clears the record and records it again only
-  if it declines again.
+  if it declines again. An edit handler that redoes it holds nothing: it has
+  left its place (the turn carries its edit) before it awaits the decision.
+  A control's place stored only after its work is done delays nothing it
+  could deadlock with: nothing in a control's work waits for a turn.
   Nothing that arrived before a reset is still pending when it clears, except
   what its snapshot names and what it forgot at arrival (`forgotten`):
   `clear_history` retires those, and every edit restart for an edit with a
@@ -1522,13 +1557,23 @@ Invariants:
   (`decided_edits`) and the topic's settings version (`decided_settings`), all
   read before it awaited. `scoped_control` bumps that version
   (`debounce.settings_changed`) when a control changes what a decision reads
-  (`DECISION_SETTINGS`: autoreply mode, system prompt), under the lock; a
-  decision made before that, for a message sent after the control, no longer
-  counts (`_owed`). A takeover decision that declines records the same
-  (`Turn.declined`); `run_agent` decides it again, after `wait_for_earlier`
-  and before the turn queues on the lock, while that is stale
-  (`declined_is_stale`: the epoch, the settings version or the judged edits
-  moved, and something before it is still live to take over). An answer that
+  (`DECISION_SETTINGS`: autoreply mode, system prompt), under the lock and
+  before its place counts as stored (`in_place`), so a message waiting for
+  the control resumes only under the new version; a decision made before
+  that, for a message sent after the control, no longer counts (`_owed`). A
+  takeover decision that declines records the same (`Turn.declined`), and is
+  decided again while it is stale (`declined_is_stale`: the epoch, the
+  settings version or the judged edits moved, and something before it is
+  still live to take over) by `reconsider_declined`, which runs
+  `Turn.reconsider` (``run_agent``'s takeover, on the message as edited now,
+  with the caller's context): by `run_agent` after `wait_for_earlier`, before
+  the turn queues on the lock, and by the edit handler as soon as an edit
+  reaches the waiting turn (`_queue_unstored_edit`), since an answer still
+  preparing holds the lock and the turn would look again only once it was
+  sent. It clears the record before it awaits, so two callers never both
+  decide. Neither the decision nor the takeover happens for a message already
+  past the staleness cutoff (`debounce.waited_too_long`, checked by
+  `take_over` before deciding and again before it supersedes). An answer that
   was asked for, owed to a mention, or passed along records none. `edit_counts` counts every changed edit by message ID
   until the turn answers: one queued before storage, or one applied to a saved
   message (`saved_turns_for_message` finds each registered turn, or turn in a
@@ -1760,6 +1805,16 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_a_chat_event_forgotten_by_a_clear_still_applies_its_effect`;
   decisions, `test_a_takeover_judged_before_an_earlier_settings_change_is_decided_again`
   and `test_a_declined_takeover_judged_on_withdrawn_text_is_decided_again`.
+  Chat-wide events judged durably by arrival,
+  `test_a_chat_wide_event_recorded_after_a_clear_it_preceded_stays_hidden_after_a_restart`
+  and `test_a_chat_wide_event_sent_after_a_queued_clear_reaches_that_topic_after_a_restart_too`;
+  a declined takeover decided again while waiting for the lock,
+  `test_a_declined_takeover_is_decided_again_when_edited_while_waiting_for_the_lock`;
+  the staleness cutoff before a takeover,
+  `test_a_stale_message_never_takes_over_a_fresh_one` and
+  `test_staleness_cutoff_applies_to_every_answer_not_asked_for`; a control's
+  place stored once its change is applied,
+  `test_a_turn_after_a_settings_control_resumes_only_once_its_change_is_applied`.
 - Other takeover, edit restart and album edit mechanics, in the same file:
   `test_follow_up_answers_about_the_media_its_question_replied_to`,
   `test_edit_restart_answer_covers_what_its_turn_took_over`,

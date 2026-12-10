@@ -26,6 +26,7 @@ from .debounce import (
     count_edit,
     leave,
     mark_stored,
+    reconsider_declined,
     register,
     register_place,
     saved_turns_for_message,
@@ -355,6 +356,12 @@ async def _edit_in_place(update, context, version, place):
             # Part of that earlier turn's input now, stored with it: its place
             # is that turn's, so it leaves its own.
             _queue_unstored_edit(update, context, version, waiting)
+            leave(context, place)
+            # A takeover that turn declined on the text before this edit is
+            # decided again now, while the answer before it may still be
+            # unsent: that answer holds the lock, so the turn itself would
+            # only look again once it was sent (rules 5 and 7).
+            await reconsider_declined(context, waiting)
         return
     turn = await _turn_for_edit(context, update, version, place)
     if turn is not None and not turn.ingests and not turn.stored:

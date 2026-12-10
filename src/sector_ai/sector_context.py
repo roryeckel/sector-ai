@@ -22,7 +22,17 @@ from telegram.constants import MessageLimit
 from telegram.error import BadRequest, NetworkError
 from telegram.ext import Application, CallbackContext
 
-from .arrival import ARRIVAL, ARRIVALS, CHAT_ARRIVAL, HistoryList, produced_before
+from .arrival import (
+    ARRIVAL,
+    ARRIVAL_RUN,
+    ARRIVALS,
+    CHAT_ARRIVAL,
+    HIDDEN_IN,
+    SHOWN_IN,
+    TOPIC_CLEARS,
+    HistoryList,
+    produced_before,
+)
 from .artifacts import ARTIFACT_SOURCE, ArtifactSource, with_reply_artifact
 from .audio import audio_record, duration_text
 from .chat_metadata import (
@@ -918,17 +928,18 @@ class SectorContext(CallbackContext):
             self.chat_data.get("bot_membership"),
         )
 
+    def arrival_run(self) -> str:
+        """This process's run: arrival numbers compare only within it (they start again after a restart)."""
+        return self.bot_data.setdefault(ARRIVAL_RUN, uuid4().hex)
+
     def shared_chat_events(self) -> list:
         """Recent chat-wide changes, without duplicating this transcript's events.
 
-        Not one sent before this topic's last reset that cleared (rule 1): by
-        when it was recorded (``shared_events_after``, persisted) and, in this
-        process, by when the update that produced it arrived (``chat_arrival``,
-        comparable across the chat's topics): one recorded after this topic's
-        /clear can still have arrived before it.
+        Only those sent after this topic's last reset that cleared (rule 1),
+        whenever they were recorded (``_shows_shared_event``).
         """
         after = self.conversation_data.get("shared_events_after", 0)
-        cleared = self._cleared_at()
+        cleared, run = self._cleared_at(), self.arrival_run()
         present = {
             item.additional_kwargs.get("telegram", {}).get("chat_sequence") for item in self.chat_message_history
         }
@@ -938,10 +949,55 @@ class SectorContext(CallbackContext):
         return [
             item
             for item in self.chat_data.get("shared_chat_events", [])
-            if item.additional_kwargs["telegram"]["chat_sequence"] > after
-            and item.additional_kwargs["telegram"]["chat_sequence"] not in present
-            and not produced_before(item.additional_kwargs.get(CHAT_ARRIVAL), cleared)
+            if item.additional_kwargs["telegram"]["chat_sequence"] not in present
+            and self._shows_shared_event(item, after, cleared, run)
         ][-2:]
+
+    def _clear_shared_events(self, ticket) -> None:
+        """At a clear of this topic (arrival number ``ticket``), settle which chat-wide events it shows, durably.
+
+        The cutoff it just moved (``shared_events_after``) hides every event
+        recorded so far, so earlier marks for this topic no longer count. An
+        event recorded so far that arrived after this clear (while it was
+        queued) is sent after its line: it stays visible (``SHOWN_IN``). An
+        event that arrived before it and is recorded only later is marked
+        then (``record_shared_chat_event``), from ``TOPIC_CLEARS``.
+        """
+        topic, run = self._message_thread_id, self.arrival_run()
+        if ticket is not None:
+            self.chat_data.setdefault(TOPIC_CLEARS, {})[topic] = ticket
+        for event in self.chat_data.get("shared_chat_events", ()):
+            kwargs = event.additional_kwargs
+            for key in (HIDDEN_IN, SHOWN_IN):
+                if topic in kwargs.get(key, ()):
+                    kwargs[key] = [item for item in kwargs[key] if item != topic]
+            arrival = kwargs.get(CHAT_ARRIVAL)
+            if ticket is not None and arrival is not None and kwargs.get(ARRIVAL_RUN) == run:
+                if not produced_before(arrival, ticket):
+                    kwargs[SHOWN_IN] = sorted({*kwargs.get(SHOWN_IN, ()), topic})
+
+    def _shows_shared_event(self, item, after, cleared, run) -> bool:
+        """Whether this topic shows a chat-wide event: one sent after its last clear, not before.
+
+        In the run that cleared it, by when the event arrived (its arrival
+        number) against when that clear did. Otherwise by what is persisted:
+        topics the event was recorded too late for (``HIDDEN_IN``: it arrived
+        before their clear, which had already run), topics it arrived too
+        early for (``SHOWN_IN``: it arrived after their clear, which was still
+        queued when it was recorded), and for the rest, when it was recorded,
+        against the topic's cutoff (``shared_events_after``): the only rule for
+        an event recorded without an arrival number.
+        """
+        kwargs = item.additional_kwargs
+        arrival = kwargs.get(CHAT_ARRIVAL)
+        if cleared and arrival is not None and kwargs.get(ARRIVAL_RUN) == run:
+            return not produced_before(arrival, cleared)
+        topic = self._message_thread_id
+        if topic in kwargs.get(HIDDEN_IN, ()):
+            return False
+        if topic in kwargs.get(SHOWN_IN, ()):
+            return True
+        return kwargs["telegram"]["chat_sequence"] > after
 
     def record_shared_chat_event(self, message) -> None:
         sequence = self.chat_data.get("chat_event_sequence", 0) + 1
@@ -952,8 +1008,21 @@ class SectorContext(CallbackContext):
         arrival = ARRIVAL.get()
         if arrival is not None:
             message.additional_kwargs[CHAT_ARRIVAL] = arrival
+            message.additional_kwargs[ARRIVAL_RUN] = self.arrival_run()
+            # A topic whose /clear it arrived before, but which has already run
+            # (this event waited behind its own topic's earlier work): that
+            # topic never shows it, after a restart too.
+            hidden = sorted(
+                topic
+                for topic, cleared in self.chat_data.get(TOPIC_CLEARS, {}).items()
+                if produced_before(arrival, cleared)
+            )
+            if hidden:
+                message.additional_kwargs[HIDDEN_IN] = hidden
         events = self.chat_data.setdefault("shared_chat_events", [])
-        events.append(message)
+        # A copy of its own: a later clear marks it per topic (``SHOWN_IN``)
+        # without touching this topic's transcript.
+        events.append(message.model_copy(deep=True))
         del events[:-16]
         stored = self.conversation_data.setdefault("stored_chat_sequences", [])
         stored.append(sequence)
@@ -1464,6 +1533,7 @@ class SectorContext(CallbackContext):
         if registry is not None:
             registry.clear_topic(self._chat_id, self._message_thread_id)
         self.conversation_data["shared_events_after"] = self.chat_data.get("chat_event_sequence", 0)
+        self._clear_shared_events(ticket)
         # A monotonic marker lets a reaction that arrived before this clear
         # detect it after waiting for the conversation lock. Ordinary history
         # trimming does not bump it.

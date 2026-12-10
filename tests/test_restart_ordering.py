@@ -9,6 +9,7 @@ from telegram import Update
 
 import sector_ai.agent as agent_module
 import sector_ai.autoreply as autoreply_module
+import sector_ai.debounce as debounce_module
 from sector_ai.__main__ import handle_message
 from sector_ai.admin import clear_cmd, system_prompt_cmd, usage_cmd
 from sector_ai.agent import run_agent
@@ -2035,8 +2036,10 @@ async def test_a_caption_is_never_parsed_as_a_command(boot, topic_photo, monkeyp
 async def test_staleness_cutoff_applies_to_every_answer_not_asked_for(boot, request, make_update, monkeypatch, case):
     """A message to the bot that waited over two minutes is not answered, however its answer was owed (rule 7).
 
-    The cutoff applies to everything: to an answer passed along by a takeover
-    as much as to a message after a /clear that decides for itself.
+    The cutoff applies to everything: to a message after a /clear that decides
+    for itself, and to one that would take an earlier one over. That one takes
+    nothing over, since it will not be answered: the earlier message is
+    answered on its own decision.
     """
     if case == "alone-after-a-clear":
         request.getfixturevalue("without_reset_barrier")  # Reaches the safety net (see conftest).
@@ -2054,7 +2057,10 @@ async def test_staleness_cutoff_applies_to_every_answer_not_asked_for(boot, requ
         if case == "takeover":
             tasks = [asyncio.create_task(handle_message(older, handler(ctx)))]
             await until(lambda: turn_for(ctx, 9) is not None)
-            await send_engaged(ctx, tasks, handle_message, late)
+            tasks.append(asyncio.create_task(handle_message(late, handler(ctx))))
+            await until(lambda: turn_for(ctx, 11) is not None)
+            await settle_loop()
+            assert not turn_for(ctx, 9).superseded  # Not taken over by a message that is past the cutoff.
         else:
             tasks = [asyncio.create_task(clear_cmd(reset, handler(ctx)))]
             await until(lambda: ctx.conversation_data.get("pending_history_resets"))
@@ -2062,8 +2068,10 @@ async def test_staleness_cutoff_applies_to_every_answer_not_asked_for(boot, requ
             await until(lambda: turn_for(ctx, 11) is not None)
     await asyncio.wait_for(asyncio.gather(*tasks), 10)
 
-    assert not older.message.shown() and not late.message.shown()
-    assert seen == []
+    assert not late.message.shown()
+    # The earlier message, not taken over, decides for itself (and is answered).
+    assert older.message.shown() == (["Answer"] if case == "takeover" else [])
+    assert seen == ([(9, [9])] if case == "takeover" else [])
     assert message_ids(ctx.chat_message_history) == ([9, 11] if case == "takeover" else [11])
 
 
@@ -3230,6 +3238,179 @@ async def test_a_declined_takeover_judged_on_withdrawn_text_is_decided_again(boo
     await asyncio.wait_for(asyncio.gather(*tasks), 10)
 
     assert (one.message.shown(), edit.effective_message.shown()) == ([], ["First reply"])
+
+
+def shared_in(ctx, topic):
+    """The chat-wide events a topic shows (``SectorContext.shared_chat_events``)."""
+    view = handler(ctx)
+    view.bind_topic(topic)
+    return [str(item.content) for item in view.shared_chat_events()]
+
+
+async def test_a_chat_wide_event_recorded_after_a_clear_it_preceded_stays_hidden_after_a_restart(boot, make_update):
+    """Which topics show a chat-wide event is durable: one sent before a topic's /clear never shows there (rule 1).
+
+    The bot's membership changes while the root topic is busy, so recording
+    the event waits there; a /clear sent after it in topic 7 runs at once. The
+    event is recorded after that /clear but arrived before it: topic 7 does
+    not show it, in this process (by arrival numbers) nor after a restart
+    (the event records that topic 7 hides it). Topic 9 shows it.
+    """
+    ctx = await boot()
+    change = membership_update(
+        chat_member("member"), chat_member("administrator", can_pin_messages=True), update_id=111
+    )
+    clear, _ = reset_of(ctx, make_update, "clear", 12, 112)
+    await bind_update(ctx, change)  # The root topic.
+    async with ctx.conversation_lock:  # Busy there.
+        recording = asyncio.create_task(handle_bot_membership(change, handler(ctx)))
+        await until(lambda: queued(ctx, change))
+        await asyncio.wait_for(clear_cmd(clear, handler(ctx)), 5)  # Topic 7 is not busy.
+    await asyncio.wait_for(recording, 5)
+    await load_topic(ctx, 9)
+    assert shared_in(ctx, 7) == []
+
+    fresh = await boot()  # A restart: arrival numbers start again.
+    await load_topic(fresh, 7)
+    await load_topic(fresh, 9)
+    assert shared_in(fresh, 7) == []
+    assert any("bot_membership_changed" in item for item in shared_in(fresh, 9))
+
+
+async def test_a_chat_wide_event_sent_after_a_queued_clear_reaches_that_topic_after_a_restart_too(boot, make_update):
+    """A chat-wide event sent after a topic's queued /clear is new conversation there, though recorded before it ran (rule 1).
+
+    A /clear in topic 7 waits for its busy topic; the bot's membership then
+    changes, and the event is recorded at once in the root topic. When the
+    /clear runs, the event is already recorded (its cutoff is past it), but it
+    arrived after the /clear: topic 7 shows it, in this process and after a
+    restart (the /clear records that topic 7 shows it).
+    """
+    ctx = await boot()
+    clear, _ = reset_of(ctx, make_update, "clear", 12, 112)
+    change = membership_update(
+        chat_member("member"), chat_member("administrator", can_pin_messages=True), update_id=113
+    )
+    await bind_update(ctx, clear)  # Topic 7.
+    async with ctx.conversation_lock:  # Busy there: the /clear waits.
+        clearing = asyncio.create_task(clear_cmd(clear, handler(ctx)))
+        await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+        await asyncio.wait_for(handle_bot_membership(change, handler(ctx)), 5)  # The root topic is free.
+    await asyncio.wait_for(clearing, 5)
+    assert clear.message.shown() == [CLEARED]
+    assert any("bot_membership_changed" in item for item in shared_in(ctx, 7))
+
+    fresh = await boot()  # A restart.
+    await load_topic(fresh, 7)
+    assert any("bot_membership_changed" in item for item in shared_in(fresh, 7))
+
+
+async def test_a_declined_takeover_is_decided_again_when_edited_while_waiting_for_the_lock(
+    boot, make_update, monkeypatch
+):
+    """A message that declined to take over is decided again when it is edited while it waits for the lock (rules 5, 7).
+
+    A question is being answered (it holds the lock, nothing sent yet) when
+    another member's message is judged not relevant to it, and queues for the
+    lock behind it. That message is then edited to mention the bot. It would
+    reach the lock only once the answer was sent: the edit makes it decide
+    again at once, and it takes the question over, for one combined answer.
+    """
+    ctx = await boot("Answer", "Another answer")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 3
+    clear, _ = reset_of(ctx, make_update, "clear", 9, 109)
+    await clear_cmd(clear, handler(ctx))
+    one = make_update(text="@testbot first", message_id=10, thread_id=7)
+    two = make_update(text="background", message_id=11, thread_id=7, username="other")
+    edit = edit_of(make_update, 11, 112, "@testbot include this detail")
+    one.update_id, two.update_id = 110, 111
+    two.message.from_user.id = edit.effective_message.from_user.id = 333
+    await bind_update(ctx, one)
+    entered, release = hold_first_answer(monkeypatch)
+    decided = asyncio.Event()
+
+    async def decline(*args):
+        decided.set()
+        return False
+
+    monkeypatch.setattr(autoreply_module, "should_respond", decline)
+    tasks = [asyncio.create_task(handle_message(one, handler(ctx)))]
+    await asyncio.wait_for(entered.wait(), 5)  # Answering the question: nothing sent yet.
+    tasks.append(asyncio.create_task(handle_message(two, handler(ctx))))
+    await asyncio.wait_for(decided.wait(), 5)
+    await settle_loop()  # Declined, and queued for the lock.
+    assert turn_for(ctx, 11).declined is not None and not turn_for(ctx, 10).superseded
+    await handle_edited_message(edit, handler(ctx))
+    await settle_loop()
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert (one.message.shown(), edit.effective_message.shown()) == ([], ["Answer"])
+
+
+async def test_a_stale_message_never_takes_over_a_fresh_one(boot, make_update, monkeypatch):
+    """A message already past the staleness cutoff takes nothing over (rule 7).
+
+    A fresh question to the bot is being answered when a delivery of a mention
+    sent three minutes earlier arrives. It will not be answered itself, so
+    taking the fresh question over would leave both unanswered: it takes
+    nothing over, and the fresh question is answered.
+    """
+    ctx = await boot("Answer", "Another answer")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 3
+    fresh = make_update(text="@testbot first", message_id=20, thread_id=7)
+    late = make_update(text="@testbot delayed update", message_id=10, thread_id=7)
+    late.message.date = datetime.now(UTC) - timedelta(minutes=3)
+    fresh.update_id, late.update_id = 120, 110
+    await bind_update(ctx, fresh)
+    entered, release = hold_first_answer(monkeypatch, keep_lock=True)
+    tasks = [asyncio.create_task(handle_message(fresh, handler(ctx)))]
+    await asyncio.wait_for(entered.wait(), 5)  # Answering the fresh question: nothing sent yet.
+    tasks.append(asyncio.create_task(handle_message(late, handler(ctx))))
+    await until(lambda: turn_for(ctx, 10) is not None)
+    await settle_loop()
+    taken_over = turn_for(ctx, 20).superseded
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert not taken_over
+    assert (fresh.message.shown(), late.message.shown()) == (["Answer"], [])
+
+
+async def test_a_turn_after_a_settings_control_resumes_only_once_its_change_is_applied(boot, make_update, monkeypatch):
+    """A message sent after a settings control waits for it until the change is applied and the settings version moved.
+
+    Its place counts as stored only once its work under the lock is done: a
+    message waiting for it must not look whether a takeover it declined went
+    stale while the control is still running, under the old settings version.
+    """
+    ctx = await boot(*(["Answer"] * 3))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 3
+    switch = make_update(text="/autoreply", message_id=10, thread_id=7)
+    after = make_update(text="a comment", message_id=11, thread_id=7)
+    switch.update_id, after.update_id = 110, 111
+    await bind_update(ctx, switch)
+    seen = []
+    stale = debounce_module.declined_is_stale
+
+    def looking(context, turn):
+        if 11 in turn.message_ids:
+            seen.append(debounce_module.settings_version(context))
+        return stale(context, turn)
+
+    monkeypatch.setattr(debounce_module, "declined_is_stale", looking)
+    async with ctx.conversation_lock:  # A busy topic: the control queues.
+        tasks = [asyncio.create_task(autoreply_cmd(switch, handler(ctx)))]
+        await until(lambda: queued(ctx, switch))
+        tasks.append(asyncio.create_task(handle_message(after, handler(ctx))))
+        await until(lambda: queued(ctx, after))
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert switch.message.shown() == ["Autoreply mode is now disabled."]
+    assert seen and seen[0] == 1  # It looked only once the toggle had moved the version.
 
 
 async def test_a_photo_after_a_reset_starts_its_album_at_its_own_place(boot, make_update, topic_photo, monkeypatch):
