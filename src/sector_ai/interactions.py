@@ -747,16 +747,14 @@ async def _delete_message(update, context, registry, state) -> None:
         try:
             if receipt_id in receipts:
                 if place is None:
-                    # It waited at the reset barrier from its place.
-                    if await context.wait_for_resets(update, queues_on_lock=True):
-                        place = register_place(update, context, answers=False)
-                    else:
-                        receipts.pop(receipt_id, None)  # A reset after it forgot it.
-                if place is not None:
-                    from .history import in_place  # history imports the media modules, which import agent
+                    # It waited at the reset barrier from its place: a reset
+                    # after it waits for it, then forgets the event it records.
+                    await context.wait_for_resets(update, queues_on_lock=True)
+                    place = register_place(update, context, answers=False)
+                from .history import in_place  # history imports the media modules, which import agent
 
-                    async with in_place(context, place):
-                        record_delete_receipt(context, receipt_id)
+                async with in_place(context, place):
+                    record_delete_receipt(context, receipt_id)
             elif place is None:
                 context.abandon_place(update)
         finally:
@@ -890,15 +888,15 @@ async def handle_interaction_callback(update, context) -> None:
         # has sent anything cancels), though the press is acknowledged first.
         # The button is spent only by the follow-up, in the commit that
         # records the press (agent._run_turn).
-        turn = register_place(update, context, answers=True) if context.take_place(update) else None
+        turn = register_place(update, context, answers=True) if context.take_place(update, answers=True) else None
         try:
             await _fence(context)
             await _answer(query)
             await _remove_keyboard(query)
             if turn is None:
                 # It waited at the reset barrier from its place.
-                if not await context.wait_for_resets(update):
-                    return  # A reset sent after it cleared meanwhile, forgetting it.
+                if not await context.wait_for_resets(update, answers=True):
+                    return  # A /clear sent after it arrived while it waited, forgetting it.
                 turn = register_place(update, context, answers=True)
             try:
                 await _run_follow_up(update, context, state, action, turn)

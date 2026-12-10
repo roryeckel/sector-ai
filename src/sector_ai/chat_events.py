@@ -323,8 +323,8 @@ async def handle_edited_message(update, context):
     # The reset barrier: an edit made while a reset is queued is handled
     # after it, so it can neither restart nor join a batch the reset forgets.
     version = _edit_version(update)
-    if not await context.wait_for_resets(update, edit_version=version):
-        return  # A reset sent after it cleared meanwhile, forgetting it.
+    if not await context.wait_for_resets(update, edit_version=version, answers=True):
+        return  # A /clear sent after it arrived while it waited, forgetting it.
     if version is None:
         return
     # Its place in line, taken as it passes the barrier (no await between),
@@ -404,7 +404,7 @@ async def _edit_in_place(update, context, version, place):
         replacement.filed_update, replacement.saved_epoch = turn.filed_update, turn.saved_epoch
         replacement.addressed_ids = set(turn.addressed_ids)
         replacement.decided_epoch, replacement.decided_on = turn.decided_epoch, turn.decided_on
-        replacement.decided_ids = turn.decided_ids
+        replacement.decided_ids, replacement.decided_settings = turn.decided_ids, turn.decided_settings
         replacement.decided_edits, replacement.edit_counts = turn.decided_edits, dict(turn.edit_counts)
     logger.info("Edit of message %s restarted its unanswered turn", message_id)
     try:
@@ -436,8 +436,8 @@ async def handle_message_edit(update, context) -> bool:
     """Apply a passive correction without starting or restarting a turn."""
     await bind_update(context, update)
     version = _edit_version(update)
-    if not await context.wait_for_resets(update, edit_version=version):
-        return False  # A reset sent after it cleared meanwhile, forgetting it.
+    if not await context.wait_for_resets(update, edit_version=version, answers=True):
+        return False  # A /clear sent after it arrived while it waited, forgetting it.
     if version is None:
         return False
     # Its place in line, held until it holds the lock (see handle_edited_message).
@@ -540,11 +540,10 @@ async def _apply_edit(update, context, version) -> bool:
     if status == "ignored":
         return False
     message_id = message.message_id
-    if status == "advance" or context.cleared_after(update):
-        # An unchanged snapshot only advances the update order. So does an
-        # edit that a reset sent after it has cleared: it is before that
-        # reset's line, forgotten (the barrier let it go before that reset
-        # ran, but the reset was ahead of it in the lock queue).
+    if status == "advance":
+        # An unchanged snapshot only advances the update order. (No reset sent
+        # after an edit can have cleared before it gets here: that reset waits
+        # for the edit's place in line.)
         context.accept_update(update)
         context.record_edit_version(message_id, version)
         return False
@@ -690,13 +689,12 @@ async def handle_poll_answer(update, context):
     if registry.get(answer.poll_id) is not origin:
         return  # A /clear, or bounded registry eviction, while loading.
     # The reset barrier, then its place in line: recorded after what was sent
-    # before it (arrival order).
-    if not await target.wait_for_resets(update, queues_on_lock=True):
-        return  # A reset sent after it cleared meanwhile, forgetting it.
+    # before it, and before what was sent after it, a reset included, which
+    # then forgets it with the conversation (arrival order).
+    await target.wait_for_resets(update, queues_on_lock=True)
     async with in_place(target, register_place(update, target, answers=False)):
         if registry.get(answer.poll_id) is not origin:
-            # A /clear (before it or after it: a vote adds to the conversation)
-            # or bounded registry eviction, while waiting.
+            # A /clear before it, or bounded registry eviction, while waiting.
             return
         if not target.accept_update(update):
             return
@@ -827,12 +825,12 @@ async def handle_poll_result(update, context):
     if registry.get(poll.id) is not origin:
         return  # A /clear, or bounded registry eviction, while loading.
     # The reset barrier, then its place in line: recorded after what was sent
-    # before it (arrival order).
-    if not await target.wait_for_resets(update, queues_on_lock=True):
-        return  # A reset sent after it cleared meanwhile, forgetting it.
+    # before it, and before what was sent after it, a reset included, which
+    # then forgets it with the conversation (arrival order).
+    await target.wait_for_resets(update, queues_on_lock=True)
     async with in_place(target, register_place(update, target, answers=False)):
         if registry.get(poll.id) is not origin:
-            return  # A /clear (before or after it), or bounded registry eviction, while waiting.
+            return  # A /clear before it, or bounded registry eviction, while waiting.
         if not target.accept_update(update):
             return
         record_poll_closed(target, poll, origin)
@@ -1102,7 +1100,7 @@ async def handle_message_reaction(update, context):
         if route is None and pending is None and waiting is None and store is not None:
             route = await store.route(chat_id, message_id)
         topic = route if route is not None else pending.topic if pending is not None else waiting
-        if topic is not None:
+        if topic is not None and store is not None:
             # Loaded already unless it was found in the store (a pending or
             # waiting message's topic always is): then this loads it.
             await load_topic(target, topic, admitted=True)
@@ -1123,9 +1121,8 @@ async def handle_message_reaction(update, context):
     epoch = target.conversation_data.get("clear_epoch", 0)
     # The reset barrier: behind whatever was sent before it, its own message
     # included if that is still waiting there. A reaction adds to the
-    # conversation: a reset after it forgets it.
-    if not await target.wait_for_resets(update, queues_on_lock=True):
-        return  # A reset sent after it cleared meanwhile, forgetting it.
+    # conversation: a reset after it waits for it, then forgets it.
+    await target.wait_for_resets(update, queues_on_lock=True)
     if route is None and pending is None:
         # Its message passed the barrier just before it, and registered.
         pending = routes.get(message_id)

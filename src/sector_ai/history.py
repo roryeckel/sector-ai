@@ -105,8 +105,8 @@ def record_content_command(function):
         from . import debounce
 
         await bind_update(context, update)
-        if not await context.wait_for_resets(update, queues_on_lock=True):
-            return  # A reset sent after it cleared meanwhile, forgetting it.
+        if not await context.wait_for_resets(update, queues_on_lock=True, answers=True):
+            return  # A /clear sent after it arrived while it waited, forgetting it.
         turn = debounce.register_place(update, context, answers=True)
         try:
             # Its route at once, before it waits: a reset that runs meanwhile
@@ -159,41 +159,70 @@ async def _answer_content_command(function, update, context, turn, *args, **kwar
 def scoped_control(function, *, resets_history=False, cancels_answers=False, conversation=False):
     """Serialize conversation controls without adding them to model history.
 
-    ``resets_history`` registers the control's arrival boundary before it
-    waits; ``cancels_answers`` also cancels, at arrival, answers to messages
-    before it that have sent nothing yet (/clear, which always clears). A
-    reset never waits at the reset barrier, and takes its place in the lock
-    queue at arrival. Any other control passes the barrier first, then holds
-    its place among the topic's turns and waits for every earlier one to be
-    stored before it queues on the lock, so it never overtakes an update sent
-    before it, with or without a reset. A settings or report control is never
-    forgotten by a reset after it, and runs in its place in the lock queue;
-    ``conversation`` marks an event recorded into history (a chat event),
-    which a reset after it forgets like any other input.
+    Every control runs in its place in arrival order: after everything sent
+    before it, before everything sent after it, a reset included.
+
+    ``resets_history`` registers the control's arrival boundary at arrival,
+    in one synchronous step: its snapshot, its arrival number and a closed
+    reset barrier, and with ``cancels_answers`` (/clear, which always clears)
+    the cancelling of every answer to what was sent before it that has sent
+    nothing yet, those still waiting at the barrier included (rule 1). Then
+    it waits in its place in line for everything else sent before it
+    (``SectorContext.wait_in_reset_place``: controls, events, edits, answers
+    already sending) to finish, and runs. Any other control passes the barrier
+    first (behind updates already waiting there), then holds its place among
+    the topic's turns and waits for every earlier one, a reset's included, to
+    be stored before it queues on the lock. A settings or report control's
+    effect outlasts a reset after it; ``conversation`` marks an event recorded
+    into history (a chat event), which that reset then forgets with the
+    conversation.
     """
 
     @wraps(function)
     async def wrapped(update, context, *args, **kwargs):
         await bind_update(context, update)
+        from . import debounce
+
         if resets_history:
             reset = context.pending_history_reset(update, cancels_answers=cancels_answers)
             with reset as pending:
                 kwargs["pending_before_clear"] = pending
-                async with changing(context, incoming=update, command=True):
-                    try:
-                        return await function(update, context, *args, **kwargs)
-                    finally:
-                        # Input that waited for this reset goes on while it
-                        # still holds the lock: ahead of whatever queued for
-                        # the lock behind it, as if sent just after it.
-                        context.finish_reset(pending)
-        from . import debounce
+                # Its place in line, from its arrival: later updates wait for it.
+                place = debounce.register_place(update, context, answers=False)
+                try:
+                    with context.pending_message_routes([update], command=True):
+                        # What it cancelled at arrival is before its line: it
+                        # retires that input once it clears. So is a /clear's
+                        # album still collecting, which ingests nothing before
+                        # the line whenever it flushes. A /characterize cancels
+                        # nothing: what came before it is answered first.
+                        await context.wait_in_reset_place(
+                            place, cancelled=lambda turn: turn.superseded or (cancels_answers and turn.collecting)
+                        )
+                        async with changing(context):
+                            debounce.mark_stored(place)
+                            try:
+                                return await function(update, context, *args, **kwargs)
+                            finally:
+                                # Input that waited for this reset goes on while it
+                                # still holds the lock: ahead of whatever queued for
+                                # the lock behind it, as if sent just after it.
+                                context.finish_reset(pending)
+                finally:
+                    debounce.leave(context, place)
 
-        if not await context.wait_for_resets(update, queues_on_lock=True, forgettable=conversation):
-            return  # A reset sent after it cleared meanwhile, forgetting it.
+        await context.wait_for_resets(update, queues_on_lock=True)
         place = debounce.register_place(update, context, answers=False)
         async with in_place(context, place, incoming=update, command=not conversation):
-            return await function(update, context, *args, **kwargs)
+            settings = debounce.topic_settings(context)
+            try:
+                return await function(update, context, *args, **kwargs)
+            finally:
+                if debounce.topic_settings(context) != settings:
+                    # What relevance decisions read changed (/autoreply,
+                    # /system): one made before now, for a message sent after
+                    # this control, is decided again (debounce.SETTINGS_VERSION).
+                    debounce.settings_changed(context)
 
     return wrapped
 

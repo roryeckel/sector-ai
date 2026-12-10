@@ -20,6 +20,7 @@ from referencing import Registry
 from telegram.error import NetworkError, TelegramError
 
 from . import debounce as debounce_turns
+from .arrival import ARRIVAL
 from .artifacts import ARTIFACT_SOURCE, reply_artifact
 from .audio import audio_record, load_audios
 from .autoreply import should_respond
@@ -149,8 +150,8 @@ async def run_agent(
         # this topic waits for it before registering anything, so it is new
         # conversation after it. Nothing awaits between here and registration.
         # A command waits only behind what is already waiting there.
-        if not await context.wait_for_resets(update, queues_on_lock=from_command):
-            return  # A reset sent after it cleared meanwhile, forgetting it.
+        if not await context.wait_for_resets(update, queues_on_lock=from_command, answers=True):
+            return  # A /clear sent after it arrived while it waited, forgetting it.
     can_restart = context.settings.debounce_max_restarts > 0
     if turn is None and debounce and not command:
         # A caller may register earlier to claim its place in arrival order.
@@ -166,6 +167,10 @@ async def run_agent(
     with contextlib.ExitStack() as cleanup:
         if turn is not None:
             cleanup.callback(debounce_turns.leave, context, turn)
+            if turn.ticket is not None:
+                # What it writes was produced by the update it answers (an
+                # album's, an edit restart's edit), whichever task runs it.
+                ARRIVAL.set(turn.ticket)
             turn.engaged = True if force else engage
             if turn.ingests:
                 # Only its caller asking owns an answer. An edit restart keeps
@@ -174,22 +179,25 @@ async def run_agent(
         if ingest:
             cleanup.enter_context(context.pending_message_routes(album_updates or [update], turn=turn))
         # A command's or a button press's answer combines with nothing.
-        if turn is not None and can_restart and not turn.command:
+        combines = turn is not None and can_restart and not turn.command
+
+        async def take_over() -> None:
             candidate = update
             if album_updates:
-                remaining = [member for member in album_updates if not context.is_processed(member)]
-                if not remaining:
-                    return
                 # The album as one message, with every caption: every caption
                 # a queued /clear leaves. What it will retire (caption, reply,
                 # photo) never reaches the decision (rule 1); if a reset that
                 # retires one of them only runs later, that decision is stale.
                 kept = [
                     member
-                    for member in remaining
-                    if not debounce_turns.before_a_queued_clear(context, member.effective_message.message_id)
+                    for member in album_updates
+                    if not context.is_processed(member)
+                    and not debounce_turns.before_a_queued_clear(context, member.effective_message.message_id)
                 ]
                 candidate = _album_primary(kept, turn.edits) if kept else None
+            elif turn.edits:
+                # Judged as edited since it registered (a decision decided again).
+                candidate = _edited_update(update, turn.edits)
             # A silent straggler never takes over. An edit replacement also
             # keeps its place: it inherits or decides engagement on the corrected input.
             # The caller's engage stays as it was: _run_turn answers on the
@@ -202,11 +210,24 @@ async def run_agent(
                 and await debounce_turns.take_over(candidate, context, turn)
             ):
                 turn.engaged = True
+
+        if combines:
+            if album_updates and all(context.is_processed(member) for member in album_updates):
+                return
+            await take_over()
         if turn is not None:
             # Arrival order, with combining disabled too: every earlier turn,
             # and every earlier place in line (a control, a reaction, a button
             # press), is stored first.
             await debounce_turns.wait_for_earlier(context, turn)
+            # A takeover it declined outside the lock is decided again if what
+            # it read changed since (a reset, a settings control, an edit of
+            # what it judged), while something before it is still unanswered.
+            while combines and debounce_turns.declined_is_stale(context, turn):
+                # Decided once more: recorded again only if it declines again.
+                turn.declined = None
+                await take_over()
+                await debounce_turns.wait_for_earlier(context, turn)
         await _run_turn(
             update,
             context,
@@ -292,17 +313,25 @@ async def _run_turn(
                 # edited since, so that a decision this one makes counts.
                 debounce_turns.adopt_saved(turn, restarted)
             debounce_turns.mark_stored(turn)
-            if engage is True and not turn.owns_engagement and not debounce_turns.settle_takeover(turn, epoch):
+            if (
+                engage is True
+                and not turn.owns_engagement
+                and not debounce_turns.settle_takeover(turn, epoch, debounce_turns.settings_version(context))
+            ):
                 # The answer was passed along to it; nothing in the batch is
                 # owed one as edited (a withdrawn mention, an edited decision).
                 engage = turn.engaged = None
         if album_updates:
             # A clear can fall between two members of an album still collecting.
+            # One still queued has not retired the members before its line yet:
+            # it runs in its own place, maybe after this flush, and the album
+            # ingests none of them, whichever runs first (rule 1).
             album_updates = [
                 member
                 for member in album_updates
                 if not context.is_processed(member)
                 and not context.has_ingested_album_member(member.effective_message.message_id)
+                and not debounce_turns.before_a_queued_clear(context, member.effective_message.message_id)
             ]
             if not album_updates:
                 return
@@ -490,7 +519,12 @@ async def _run_turn(
                         # of it since undoes it (debounce.settle_takeover). An
                         # answer passed along, asked for or owed to a mention
                         # is not one.
-                        debounce_turns.record_decision(turn, update.effective_message, epoch)
+                        debounce_turns.record_decision(
+                            turn,
+                            update.effective_message,
+                            epoch,
+                            settings=debounce_turns.settings_version(context),
+                        )
             if result and reply_target is not None:
                 # Only an answering turn may give the reply target priority in
                 # the image cap; a silent turn must not evict its own incoming
@@ -950,7 +984,7 @@ async def _run_turn(
         await ingest_message()
         if took_over:
             # Settled once its own input is saved, as edited.
-            if debounce_turns.settle_takeover(turn, epoch):
+            if debounce_turns.settle_takeover(turn, epoch, debounce_turns.settings_version(context)):
                 # Not owned: a turn that takes this one over judges the same
                 # reasons again, as they stand then.
                 engage = turn.engaged = True

@@ -252,7 +252,11 @@ async def test_collector_keeps_edits_when_reset_does_not_clear(
 ):
     """An edit made while a reset that does not clear is queued counts for the album collector it edits.
 
-    With the reset barrier, the edit waits for the reset and goes on before the
+    Unless the reset runs first: a /characterize cancels nothing, and runs in
+    its place in line, after the album sent before it. The album is answered
+    first, as its caption read then, and the edit sent after the reset is a
+    correction after that answer. A reset cancelled before it ran leaves the
+    edit to the collector: with the reset barrier, the edit goes on before the
     album's flush queued behind it; without it (the safety net), the reset
     hands the waiting edit back to the collector as it ends.
     """
@@ -318,8 +322,14 @@ async def test_collector_keeps_edits_when_reset_does_not_clear(
     elif resetting is not None and not resetting.cancelled():
         await resetting
     await asyncio.wait_for(asyncio.gather(flushing, editing, delayed), 5)
-    assert ctx.bot_llm.call_count == 0
-    assert not any(snapshot.effective_message.shown() for snapshot in (original, before, edit, late, cancelled))
+    answered_first = command_handler is characterize_cmd and outcome in {"no prompt", "send failed"}
+    if answered_first:
+        # Its mention, made before the reset, is answered before the reset.
+        assert before.effective_message.shown() == ["Answer to the withdrawn mention."]
+        assert not any(snapshot.effective_message.shown() for snapshot in (original, edit, late, cancelled))
+    else:
+        assert ctx.bot_llm.call_count == 0
+        assert not any(snapshot.effective_message.shown() for snapshot in (original, before, edit, late, cancelled))
     fresh = await boot()
     await handle_photo(original, fresh)
     assert all(fresh.is_processed(snapshot) for snapshot in (original, before, edit))
@@ -327,7 +337,13 @@ async def test_collector_keeps_edits_when_reset_does_not_clear(
     for snapshot in (before, late, edit):
         await handle_edited_message(snapshot, fresh)
     assert fresh.conversation_data["message_edits"][25]["sequence"] == 104
-    assert [message.content for message in fresh.chat_message_history] == ["testuser: withdrawn"]
+    history = [message.content for message in fresh.chat_message_history]
+    if answered_first:
+        # Then corrected, after the answer.
+        assert history[:2] == ["testuser: withdrawn", "Answer to the withdrawn mention."]
+        assert len(history) == 3 and '"event": "message_edited"' in history[2]
+    else:
+        assert history == ["testuser: withdrawn"]
     assert not fresh.conversation_data.get("clear_epoch")
 
 
@@ -1918,7 +1934,13 @@ async def test_delete_answers_while_turn_is_busy_and_recovers_confirmation(boot,
         assert [event_payload(m)["message_ids"] for m in fresh.chat_message_history] == [[50]]
 
 
-async def test_clear_during_delete_removes_receipt_and_stops_before_next_part(boot, make_update, recording_message):
+async def test_clear_sent_during_a_delete_waits_for_it_and_forgets_its_event(boot, make_update, recording_message):
+    """A /clear sent while a Delete is still deleting runs after it, in arrival order.
+
+    The Delete was pressed first: it deletes every part (the deletion itself
+    stays done) and records its event; the /clear then forgets that event
+    with the conversation (rule 1), and its receipt with it.
+    """
     first = await boot()
     await bind_update(first, text_update(thread=7))
     state = interaction_registry(first).add(
@@ -1937,13 +1959,20 @@ async def test_clear_during_delete_removes_receipt_and_stops_before_next_part(bo
 
     first.bot.delete_message.side_effect = delete
     deleting = asyncio.create_task(handle_interaction_callback(click, first))
+    clearing = None
     try:
         await asyncio.wait_for(sending.wait(), 5)
-        await clear_cmd(make_update(text="/clear", thread_id=7), SectorContext(first.application, chat_id=1))
+        clearing = asyncio.create_task(
+            clear_cmd(make_update(text="/clear", thread_id=7), SectorContext(first.application, chat_id=1))
+        )
+        for _ in range(50):
+            await asyncio.sleep(0)
+        assert not clearing.done()  # It waits for the Delete sent before it.
     finally:
         release.set()
         await deleting
-    first.bot.delete_message.assert_awaited_once_with(chat_id=1, message_id=49)
+    await asyncio.wait_for(clearing, 5)
+    assert [call.kwargs["message_id"] for call in first.bot.delete_message.await_args_list] == [49, 50]
     fresh = await boot()
     await handle_interaction_callback(click, fresh)
     assert not fresh.chat_message_history

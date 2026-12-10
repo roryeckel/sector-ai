@@ -720,8 +720,8 @@ async def handle_photo(update, context) -> None:
     # The reset barrier: a photo sent while a reset is queued waits for it
     # before joining or starting an album. Nothing awaits from here until it
     # has registered (the straggler's run_agent passes the barrier at once).
-    if not await context.wait_for_resets(update):
-        return  # A reset sent after it cleared meanwhile, forgetting it.
+    if not await context.wait_for_resets(update, answers=True):
+        return  # A /clear sent after it arrived while it waited, forgetting it.
     if context.is_processed(update) or context.has_ingested_album_member(getattr(message, "message_id", None)):
         return
     loop = asyncio.get_running_loop()

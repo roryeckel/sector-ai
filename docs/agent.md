@@ -499,41 +499,51 @@ take it over:
   nothing yet (rule 1), with or without combining enabled: their messages are
   still stored, and the `/clear` then forgets them. An answer already sending
   finishes first. The same goes for a content-producing command's answer
-  (`/chat`, `/code`, ...) and a button press's. An album still
-  collecting its photos is not cancelled, but a reset that clears forgets
-  every photo of it: photos of the same album sent after the reset form a new
-  album, in their own place in arrival order, and the old one saves nothing.
-  If something before the reset had taken it over, it is released (by a
-  `/clear` at its arrival, by a `/characterize` once it clears). Nothing
-  of a photo it drops reaches a decision or answer after the `/clear`: not its
-  caption, the message it replies to, or the photo itself. The album's
-  relevance decision is made without it, and a decision that did see an item a
-  reset later retired no longer counts. So a
-  message after a `/clear` never takes over one before it, and inherits nothing
-  from it, not even restarts (rule 2). A redelivered `/clear` cancels nothing.
-  Nor does `/characterize`, which clears history only if it succeeds. A
+  (`/chat`, `/code`, ...) and a button press's, and for a message, photo,
+  edit, content command or button press still waiting at the reset barrier
+  (below) for an earlier reset: it is forgotten as it passes. An album still
+  collecting its photos is not cancelled, but it never stores or answers a
+  photo sent before a queued `/clear`, whether it flushes before the `/clear`
+  runs or after; photos of the same album sent after the reset form a new
+  album, in their own place in arrival order. If something before the reset
+  had taken it over, it is released by the `/clear`. Nothing of a photo it
+  drops reaches a decision or answer after the `/clear`: not its caption, the
+  message it replies to, or the photo itself. The album's relevance decision is
+  made without it. So a message after a `/clear` never takes over one before
+  it, and inherits nothing from it, not even restarts (rule 2). A redelivered
+  `/clear` cancels nothing. Nor does `/characterize`, which clears history only
+  if it succeeds: what was sent before it is handled first, in its place,
+  answered as if no reset were coming, and forgotten if it then clears. A
   message after it waits for it, like any input after a reset: if it cleared,
   the message keeps nothing from before it, restarts included; if it failed,
-  there was no line, and the message can take over one before it as usual
-  (rule 3).
-- The reset barrier. Once a reset (`/clear` or `/characterize`) has arrived in
-  a topic, a message, album photo, edit, reaction or button press sent after
-  it in that topic waits, before the bot registers anything for it, until
-  every reset sent before it has finished: cleared, failed or cancelled. Then
-  they go on in the order they were sent, exactly as if sent just after the
-  reset. So nothing sent after a reset takes over, joins, edits or restarts
-  anything while that reset is queued (rules 1 and 2). If several resets are
-  queued, input sent between two of them waits only for the earlier ones, and
-  a later reset that clears forgets it, even if it went on before that reset
-  ran. The wait is usually milliseconds: longer only behind an answer already
-  sending, or `/characterize`'s model call. Commands, controls, chat events,
-  poll updates and Delete events keep arrival order across the barrier too:
-  one sent after an update that is waiting there waits behind it, so a
-  `/system` sent after a question applies only once the question has been
-  handled, under the prompt in force when it was sent. With nothing waiting,
-  they go on at once: a reset sent before them is already ahead of them in
-  the lock queue, and one sent after them behind. Only a reset never waits at
-  the barrier.
+  nothing changed (rule 3).
+- Strict arrival order, resets included. Every update, a reset too, takes its
+  place in line as it arrives (its arrival number, from one counter per chat)
+  and is handled in that place: after everything sent before it, before
+  everything sent after it. A reset does what it does at its arrival (the
+  cancelling above), then waits for every earlier place to finish: controls,
+  chat events, poll updates, reactions, Delete events, edits, answers already
+  sending, and, before a `/characterize`, every earlier answer. Only then does
+  it run. So nothing sent before a reset runs after it, and nothing sent after
+  it runs before it: a `/system` sent before a `/clear` applies, and the
+  `/clear` then resets it; a `/stoppoll` sent before a `/clear` still finds
+  its poll; a Delete pressed before a `/clear` deletes every part, and its
+  event is then forgotten. The wait is usually milliseconds: longer only
+  behind an answer already sending, an album still collecting before a
+  `/characterize`, or `/characterize`'s model call.
+- The reset barrier. Once a reset has arrived in a topic, a message, album
+  photo, edit or button press sent after it in that topic waits, before the
+  bot registers anything for it, until every reset sent before it has
+  finished: cleared, failed or cancelled. Then they go on in the order they
+  were sent, exactly as if sent just after the reset. So nothing sent after a
+  reset takes over, joins, edits or restarts anything while that reset is
+  queued (rules 1 and 2). If several resets are queued, input sent between two
+  of them waits only for the earlier ones; a second `/clear` forgets it as it
+  arrives. Commands, controls, chat events, reactions, poll updates and Delete
+  events wait there only behind updates already waiting, then for any reset
+  before them in their place in line, so a `/system` sent after a question
+  applies only once the question has been handled, under the prompt in force
+  when it was sent.
 - Arrival order, every time. Every update takes its place in line on arrival,
   before any wait of its own (a reaction for its message, a button press for
   its acknowledgement, a Delete for its deletions, an edit for an earlier
@@ -547,16 +557,34 @@ take it over:
   that adds to the conversation history: messages; content-producing commands
   (`/chat`, `/summarize`, `/topic`, `/poll`, `/quiz`, `/svg`, `/html`,
   `/code`, `/emoji`, `/decide`, `/speak`, any command whose text or result is
-  saved as conversation); chat events; poll votes and results; button presses
-  and their follow-ups; reactions; Delete events (the deletion itself stays
-  done, only its event is dropped). A reset forgets these even when it runs
-  before one of them it was sent after (a second reset queued while it waited
-  at the barrier). Commands that only change settings or report
-  (`/autoreply`, `/system`, `/usage`, `/tokens`, `/compact`, `/stoppoll`,
-  `/models` and the model picker, `/temperature`) are never forgotten: one
-  sent before a reset still runs, in its place in the lock queue, even when
-  that place is after a later reset (an `/autoreply` toggle persists, `/usage`
-  replies).
+  saved as conversation); chat events and chat-wide events (the bot's
+  membership); poll votes and results; button presses and their follow-ups;
+  reactions; Delete events. Each is recorded in its place, before the reset,
+  and forgotten with the conversation; an answer the reset cancelled is never
+  sent. What they did besides stays done: the deletion a Delete made, a topic
+  renamed, closed or reopened, a new chat title (each chat label in its own
+  order, as any). Commands that only change settings or report (`/autoreply`,
+  `/system`, `/usage`, `/tokens`, `/compact`, `/stoppoll`) run in their place
+  too, before the reset, and what they set stays, unless the reset itself
+  resets it (a `/clear` sets the default system prompt).
+- Rule 1 holds in one place. Whatever writes to a conversation (a message, an
+  answer, an observed or chat-wide event, a reaction, a poll or Delete event,
+  a command's text or answer) writes for the update it came from, and the
+  conversation admits it only if that update arrived after the conversation's
+  last reset that cleared. So no path, present or future, can record
+  something sent before a `/clear` after it. A chat-wide event is judged in
+  each topic by that topic's last clear: a membership change sent before a
+  topic's `/clear` never appears there, even when recorded after it.
+- Decisions are checked against what arrived before them. A relevance
+  decision made outside the lock (a takeover's, positive or negative)
+  records what it read: the conversation's clear epoch, the topic's settings
+  version (moved by `/autoreply`, `/system`, any settings control that changes
+  what a decision reads), and the edits of the messages it judged. Under the
+  lock, a takeover answers on its decision only if none of these changed
+  since; otherwise it decides again. A takeover the message declined is
+  decided again before the message queues on the lock if any of them changed:
+  a message edited to mention the bot while it was judged still takes the
+  earlier question over.
 - Bot-wide settings (`/temperature`, the model picker) are not ordered within
   a topic: they apply at once, without the topic's lock, so a message already
   waiting (at the barrier or behind another answer) is answered with them.
@@ -1194,21 +1222,28 @@ Process-local structures, lost on restart:
   → `PendingMessage(update, topic, turn)` from registration until its handler
   exits. `ready` is set when the input is accepted and its route recorded (with
   `accepted_epoch`), when `/clear` marks it `discarded`, or on exit. A reaction
-  queues on `topic`'s lock and records only if, under it, `ready` is set, the
-  entry is not `discarded` and `accepted_epoch` is the current `clear_epoch`; with
-  `ready` still unset it waits for it outside the lock and queues again.
+  takes its place in line in `topic`, waits there for `ready`, and records
+  under the lock only if `accepted_epoch` is the current `clear_epoch`.
 - `turns`: `Turn`s in arrival order. Until `stored`, `edits` holds each message's
   newest changed version, `edit_versions` its newest receipt (with text) and
   `edit_updates` the edit updates to accept with it; on an edit replacement,
   `edit_updates` holds announced corrections not yet committed.
 - `waiting_edits`: edits waiting outside the lock. `pending_history_resets`: each
   queued `/clear` or `/characterize` with the message IDs pending at its arrival.
-- `reset_barrier`: the topic's `ResetBarrier`. One ticket counter for resets and
-  updates, in arrival order; each queued reset's ticket (`resets`); the updates
-  waiting at it, in ticket order (`waiting`: a `BarrierWaiter` each, with an
-  edit's receipt, whether it only queues on the lock, whether a reset may
-  forget it, whether its handler waits yet (`ready`), and its `go` and
-  `passed` events); and `cleared`, the ticket of the latest reset that
+- `arrival_counter` (chat-wide): the chat's arrival numbers, one per update and
+  reset as its handler binds it (`SectorContext.next_arrival`), comparable
+  across the chat's topics. An update's number is its reset-barrier ticket,
+  the sequence of the turn or place it registers (`debounce.arrival_number`;
+  an edit restart shares its edit's), and the number of whatever its handler's
+  task writes (`arrival.ARRIVAL`, a context variable that the tasks it starts
+  inherit; a turn sets it from `Turn.ticket` as it runs, so an album flush or
+  edit restart writes with its own update's number whoever runs it).
+- `reset_barrier`: the topic's `ResetBarrier`. Each queued reset's ticket
+  (`resets`); the updates waiting at it, in ticket order (`waiting`: a
+  `BarrierWaiter` each, with an edit's receipt, whether it only queues on the
+  lock, whether it would be answered (`answers`), whether a `/clear` forgot it
+  (`forgotten`), whether its handler waits yet (`ready`), and its `go` and
+  `passed` events); and `cleared`, the arrival number of the latest reset that
   cleared. Each update's ticket is on its handler's context (`reset_ticket`),
   and is copied to its `PendingMessage` and `Turn`.
   `messages_at_reset_barrier` (chat-wide): message ID → topic, for a new
@@ -1217,8 +1252,15 @@ Process-local structures, lost on restart:
 - Places in line: `Turn`s with `command` set and no message
   (`debounce.register_place`), held from the barrier to the lock by a
   control, a content command's or button press's answer, a chat event, a poll
-  update, a reaction, a Delete event or an edit. An edit restart shares its
-  edit's place's sequence, right after it in `turns`.
+  update, a reaction, a Delete event or an edit, and by a reset from its
+  arrival to its lock. An edit restart shares its edit's place's sequence,
+  right after it in `turns`.
+- `message_history` is an `arrival.HistoryList`: `cleared`, the arrival number
+  of the topic's last clear when it was created (`clear_history` drops it, so
+  the next one starts from the new number). Shared chat-wide events carry the
+  number of the update that produced them (`chat_arrival`, outside the
+  rendered `telegram` metadata). `settings_version`: the topic's settings
+  version (`debounce.SETTINGS_VERSION`).
 
 Persisted: in the topic body, `clear_epoch` (bumped by every `clear_history`),
 `processed_updates` (`("update", id)`, or `("message", id)` without an update ID;
@@ -1266,19 +1308,27 @@ Invariants:
   cancelled pre-clear input is covered. An edit of an unstored input under a
   queued reset (`pending_resets_for`) waits behind it in `_edit_after_resets` and,
   after a clear, becomes a standalone correction with its own receipt. The
-  snapshot (`ResetSnapshot`) also keeps `arrival`, the last turn sequence
-  registered by then, which places each edit restart on one side of the line.
-  A `/clear` (`clearing_control`) that is not a redelivery (its update neither
-  processed nor already pending) records its line (`pending_clear_lines`: those
-  IDs and `arrival`) and calls `cancel_answers_before_clear` in the same
-  synchronous step: every live turn in the topic is superseded, except an album
-  collector still collecting (`Turn.collecting`, cleared when its flush
-  starts), which is released instead from whatever superseded it. Every turn
-  is registered, with combining disabled too. An album's takeover candidate
-  leaves out items behind a queued `/clear`'s line (`before_a_queued_clear`), and
-  a late photo of an album behind one starts an album of its own
-  (`queued_clear_after`). `/characterize` (`resetting_control`) records no line
-  and cancels nothing, since it may not clear.
+  snapshot (`ResetSnapshot`) also keeps `arrival`, the last arrival number
+  before the reset's own, which places each edit restart on one side of the
+  line. A `/clear` (`clearing_control`) that is not a redelivery (its update
+  neither processed nor already pending) records its line
+  (`pending_clear_lines`: those IDs and `arrival`) and calls
+  `cancel_answers_before_clear` in the same synchronous step: every live turn
+  in the topic is superseded, except an album collector still collecting
+  (`Turn.collecting`, cleared when its flush starts), which is released
+  instead from whatever superseded it. In the same step it forgets every
+  update with a lower ticket still waiting at the barrier that would be
+  answered (`BarrierWaiter.answers`: a message, photo, edit, content command
+  or button press): it is marked `forgotten`, its handler stops as it passes
+  (`wait_for_resets` returns false), and `clear_history` retires it
+  (`ResetSnapshot.forgotten`: key processed, an edit's receipt recorded).
+  Every turn is registered, with combining disabled too. An album's takeover
+  candidate, and what it ingests (`agent._run_turn`), leave out items behind a
+  queued `/clear`'s line (`before_a_queued_clear`), so an album that flushes
+  before the `/clear` runs stores and answers none of them; a late photo of an
+  album behind one starts an album of its own (`queued_clear_after`).
+  `/characterize` (`resetting_control`) records no line and cancels nothing,
+  since it may not clear.
 - A reset that does not clear (a redelivered command, cancellation, a
   `/characterize` that stops early) hands edits back synchronously: its `finally`
   calls each waiting edit's `on_reset_finished`, even when cancelled. After the
@@ -1286,9 +1336,22 @@ Invariants:
   `collect_if_unstored` queues it on the still-unstored collector without awaiting,
   because an album flush already ahead in the lock queue must see it before
   choosing a caption. With no collector left, it is applied as a correction.
+- A reset runs in its place in line. In its synchronous arrival step
+  (`pending_history_reset`) it takes its arrival number, snapshots, cancels
+  (a `/clear`) and closes the barrier; `scoped_control` then registers its
+  place (`register_place`, its number as sequence) and waits in it
+  (`SectorContext.wait_in_reset_place`): until no update with a lower ticket
+  is still at the barrier (a forgotten one stops as it passes, the rest
+  register as they pass), then until every turn and place with a lower
+  sequence is stored, except what it cancelled at arrival (a superseded turn)
+  and, for a `/clear`, an album still collecting: their input is before its
+  line, and it retires it. Then it queues on the lock, marks its place stored
+  and runs. Everything after it waits for its place (`wait_for_earlier`) or
+  at the barrier. So it runs after every earlier control, event, edit,
+  reaction, Delete, answer already sending (and, before a `/characterize`,
+  every earlier answer), and before everything later.
 - The reset barrier keeps input after a reset out of everything before it.
-  `pending_history_reset` takes a ticket for the reset in its synchronous
-  arrival step. An update's place is its ticket, taken by `take_place` (or
+  An update's place is its ticket, taken by `take_place` (or
   `wait_for_resets`, which takes it first if needed) right after binding its
   topic, before any await of its own. With nothing ahead of it (no reset it
   must wait for, no update in `waiting`) it has passed at once, without
@@ -1314,9 +1377,9 @@ Invariants:
   button press before its fence write and acknowledgement, and a Delete
   before its fence write and deletions.
   Handlers that only queue on the lock (`queues_on_lock`: commands, controls,
-  events, reactions, Delete) wait only behind updates already waiting there:
-  a reset before them took its lock place at arrival, ahead of them, and one
-  arriving later queues behind them. A reset never calls the barrier.
+  events, reactions, Delete) wait there only behind updates already waiting,
+  and for a reset before them in their place in line (its place is earlier).
+  A reset never waits at the barrier: it waits in its place.
 - A place in line holds from the barrier to the lock. Past the barrier every
   update holds a turn among the topic's `turns`, registered without awaiting:
   a message's own turn, or `debounce.register_place` for the rest (a
@@ -1359,57 +1422,71 @@ Invariants:
   in arrival order. In the rare case where an earlier snapshot is withdrawn
   (its handler cancelled), an edit older than a later snapshot is applied
   in its place, and that snapshot then restores the newer text.
-- What a reset forgets. Everything that adds to the conversation: a later
-  reset that clears forgets it even if it overtook it in the lock queue. A
-  message's, a content command's or a chat event's route has a ticket: a
-  late joiner (below). A reaction is dropped if a clear ran since its message
-  was stored (`PendingMessage.accepted_epoch`) or, for one stored already,
-  since it arrived. A poll update, once its poll's registry entry is gone; a
-  button press's follow-up, by its generation; a Delete event, by its
-  generation (a clear also drops the topic's pending receipts). A settings or
-  report control is never forgotten: its route has `command` set, which no
-  arrival snapshot (`_clear_inputs`) or late-joiner scan includes, it is never
-  marked processed at the barrier (`forgettable` False), and
-  `wait_for_resets` returns true for it; it runs in its place in the lock
-  queue. `/temperature` and the model picker change bot-wide settings without
-  taking a topic's lock, and are not ordered within a topic.
-- No deadlock, no lost wake-up. A waiter at the barrier holds nothing (no
-  lock, route, turn, album slot or waiting edit). A reset waits only for the
-  conversation lock, and lets its waiters go before releasing it. Nothing
-  that holds the lock, or has registered, calls the barrier, and nothing that
-  holds the lock waits for a place. Every wait points to something earlier: a
-  waiter to a reset or a waiter with a lower ticket, or to its own Telegram
-  call (a not-ready waiter); a turn or place to the turns and places with a
-  lower sequence (`wait_for_earlier`), then the lock; an edit's place to an
-  unchanged snapshot sent before it (a lower place, which waits only for
-  lower ones); an edit announced to a restart that has not run to what is
-  ahead of that restart (lower sequences, its own edit's place at the same
-  sequence, which waits only for lower ones, and edits announced before it,
-  which wait for the same). The restart waits for those announced edits
-  (`agent._changing_turn`), and nothing they wait for waits for the restart.
-  A restart takes an existing place's sequence, so a turn with a lower
-  sequence can appear later; it too waits only for lower sequences. So waits
-  form no cycle.
-  Every event that can unblock one is set on every exit path: `release` runs
-  when a reset finishes, when a waiter becomes ready, and when a waiter
-  leaves (passed, cancelled or abandoned, `abandon_place`); a waiter's
-  `passed` is set when it leaves; a turn's or place's `stored_event` when it
-  is stored or leaves (`debounce.leave`, in every handler's `finally`); a
+- What a reset forgets. Everything that adds to the conversation, recorded in
+  its place before the reset runs, and dropped with the history. A reaction is
+  dropped if a clear ran since its message was stored
+  (`PendingMessage.accepted_epoch`) or, for one stored already, since it
+  arrived. A poll update, once its poll's registry entry is gone; a button
+  press's follow-up, by its generation; a Delete event, by its generation (a
+  clear also drops the topic's pending receipts). A chat event applies its
+  effect (`topic_metadata`, chat labels through `accept_update`) before its
+  entry is appended, so the effect stays whether the entry is later cleared or
+  never admitted. A settings or report control's own route has `command` set,
+  which no arrival snapshot (`_clear_inputs`) includes; it runs in its place,
+  before a later reset. `/temperature` and the model picker change bot-wide
+  settings without taking a topic's lock, and are not ordered within a topic.
+- Rule 1 has one choke point. Every write to a topic's transcript goes through
+  its `HistoryList` (`append`, `extend`, `insert`, `+=`), which drops an entry
+  if the update it was produced for (`arrival.ARRIVAL` of the writing task)
+  arrived before the topic's last clearing reset (`HistoryList.cleared`).
+  Replacing an entry already admitted (an edit's correction, compaction)
+  adds nothing and is not checked. `shared_chat_events` leaves out, in each
+  topic, a chat-wide event whose `chat_arrival` is older than that topic's
+  last clear, besides the persisted `shared_events_after`. The per-route
+  retirement (snapshot, `discarded`, superseded turns) still cancels what it
+  can; the choke point is the guarantee. A write with no number (a test
+  helper, store recovery while loading) is not checked; after a restart the
+  numbers start again and nothing is dropped by them until a reset clears.
+- No deadlock, no lost wake-up. Every wait points to something with a lower
+  arrival number, to the lock, or to the waiter's own Telegram call, and
+  nothing that holds the lock waits for anything else:
+  - a waiter at the barrier holds nothing (no lock, route, turn, album slot or
+    waiting edit) and waits for a reset or a waiter with a lower ticket, or for
+    its own Telegram call (a not-ready waiter);
+  - a reset waits in its place for the waiters and turns with a lower number,
+    then for the lock; it holds nothing while it does (its place is a turn
+    nothing earlier waits for), and lets its waiters go before releasing the
+    lock. None of what it waits for waits for it: each waits only for lower
+    numbers (or, for a turn it skips, may run after it). A turn it skips at
+    first and must wait for later (an album whose flush started) waits only
+    for lower numbers and the lock;
+  - a turn or place waits for the turns and places with a lower sequence
+    (`wait_for_earlier`), a reset's included, then the lock; an edit's place
+    for an unchanged snapshot sent before it; an edit announced to a restart
+    that has not run for what is ahead of that restart, which the restart
+    waits for (`agent._changing_turn`) and which never waits for it;
+  - a restart takes an existing place's sequence, and a waiter that passes
+    the barrier registers with its own earlier number, so a turn with a lower
+    sequence can appear later; it too waits only for lower numbers.
+
+  So waits form no cycle. Every event that can unblock one is set on every
+  exit path: `release` runs when a reset finishes (or is cancelled), when a
+  waiter becomes ready, and when a waiter leaves (passed, forgotten,
+  cancelled or abandoned, `abandon_place`); a waiter's `passed` is set when
+  it leaves; a turn's or place's `stored_event` when it is stored or leaves
+  (`debounce.leave`, in every handler's `finally`, a reset's place included); a
   watermark when its edit commits or exits (`_apply_bound_edit`'s `finally`).
-  Input let go by an earlier reset can still be before a later one that
-  arrived while it waited. That reset forgets it: `clear_history` takes in,
-  besides its snapshot, every pending route and waiting edit of the topic
-  with a lower ticket (late joiners), every edit restart for an edit with a
-  lower ticket (`Turn.ticket`), and every forgettable update still waiting at
-  the barrier with a lower ticket (key processed, an edit's receipt recorded,
-  in the reset's commit; `wait_for_resets` then returns false and the handler
-  stops). An edit that went on before that reset ran but reached the lock
-  after it is dropped by `_apply_edit` (`cleared_after`), with its receipt.
-  A photo whose album, still collecting, a reset retired entirely starts an
-  album of its own, in its place (`handle_photo`): the old one leaves the
-  `turns` and the group at once and saves nothing. `clear_history` also
-  releases a collecting album whose every taker it retired (a `/clear`
-  already did so at arrival).
+  A redone takeover decision (`declined_is_stale`) loops only while what it
+  read keeps changing: each pass clears the record and records it again only
+  if it declines again.
+  Nothing that arrived before a reset is still pending when it clears, except
+  what its snapshot names and what it forgot at arrival (`forgotten`):
+  `clear_history` retires those, and every edit restart for an edit with a
+  lower ticket (`Turn.ticket`). A photo whose album, still collecting, a reset
+  retired entirely starts an album of its own, in its place (`handle_photo`):
+  the old one leaves the `turns` and the group at once and saves nothing.
+  `clear_history` also releases a collecting album whose every taker it
+  retired (a `/clear` already did so at arrival).
   The arrival-boundary machinery stays as a safety net. With every
   registering handler behind the barrier, these paths are unreachable in
   normal operation: an edit of an input under a queued reset
@@ -1424,9 +1501,11 @@ Invariants:
   reset start their own album, so its partial retirement and the release of
   a collecting album from what took it over matter only without the barrier);
   and retiring a registration that came after a reset's arrival while it was
-  queued. Retirement itself still runs on every reset:
-  a turn before a `/characterize` that cleared can still be live when input
-  after it registers.
+  queued. Without the barrier, strict order is not complete: an album
+  straddling a `/clear` stays one turn, in its first photo's place, which the
+  `/clear` does not wait for; it answers only its photos after the line, but
+  if a place before the `/clear` delays it, that answer can come before the
+  `/clear` runs.
 - Recheck after waiting: code that read state before the lock compares
   `clear_epoch` afterwards (reactions, `accepted_epoch`), rechecks
   `is_processed`, or asks whether a reset retired its input (an edit restart). A takeover (rules 1 to 7 under
@@ -1439,9 +1518,18 @@ Invariants:
   message it judged (`decided_on`, an album's caption-bearing item), every item
   it judged (`decided_ids`), the `clear_epoch` of the history it actually read
   (`decided_epoch`; for a takeover, collected by `SectorContext.history_reads`,
-  -1 if it read both sides of a `/clear`) and how many edits those items had
-  (`decided_edits`). An answer that was asked for, owed to a mention, or passed
-  along records none. `edit_counts` counts every changed edit by message ID
+  -1 if it read both sides of a `/clear`), how many edits those items had
+  (`decided_edits`) and the topic's settings version (`decided_settings`), all
+  read before it awaited. `scoped_control` bumps that version
+  (`debounce.settings_changed`) when a control changes what a decision reads
+  (`DECISION_SETTINGS`: autoreply mode, system prompt), under the lock; a
+  decision made before that, for a message sent after the control, no longer
+  counts (`_owed`). A takeover decision that declines records the same
+  (`Turn.declined`); `run_agent` decides it again, after `wait_for_earlier`
+  and before the turn queues on the lock, while that is stale
+  (`declined_is_stale`: the epoch, the settings version or the judged edits
+  moved, and something before it is still live to take over). An answer that
+  was asked for, owed to a mention, or passed along records none. `edit_counts` counts every changed edit by message ID
   until the turn answers: one queued before storage, or one applied to a saved
   message (`saved_turns_for_message` finds each registered turn, or turn in a
   registered turn's lineage, that saved it). Ingestion records the epoch it
@@ -1648,15 +1736,30 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_an_edit_waiting_on_an_earlier_edit_keeps_its_place` (and, against a
   wait cycle, `test_an_edit_never_waits_for_a_snapshot_sent_after_it`); what a reset
   forgets, and what it does not:
-  `test_a_settings_control_overtaken_by_a_later_clear_still_runs`,
-  `test_a_content_command_overtaken_by_a_later_clear_is_forgotten`,
+  `test_a_settings_control_before_a_later_clear_runs_before_it`,
+  `test_a_content_command_before_a_later_clear_is_forgotten`,
   `test_a_content_command_before_a_clear_is_cancelled_until_it_sends`,
-  `test_a_poll_vote_overtaken_by_a_later_clear_is_forgotten`,
+  `test_a_poll_vote_before_a_later_clear_is_forgotten`,
   `test_a_delete_event_is_forgotten_by_a_clear_sent_after_it`,
   and in `tests/test_persistence.py`
   `test_queued_clear_keeps_later_message_and_its_reaction` and both cases
   (barrier and safety net) of
   `test_collector_keeps_edits_when_reset_does_not_clear`.
+- Strict arrival order with resets, rule 1 at its choke point, what a
+  forgotten event still does, and decisions checked against what came before
+  them, in the same file: a reset in its place in line,
+  `test_a_control_sent_before_a_clear_runs_before_it_while_waiting_for_an_earlier_turn`,
+  `test_an_event_sent_before_a_clear_is_recorded_before_it_and_forgotten`,
+  `test_input_between_two_queued_resets_is_forgotten_by_the_second`,
+  `test_photos_sent_while_a_reset_is_queued_form_one_album_after_it`, and in
+  `tests/test_persistence.py`
+  `test_clear_sent_during_a_delete_waits_for_it_and_forgets_its_event`; the
+  choke point, `test_history_admits_nothing_produced_for_an_update_older_than_the_last_clear`
+  and `test_a_chat_wide_event_sent_before_a_clear_in_another_topic_stays_out_of_it`;
+  a forgotten chat event's effect,
+  `test_a_chat_event_forgotten_by_a_clear_still_applies_its_effect`;
+  decisions, `test_a_takeover_judged_before_an_earlier_settings_change_is_decided_again`
+  and `test_a_declined_takeover_judged_on_withdrawn_text_is_decided_again`.
 - Other takeover, edit restart and album edit mechanics, in the same file:
   `test_follow_up_answers_about_the_media_its_question_replied_to`,
   `test_edit_restart_answer_covers_what_its_turn_took_over`,
