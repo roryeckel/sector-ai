@@ -42,8 +42,13 @@ async def _send_characterization(update: Update, characterization: str) -> None:
 @resetting_control
 async def characterize_cmd(update: Update, context: SectorContext, *, pending_before_clear) -> None:
     """Replace this conversation's system prompt. Admin-only: it rewrites the bot's behaviour."""
-    if not context.accept_update(update):
+    if context.is_processed(update):
         return
+    # Labels and route now, as for any accepted update. The key is marked only
+    # with the new prompt: a run that changes nothing (cancelled, failed,
+    # refused or without a prompt) leaves none for a later save to commit, so
+    # a redelivery after a restart runs it again.
+    context.observe_update(update)
     system_template_dict = await context.get_system_template_dict()
     template = PromptTemplate(
         template=context.settings.system_prompts.characterizer, input_variables=["input", *system_template_dict.keys()]
@@ -83,6 +88,8 @@ async def characterize_cmd(update: Update, context: SectorContext, *, pending_be
         durable = context.bot_data.get("chat_store") is not None
         if not durable:
             await _send_characterization(update, characterization)
+        # The key commits with the new prompt and the cleared history.
+        context.mark_processed(update)
         context.clear_history(pending_before_clear=pending_before_clear)
         context.chat_system_prompt = characterization
         if durable:

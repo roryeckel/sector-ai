@@ -17,7 +17,7 @@ from langchain_core.messages import AIMessage, BaseMessage, ChatMessage, HumanMe
 from langchain_core.prompts import ChatPromptTemplate, SystemMessagePromptTemplate
 from langchain_ollama.chat_models import ChatOllama
 from langchain_openai import ChatOpenAI
-from telegram import Message
+from telegram import Chat, Message
 from telegram.constants import MessageLimit
 from telegram.error import BadRequest, NetworkError
 from telegram.ext import Application, CallbackContext
@@ -35,6 +35,7 @@ from .chat_metadata import (
     strip_internal_envelope,
     text_value,
     utc_now,
+    utc_timestamp,
 )
 from .debounce import TURNS, Turn, retire_lineage
 from .documents import document_record, document_summary
@@ -80,6 +81,33 @@ MAX_COMPACTION_SPLITS = 3
 # Full artifact sources are not in normal prompts, so token pressure cannot
 # bound their memory use.
 MAX_RETAINED_ARTIFACT_CHARS = 1_000_000
+
+
+#: Per label field, the update that last set it: ``{field: {"at", "sequence"}}``.
+CHAT_LABELS_SEEN = "chat_labels_seen"
+#: The chat labels the snapshot shows, each ordered on its own.
+LABEL_FIELDS = ("title", "type", "username")
+#: Updates without a message that carry a chat and the time Telegram saw it.
+_DATED_EVENTS = ("message_reaction", "message_reaction_count", "my_chat_member", "chat_member", "chat_join_request")
+_EDITS = ("edited_message", "edited_channel_post", "edited_business_message")
+
+
+def _event_time(update) -> str | None:
+    """Telegram's time (seconds) for the event an update reports, or None if it carries none of its own.
+
+    A callback query's message is the keyboard's, sent before the tap; poll
+    answers and poll results have no date; an edit without ``edit_date`` has
+    only its original send time.
+    """
+    if getattr(update, "callback_query", None) is not None:
+        return None
+    message = getattr(update, "effective_message", None)
+    if message is not None:
+        if any(getattr(update, kind, None) is message for kind in _EDITS):
+            return utc_timestamp(getattr(message, "edit_date", None))
+        return utc_timestamp(getattr(message, "date", None))
+    events = (getattr(update, name, None) for name in _DATED_EVENTS)
+    return utc_timestamp(getattr(next((event for event in events if event is not None), None), "date", None))
 
 
 @dataclasses.dataclass
@@ -232,12 +260,64 @@ class SectorContext(CallbackContext):
         self._observe_chat_labels(update)
 
     def _observe_chat_labels(self, update) -> None:
+        # Each label is ordered by Telegram's time for the event of the update
+        # that carried it, then its update ID (time first, as for edit
+        # receipts: Telegram restarts update IDs at a random value after a week
+        # without updates). An update handled after a newer one, because it
+        # waited for a lock or was redelivered after a restart, cannot bring
+        # back a label the newer one replaced; a rename is just another update
+        # in this order. Only the fields an update carries take part, so one
+        # without a username cannot hold back a newer username from another.
+        # An update without a time of its own (a tap, a poll answer or result,
+        # an undated edit) sets nothing: when it is handled says nothing about
+        # when the chat looked like that. The next dated update refreshes them.
+        at = _event_time(update)
+        if at is None:
+            return
         message = getattr(update, "effective_message", None)
         chat = getattr(update, "effective_chat", None) or getattr(message, "chat", None)
-        self.bind_chat(chat)
+        carried = self._carried_labels(chat, message)
+        if not carried:
+            return
+        sequence = getattr(update, "update_id", None)
+        sequence = sequence if type(sequence) is int else -1
+        markers = self._label_markers()
+        metadata = self.chat_data.setdefault("chat_metadata", {})
+        identifier = getattr(chat, "id", None)
+        if type(identifier) is int:
+            metadata["id"] = identifier
+        for field, value in carried.items():
+            marker = markers.get(field)
+            if marker is not None and (at, sequence) < (marker["at"], marker["sequence"]):
+                continue
+            markers[field] = {"at": at, "sequence": sequence}
+            if value is None:
+                metadata.pop(field, None)
+            else:
+                metadata[field] = value
+
+    def _carried_labels(self, chat, message) -> dict:
+        """The label fields an update carries; None means it shows the field is gone."""
+        carried = {field: value for field in LABEL_FIELDS if (value := text_value(getattr(chat, field, None)))}
+        # Telegram sends this chat's whole Chat in an update: no username there
+        # means it has none now. Other objects carry only what they have.
+        if isinstance(chat, Chat) and chat.id == self._chat_id and "username" not in carried:
+            carried["username"] = None
         new_title = text_value(getattr(message, "new_chat_title", None))
         if new_title:
-            self.chat_data.setdefault("chat_metadata", {})["title"] = new_title
+            carried["title"] = new_title
+        return carried
+
+    def _label_markers(self) -> dict:
+        markers = self.chat_data.get(CHAT_LABELS_SEEN)
+        if not isinstance(markers, dict):
+            markers = {}
+        elif "at" in markers:
+            # One marker for the whole chat, as first stored: it ordered every field.
+            seen = {"at": markers.get("at", ""), "sequence": markers.get("sequence", -1)}
+            markers = {field: dict(seen) for field in LABEL_FIELDS}
+        self.chat_data[CHAT_LABELS_SEEN] = markers
+        return markers
 
     def observe_update(self, update) -> None:
         """Publish observed metadata only after a handler accepts this update."""
@@ -247,17 +327,6 @@ class SectorContext(CallbackContext):
             # that /clear removed. An applied correction remains findable in
             # history; an unstored, textless edit changes nothing.
             self.remember_message_route(getattr(getattr(update, "effective_message", None), "message_id", None))
-
-    def bind_chat(self, chat) -> None:
-        """Record observed chat labels, including for updates without a message."""
-        metadata = self.chat_data.setdefault("chat_metadata", {})
-        identifier = getattr(chat, "id", None)
-        if type(identifier) is int:
-            metadata["id"] = identifier
-        for key in ("title", "type", "username"):
-            value = text_value(getattr(chat, key, None))
-            if value:
-                metadata[key] = value
 
     @contextmanager
     def pending_message_routes(self, updates, *, turn=None):
@@ -811,9 +880,13 @@ class SectorContext(CallbackContext):
             del seen[:-512]
         return True
 
+    def mark_processed(self, update) -> bool:
+        """Record only the deduplication key, for a handler that observed the update earlier."""
+        return self._mark_processed_key(self._update_key(update))
+
     def accept_update(self, update) -> bool:
         """Deduplicate known Telegram updates, including ones with uncertain sends."""
-        if not self._mark_processed_key(self._update_key(update)):
+        if not self.mark_processed(update):
             return False
         self.observe_update(update)
         return True

@@ -226,7 +226,10 @@ The next turn sees retained messages, media, summaries, and chat/topic settings.
 Edits, reactions, poll results, and still-valid reply buttons can be the first
 update after restart. Existing compaction, `/clear`, media caps, and button
 expiry still apply. The bot does not replay interrupted actions, resume draft
-streams, or recover album items not yet ingested. A tool call that was running
+streams, or recover album items not yet ingested. A `/characterize` or `/compact`
+that changed nothing (stopped, failed or refused), or a button click still
+waiting behind another answer, runs if Telegram delivers it again after a
+restart; one that took effect is not repeated. A tool call that was running
 during a crash is reported to the model as uncertain, never retried. `/usage`
 and live model overrides remain process-local.
 
@@ -239,7 +242,11 @@ Operating notes:
   they keep stopping each other; that log message means one must be removed.
 - **Failures stop the bot.** If a database write fails, the bot stops rather
   than keep answering with state it could not save, exits with a non-zero
-  status, and reloads the last committed state when it starts again. A policy
+  status, and reloads the last committed state when it starts again. Whether a
+  write failed or another process took over, the update that finds out gets no
+  further Telegram call (no error notice, reply or button answer; a button it
+  already answered stays answered), and every later save or load is refused. A
+  reply another update was already about to send may still go out. A policy
   that restarts on failure brings it back: Compose's `unless-stopped`, Docker's
   `on-failure`, or systemd's `Restart=on-failure` or `always`.
 - **What the database holds.** Everything the bot retains for a conversation:
@@ -263,8 +270,7 @@ Operating notes:
   such as a group's forward of a channel post or a user's join event in another
   group, belongs to those chats and stays. A bot running on that database stops
   at its next write, since its memory still holds the chat, and reloads without
-  it when restarted. Don't run it while a bot is starting for the first time on
-  that database: on PostgreSQL that bot might not be stopped.
+  it when restarted. A bot that starts while it runs waits for it to finish.
 - **Backups.** For SQLite, use `sqlite3 sector-ai.db ".backup backup.db"` (or
   stop the bot) rather than copying a file that is being written. For PostgreSQL,
   use `pg_dump`.
@@ -272,14 +278,11 @@ Operating notes:
   not unload idle chats, and each loaded topic also keeps an encoded copy used to
   detect changes, so memory use is higher than without it. Writes and topic
   loads for one bot run one at a time.
-- **Known limits.** An update that arrives right after a reaction, as the first
-  updates after a restart, can be answered before the reaction is recorded. A
-  command cancelled mid-run, or a button click still waiting behind another
-  answer when the bot stops, is not run again after a restart. A photo that
-  joins an album after `/clear` interrupted it does not start a new turn, even
-  if it mentions the bot. Around a queued `/clear`, a few rare combinations of
-  follow-up messages, album edits that move the caption, and cancelled albums
-  can miss an answer or answer about the wrong caption.
+- **Known limits.** A photo that joins an album after `/clear` interrupted it
+  does not start a new turn, even if it mentions the bot. Around a queued
+  `/clear`, a few rare combinations of follow-up messages, album edits that move
+  the caption, and cancelled albums can miss an answer or answer about the wrong
+  caption.
 
 For schema changes in a checkout, update `src/sector_ai/storage/schema.py`,
 generate and review an `alembic revision --autogenerate -m "..."` against a

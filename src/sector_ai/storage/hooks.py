@@ -3,10 +3,18 @@
 from contextlib import asynccontextmanager, nullcontext
 
 
-async def load_topic(context, topic):
+async def load_topic(context, topic, *, admitted=False):
     store = context.bot_data.get("chat_store")
     if store is not None:
-        await store.load(context, topic)
+        await store.load(context, topic, admitted=admitted)
+
+
+@asynccontextmanager
+async def chat_admission(context):
+    """Keep several loads in one place in the chat's arrival order (pass ``admitted=True`` to them)."""
+    store = context.bot_data.get("chat_store")
+    async with nullcontext() if store is None else store.chat_admission[context._chat_id]:
+        yield
 
 
 async def bind_update(context, update):
