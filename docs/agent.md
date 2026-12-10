@@ -171,9 +171,10 @@ same `(token, index)` while it is in flight are ignored, so a double click
 does not run a follow-up twice. A follow-up spends its button when it records
 the press, so with SQL a click acknowledged but stopped while it waits behind
 another answer runs if Telegram redelivers it after a restart, and a
-redelivery after the press was recorded runs nothing. The click is saved once
-before it is answered, so a process that another one has taken over stops
-without answering it or removing the keyboard. Presses share a per-user, per-chat cooldown
+redelivery after the press was recorded runs nothing. Every tap is saved once
+before anything is answered, so a process that another one has taken over
+answers no tap, not even a duplicate or a button it never saw, and removes no
+keyboard. Presses share a per-user, per-chat cooldown
 (`SECTOR_AI_INTERACTION_COOLDOWN_SEC`, default 2 seconds; 0 disables it).
 Every follow-up action removes the clicked keyboard before running, so one
 button press cannot chain indefinitely. `delete` is allowed only for the user
@@ -245,6 +246,13 @@ copying one cannot leak it mid-message. Text that merely looks like a marker
 Joins/leaves, pins, chat-title changes, and forum-topic create/edit/close/reopen
 service messages are recorded as attributed events. They never start agent turns
 on their own, even with autoreply enabled.
+
+The chat's labels in the snapshot (title, type, username) come from the newest
+update that carried them, ordered like edit receipts: by Telegram's time for the
+update's event (send, edit or reaction time), then by update ID. An update handled
+later, because it waited behind another answer or was redelivered after a
+restart, cannot bring back labels that a newer one replaced; a title change is
+ordered the same way.
 
 Message and channel-post edits are intercepted before command or photo
 dispatch. Live-location updates, which Telegram sends as a stream of edits, are
@@ -1022,7 +1030,9 @@ Persisted: in the topic body, `clear_epoch` (bumped by every `clear_history`),
 `processed_updates` (`("update", id)`, or `("message", id)` without an update ID;
 newest 512) and `message_edits` (message ID → `{at, sequence, digest}`; 512 most
 recently written); in the chat body, `message_routes` (message ID → topic, 2048,
-refreshed on lookup, falling back to loaded histories, then the `addresses` table).
+refreshed on lookup, falling back to loaded histories, then the `addresses` table)
+and `chat_labels_seen` (`{at, sequence}` of the update whose chat labels were
+recorded last; `_observe_chat_labels` ignores labels from an older one).
 
 Invariants:
 
@@ -1044,10 +1054,11 @@ Invariants:
   nothing (cancelled, failed, refused, nothing to compact, no prompt) leaves no
   key, so a redelivery runs it again; one whose effect committed is not repeated,
   even if its reply then failed. A reply-button follow-up marks its state `used`
-  where it records the press, saved in the same commit. Before answering, the
-  callback writes once (`buttons_only`, through the fence) without spending the
-  button, so a fenced process fails before any Telegram call; until the press is
-  recorded its in-memory claim (`InteractionRegistry.begin`) stops a second click.
+  where it records the press, saved in the same commit. Before its first
+  Telegram call, every tap writes once (`buttons_only`, through the fence)
+  without spending the button, so a fenced process makes no Telegram call for
+  any tap; until the press is recorded the in-memory claim
+  (`InteractionRegistry.begin`) stops a second click.
 - A reset has an arrival boundary. `pending_history_reset` snapshots the topic's
   pending inputs and waiting edits with their current receipts (`_clear_inputs`);
   `clear_history` retires exactly those in its own commit (discarded, keys
@@ -1139,7 +1150,9 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_cancelled_characterize_runs_when_redelivered_after_a_restart`,
   `test_cancelled_compact_runs_when_redelivered_after_a_restart`,
   `test_failed_command_whose_reply_is_rejected_runs_when_redelivered`,
-  `test_rename_while_a_command_runs_is_kept` and
+  `test_rename_while_a_command_runs_is_kept`,
+  `test_command_sent_before_a_rename_cannot_restore_the_old_title`,
+  `test_message_sent_before_a_rename_cannot_restore_the_old_title` and
   `test_click_waiting_behind_an_answer_runs_once_when_redelivered_after_a_restart`.
 - Takeovers, edit restarts and album edits: `tests/test_restart_ordering.py`,
   in particular `test_takeover_keeps_engagement_owed_to_input_after_the_clear`,
@@ -1175,7 +1188,8 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_concurrent_topics_and_failed_write`,
   `test_newer_process_fences_out_an_older_writer`,
   `test_takeover_waits_for_an_in_flight_write`, in `tests/test_restart_edges.py`
-  `test_process_taken_over_cannot_acknowledge_a_click`, and in `tests/test_main.py`
+  `test_process_taken_over_cannot_acknowledge_a_click` and
+  `test_process_taken_over_answers_no_tap`, and in `tests/test_main.py`
   `test_main_exits_non_zero_after_the_chat_store_stops_polling`.
 - Tables or migrations: `test_schema_module_matches_migrations`,
   `test_upgrade_from_first_revision_keeps_history`,

@@ -102,10 +102,9 @@ async def handle_chat_event(update, context):
         event = {"event": "topic_closed"}
     elif getattr(message, "forum_topic_reopened", None):
         event = {"event": "topic_reopened"}
+    # accept_update records a new title like any other label, unless a newer update already did.
     if event is None or not context.accept_update(update):
         return
-    if event["event"] == "chat_title_changed":
-        context.chat_data.setdefault("chat_metadata", {})["title"] = event["title"]
     if event["event"].startswith("topic_"):
         topic = context.conversation_data.setdefault("topic_metadata", {})
         if event.get("name"):

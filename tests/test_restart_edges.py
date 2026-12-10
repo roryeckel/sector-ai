@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -181,9 +182,9 @@ async def test_rename_while_a_command_runs_is_kept(boot, make_update, monkeypatc
     """A command observes its update when it starts, not after its model or token-count calls."""
     first = await boot()
     first.settings.admin_user_ids = [99]
-    command = make_update(
-        text="/compact" if name == "compact" else "/characterize be brief", message_id=23, thread_id=7
-    )
+    text = "/compact" if name == "compact" else "/characterize be brief"
+    # Sent before the rename below, as a command still running when it happens is.
+    command = make_update(text=text, message_id=23, thread_id=7, date=datetime.fromtimestamp(1795348900, UTC))
     command.update_id = 601
     command.effective_chat.title = "Old title"
     command.effective_chat.type = "supergroup"
@@ -200,25 +201,96 @@ async def test_rename_while_a_command_runs_is_kept(boot, make_update, monkeypatc
         monkeypatch.setattr(SectorContext, "bind_cache", lambda *args, **kwargs: SimpleNamespace(ainvoke=paused))
     running = asyncio.create_task((compact_cmd if name == "compact" else characterize_cmd)(command, handler(first)))
     await asyncio.wait_for(entered.wait(), 5)
-    renamed = Update.de_json(
+    await handle_chat_event(rename(), handler(first))
+    resume.set()
+    await running
+    assert await saved_title(boot) == "New title"
+
+
+def rename(title="New title"):
+    return Update.de_json(
         {
             "update_id": 602,
             "message": {
                 "message_id": 24,
                 "from": USER,
-                "chat": {**CHAT, "title": "New title"},
+                "chat": {**CHAT, "title": title},
                 "date": 1795348910,
-                "new_chat_title": "New title",
+                "new_chat_title": title,
             },
         },
         None,
     )
-    await handle_chat_event(renamed, handler(first))
-    resume.set()
-    await running
+
+
+async def saved_title(boot):
     fresh = await boot()
     await load_topic(fresh, 0)
-    assert fresh.chat_data["chat_metadata"]["title"] == "New title"
+    return fresh.chat_data["chat_metadata"]["title"]
+
+
+@pytest.mark.parametrize("name", ["compact", "characterize"])
+@pytest.mark.parametrize("scenario", ["queued", "redelivered"])
+async def test_command_sent_before_a_rename_cannot_restore_the_old_title(
+    boot, make_update, monkeypatch, name, scenario
+):
+    """Labels are ordered by the update that saw them, whenever the command runs."""
+    first = await boot()
+    first.settings.admin_user_ids = [99]
+    monkeypatch.setattr(SectorContext, "count_context_tokens", AsyncMock(return_value=100))
+    # Neither run takes effect, so a redelivery runs again: nothing to compact, no prompt.
+    sent = datetime.fromtimestamp(1795348900, UTC)
+    command = make_update(text=f"/{name}", message_id=23, thread_id=7, date=sent)
+    command.update_id = 601
+    command.effective_chat.title = "Old title"
+    command.effective_chat.type = "supergroup"
+    run = compact_cmd if name == "compact" else characterize_cmd
+    if scenario == "queued":
+        await load_topic(first, 7)
+        first.bind_topic(7)
+        async with first.conversation_lock:
+            running = asyncio.create_task(run(command, handler(first)))
+            await until(lambda: registered(first, 23))
+            await handle_chat_event(rename(), handler(first))
+        await running
+    else:
+        await run(command, handler(first))
+        await handle_chat_event(rename(), handler(first))
+        second = await boot()
+        await run(command, handler(second))
+        assert not second.is_processed(command)
+    assert await saved_title(boot) == "New title"
+
+
+async def test_message_sent_before_a_rename_cannot_restore_the_old_title(boot):
+    first = await boot()
+    await run_agent(text_update("Earlier", thread=7, message_id=5, update_id=500), first, engage=False)
+    first.bind_topic(7)
+    old_label = {**CHAT, "title": "Old title"}
+    queued = text_update("Sent before the rename", thread=7, message_id=11, update_id=601, chat=old_label)
+    async with first.conversation_lock:  # Another answer in topic 7 is running.
+        storing = asyncio.create_task(run_agent(queued, handler(first), engage=False))
+        await until(lambda: registered(first, 11))
+        await handle_chat_event(rename(), handler(first))
+    await storing
+    assert await saved_title(boot) == "New title"
+    # A newer update still records the labels it saw.
+    second = await boot()
+    later = Update.de_json(
+        {
+            "update_id": 603,
+            "message": {
+                "message_id": 25,
+                "from": USER,
+                "chat": {**CHAT, "title": "Newest title"},
+                "date": 1795348920,
+                "text": "after",
+            },
+        },
+        None,
+    )
+    await run_agent(later, second, engage=False)
+    assert await saved_title(boot) == "Newest title"
 
 
 @pytest.mark.parametrize("name", ["compact", "characterize"])
@@ -375,6 +447,40 @@ async def test_process_taken_over_cannot_acknowledge_a_click(boot, recording_mes
     assert interaction_registry(current).get(state.token).used
     current.bind_topic(7)
     assert [press["label"] for press in presses(current.chat_message_history)] == ["Tell me more"]
+
+
+async def test_process_taken_over_answers_no_tap(boot, recording_message):
+    """Neither a double tap that finds the first click in flight nor a button the old process never saw is answered."""
+    old = await boot()
+    await bind_update(old, text_update(thread=7))
+    state = interaction_registry(old).add(state_for(thread_id=7, created_at=time.time()))
+    await persist(old)
+    message = callback_message(recording_message, thread_id=7)
+    removed = asyncio.Event()
+
+    async def remove(**kwargs):
+        removed.set()
+
+    message.edit_reply_markup = remove
+    first, double_tap = (callback_update(message, encode_callback(state.token, 0)) for _ in range(2))
+    unknown = callback_update(message, encode_callback("NewerButton1", 0))  # Created by the newer process.
+    for update_id, tap in enumerate((first, double_tap, unknown), 301):
+        tap.update_id = update_id
+    busy = handler(old)
+    busy.bind_topic(7)
+    async with busy.conversation_lock:  # The first click waits behind another answer.
+        clicking = asyncio.create_task(handle_interaction_callback(first, handler(old)))
+        await asyncio.wait_for(removed.wait(), 5)
+        current = await boot()  # A newer process takes over.
+        with pytest.raises(RuntimeError, match="another process"):
+            await handle_interaction_callback(unknown, handler(old))
+        with pytest.raises(RuntimeError, match="restart"):
+            await handle_interaction_callback(double_tap, handler(old))
+    await asyncio.wait_for(clicking, 5)  # Its follow-up fails at the stopped store, already answered.
+    first.callback_query.answer.assert_awaited_once()
+    unknown.callback_query.answer.assert_not_awaited()
+    double_tap.callback_query.answer.assert_not_awaited()
+    assert not interaction_registry(current).get(state.token).used
 
 
 async def test_erase_fences_a_bot_that_starts_for_the_first_time_during_it(

@@ -35,6 +35,7 @@ from .chat_metadata import (
     strip_internal_envelope,
     text_value,
     utc_now,
+    utc_timestamp,
 )
 from .debounce import TURNS, Turn, retire_lineage
 from .documents import document_record, document_summary
@@ -80,6 +81,29 @@ MAX_COMPACTION_SPLITS = 3
 # Full artifact sources are not in normal prompts, so token pressure cannot
 # bound their memory use.
 MAX_RETAINED_ARTIFACT_CHARS = 1_000_000
+
+
+#: When the chat's labels were last recorded: ``{"at", "sequence"}`` of that update.
+CHAT_LABELS_SEEN = "chat_labels_seen"
+#: Updates without a message that carry a chat and the time Telegram saw it.
+_DATED_EVENTS = ("message_reaction", "message_reaction_count", "my_chat_member", "chat_member", "chat_join_request")
+
+
+def _update_order(update) -> tuple[str, int]:
+    """Telegram's time for an update's event (seconds), then its update ID.
+
+    Time comes first, as for edit receipts: Telegram restarts update IDs at a
+    random value after a week without updates.
+    """
+    message = getattr(update, "effective_message", None)
+    if message is not None:
+        edited = getattr(message, "edit_date", None) if is_message_edit(update) else None
+        when = edited or getattr(message, "date", None)
+    else:
+        events = (getattr(update, name, None) for name in _DATED_EVENTS)
+        when = getattr(next((event for event in events if event is not None), None), "date", None)
+    sequence = getattr(update, "update_id", None)
+    return utc_timestamp(when) or "", sequence if type(sequence) is int else -1
 
 
 @dataclasses.dataclass
@@ -232,6 +256,14 @@ class SectorContext(CallbackContext):
         self._observe_chat_labels(update)
 
     def _observe_chat_labels(self, update) -> None:
+        # An update handled after a newer one (it waited for a lock, or was
+        # redelivered after a restart) must not bring back labels the newer one
+        # replaced. A rename is just another update in this order.
+        order = _update_order(update)
+        seen = self.chat_data.get(CHAT_LABELS_SEEN)
+        if isinstance(seen, dict) and order < (seen.get("at", ""), seen.get("sequence", -1)):
+            return
+        self.chat_data[CHAT_LABELS_SEEN] = {"at": order[0], "sequence": order[1]}
         message = getattr(update, "effective_message", None)
         chat = getattr(update, "effective_chat", None) or getattr(message, "chat", None)
         self.bind_chat(chat)
