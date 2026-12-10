@@ -942,6 +942,137 @@ The configuration is validated at startup. Discovery is lazy and serialized per
 server; failed discovery is retried after 60 seconds without disabling chat.
 Successful discovery is cached until restart. Restart after editing the file.
 
+## Update ordering and persistence internals
+
+This section is for contributors. Ordering depends on several structures, each
+commented where it lives; this is the whole protocol, and the tests at the end pin it.
+
+Three locks order the work. `conversation_lock`, an in-process `asyncio.Lock` per
+chat/topic, is taken through `changing()` (which saves on a normal exit) by every
+handler that changes a conversation, and a turn holds it across model and Telegram
+calls. Waiters wake in FIFO order, so lock order is arrival order; the exception
+is `_changing_turn`, where an edit replacement requeues behind a correction
+announced in `turn.edit_updates`. `ChatStore.chat_admission[chat]` is taken only
+by `ChatStore.load`, warm or cold, and keeps one chat's loads in arrival order, so
+a reaction's root-topic load cannot overtake a cold handler before it registers
+its pending route. The bot-wide `ChatStore.lock` wraps every cold load and every
+save, so none overlap in any chat (only `ChatStore.route`, the cold fallback for
+an evicted reaction route, reads outside it). That deliberately trades throughput
+for consistent shared diff baselines (`binding_rows`, chat bodies): one slow write
+delays every chat. No transaction spans a model or Telegram call. `save()` shields
+its write, so a cancelled caller waits for the commit and never releases the
+conversation lock mid-transaction. `save()` snapshots the chat body and bindings
+and creates its write task with no await in between; tasks start in creation
+order and the store lock wakes waiters first-come, first-served, so an older
+chat-body snapshot never commits after a newer one. Any failure or cancellation
+in a write or in load recovery trips `_guard_write`, which stops the application;
+`check()` then refuses all work, since memory is already ahead of the database.
+Every write transaction first locks and checks the bot's `sector_owners` row
+(`_fence`); a store claims that row in `start()` before reading anything, so a
+newer process fences out an older one still running instead of letting the two
+overwrite each other's diff baselines.
+
+Process-local structures, lost on restart:
+
+- `pending_message_routes` (chat-wide, since reactions name no topic): message ID
+  → `PendingMessage(update, topic, turn)` from registration until its handler
+  exits. A reaction waits on `ready`, set when the input is accepted and its route
+  recorded (with `accepted_epoch`), when `/clear` marks it `discarded`, or on exit.
+- `turns`: `Turn`s in arrival order. Until `stored`, `edits` holds each message's
+  newest changed version, `edit_versions` its newest receipt (with text) and
+  `edit_updates` the edit updates to accept with it; on an edit replacement,
+  `edit_updates` holds announced corrections not yet committed.
+- `waiting_edits`: edits waiting outside the lock. `pending_history_resets`: each
+  queued `/clear` or `/characterize` with the message IDs pending at its arrival.
+
+Persisted: in the topic body, `clear_epoch` (bumped by every `clear_history`),
+`processed_updates` (`("update", id)`, or `("message", id)` without an update ID;
+newest 512) and `message_edits` (message ID → `{at, sequence, digest}`; 512 most
+recently written); in the chat body, `message_routes` (message ID → topic, 2048,
+refreshed on lookup, falling back to loaded histories, then the `addresses` table).
+
+Invariants:
+
+- Register before any await. Between `bind_update` and its first wait, a handler
+  makes itself visible: `run_agent` and the album collector `register` a turn and
+  enter `pending_message_routes`, an edit restart registers its replacement, an
+  edit for an unstored replacement joins `turn.edit_updates`, an edit waiting
+  outside the lock joins `waiting_edits`, and `resetting_control` enters
+  `pending_history_reset`.
+- A dedup key commits with its content. After its last download, ingestion picks
+  the newest queued edit, stores the message, accepts it and its album members,
+  runs `accept_queued_edits`, marks the turn stored and persists without awaiting,
+  so keys, receipts and content share one transaction; a cancelled download leaves
+  the input retryable. A queued edit changes only its `Turn`, and `_apply_edit`
+  writes key, receipt and correction after its last await.
+- A reset has an arrival boundary. `pending_history_reset` snapshots the topic's
+  pending inputs and waiting edits with their current receipts (`_clear_inputs`);
+  `clear_history` retires exactly those in its own commit (discarded, keys
+  processed, receipts recorded). It is keyed by message ID, so a retry of a
+  cancelled pre-clear input is covered. An edit of an unstored input under a
+  queued reset (`pending_resets_for`) waits behind it in `_edit_after_resets` and,
+  after a clear, becomes a standalone correction with its own receipt.
+- A reset that does not clear (a redelivered command, cancellation, a
+  `/characterize` that stops early) hands edits back synchronously: its `finally`
+  calls each waiting edit's `on_reset_finished`, even when cancelled. After the
+  last covering reset, unless the edit's task is being cancelled,
+  `collect_if_unstored` queues it on the still-unstored collector without awaiting,
+  because an album flush already ahead in the lock queue must see it before
+  choosing a caption. With no collector left, it is applied as a correction.
+- Recheck after waiting: code that read state before the lock compares
+  `clear_epoch` afterwards (reactions, `accepted_epoch`, `Turn.clear_epoch`) or
+  rechecks `is_processed`.
+
+Edit receipts. `_edit_version` records `at` (`edit_date` as a seconds-resolution
+UTC string), `sequence` (`update_id`) and `digest` (SHA-256 of text or caption and
+attachment identity), compared with the waiting `Turn`'s receipt, else the stored
+one. `_edit_status` returns `ignored` for a processed update, an update older by
+`(at, sequence)`, one with the same `at` and digest and no higher sequence, or a
+textless edit of something never stored; `advance` for the same `at` and digest
+with a higher sequence (accept the key and move the receipt, leave history and
+turns alone); otherwise `changed`. An `advance` still committing for a stored live
+turn is a watermark in `pending_watermarks`, and a `changed` edit ordered at or
+before it waits for it before deciding whether to cancel the answer. Receipts never
+hold the edited text. `at` is compared first, so `update_id` only orders snapshots
+from the same second, and Telegram picking a random `update_id` after a week
+without updates cannot reorder edits. Receipts and processed keys keep 512 per
+topic; once a receipt is evicted, a new snapshot of that older, still-retained
+message is `changed`. `_apply_edit` still refuses one older than the entry's
+`edited_at`, but a same-second reorder, or a redelivery whose key was evicted
+too, is applied again as a correction. That edge is accepted.
+
+Write cost. Saves diff message and address rows against the last `TopicSnapshot`,
+but the topic body is one JSON value and `processed_updates` changes with every
+accepted update, so nearly every save rewrites it whole, with up to 512 keys and
+512 receipts; the chat body, whose routes reorder on lookup, is rewritten whenever
+it changes. This is a known cost; if it matters, move receipts and keys to rows.
+
+When changing this code, run the matching tests in `tests/test_persistence.py`:
+
+- Registration and admission order:
+  `test_cold_and_warm_commands_cannot_pass_each_other`,
+  `test_reaction_to_a_queued_topic_message_survives_restart`.
+- Ingestion, `accept_update` or receipts:
+  `test_queued_edit_is_checkpointed_only_with_its_text`,
+  `test_multiple_queued_edits_commit_with_the_winning_version`,
+  `test_edit_arriving_during_ingestion_commit_is_not_lost`,
+  `test_cancelled_photo_remains_retryable_after_waiting_reaction`.
+- `/clear`, `_clear_inputs` or anything new that holds input outside the lock:
+  `test_queued_clear_keeps_later_message_and_its_reaction`,
+  `test_collecting_album_edit_after_queued_clear_has_its_own_receipt`,
+  `test_retry_of_cancelled_pre_clear_input_cannot_claim_post_clear_edit`,
+  `test_waiting_edit_replacement_respects_clear_order`.
+- Reset exit paths (never await in `on_reset_finished`, `collect_if_unstored` or
+  `_queue_unstored_edit`): `test_collector_keeps_edits_when_reset_does_not_clear`.
+- `_edit_status` or watermarks:
+  `test_edit_during_ingestion_commit_answers_only_the_new_mention`,
+  `test_passive_unchanged_edit_blocks_intervening_snapshot_after_restart_and_clear`.
+- Store errors (never continue after a failed `persist()`):
+  `test_concurrent_topics_and_failed_write`,
+  `test_newer_process_fences_out_an_older_writer`.
+- Tables or migrations: `test_schema_module_matches_migrations`,
+  `test_upgrade_from_first_revision_keeps_history`.
+
 ## Limits and failures
 
 - `SECTOR_AI_AGENT_TOOLS_ENABLED=false` disables autonomous tools, not commands.

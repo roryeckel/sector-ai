@@ -211,24 +211,56 @@ for a local file, or `postgresql://user:password@host/database` for PostgreSQL.
 Create the PostgreSQL database first. Run **`sector-ai-migrate`** before starting
 the bot and again when upgrading it. The installed command runs the packaged
 Alembic migrations using the same URL. Changing the URL selects a database; it
-does not transfer data. Use one polling process per bot token.
+does not transfer data. Of libpq-style URL options, only `sslmode` is translated
+for the asyncpg driver.
 
-With Docker Compose, use `sqlite:////var/lib/sector-ai/sector-ai.db` and run
-`docker compose run --rm --entrypoint sector-ai-migrate sector-ai` before
-`docker compose up -d`. The named volume keeps the SQLite file across container
-replacements. A configured database must be reachable and migrated; the bot does
-not silently switch to memory.
-
-For schema changes in a checkout, update `src/sector_ai/storage/schema.py`,
-generate and review an `alembic revision --autogenerate -m "..."` against a
-migrated development database, and exercise the revision on both backends.
+With Docker Compose, use `sqlite:////var/lib/sector-ai/sector-ai.db`. The compose
+file's one-shot `migrate` service runs `sector-ai-migrate --if-configured` before
+the bot starts, so `docker compose up -d` (or `docker compose pull && docker
+compose up -d` to upgrade) migrates first; with no database URL it does nothing.
+The named volume keeps the SQLite file across container replacements. A
+configured database must be reachable and migrated; the bot does not silently
+switch to memory.
 
 The next turn sees retained messages, media, summaries, and chat/topic settings.
 Edits, reactions, poll results, and still-valid reply buttons can be the first
 update after restart. Existing compaction, `/clear`, media caps, and button
 expiry still apply. The bot does not replay interrupted actions, resume draft
-streams, or recover album items not yet ingested. `/usage` and live model
-overrides remain process-local.
+streams, or recover album items not yet ingested. A tool call that was running
+during a crash is reported to the model as uncertain, never retried. `/usage`
+and live model overrides remain process-local.
+
+Operating notes:
+
+- **One process per bot token.** A newly started process takes over the
+  database, and an older one still running stops at its next write instead of
+  overwriting newer state (its log says another process took over).
+- **Failures stop the bot.** If a database write fails, the bot stops rather
+  than keep answering with state it could not save, and reloads the last
+  committed state when it starts again. Compose restarts it automatically;
+  elsewhere, run it under a supervisor such as systemd.
+- **What the database holds.** Retained message text, edit corrections,
+  summaries, poll questions, and photos that are still attached (base64 JPEG;
+  compaction detaches all but `SECTOR_AI_IMAGE_HISTORY_LIMIT` per topic). Treat
+  the database and its backups accordingly.
+  Nothing is removed when the bot leaves a chat; `/clear` erases a topic while
+  the bot is present. To erase a chat afterwards, stop the bot and delete its
+  rows (`bot_id` and `chat_id`) from `sector_chats`, `sector_topics`,
+  `sector_messages`, and `sector_message_topics`; its poll and button records in
+  `sector_bindings` age out through the normal caps and expiry.
+- **Backups.** For SQLite, use `sqlite3 sector-ai.db ".backup backup.db"` (or
+  stop the bot) rather than copying a file that is being written. For PostgreSQL,
+  use `pg_dump`.
+- **Memory and throughput.** Persistence restores state after a restart; it does
+  not unload idle chats, so memory use is the same as without it. Database
+  operations for one bot run one at a time.
+
+For schema changes in a checkout, update `src/sector_ai/storage/schema.py`,
+generate and review an `alembic revision --autogenerate -m "..."` against a
+migrated development database, and exercise the revision on both backends.
+`tests/test_persistence.py::test_schema_module_matches_migrations` fails if the
+two disagree. See [update ordering and persistence internals](docs/agent.md#update-ordering-and-persistence-internals) before
+changing how handlers, edits, or `/clear` interact with storage.
 
 Ask naturally for a drawing, page, poll, quiz, reaction, sticker, a description of a sticker, a generated file, a spoken reply, or a different set of reply buttons; a tool-capable model can choose the appropriate capability itself. `send_file` delivers generated CSV, TSV, JSON, Markdown or plain-text files as documents: the model provides the complete file content, the filename must use an allowed extension, JSON is validated before sending, and the delivery receipt tells the model the file is already visible so it does not repeat the contents. `send_sticker` re-sends a sticker already seen in the conversation, `generate_sticker` creates a static sticker through the SVG pipeline, `describe_sticker` describes one on demand, and `offer_actions` chooses the reply buttons described below. `send_voice` speaks text through the separate speech endpoint and delivers it as a voice note (or an audio file when conversion is unavailable); the receipt says the audio is delivered, so the model does not repeat the words. There is no outbound PDF: PDFs need a layout engine, and `generate_html` already produces a printable page. `/svg`, `/html`, `/poll`, `/quiz`, `/topic`, and `/speak` explicitly select the generation capabilities or speak directly, `/stoppoll` closes a poll directly, and all of them work even with autoreply disabled or a model that cannot call tools.
 
