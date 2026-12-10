@@ -42,18 +42,19 @@ async def _send_characterization(update: Update, characterization: str) -> None:
 @resetting_control
 async def characterize_cmd(update: Update, context: SectorContext, *, pending_before_clear) -> None:
     """Replace this conversation's system prompt. Admin-only: it rewrites the bot's behaviour."""
-    # Accepted only with its outcome: a run cancelled while the model works
-    # (or failing) must not leave a processed key for the next save to commit,
-    # or a redelivery after a restart would be skipped.
     if context.is_processed(update):
         return
+    # Labels and route now, as for any accepted update. The key is marked only
+    # with the new prompt: a run that changes nothing (cancelled, failed,
+    # refused or without a prompt) leaves none for a later save to commit, so
+    # a redelivery after a restart runs it again.
+    context.observe_update(update)
     system_template_dict = await context.get_system_template_dict()
     template = PromptTemplate(
         template=context.settings.system_prompts.characterizer, input_variables=["input", *system_template_dict.keys()]
     )
     characterization_prompt = update.message.text.split(maxsplit=1)
     if len(characterization_prompt) <= 1:
-        context.accept_update(update)
         await update.message.reply_text("No prompt provided.")
         return
     characterization_prompt = characterization_prompt[-1]
@@ -70,8 +71,6 @@ async def characterize_cmd(update: Update, context: SectorContext, *, pending_be
     async with typing(update.message):
         message = await context.bind_cache(context.bot_llm, "characterize").ainvoke(messages)
         record_usage(context, "characterize", message)
-        # Every outcome from here is final; a new prompt commits with this key.
-        context.accept_update(update)
         if message_refused(message):
             await update.message.reply_text(message_text(message) or "The model refused the request.")
             return
@@ -89,6 +88,8 @@ async def characterize_cmd(update: Update, context: SectorContext, *, pending_be
         durable = context.bot_data.get("chat_store") is not None
         if not durable:
             await _send_characterization(update, characterization)
+        # The key commits with the new prompt and the cleared history.
+        context.mark_processed(update)
         context.clear_history(pending_before_clear=pending_before_clear)
         context.chat_system_prompt = characterization
         if durable:

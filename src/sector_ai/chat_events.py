@@ -920,12 +920,6 @@ def _record_reaction_counts(context, counts, message_id: int, at: str, source: s
     return True
 
 
-async def _load_route(target, route, message_id, *, admitted=False):
-    await load_topic(target, route, admitted=admitted)
-    # Recheck against loaded state: /clear could have run during the SQL lookup.
-    return target.message_route(message_id)
-
-
 async def handle_message_reaction(update, context):
     """Record reaction updates as context, never as a turn.
 
@@ -971,19 +965,15 @@ async def handle_message_reaction(update, context):
         if route is None and pending is None and store is not None:
             route = await store.route(chat_id, message_id)
         if route is not None and store is not None:
-            route = await _load_route(target, route, message_id, admitted=True)
+            await load_topic(target, route, admitted=True)
+            # Recheck against loaded state: /clear could have run during the SQL lookup.
+            route = target.message_route(message_id)
+    awaited = None
     if route is None and pending is not None:
-        # Its handler loaded that topic and registered ahead of this reaction.
-        # Wait outside the admission: every handler in the chat needs it to load.
-        await pending.ready.wait()
-        target.bind_topic(pending.topic)
-        if target.conversation_data.get("clear_epoch", 0) != pending.accepted_epoch:
-            return
-        route = target.message_route(message_id)
-        if route is None and store is not None:
-            route = await store.route(chat_id, message_id)
-            if route is not None:
-                route = await _load_route(target, route, message_id)
+        # Its handler registered the message, and its loaded topic, before this
+        # reaction arrived. Queue on that topic's lock now, in arrival order,
+        # and record only once the message was accepted there.
+        awaited, route = pending, pending.topic
     if route is None:
         # Guessing would put a forum reaction in the root conversation.
         logger.debug("Ignoring reaction for message %s with no retained route", message_id)
@@ -995,11 +985,19 @@ async def handle_message_reaction(update, context):
     epoch = target.conversation_data.get("clear_epoch", 0)
     sequence = getattr(update, "update_id", None)
     sequence = sequence if type(sequence) is int else -1
-    async with changing(target):
-        # /clear takes this lock and bumps the epoch. A reaction that looked
-        # routable before the wait must not repopulate a conversation cleared
-        # in the meantime. Ordinary trimming or route eviction does not bump it.
-        if target.conversation_data.get("clear_epoch", 0) != epoch:
+
+    def record():
+        current = target.conversation_data.get("clear_epoch", 0)
+        if awaited is not None:
+            if awaited.discarded or awaited.accepted_epoch != current:
+                # Its message was retired by /clear, given up by its handler,
+                # or accepted before a /clear that has run since.
+                logger.debug("Ignoring reaction for message %s that was not kept", message_id)
+                return
+        elif current != epoch:
+            # /clear takes this lock and bumps the epoch. A reaction that looked
+            # routable before the wait must not repopulate a conversation cleared
+            # in the meantime. Ordinary trimming or route eviction does not bump it.
             logger.debug("Ignoring reaction for message %s cleared before it was recorded", message_id)
             return
         if not target.accept_update(update):
@@ -1013,6 +1011,15 @@ async def handle_message_reaction(update, context):
         elif not _record_reaction_counts(target, counts, message_id, at, source, sequence):
             return
         target._enforce_history_cap()
+
+    while True:
+        async with changing(target):
+            if awaited is None or awaited.ready.is_set():
+                record()
+                return
+        # Its handler has not reached this lock yet (an album still collecting,
+        # or an engagement decision made outside the lock): let it in first.
+        await awaited.ready.wait()
 
 
 def membership_state(member):

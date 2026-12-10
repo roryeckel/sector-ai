@@ -811,9 +811,13 @@ class SectorContext(CallbackContext):
             del seen[:-512]
         return True
 
+    def mark_processed(self, update) -> bool:
+        """Record only the deduplication key, for a handler that observed the update earlier."""
+        return self._mark_processed_key(self._update_key(update))
+
     def accept_update(self, update) -> bool:
         """Deduplicate known Telegram updates, including ones with uncertain sends."""
-        if not self._mark_processed_key(self._update_key(update)):
+        if not self.mark_processed(update):
             return False
         self.observe_update(update)
         return True

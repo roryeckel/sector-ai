@@ -8,26 +8,30 @@ from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
+from langchain_core.messages import AIMessage
 from sqlalchemy import event
 from sqlalchemy.util import await_only
+from telegram import Update
+from telegram.error import RetryAfter
 
 import sector_ai.storage.erase as erase_module
 from sector_ai.__main__ import handle_message
-from sector_ai.admin import compact_cmd
+from sector_ai.admin import clear_cmd, compact_cmd
 from sector_ai.agent import run_agent
 from sector_ai.characterize import characterize_cmd
-from sector_ai.chat_events import handle_message_reaction
+from sector_ai.chat_events import handle_chat_event, handle_message_reaction
+from sector_ai.images import handle_photo
 from sector_ai.interactions import encode_callback, handle_interaction_callback, interaction_registry
 from sector_ai.sector_context import MAX_MESSAGE_ROUTES, SectorContext
 from sector_ai.storage.hooks import bind_update, load_topic, persist
 from sector_ai.storage.migrate import engine_for, upgrade
 from sector_ai.storage.store import ChatStore
-from tests.test_additional_events import event_payload, reaction_count_update, text_update
+from tests.test_additional_events import CHAT, USER, event_payload, reaction_count_update, text_update
 from tests.test_interactions import callback_message, callback_update, state_for
-from tests.test_persistence import boot, database_url
+from tests.test_persistence import boot, database_url, topic_photo
 
 # Shared fixtures, injected by name: both backends through ``database_url``.
-FIXTURES = (boot, database_url)
+FIXTURES = (boot, database_url, topic_photo)
 WAITING_FOR_OWNERS = "select count(*) from pg_locks where relation = 'sector_owners'::regclass and not granted"
 
 
@@ -38,6 +42,19 @@ def handler(ctx):
 
 def presses(history):
     return [event_payload(m) for m in history if m.name == "telegram_event" and "button_pressed" in m.content]
+
+
+async def until(condition):
+    async def poll():
+        while not condition():
+            await asyncio.sleep(0.005)
+
+    await asyncio.wait_for(poll(), 5)
+
+
+def registered(ctx, message_id):
+    """A message handler registers its pending route right before it queues on the topic's lock."""
+    return message_id in ctx.chat_data.get("pending_message_routes", {})
 
 
 @pytest.mark.parametrize("route", ["recent", "evicted"])
@@ -63,6 +80,174 @@ async def test_question_right_after_a_cold_reaction_sees_it(boot, make_update, r
     await asyncio.gather(handle_message_reaction(reaction, handler(cold)), handle_message(question, handler(cold)))
     assert question.message.shown() == ["Three so far."]
     assert any("message_reaction_counts" in str(m.content) for m in cold.bot_llm.received[-1])
+
+
+async def test_question_after_a_reaction_to_a_queued_message_sees_it(boot, make_update):
+    """A reaction to a message still queued on its topic's lock queues right behind it, ahead of a later question."""
+    first = await boot()
+    await run_agent(text_update("Earlier", thread=7, message_id=5, update_id=50), first, engage=False)
+    cold = await boot("Three so far.")
+    cold.settings.agent_tools_enabled = False
+    busy = handler(cold)
+    await bind_update(busy, text_update("Busy", thread=7, message_id=6, update_id=60))
+    proposal = text_update("Proposal", thread=7, message_id=10, update_id=100)
+    reaction = reaction_count_update(message_id=10, reactions=[("👍", 3)])
+    question = make_update(text="@testbot How many reactions so far?", message_id=11, thread_id=7)
+    question.update_id = 951
+    async with busy.conversation_lock:  # Another answer in topic 7 is running.
+        tasks = [
+            asyncio.create_task(run_agent(proposal, handler(cold), engage=False)),
+            asyncio.create_task(handle_message_reaction(reaction, handler(cold))),
+            asyncio.create_task(handle_message(question, handler(cold))),
+        ]
+        await until(lambda: registered(cold, 11))
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+    assert question.message.shown() == ["Three so far."]
+    assert any("message_reaction_counts" in str(m.content) for m in cold.bot_llm.received[-1])
+
+
+@pytest.mark.parametrize("outcome", ["stored", "cleared"])
+async def test_reaction_to_a_collecting_album_is_recorded_only_with_its_photo(boot, topic_photo, make_update, outcome):
+    """The reaction gets the lock before the album's flush queues there: it steps aside until the photo is kept or retired."""
+    ctx = await boot()
+    ctx.settings.album_wait = 0
+    ctx.settings.default_model_vision = True
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    first, second = topic_photo(25, 101, "a", album="g"), topic_photo(26, 102, "b", album="g")
+    await bind_update(ctx, first)
+    ctx.chat_autoreply_mode = False
+    await handle_photo(first, handler(ctx))
+    await handle_photo(second, handler(ctx))
+    waiting = asyncio.Event()
+
+    class Watched(asyncio.Event):
+        async def wait(self):
+            waiting.set()
+            return await super().wait()
+
+    ctx.chat_data["pending_message_routes"][25].ready = Watched()
+    reaction = reaction_count_update(message_id=25, reactions=[("👍", 2)])
+    reacting = asyncio.create_task(handle_message_reaction(reaction, handler(ctx)))
+    await asyncio.wait_for(waiting.wait(), 5)
+    if outcome == "cleared":
+        await clear_cmd(make_update(text="/clear", message_id=27, thread_id=7), handler(ctx))
+    await held.pop()
+    await asyncio.wait_for(reacting, 5)
+    fresh = await boot()
+    await load_topic(fresh, 7)
+    fresh.bind_topic(7)
+    if outcome == "stored":
+        album, observed = fresh.chat_message_history
+        assert album.additional_kwargs["album_message_ids"] == [25, 26]
+        assert event_payload(observed)["total_count"] == 2
+    else:
+        assert not fresh.chat_message_history
+        assert not fresh.is_processed(reaction)
+
+
+async def test_reaction_to_a_running_command_precedes_a_later_question(boot, make_update, monkeypatch):
+    """The command records its message's route when it starts, as any accepted update does."""
+    first = await boot("I read the question.")
+    first.settings.admin_user_ids = [99]
+    first.settings.agent_tools_enabled = False
+    command = make_update(text="/compact", message_id=23, thread_id=7)
+    command.update_id = 601
+    question = make_update(text="@testbot How many reactions?", message_id=24, thread_id=7)
+    question.update_id = 604
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def counting(self):
+        entered.set()
+        await resume.wait()
+        return 500
+
+    monkeypatch.setattr(SectorContext, "count_context_tokens", counting)
+    await load_topic(first, 0)
+    running = asyncio.create_task(compact_cmd(command, handler(first)))
+    await asyncio.wait_for(entered.wait(), 5)
+    reaction = reaction_count_update(update_id=603, message_id=23, reactions=[("👍", 3)])
+    reacting = asyncio.create_task(handle_message_reaction(reaction, handler(first)))
+    asking = asyncio.create_task(handle_message(question, handler(first)))
+    await until(lambda: registered(first, 24))
+    resume.set()
+    await asyncio.wait_for(asyncio.gather(running, reacting, asking), 10)
+    assert question.message.shown() == ["I read the question."]
+    assert any("message_reaction_counts" in str(m.content) for m in first.bot_llm.received[-1])
+
+
+@pytest.mark.parametrize("name", ["compact", "characterize"])
+async def test_rename_while_a_command_runs_is_kept(boot, make_update, monkeypatch, name):
+    """A command observes its update when it starts, not after its model or token-count calls."""
+    first = await boot()
+    first.settings.admin_user_ids = [99]
+    command = make_update(
+        text="/compact" if name == "compact" else "/characterize be brief", message_id=23, thread_id=7
+    )
+    command.update_id = 601
+    command.effective_chat.title = "Old title"
+    command.effective_chat.type = "supergroup"
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def paused(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        return 500 if name == "compact" else AIMessage(content="Be brief.")
+
+    if name == "compact":
+        monkeypatch.setattr(SectorContext, "count_context_tokens", paused)
+    else:
+        monkeypatch.setattr(SectorContext, "bind_cache", lambda *args, **kwargs: SimpleNamespace(ainvoke=paused))
+    running = asyncio.create_task((compact_cmd if name == "compact" else characterize_cmd)(command, handler(first)))
+    await asyncio.wait_for(entered.wait(), 5)
+    renamed = Update.de_json(
+        {
+            "update_id": 602,
+            "message": {
+                "message_id": 24,
+                "from": USER,
+                "chat": {**CHAT, "title": "New title"},
+                "date": 1795348910,
+                "new_chat_title": "New title",
+            },
+        },
+        None,
+    )
+    await handle_chat_event(renamed, handler(first))
+    resume.set()
+    await running
+    fresh = await boot()
+    await load_topic(fresh, 0)
+    assert fresh.chat_data["chat_metadata"]["title"] == "New title"
+
+
+@pytest.mark.parametrize("name", ["compact", "characterize"])
+async def test_failed_command_whose_reply_is_rejected_runs_when_redelivered(boot, make_update, monkeypatch, name):
+    """Only a command's effect marks it processed; a failure or refusal leaves it retryable."""
+    first = await boot()  # The characterizer answers with an empty prompt.
+    first.settings.admin_user_ids = [99]
+    command = make_update(
+        text="/compact" if name == "compact" else "/characterize be brief", message_id=35, thread_id=7
+    )
+    command.update_id = 606
+    with monkeypatch.context() as patch:
+        if name == "compact":
+            patch.setattr(SectorContext, "count_context_tokens", AsyncMock(return_value=500))
+            patch.setattr(SectorContext, "compact", AsyncMock(side_effect=TimeoutError("summarizer timed out")))
+        patch.setattr(command.message, "reply_text", AsyncMock(side_effect=RetryAfter(1)))
+        with pytest.raises(RetryAfter):
+            await (compact_cmd if name == "compact" else characterize_cmd)(command, first)
+    # A later save of the topic would commit a processed key left in memory.
+    await run_agent(text_update("checkpoint", thread=7, message_id=36, update_id=607), first, engage=False)
+    if name == "compact":
+        monkeypatch.setattr(SectorContext, "count_context_tokens", AsyncMock(return_value=300))
+        second = await boot("Older lines.")
+        await compact_cmd(command, second)
+        assert command.message.shown() == ["Not enough history to compact yet."]
+    else:
+        second = await boot("Be brief.")
+        await characterize_cmd(command, second)
+        assert second.chat_system_prompt == "Be brief."
 
 
 async def test_cancelled_characterize_runs_when_redelivered_after_a_restart(boot, make_update, monkeypatch):
@@ -167,6 +352,29 @@ async def test_click_waiting_behind_an_answer_runs_once_when_redelivered_after_a
     fourth.bind_topic(7)
     assert [press["label"] for press in presses(fourth.chat_message_history)] == ["Tell me more"]
     assert interaction_registry(fourth).get(state.token).used
+
+
+async def test_process_taken_over_cannot_acknowledge_a_click(boot, recording_message):
+    """A fenced process fails its first write before answering the click or removing the keyboard."""
+    old = await boot()
+    await bind_update(old, text_update(thread=7))
+    state = interaction_registry(old).add(state_for(thread_id=7, created_at=time.time()))
+    await persist(old)
+    current = await boot("Here is more detail.")  # A newer process takes over.
+    message = callback_message(recording_message, thread_id=7)
+    message.edit_reply_markup = AsyncMock()
+    click = callback_update(message, encode_callback(state.token, 0))
+    click.update_id = 301
+    with pytest.raises(RuntimeError, match="another process"):
+        await handle_interaction_callback(click, handler(old))
+    click.callback_query.answer.assert_not_awaited()
+    message.edit_reply_markup.assert_not_awaited()
+    # The current owner's button still works.
+    await handle_interaction_callback(click, handler(current))
+    message.edit_reply_markup.assert_awaited_once()
+    assert interaction_registry(current).get(state.token).used
+    current.bind_topic(7)
+    assert [press["label"] for press in presses(current.chat_message_history)] == ["Tell me more"]
 
 
 async def test_erase_fences_a_bot_that_starts_for_the_first_time_during_it(

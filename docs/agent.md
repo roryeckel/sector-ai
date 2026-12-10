@@ -171,7 +171,9 @@ same `(token, index)` while it is in flight are ignored, so a double click
 does not run a follow-up twice. A follow-up spends its button when it records
 the press, so with SQL a click acknowledged but stopped while it waits behind
 another answer runs if Telegram redelivers it after a restart, and a
-redelivery after the press was recorded runs nothing. Presses share a per-user, per-chat cooldown
+redelivery after the press was recorded runs nothing. The click is saved once
+before it is answered, so a process that another one has taken over stops
+without answering it or removing the keyboard. Presses share a per-user, per-chat cooldown
 (`SECTOR_AI_INTERACTION_COOLDOWN_SEC`, default 2 seconds; 0 disables it).
 Every follow-up action removes the clicked keyboard before running, so one
 button press cannot chain indefinitely. `delete` is allowed only for the user
@@ -966,8 +968,15 @@ a reaction's root-topic load cannot overtake a cold handler before it registers
 its pending route. A reaction holds it (`hooks.chat_admission`, loads with
 `admitted=True`) across its root load, route lookup and routed load, then queues
 on the routed topic's lock without awaiting, so a handler for that topic that
-arrived after the reaction cannot load and answer first. It waits for a pending
-route outside the admission. The bot-wide `ChatStore.lock` wraps every cold load and every
+arrived after the reaction cannot load and answer first. A reaction to a message
+still pending (registered, not yet accepted) queues the same way on that
+message's topic, which its handler already loaded, and records under the lock
+only if the message was accepted since the last `/clear`. If that handler has not
+reached the lock yet (an album still collecting, or a decision made outside the
+lock), the reaction releases it, waits for the message and queues again; a later
+handler that waits for earlier turns (`wait_for_earlier`) wakes after it, but one
+that does not (with debouncing off) may go first, ahead of that message too.
+Nothing waits on a conversation lock while holding the admission. The bot-wide `ChatStore.lock` wraps every cold load and every
 save, so none overlap in any chat (only `ChatStore.route`, the cold fallback for
 an evicted reaction route, reads outside it). That deliberately trades throughput
 for consistent shared diff baselines (`binding_rows`, chat bodies): one slow write
@@ -997,8 +1006,11 @@ Process-local structures, lost on restart:
 
 - `pending_message_routes` (chat-wide, since reactions name no topic): message ID
   → `PendingMessage(update, topic, turn)` from registration until its handler
-  exits. A reaction waits on `ready`, set when the input is accepted and its route
-  recorded (with `accepted_epoch`), when `/clear` marks it `discarded`, or on exit.
+  exits. `ready` is set when the input is accepted and its route recorded (with
+  `accepted_epoch`), when `/clear` marks it `discarded`, or on exit. A reaction
+  queues on `topic`'s lock and records only if, under it, `ready` is set, the
+  entry is not `discarded` and `accepted_epoch` is the current `clear_epoch`; with
+  `ready` still unset it waits for it outside the lock and queues again.
 - `turns`: `Turn`s in arrival order. Until `stored`, `edits` holds each message's
   newest changed version, `edit_versions` its newest receipt (with text) and
   `edit_updates` the edit updates to accept with it; on an edit replacement,
@@ -1026,11 +1038,16 @@ Invariants:
   so keys, receipts and content share one transaction; a cancelled download leaves
   the input retryable. A queued edit changes only its `Turn`, and `_apply_edit`
   writes key, receipt and correction after its last await. `/characterize` and
-  `/compact` check `is_processed` first and `accept_update` only after their model
-  or token-count awaits, so a cancelled run leaves no key for a later save to
-  commit. A reply-button follow-up marks its state `used` where it records the
-  press, saved in the same commit; until then the callback's in-memory claim
-  (`InteractionRegistry.begin`) stops a second click.
+  `/compact` check `is_processed`, then observe their update at once (chat labels,
+  message route), like any accepted update, but mark its key (`mark_processed`)
+  only where their effect is applied, committed with it. A run that changes
+  nothing (cancelled, failed, refused, nothing to compact, no prompt) leaves no
+  key, so a redelivery runs it again; one whose effect committed is not repeated,
+  even if its reply then failed. A reply-button follow-up marks its state `used`
+  where it records the press, saved in the same commit. Before answering, the
+  callback writes once (`buttons_only`, through the fence) without spending the
+  button, so a fenced process fails before any Telegram call; until the press is
+  recorded its in-memory claim (`InteractionRegistry.begin`) stops a second click.
 - A reset has an arrival boundary. `pending_history_reset` snapshots the topic's
   pending inputs and waiting edits with their current receipts (`_clear_inputs`);
   `clear_history` retires exactly those in its own commit (discarded, keys
@@ -1109,7 +1126,10 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
 - Registration and admission order:
   `test_cold_and_warm_commands_cannot_pass_each_other`,
   `test_reaction_to_a_queued_topic_message_survives_restart`, and in
-  `tests/test_restart_edges.py` `test_question_right_after_a_cold_reaction_sees_it`.
+  `tests/test_restart_edges.py` `test_question_right_after_a_cold_reaction_sees_it`,
+  `test_question_after_a_reaction_to_a_queued_message_sees_it`,
+  `test_reaction_to_a_collecting_album_is_recorded_only_with_its_photo` and
+  `test_reaction_to_a_running_command_precedes_a_later_question`.
 - Ingestion, `accept_update` or receipts:
   `test_queued_edit_is_checkpointed_only_with_its_text`,
   `test_multiple_queued_edits_commit_with_the_winning_version`,
@@ -1117,7 +1137,9 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_cancelled_photo_remains_retryable_after_waiting_reaction`, and in
   `tests/test_restart_edges.py`
   `test_cancelled_characterize_runs_when_redelivered_after_a_restart`,
-  `test_cancelled_compact_runs_when_redelivered_after_a_restart` and
+  `test_cancelled_compact_runs_when_redelivered_after_a_restart`,
+  `test_failed_command_whose_reply_is_rejected_runs_when_redelivered`,
+  `test_rename_while_a_command_runs_is_kept` and
   `test_click_waiting_behind_an_answer_runs_once_when_redelivered_after_a_restart`.
 - Takeovers, edit restarts and album edits: `tests/test_restart_ordering.py`,
   in particular `test_takeover_keeps_engagement_owed_to_input_after_the_clear`,
@@ -1152,7 +1174,8 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
 - Store errors (never continue after a failed `persist()`):
   `test_concurrent_topics_and_failed_write`,
   `test_newer_process_fences_out_an_older_writer`,
-  `test_takeover_waits_for_an_in_flight_write`, and in `tests/test_main.py`
+  `test_takeover_waits_for_an_in_flight_write`, in `tests/test_restart_edges.py`
+  `test_process_taken_over_cannot_acknowledge_a_click`, and in `tests/test_main.py`
   `test_main_exits_non_zero_after_the_chat_store_stops_polling`.
 - Tables or migrations: `test_schema_module_matches_migrations`,
   `test_upgrade_from_first_revision_keeps_history`,

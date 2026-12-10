@@ -227,8 +227,9 @@ Edits, reactions, poll results, and still-valid reply buttons can be the first
 update after restart. Existing compaction, `/clear`, media caps, and button
 expiry still apply. The bot does not replay interrupted actions, resume draft
 streams, or recover album items not yet ingested. A `/characterize` or `/compact`
-stopped before it took effect, or a button click still waiting behind another
-answer, runs if Telegram delivers it again after a restart. A tool call that was running
+that changed nothing (stopped, failed or refused), or a button click still
+waiting behind another answer, runs if Telegram delivers it again after a
+restart; one that took effect is not repeated. A tool call that was running
 during a crash is reported to the model as uncertain, never retried. `/usage`
 and live model overrides remain process-local.
 

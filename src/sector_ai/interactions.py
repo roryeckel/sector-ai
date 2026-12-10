@@ -830,10 +830,14 @@ async def handle_interaction_callback(update, context) -> None:
             await _delete_message(update, context, registry, state)
             return
         context.observe_update(update)
-        # The follow-up spends the button in the commit that records the press.
-        # Until then the in-flight claim stops a second click, and a click
-        # acknowledged but stopped while it waits for the lock stays unspent in
-        # the database, so its redelivery after a restart still runs.
+        # A write before any Telegram side effect: a process another one took
+        # over stops here instead of acknowledging the click and removing the
+        # current owner's keyboard. It does not spend the button: the follow-up
+        # does that in the commit that records the press. Until then the
+        # in-flight claim stops a second click, and a click acknowledged but
+        # stopped while it waits for the lock stays unspent in the database, so
+        # its redelivery after a restart still runs.
+        await persist(context, buttons_only=True)
         await _answer(query)
         await _remove_keyboard(query)
         try:
