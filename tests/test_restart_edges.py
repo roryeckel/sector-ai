@@ -36,7 +36,7 @@ from sector_ai.chat_metadata import utc_timestamp
 from sector_ai.errors import StoreStopped
 from sector_ai.images import handle_photo
 from sector_ai.interactions import encode_callback, handle_interaction_callback, interaction_registry
-from sector_ai.sector_context import MAX_MESSAGE_ROUTES, SectorContext
+from sector_ai.sector_context import LABEL_FIELDS, MAX_MESSAGE_ROUTES, SectorContext
 from sector_ai.storage.hooks import bind_update, load_topic, persist
 from sector_ai.storage.migrate import engine_for, upgrade
 from sector_ai.storage.store import ChatStore
@@ -480,6 +480,9 @@ async def test_a_single_chat_label_marker_from_before_orders_every_field(boot):
     await run_agent(dated(50, "Older", username="older_handle"), second, engage=False)  # …850: before it.
     third, labels = await restarted(boot)
     assert (labels["title"], labels["username"]) == ("Club", "old_handle")
+    # The old marker was migrated, not just honoured: each field now carries its own copy.
+    seed = {"at": "2026-11-22T12:01:40Z", "sequence": 100}
+    assert third.chat_data["chat_labels_seen"] == {field: seed for field in LABEL_FIELDS}
     await run_agent(dated(150, "Newer", username="newer_handle"), third, engage=False)  # …950: after it.
     labels = await saved_labels(boot)
     assert (labels["title"], labels["username"]) == ("Newer", "newer_handle")
