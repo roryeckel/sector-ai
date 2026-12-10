@@ -308,6 +308,9 @@ async def _run_turn(
         model_key = context._model_config(context.get_model())
         unsupported = context.bot_data.setdefault("non_tool_models", set())
         answered_extra: set[int] = set()
+        # The stored messages (each album member's kept, edited version) that
+        # are addressed to the bot.
+        addressed: set[int] = set()
         reply_target = None if command else getattr(turn, "reply_target", None)
         needs_post_tool_check = False
         if reply_target is not None:
@@ -395,15 +398,18 @@ async def _run_turn(
                     context.accept_update(member)
                 accept_queued_edits(context, turn, album_updates)
                 if turn is not None:
-                    # Whatever path the takeovers took, a turn that takes this
-                    # one over owes these an answer (debounce.settle_takeover).
                     stored = [_edited_update(member, edits) for member in album_updates] if album_updates else [update]
-                    turn.addressed_ids.update(
+                    addressed.update(
                         item.effective_message.message_id
                         for item in stored
                         if type(getattr(item.effective_message, "message_id", None)) is int
                         and debounce_turns.mentions_bot(item.effective_message, context, username)
                     )
+                    if engage is not False:
+                        # Whatever path the takeovers took, a turn that takes
+                        # this one over owes these an answer (debounce.settle_takeover);
+                        # never for context its caller ruled out answering.
+                        turn.addressed_ids |= addressed
             if turn is None or turn.ingests:
                 # An edit replacement's input was already committed by its
                 # edit handler; it only needs to run the graph on that input.
@@ -438,8 +444,9 @@ async def _run_turn(
             if isinstance(date, datetime) and datetime.now(UTC) - date > timedelta(minutes=2):
                 return False
             # An explicitly addressed bot should not run an LLM just to decide
-            # whether it was addressed. Respect autoreply=off for mentions.
-            if await debounce_turns.addressed_to_bot(update, context):
+            # whether it was addressed. Respect autoreply=off for mentions. Any
+            # caption of an album counts, not only the one it is filed under.
+            if addressed or await debounce_turns.addressed_to_bot(update, context):
                 return True
             return bool(await should_respond(update, context))
 

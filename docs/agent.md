@@ -464,13 +464,16 @@ stalling the chat.
 Album items arrive as separate updates. The first one starts a
 `SECTOR_AI_ALBUM_WAIT` timer that restarts with each new item, and the album is
 answered as one message holding every photo, with the caption-bearing item as
-the reply target. The wait is capped at 10 seconds after the first photo, or at
+the reply target. The album answers without an engagement decision if any of
+its stored items, as edited, mentions the bot or replies to it; otherwise the
+decision judges its caption-bearing item. The wait is capped at 10 seconds after the first photo, or at
 the configured wait if that is longer (up to its 30-second maximum): while the
 album waits, later turns in the chat queue behind it. The album claims its place
 in arrival order when its first photo arrives, so a text sent right after it is
 stored after the album and answers both. A photo that arrives after its album
 was answered is stored as context without starting another turn, in arrival
-order like any other message. A redelivered album item is stored once.
+order like any other message, and a mention in its caption is not answered. A
+redelivered album item is stored once.
 
 Image tokens are estimated as `ceil(w/p) * ceil(h/p) + 4` with
 `p = SECTOR_AI_IMAGE_PATCH_PX`, so compaction triggers on time. The exact
@@ -1026,8 +1029,9 @@ Invariants:
   `clear_epoch` afterwards (reactions, `accepted_epoch`, `Turn.clear_epoch`) or
   rechecks `is_processed`. An ingesting turn that took over others decides that
   takeover outside the lock and records why it engaged: its messages addressed to
-  the bot (`addressed_ids`, recorded when the takeover is judged and again when
-  the turn stores its messages, whatever path its takeover took), the engagement
+  the bot (`addressed_ids`, recorded at a takeover judged "addressed" and when
+  the turn stores its messages, whatever path its takeover took, except for a
+  turn whose caller ruled out answering, such as a context-only straggler), the engagement
   decision judged a message relevant (`decided_on`, with `decided_epoch`: the
   `clear_epoch` of the history that decision actually read, collected by
   `SectorContext.history_reads`; it counts only if both survive the `/clear`, and
@@ -1098,7 +1102,9 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_takeover_through_a_retired_turn_reaches_nothing_from_before_the_clear`,
   `test_album_decision_stands_only_if_the_caption_it_judged_was_kept`,
   `test_album_owes_an_answer_to_a_kept_caption_mention_whatever_its_takeover_judged` and
-  `test_superseded_collecting_album_owes_an_answer_to_a_caption_mention_after_the_clear`.
+  `test_superseded_collecting_album_owes_an_answer_to_a_caption_mention_after_the_clear`,
+  `test_context_only_straggler_cannot_cause_a_reply_after_a_clear` and
+  `test_album_answers_a_mention_on_any_of_its_captions`.
 - `/clear`, `_clear_inputs` or anything new that holds input outside the lock:
   `test_queued_clear_keeps_later_message_and_its_reaction`,
   `test_collecting_album_edit_after_queued_clear_has_its_own_receipt`,
