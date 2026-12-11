@@ -36,6 +36,7 @@ from .chat_metadata import (
     render_prompt_message,
     strip_internal_envelope,
 )
+from .debounce import commit_or_stop
 from .documents import flatten_name_text
 from .errors import UserFacingError
 from .gifs import find_ffmpeg
@@ -627,6 +628,9 @@ async def deliver_output(output: GeneratedOutput, update, context) -> dict:
     # The poll content that actually reached Telegram, for the receipt: the
     # validated model, not the caller's raw dict.
     validated_poll = None
+    # Its first Telegram write: from here the turn is no longer cancelled
+    # (a /clear or a newer message before it stops it here, rule 1).
+    commit_or_stop(context)
     try:
         message = update.effective_message
         as_png_document = kind == "svg" and output.png is not None and not _svg_fits_photo(output.png)
@@ -811,6 +815,7 @@ async def deliver_file(filename: str, mime_type: str, content: str, update, cont
         "characters": len(content),
         "status": "delivery_pending",
     }
+    commit_or_stop(context)
     context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
     try:
         sent = await reply_media(
@@ -1000,6 +1005,7 @@ async def deliver_voice(
     }
     filename = speech_filename(audio_format)
     # From here a timeout may mean Telegram got it; before, nothing was sent.
+    commit_or_stop(context)
     context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
     try:
         if sent_as == "voice":
@@ -1152,6 +1158,7 @@ async def stop_tracked_poll(context, message_id=None, *, defer=False) -> dict:
     }
     # From here a timeout may mean Telegram already closed the poll; before,
     # nothing was changed.
+    commit_or_stop(context)
     context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
     try:
         poll = await context.bot.stop_poll(chat_id=origin["chat_id"], message_id=origin["message_id"])
@@ -1352,6 +1359,7 @@ async def deliver_sticker(
     if source:
         result.update(artifact_source_fields("source", source, context.settings))
     # From here a timeout may mean Telegram got it; before, nothing was sent.
+    commit_or_stop(context)
     context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
     try:
         sent = await reply_media(update.effective_message, "reply_sticker", sticker=sticker, emoji=emoji or None)

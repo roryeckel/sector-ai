@@ -388,6 +388,9 @@ async def _run_turn(
         indicator = contextlib.AsyncExitStack()
         executions = {}
         pending_message = None
+        # Tool requests and results recorded before the turn's first visible
+        # effect: a turn cancelled before it had none, so they are dropped.
+        unsent = []
         model_key = context._model_config(context.get_model())
         unsupported = context.bot_data.setdefault("non_tool_models", set())
         answered_extra: set[int] = set()
@@ -529,10 +532,12 @@ async def _run_turn(
                 return True
             if engage is False:
                 return False
-            if debounce_turns.waited_too_long(update, turn):
+            if debounce_turns.waited_too_long(update, turn, epoch):
                 # The staleness cutoff applies to everything not asked for
                 # explicitly: an answer passed along by a takeover or an edit
                 # restart, and a message to the bot after a /clear (rule 7).
+                # A batch is as fresh as its freshest message: a delayed one
+                # that took a fresh one over never drops it.
                 return False
             if engage is True:
                 return True
@@ -787,6 +792,8 @@ async def _run_turn(
                     placeholder = LazyReply(context, update.effective_message, allow_buttons=placeholder.allow_buttons)
                 context.chat_message_history.append(response)
                 pending_message = response
+                if turn is not None and not turn.committed:
+                    unsent.append(response)
                 await persist(context)
                 return {"pending": response.tool_calls, "iterations": state.get("iterations", 0) + 1}
             if delivered_text and save_ai_message:
@@ -844,9 +851,10 @@ async def _run_turn(
                             raise UserFacingError("This tool is not permitted in this conversation.")
                         # Disable JSON Schema's legacy remote-ref retrieval.
                         validator_for(tool.parameters)(tool.parameters, registry=Registry()).validate(call["args"])
-                        # A tool may have side effects; from here the turn is no
-                        # longer cancelled by a newer message.
-                        debounce_turns.commit_or_stop(context)
+                        # Starting a tool is no visible effect: the tool commits
+                        # the turn right before its first Telegram write, so a
+                        # /clear or a newer message before that still cancels it.
+                        debounce_turns.stop_if_superseded(context)
                         context.conversation_data["active_tool_call_id"] = call["id"]
                         context.conversation_data.pop("side_effect_started", None)
                         started = context.conversation_data.setdefault("started_tool_call_ids", [])
@@ -933,15 +941,16 @@ async def _run_turn(
                 kwargs = {"telegram": {"kind": "tool_result", "at": utc_now()}}
                 if artifact is not None:
                     kwargs[ARTIFACT_SOURCE] = artifact
-                context.append_history_message(
-                    ToolMessage(
-                        name=call["name"],
-                        tool_call_id=call["id"],
-                        content=result_content(result, context.settings),
-                        status="success" if result.get("status") in {"success", "delivered"} else "error",
-                        additional_kwargs=kwargs,
-                    )
+                record = ToolMessage(
+                    name=call["name"],
+                    tool_call_id=call["id"],
+                    content=result_content(result, context.settings),
+                    status="success" if result.get("status") in {"success", "delivered"} else "error",
+                    additional_kwargs=kwargs,
                 )
+                context.append_history_message(record)
+                if turn is not None and not turn.committed:
+                    unsent.append(record)
                 await persist(context)
             # A tool may have staged a poll-closed event; it belongs after the
             # whole batch's tool results, never between a call and its result.
@@ -1036,10 +1045,11 @@ async def _run_turn(
                     and graph_task.cancelled()
                     and not (current is not None and current.cancelling())
                 ):
-                    # Nothing was sent or executed: drop the unanswered tool
-                    # request instead of recording interrupted results.
-                    if pending_message is not None:
-                        _discard_pending(context, pending_message)
+                    # Nothing was sent: drop its tool requests and results
+                    # (a tool still generating, or one without a visible
+                    # effect) instead of recording interrupted results.
+                    if unsent or pending_message is not None:
+                        _discard_pending(context, [*unsent, pending_message])
                     logger.info("Turn for message(s) %s was superseded before replying", sorted(turn.message_ids))
                     return
                 raise
@@ -1052,8 +1062,8 @@ async def _run_turn(
             # A timed-out/cancelled batch must still have a result per call.
             if turn is not None and turn.superseded and not turn.committed:
                 # It failed while being replaced; the newer turn answers instead.
-                if pending_message is not None:
-                    _discard_pending(context, pending_message)
+                if unsent or pending_message is not None:
+                    _discard_pending(context, [*unsent, pending_message])
                 logger.info("Superseded turn ended with an error: %s", error)
                 return
             if pending_message is not None:
@@ -1224,7 +1234,8 @@ async def _load_turn_media(settings, edits, messages, *, album=False):
     for kind in member_kinds:
         if kind in by_kind:
             images.append(next(by_kind[kind]))
-        elif album:
+        elif album and kind not in ("document", "audio"):
+            # A video keeps its slot in a photo album; a file is no picture.
             images.append({"type": "non_image"})
     return images, loaded.get("audio"), loaded.get("document")
 
@@ -1246,13 +1257,14 @@ def _effect_call(effect) -> str | None:
     return effect.get("call_id") if isinstance(effect, dict) else None
 
 
-def _discard_pending(context, message) -> None:
-    """Remove a tool request whose tools never started; it had no effect."""
+def _discard_pending(context, records) -> None:
+    """Remove the tool requests and results of a turn cancelled before any visible effect; they had none."""
     history = context.chat_message_history
-    for index, item in enumerate(history):
-        if item is message:
-            del history[index]
-            break
+    for record in records:
+        for index, item in enumerate(history):
+            if item is record:
+                del history[index]
+                break
     for key in (
         "active_tool_call_id",
         "started_tool_call_ids",

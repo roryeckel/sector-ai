@@ -9,6 +9,7 @@ from telegram.constants import ReactionEmoji
 from telegram.error import BadRequest, NetworkError
 
 from .chat_metadata import actor_metadata, message_excerpt, transcript_excerpt
+from .debounce import commit_or_stop
 from .tools import AgentTool
 
 logger = logging.getLogger(__name__)
@@ -159,6 +160,9 @@ async def deliver_reaction(context, message_id: int, emoji: str, target: dict | 
     chat_id = context._chat_id
     if type(chat_id) is not int:
         return {"status": "error", "error": "No Telegram chat is bound to this reaction.", "target": target}
+    # A visible effect: from here the turn is no longer cancelled (a /clear or a
+    # newer message before it stops it here).
+    commit_or_stop(context)
     try:
         try:
             confirmed = await context.bot.set_message_reaction(

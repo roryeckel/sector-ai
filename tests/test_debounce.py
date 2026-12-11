@@ -168,6 +168,40 @@ async def test_a_turn_that_already_acted_is_not_restarted(chat, make_update):
     assert two.message.texts("reply_text") == ["second"]
 
 
+async def test_a_tool_without_a_visible_effect_does_not_commit_the_turn(chat, make_update):
+    """Running a tool is not a visible effect: only its first Telegram write commits the turn (rule 1).
+
+    The answer runs a tool that sends nothing (the SVG font lookup) and is
+    still preparing its next step when the same person writes again: the
+    follow-up takes the answer over, and the tool request and its result,
+    which had no effect, are dropped from history.
+    """
+    gate = asyncio.Event()
+    lookup = AIMessage(
+        content="",
+        tool_calls=[{"name": "search_svg_fonts", "args": {"query": "serif"}, "id": "call-f", "type": "tool_call"}],
+    )
+    model, (first, second, *_) = chat(
+        (lookup, None), (AIMessage(content="stale"), gate), (AIMessage(content="both"), None), context_length=9000
+    )
+    one = make_update(text="draw something", message_id=10)
+    two = make_update(text="in red", message_id=11)
+
+    task = asyncio.create_task(run_agent(one, first, debounce=True))
+    await until(lambda: len(model.received) == 2)  # The tool ran; the next step is preparing.
+    turn = first.conversation_data[debounce.TURNS][0]
+    assert not turn.committed
+    await settle(run_agent(two, second, debounce=True))
+    gate.set()
+    await finish(task)
+
+    assert turn.superseded
+    assert one.message.shown() == [] and two.message.texts("reply_text") == ["both"]
+    history = first.chat_message_history
+    assert not any(getattr(item, "tool_calls", None) for item in history)
+    assert not any(item.type == "tool" for item in history)
+
+
 async def test_first_text_commits_the_turn(make_context):
     context = make_context()
     turn = debounce.Turn(message_ids={1}, sender_id=99)

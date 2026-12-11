@@ -1512,4 +1512,10 @@ async def handle_document(update, context) -> None:
 
         await handle_animation(update, context)
         return
+    from .images import album_group, handle_album_item
+
+    if album_group(update.effective_message):
+        # Files sent together are one message with every caption (rule 6).
+        await handle_album_item(update, context)
+        return
     await run_agent(update, context, documents=[update.effective_message], debounce=True)

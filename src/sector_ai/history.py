@@ -219,11 +219,18 @@ def scoped_control(
         await context.wait_for_resets(update, queues_on_lock=True)
         # A redelivered control changes nothing (it finds its receipt and
         # returns): it keeps its place in line, but no message waits for it
-        # as for a settings control that has not applied yet.
-        pending_change = changes_settings and not context.is_processed(update)
+        # as for a settings control that has not applied yet. So is a second
+        # delivery of one still queued (no receipt yet): it is the same update.
+        pending_change = (
+            changes_settings and not context.is_processed(update) and not debounce.holds_place(context, update)
+        )
         place = debounce.register_place(update, context, answers=False, changes_settings=pending_change)
         async with in_place(context, place, incoming=update, command=not conversation):
-            return await function(update, context, *args, **kwargs)
+            result = await function(update, context, *args, **kwargs)
+        if pending_change:
+            # Applied: what waited for it to combine is checked now, under it.
+            await debounce.retry_put_off(context, place.sequence)
+        return result
 
     return wrapped
 

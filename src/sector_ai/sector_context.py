@@ -1064,7 +1064,8 @@ class SectorContext(CallbackContext):
                     images.extend(photos)
                 elif animation := animation_record(member):
                     images.append(animation)
-                elif album and len(album) > 1:
+                elif album and len(album) > 1 and not (document_record(member) or audio_record(member)):
+                    # A video keeps its slot in a photo album; a file is no picture.
                     images.append({"type": "non_image"})
         if stickers is None:
             derived_sticker = sticker_record(message)
@@ -1458,8 +1459,8 @@ class SectorContext(CallbackContext):
 
     def clear_history(self, *, pending_before_clear=None) -> None:
         """Drop the transcript, its summary, and anything counted from them."""
-        # An album can be collecting, or a turn checking relevance, outside
-        # the lock. Retire only arrivals preceding the clear, in its own commit.
+        # An album can be collecting, or a turn waiting for the lock, outside
+        # it. Retire only arrivals preceding the clear, in its own commit.
         inputs = self._clear_inputs() if pending_before_clear is None else pending_before_clear
         ticket = getattr(inputs, "ticket", None)
         if ticket is not None:

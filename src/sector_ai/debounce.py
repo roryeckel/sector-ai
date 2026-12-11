@@ -36,6 +36,9 @@ SEQUENCE = "turn_sequence"
 #: /characterize that may not): for each, the message IDs pending at its
 #: arrival and the last arrival number before it. Both are before its line.
 CLEAR_LINES = "pending_clear_lines"
+#: Answers started outside any handler (``_redo``) without an application to
+#: own them: kept referenced until they finish.
+_BACKGROUND: set = set()
 
 
 def arrival_number(update, context) -> int:
@@ -199,27 +202,47 @@ class AlbumMessage:
         return getattr(self._primary, name)
 
 
-def waited_too_long(update, turn) -> bool:
-    """Whether the newest message this turn answers has waited past the staleness cutoff.
-
-    It is measured from when the message was sent (an album, judged as one
-    message: its newest item); for an edit restart, from the edit that
-    restarted it, the user's latest word on the batch.
-    """
+def _sent_at(update, turn) -> list:
+    """When the messages ``update`` holds were sent (an album: each item), and the edit an edit restart answers."""
     message = update.effective_message
     items = message.album_messages if isinstance(message, AlbumMessage) else [message]
     moments = [getattr(item, "date", None) for item in items]
     if turn is not None and not turn.ingests and turn.latest_edit is not None:
         moments.append(getattr(turn.latest_edit.effective_message, "edit_date", None))
+    return moments
+
+
+def waited_too_long(update, turn, epoch: int | None = None) -> bool:
+    """Whether the freshest message this turn answers has waited past the staleness cutoff.
+
+    It is measured from when each message was sent (an album, judged as one
+    message: its newest item); for an edit restart, from the edit that
+    restarted it, the user's latest word on the batch. With ``epoch``, under
+    the lock, what the turn took over and no reset retired counts too: a batch
+    is as fresh as its freshest message, so a delayed message that took a
+    fresh one over never makes the fresh one go unanswered (rule 7). Before a
+    takeover, only the message itself counts: one already past the cutoff
+    takes nothing over.
+    """
+    moments = _sent_at(update, turn)
+    if turn is not None and epoch is not None:
+        for item in survivors(turn, epoch):
+            if item.filed_update is not None:
+                moments.extend(_sent_at(item.filed_update, item))
     moments = [moment for moment in moments if isinstance(moment, datetime)]
     return bool(moments) and datetime.now(UTC) - max(moments) > STALE_AFTER
 
 
 def _sender_id(message) -> int | None:
-    identifier = getattr(getattr(message, "from_user", None), "id", None)
+    """Who sent ``message``: the chat it was sent on behalf of (a channel, an anonymous admin's group), else the user.
+
+    Posts on behalf of different channels share one placeholder ``from_user``
+    (Telegram's compatibility user), so the chat comes first.
+    """
+    identifier = getattr(getattr(message, "sender_chat", None), "id", None)
     if type(identifier) is int:
         return identifier
-    identifier = getattr(getattr(message, "sender_chat", None), "id", None)
+    identifier = getattr(getattr(message, "from_user", None), "id", None)
     return identifier if type(identifier) is int else None
 
 
@@ -274,19 +297,19 @@ def record_decision(turn: "Turn", message, epoch: int) -> None:
     turn.decided_edits = batch_edits(turn, turn.decided_ids)
 
 
-def across_pending_settings(context, turn: "Turn", targets: list["Turn"]) -> bool:
-    """Whether a settings control between ``targets`` and ``turn`` has not applied yet.
+def pending_settings_before(context, turn: "Turn") -> bool:
+    """Whether a settings control sent before ``turn`` has not applied yet.
 
-    A takeover across it would read the autoreply mode that control may
-    change, and cancel an answer owed to what was sent before it: ``turn``
-    waits in its place instead, and tries again once the control applied
-    (``Turn.deferred``). A control before every target is not crossed: what it
-    would take over has not saved anything yet, and is settled under the new
-    settings (``settle_takeover``).
+    A takeover is judged under the settings in force at the newer message's
+    place in line (whether a mention counts depends on the autoreply mode).
+    Until every settings control sent before it applied, they are not known,
+    wherever the control is: between the turns it would take over and it
+    (taking them over would also cancel an answer owed under the old
+    settings), or before all of them. The message waits in its place instead
+    (``Turn.deferred``) and is checked once the control applied.
     """
-    first = min(item.sequence for item in targets)
     return any(
-        item.changes_settings and not item.stored and first < item.sequence < turn.sequence
+        item.changes_settings and not item.stored and item.sequence < turn.sequence
         for item in context.conversation_data.get(TURNS, [])
     )
 
@@ -316,10 +339,22 @@ async def take_over_put_off(context, turn: "Turn") -> bool:
     """
     if not turn.deferred or turn.superseded:
         return False
-    targets = live_turns(context, turn)
-    if not targets or across_pending_settings(context, turn, targets):
+    if not live_turns(context, turn) or pending_settings_before(context, turn):
         return False
     return await take_over_again(context, turn)
+
+
+async def retry_put_off(context, after: int) -> None:
+    """A settings control (arrival number ``after``) applied: try the takeovers put off for it again, now.
+
+    Run by the control once its change applied, so a message sent after it
+    combines with what is still unanswered at once, judged under the new
+    settings, not only once everything before it was stored (an answer still
+    preparing would be sent by then).
+    """
+    for item in list(context.conversation_data.get(TURNS, [])):
+        if item.deferred and item.sequence > after:
+            await take_over_put_off(context, item)
 
 
 def try_commit(context) -> bool:
@@ -343,6 +378,18 @@ def commit_or_stop(context) -> None:
         raise Superseded()
 
 
+def stop_if_superseded(context) -> None:
+    """Stop a turn that a newer message or a /clear took over, without committing it.
+
+    Starting a tool is not a visible effect: a tool commits the turn right
+    before its first Telegram write (``commit_or_stop``), so a /clear arriving
+    while it still generates cancels it (rule 1).
+    """
+    turn = getattr(context, "_turn", None)
+    if turn is not None and turn.superseded:
+        raise Superseded()
+
+
 def live_turns(context, before: "Turn") -> list[Turn]:
     """Uncommitted turns that arrived before ``before``: what it may take over (never a command's answer)."""
     return [
@@ -350,6 +397,31 @@ def live_turns(context, before: "Turn") -> list[Turn]:
         for turn in context.conversation_data.get(TURNS, [])
         if turn.sequence < before.sequence and turn.live and not turn.command
     ]
+
+
+def batch_members(context) -> list[Turn]:
+    """The earlier messages of the batch the running turn answers, oldest first.
+
+    What it took over, directly or not, that no reset retired: a decision
+    under the lock judges these with its own message, as one input (rule 3).
+    An edit restart's include the turn it restarted, whose message it answers.
+    """
+    turn = getattr(context, "_turn", None)
+    if turn is None or turn.command:
+        return []
+    epoch = context.conversation_data.get("clear_epoch", 0)
+    return sorted(survivors(turn, epoch), key=lambda item: item.sequence)
+
+
+def holds_place(context, update) -> bool:
+    """Whether a delivery of this update already holds a place among the topic's turns (it is a redelivery in flight)."""
+    identifier = getattr(update, "update_id", None)
+    if identifier is None:
+        return False
+    return any(
+        item.command and getattr(item.filed_update, "update_id", None) == identifier
+        for item in context.conversation_data.get(TURNS, [])
+    )
 
 
 def register_place(update, context, *, answers: bool, changes_settings: bool = False) -> Turn:
@@ -518,6 +590,81 @@ def register(update, context, *, photos=None, restarts: int = 0, edited: bool = 
     return turn
 
 
+def _release_withdrawn(context, turn: Turn, update, epoch: int) -> None:
+    """Undo what only a mention combined, once an edit withdrew the mention (rules 3 and 5).
+
+    A message from another person that does not address the bot combines only
+    by a mention or reply (``_combines``): the same person's messages stay
+    combined. Each other person's message this turn took over gets its own
+    decision again: one still waiting is released (it decides for itself in
+    its place); one whose answer the takeover cancelled, unsent, is answered
+    again from its place by a turn of its own (``_redo``).
+    """
+    sender = _sender_id(update.effective_message)
+    released = [item for item in turn.replaced if sender is None or item.sender_id != sender]
+    if not released:
+        return
+    turn.replaced = [item for item in turn.replaced if item not in released]
+    if not turn.replaced:
+        turn.engaged = None
+    for item in released:
+        if item.task is None and not item.done:
+            item.superseded = False
+        elif not _retired(item, epoch):
+            _redo(context, item)
+    logger.info(
+        "Message %s no longer addresses the bot: released %d message(s) it took over",
+        sorted(turn.message_ids),
+        len(released),
+    )
+
+
+def _redo(context, item: Turn) -> None:
+    """Answer ``item`` again, in its place: a takeover cancelled its answer before it sent anything, and was undone.
+
+    Like an edit restart, the new turn stores nothing (``item`` stored its
+    message) and answers ``item``'s message as saved and edited, with a
+    decision of its own; every later turn waits for it.
+    """
+    from .agent import run_agent
+
+    if item.filed_update is None:
+        return
+    redo = Turn(
+        message_ids=set(item.message_ids),
+        sender_id=item.sender_id,
+        sequence=item.sequence,
+        restarts=item.restarts,
+        ingests=False,
+        ticket=item.ticket,
+        replaced=[item],
+        filed_update=item.filed_update,
+    )
+    redo.reply_target = item.reply_target
+    redo.reply_target_owner = redo if item.replied_itself() else item.reply_target_owner
+    turns = context.conversation_data.setdefault(TURNS, [])
+    later = next((index for index, other in enumerate(turns) if other.sequence > item.sequence), len(turns))
+    turns.insert(later, redo)
+    answering = run_agent(
+        item.filed_update,
+        context,
+        ingest=False,
+        debounce=True,
+        engage=None,
+        edited=True,
+        restarts=item.restarts,
+        turn=redo,
+        topic_bound=True,
+    )
+    create = getattr(context.application, "create_task", None)
+    if create is not None:
+        create(answering, update=item.filed_update)
+    else:
+        task = asyncio.get_running_loop().create_task(answering)
+        _BACKGROUND.add(task)
+        task.add_done_callback(_BACKGROUND.discard)
+
+
 async def take_over(update, context, turn: Turn) -> bool:
     """Supersede older unanswered turns if this message combines with them, for an instant reason (``_combines``).
 
@@ -528,31 +675,37 @@ async def take_over(update, context, turn: Turn) -> bool:
     after that, without awaiting, so nothing it reads changes under it.
     """
     limit = context.settings.debounce_max_restarts
-    if turn.superseded or limit <= 0 or not live_turns(context, turn) or waited_too_long(update, turn):
-        # Taken over while it waited (an album collecting its photos), nothing
-        # to take over, or past the staleness cutoff (below).
+    if turn.superseded or limit <= 0 or not (turn.replaced or live_turns(context, turn)):
+        # Taken over while it waited (an album collecting its photos), or
+        # nothing to take over (nor a takeover of its own to undo).
         return False
+    if pending_settings_before(context, turn):
+        # The settings in force at its place are not known yet: tried again
+        # once they are (``take_over_put_off``), on what is then unanswered.
+        turn.deferred = True
+        return False
+    edits = edits_of(turn, turn.message_ids)
     try:
         addressed = await addressed_to_bot(update, context)
     except Exception as error:
         logger.warning("Debounce combining check failed: %s", error)
         return False
-    if turn.superseded or waited_too_long(update, turn):
+    if turn.superseded or edits_of(turn, turn.message_ids) != edits:
+        # Taken over meanwhile, or edited while it awaited: the check that
+        # edit started (``take_over_again``) reads the edited text.
+        return False
+    epoch = context.conversation_data.get("clear_epoch", 0)
+    if not addressed:
+        _release_withdrawn(context, turn, update, epoch)
+    if pending_settings_before(context, turn):
+        turn.deferred = True
+        return False
+    if waited_too_long(update, turn):
         # Past the staleness cutoff it will not be answered (rule 7): it must
         # not silence an answer still owed to what it would take over.
         return False
     targets = live_turns(context, turn)
-    epoch = context.conversation_data.get("clear_epoch", 0)
-    if not targets:
-        return False
-    combined = _combines(update, targets, addressed)
-    # Not across a settings control that has not applied: tried again once it
-    # has, on what is then still unanswered (``take_over_put_off``). One that
-    # combines with nothing waits for it too: the control may turn a mention
-    # into one that counts.
-    if across_pending_settings(context, turn, combined[1] if combined else targets):
-        turn.deferred = True
-        return False
+    combined = _combines(update, targets, addressed) if targets else None
     if combined is None:
         return False
     reason, targets = combined

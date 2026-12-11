@@ -3,15 +3,18 @@
 import asyncio
 import time
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from telegram import Update
 
 import sector_ai.agent as agent_module
 import sector_ai.autoreply as autoreply_module
+import sector_ai.debounce as debounce_module
 from sector_ai.__main__ import handle_message
 from sector_ai.admin import clear_cmd, system_prompt_cmd, usage_cmd
 from sector_ai.agent import run_agent
+from sector_ai.audio import handle_audio
 from sector_ai.autoreply import autoreply_cmd
 from sector_ai.characterize import characterize_cmd
 from sector_ai.chat import chat_cmd
@@ -24,9 +27,10 @@ from sector_ai.chat_events import (
     observed_event,
 )
 from sector_ai.coding import code_cmd, html_cmd
+from sector_ai.documents import handle_document
 from sector_ai.images import handle_photo
 from sector_ai.interactions import InteractionAction, encode_callback, handle_interaction_callback, interaction_registry
-from sector_ai.poll import stop_poll_cmd
+from sector_ai.poll import poll_cmd, stop_poll_cmd
 from sector_ai.sector_context import RESET_BARRIER, SectorContext
 from sector_ai.storage.hooks import bind_update, load_topic, persist
 from sector_ai.summarize import summarize_cmd
@@ -3395,6 +3399,355 @@ async def test_a_redelivered_settings_control_holds_no_message_back(boot, make_u
 
     assert setting.message.shown() == ["Updated the system prompt."]
     assert (first.message.shown(), second.message.shown()) == ([], ["Answer"])
+
+
+def post(make_update, message_id, text, sender=99, **kwargs):
+    """A message in topic 7 from ``sender``, its update numbered after it."""
+    update = make_update(text=text, message_id=message_id, thread_id=7, **kwargs)
+    update.update_id = 100 + message_id
+    update.effective_message.from_user.id = sender
+    return update
+
+
+async def test_a_clear_cancels_an_answer_whose_tool_is_still_generating(boot, make_update, monkeypatch):
+    """A /clear arriving while a tool is still generating cancels the answer: nothing was sent yet (rule 1).
+
+    /poll is generating its poll (the tool has started, nothing is posted)
+    when a /clear arrives: the poll never goes out. Starting a tool is no
+    visible effect; only the tool's first Telegram write commits the answer.
+    """
+    import sector_ai.capabilities as capabilities_module
+
+    ctx = await boot('{"question":"Pre-clear poll","options":["A","B"]}')
+    sent = post(make_update, 10, "/poll Pre-clear poll")
+    clear = post(make_update, 11, "/clear")
+    await bind_update(ctx, sent)
+    generating, go = asyncio.Event(), asyncio.Event()
+    generate = capabilities_module.generate_output
+
+    async def slow(*args, **kwargs):
+        generating.set()
+        await go.wait()
+        return await generate(*args, **kwargs)
+
+    monkeypatch.setattr(capabilities_module, "generate_output", slow)
+    task = asyncio.create_task(poll_cmd(sent, handler(ctx)))
+    await asyncio.wait_for(generating.wait(), 5)
+    reset = asyncio.create_task(clear_cmd(clear, handler(ctx)))
+    await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+    go.set()
+    await asyncio.wait_for(asyncio.gather(task, reset), 10)
+
+    assert sent.message.calls_to("reply_poll") == []
+    assert clear.message.shown() == [CLEARED]
+
+
+@pytest.mark.parametrize("switch", ["turns-autoreply-off", "turns-autoreply-on"])
+async def test_a_takeover_waits_for_a_settings_control_sent_before_both_messages(
+    boot, make_update, recording_message, monkeypatch, switch
+):
+    """A takeover is judged under the settings in force at the newer message's place (rules 3 and 4).
+
+    /autoreply is queued behind a busy topic, then two members write: the
+    first plainly (or replying to the bot), the second mentioning the bot.
+    The control is before both, so neither combines until it applied. If it
+    turned autoreply off, the mention no longer counts: the reply to the bot
+    is answered on its own, the mention not at all. If it turned autoreply
+    on, the mention counts and combines with the message before it.
+    """
+    ctx = await boot("Answer", "Another answer")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 4
+    control = post(make_update, 8, "/autoreply")
+    await bind_update(ctx, control)
+    if switch == "turns-autoreply-on":
+        ctx.chat_autoreply_mode = False
+        first = post(make_update, 10, "please help with this", sender=333)
+    else:
+        bot = recording_message(text="My previous reply", user_id=ctx.bot.id)
+        bot.message_id = 5
+        first = post(make_update, 10, "explain your answer", reply_to_message=bot)
+    second = post(make_update, 11, "@testbot and this", sender=444 if switch == "turns-autoreply-off" else 99)
+    async with ctx.conversation_lock:  # A busy topic: the control queues.
+        tasks = [asyncio.create_task(autoreply_cmd(control, handler(ctx)))]
+        await until(lambda: queued(ctx, control))
+        for update in (first, second):
+            tasks.append(asyncio.create_task(handle_message(update, handler(ctx))))
+            identifier = update.message.message_id
+            await until(lambda identifier=identifier: turn_for(ctx, identifier) is not None)
+        await settle_loop()
+        assert not turn_for(ctx, 10).superseded  # Not judged under the old setting.
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    if switch == "turns-autoreply-off":
+        assert not ctx.chat_autoreply_mode
+        assert (first.message.shown(), second.message.shown()) == (["Answer"], [])
+    else:
+        assert ctx.chat_autoreply_mode
+        # The mention is owed: one answer, covering both, with no decision.
+        assert (first.message.shown(), second.message.shown()) == ([], ["Answer"])
+
+
+async def test_a_delayed_message_never_drops_the_fresh_one_it_combined_with(boot, make_update, monkeypatch):
+    """A batch is as fresh as its freshest message: a delayed one that combined with a fresh question never drops it (rule 7).
+
+    A fresh question to the bot waits behind a busy topic when the same
+    person's message, delivered 119 seconds late, arrives and combines with
+    it. By the time they run it is past the two-minute cutoff, but the
+    question is not: the batch is answered once.
+    """
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.now_at
+
+    Clock.now_at = Clock.fromtimestamp(datetime.now(UTC).timestamp(), UTC)
+    ctx = await boot("Answer", "Another answer")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 4
+    monkeypatch.setattr(debounce_module, "datetime", Clock)
+    question = post(make_update, 21, "@testbot current question", date=Clock.now_at)
+    late = post(make_update, 10, "delayed update", date=Clock.now_at - timedelta(seconds=119))
+    await bind_update(ctx, question)
+    async with ctx.conversation_lock:
+        tasks = []
+        for update in (question, late):
+            tasks.append(asyncio.create_task(handle_message(update, handler(ctx))))
+            identifier = update.message.message_id
+            await until(lambda identifier=identifier: turn_for(ctx, identifier) is not None)
+        await settle_loop()
+        assert turn_for(ctx, 21).superseded  # Combined: the same person.
+        Clock.now_at += timedelta(seconds=3)  # The delayed one is now past the cutoff.
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert question.message.shown() + late.message.shown() == ["Answer"]
+
+
+@pytest.mark.parametrize("case", ["edited-while-waiting", "edited-during-its-check", "taken-over-while-answering"])
+async def test_an_edit_withdrawing_a_mention_undoes_its_takeover_of_another_persons_message(
+    boot, make_update, monkeypatch, case
+):
+    """An edit that withdraws the mention that combined another person's message undoes the combining (rules 3 and 5).
+
+    Another member's plain message is unanswered when someone mentions the
+    bot, which combines the two; the mention is then edited away before the
+    answer. Without it the two do not combine: the other member's message is
+    decided on its own (answered: it is relevant), and so is the edited one
+    (not answered). Whether the edit arrives while the mention waits for the
+    lock, while its combining check is still running (it then uses the
+    edited text), or after the other message's answer, still unsent, was
+    cancelled by the takeover (it is then answered again, in its place).
+    """
+    ctx = await boot("Answer", "Another answer")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 4
+    other = post(make_update, 10, "please help with this", sender=333)
+    mention = post(make_update, 11, "@testbot and this")
+    edit = edit_of(make_update, 11, 112, "unrelated chatter")
+    await bind_update(ctx, other)
+    seen = judge(monkeypatch, lambda message_id, history: message_id == 10)
+    tasks = []
+    if case == "taken-over-while-answering":
+        entered, release = hold_first_answer(monkeypatch, keep_lock=True)
+        tasks.append(asyncio.create_task(handle_message(other, handler(ctx))))
+        await asyncio.wait_for(entered.wait(), 5)  # Its answer, preparing.
+        answering = turn_for(ctx, 10)
+        tasks.append(asyncio.create_task(handle_message(mention, handler(ctx))))
+        await until(lambda: answering.superseded)  # Its answer cancelled, unsent.
+        await handle_edited_message(edit, handler(ctx))
+        release.set()
+    else:
+        checking, resume = asyncio.Event(), asyncio.Event()
+        username = SectorContext.get_username
+
+        async def slow_username(self):
+            if case == "edited-during-its-check" and not checking.is_set():
+                checking.set()
+                await resume.wait()
+            return await username(self)
+
+        monkeypatch.setattr(SectorContext, "get_username", slow_username)
+        async with ctx.conversation_lock:  # A busy topic: both wait.
+            for update in (other, mention):
+                tasks.append(asyncio.create_task(handle_message(update, handler(ctx))))
+                identifier = update.message.message_id
+                await until(lambda identifier=identifier: turn_for(ctx, identifier) is not None)
+            waiting = turn_for(ctx, 10)
+            if case == "edited-during-its-check":
+                await asyncio.wait_for(checking.wait(), 5)  # The mention's check awaits the bot's name.
+                await handle_edited_message(edit, handler(ctx))
+                resume.set()
+            else:
+                await until(lambda: waiting.superseded)
+                await handle_edited_message(edit, handler(ctx))
+            await settle_loop()
+            assert not waiting.superseded
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+    await until(lambda: not debounce_module._BACKGROUND)  # The other message answered again, finished.
+
+    assert (other.message.shown(), mention.message.shown() + edit.effective_message.shown()) == (["Answer"], [])
+    assert [entry for entry in seen if entry[0] == 11] == [(11, [10, 11])]  # Decided on its own, as edited.
+
+
+async def test_a_combined_batch_is_decided_as_one_message(boot, make_update):
+    """The decision on a combined batch judges every message of it, not only the newest (rule 3).
+
+    One person asks a question and adds a fragment while the topic is busy;
+    the two combine. With no conversation history in the decision prompt at
+    all, the decision still sees both, as the message it decides about.
+    """
+    ctx = await boot('{"result":false}')
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 4
+    ctx.settings.autoreply_history_messages = 0
+    question = post(make_update, 10, "Which treaty ended the war?")
+    fragment = post(make_update, 11, "in 1648")
+    await bind_update(ctx, question)
+    async with ctx.conversation_lock:
+        tasks = []
+        for update in (question, fragment):
+            tasks.append(asyncio.create_task(handle_message(update, handler(ctx))))
+            identifier = update.message.message_id
+            await until(lambda identifier=identifier: turn_for(ctx, identifier) is not None)
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    (decision,) = ctx.bot_llm.received
+    prompt = [str(item.content) for item in decision]
+    assert any(
+        text.startswith("Incoming message, part of the same batch") and "Which treaty" in text for text in prompt
+    )
+    assert "Latest incoming message of the batch" in prompt[-1] and "in 1648" in prompt[-1]
+
+
+async def test_a_question_and_a_captionless_document_are_decided_together(boot, make_update, make_document):
+    """A captionless document that combines with a question is decided with it, not skipped (rule 3).
+
+    One person asks about a file, then sends the file without a caption. On
+    its own, a captionless document is not something to decide about; as part
+    of the batch, the question is: the model decides, and answers.
+    """
+    ctx = await boot('{"result":true}', "Answer")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 4
+    question = post(make_update, 10, "Can you summarize this file?")
+    document = post(make_update, 11, None, document=make_document())
+    await bind_update(ctx, question)
+    async with ctx.conversation_lock:
+        tasks = [asyncio.create_task(handle_message(question, handler(ctx)))]
+        await until(lambda: turn_for(ctx, 10) is not None)
+        tasks.append(asyncio.create_task(handle_document(document, handler(ctx))))
+        await until(lambda: turn_for(ctx, 11) is not None)
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    decision = ctx.bot_llm.received[0]
+    assert any("Can you summarize this file?" in str(item.content) for item in decision)
+    assert (question.message.shown(), document.message.shown()) == ([], ["Answer"])
+
+
+async def test_posts_on_behalf_of_different_channels_are_different_senders(boot, make_update, monkeypatch):
+    """Posts on behalf of two channels are two senders, though they share Telegram's placeholder user (rule 3).
+
+    Each is decided, and answered, on its own: a plain message from one
+    channel does not combine with the other's.
+    """
+    ctx = await boot("First", "Second")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 4
+    seen = judge(monkeypatch, lambda message_id, history: True)
+    posts = []
+    for number in (10, 11):
+        update = post(make_update, number, f"Question {number}", sender=136817688)
+        update.effective_message.sender_chat = SimpleNamespace(
+            id=-1000000 - number, title=f"Channel {number}", type="channel"
+        )
+        posts.append(update)
+    await bind_update(ctx, posts[0])
+    async with ctx.conversation_lock:
+        tasks = []
+        for update in posts:
+            tasks.append(asyncio.create_task(handle_message(update, handler(ctx))))
+            identifier = update.message.message_id
+            await until(lambda identifier=identifier: turn_for(ctx, identifier) is not None)
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert [item.message.shown() for item in posts] == [["First"], ["Second"]]
+    assert [message_id for message_id, _ in seen] == [10, 11]
+
+
+async def test_a_second_delivery_of_a_queued_settings_control_is_not_another_change(boot, make_update):
+    """A settings control delivered twice while still queued is one pending change, not two.
+
+    /system is queued behind a busy topic and delivered again before it ran.
+    A question and the same person's follow-up wait for it; once it applied,
+    the follow-up combines with the question: one answer. The second delivery
+    keeps its place in line but holds nothing back.
+    """
+    ctx = await boot("Answer", "Spare")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 4
+    ctx.settings.admin_user_ids = [99]
+    setting = post(make_update, 8, "/system Be brief")
+    one = post(make_update, 10, "@testbot question")
+    two = post(make_update, 11, "@testbot following up")
+    await bind_update(ctx, one)
+    async with ctx.conversation_lock:
+        tasks = [asyncio.create_task(system_prompt_cmd(setting, handler(ctx)))]
+        await until(lambda: queued(ctx, setting))
+        tasks.append(asyncio.create_task(handle_message(one, handler(ctx))))
+        await until(lambda: turn_for(ctx, 10) is not None)
+        tasks.append(asyncio.create_task(system_prompt_cmd(setting, handler(ctx))))  # Delivered again.
+        await until(lambda: sum(item.filed_update is setting for item in ctx.conversation_data["turns"]) == 2)
+        tasks.append(asyncio.create_task(handle_message(two, handler(ctx))))
+        await until(lambda: turn_for(ctx, 11) is not None)
+        places = [item for item in ctx.conversation_data["turns"] if item.filed_update is setting]
+        assert [item.changes_settings for item in places] == [True, False]
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert setting.message.shown() == ["Updated the system prompt."]
+    assert (one.message.shown(), two.message.shown()) == ([], ["Answer"])
+
+
+@pytest.mark.parametrize("case", ["documents", "audio-files", "documents-without-a-task-runner"])
+async def test_files_sent_together_are_one_message_with_one_answer(boot, make_update, make_document, make_voice, case):
+    """Documents, or audio files, sent together are one message with every caption, answered once (rule 6).
+
+    They are collected as a photo album is, each file loaded as such, with no
+    picture slots. Without an application to run the album's flush, the first
+    file's handler waits for its album instead.
+    """
+    ctx = await boot("Answer", "Spare")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.album_wait = 0.2 if case == "documents-without-a-task-runner" else 0
+    held = []
+    if case != "documents-without-a-task-runner":
+        ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    if case == "audio-files":
+        handle, key = handle_audio, "audio"
+        files = [
+            {"audio": make_voice(kind="audio", file_unique_id=name, file_name=f"{name}.mp3", mime_type="audio/mpeg")}
+            for name in ("one", "two")
+        ]
+    else:
+        handle, key = handle_document, "documents"
+        files = [{"document": make_document(file_unique_id=name, file_name=f"{name}.txt")} for name in ("one", "two")]
+    first = post(make_update, 10, None, caption="@testbot compare the two", **files[0])
+    second = post(make_update, 11, None, caption="the second file", **files[1])
+    for update in (first, second):
+        update.message.media_group_id = "files"
+    await bind_update(ctx, first)
+    if case == "documents-without-a-task-runner":
+        await asyncio.wait_for(asyncio.gather(handle(first, handler(ctx)), handle(second, handler(ctx))), 10)
+    else:
+        await handle(first, handler(ctx))
+        await handle(second, handler(ctx))
+        await asyncio.wait_for(held.pop(), 10)
+
+    (entry,) = [item for item in ctx.chat_message_history if item.type == "human"]
+    assert entry.additional_kwargs["album_message_ids"] == [10, 11]
+    assert entry.content.endswith("@testbot compare the two\nthe second file")
+    assert len(entry.additional_kwargs[key]) == 2 and "images" not in entry.additional_kwargs
+    assert first.message.shown() + second.message.shown() == ["Answer"]
 
 
 async def test_a_stale_message_never_takes_over_a_fresh_one(boot, make_update, monkeypatch):

@@ -1253,7 +1253,7 @@ def test_discard_pending_removes_the_request_and_its_bookkeeping(make_context):
         active_tool_call_id="c", started_tool_call_ids=["c"], interrupted_delivery={"tool_call_id": "c"}
     )
 
-    _discard_pending(context, pending)
+    _discard_pending(context, [pending])
 
     assert context.chat_message_history == []
     assert "active_tool_call_id" not in context.conversation_data

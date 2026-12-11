@@ -462,9 +462,13 @@ Every update is handled concurrently, so a command, event or poll vote waiting
 on one conversation's lock never stalls other chats. Each turn still holds the
 conversation lock, as do commands, controls and events. A turn is *committed* from
 the moment it starts its first Telegram write (reply text, reaction, poll,
-image, page) or its first tool execution. The flag is set before the request
-goes out. Until then the turn has had no visible effect, so a newer message can
-take it over:
+image, page, file, sticker, voice, a poll closed): a tool commits it right
+before its own first write, not when it starts. The flag is set before the
+request goes out. Until then the turn has had no visible effect, so a newer
+message, or a `/clear` (rule 1), can still cancel it, a tool still generating
+(a poll, a picture) included; the tool requests and results it recorded,
+which had no effect either, are dropped. An answer already sending finishes:
+
 
 - A message arriving while an older turn is uncommitted (running, or waiting
   for the lock) combines with it only for a clear signal, checked at once and
@@ -473,7 +477,9 @@ take it over:
   message), it combines with every unanswered message before it. If it comes
   from the same sender as unanswered messages before it, decided yet or not,
   it combines with those: one person's burst while the bot is busy always
-  gets one answer. Nothing else combines: a message from someone else that
+  gets one answer. The sender is the chat a message was sent on behalf of (a
+  channel, an anonymous admin's group) when there is one, else the user:
+  posts on behalf of two channels are two senders. Nothing else combines: a message from someone else that
   does not address the bot waits (also between a person's burst), and gets
   its own engagement decision once the answer before it is done, under the
   lock, on its latest text and the settings then in force. The model is never
@@ -486,11 +492,21 @@ take it over:
   the bot had already decided to answer: see the settlement below);
   otherwise, as for a burst of plain messages, the combined input is decided
   once, under the lock, with every message of it stored, and that decision
-  counts only while none of them is edited (rule 5).
+  counts only while none of them is edited (rule 5). The decision is given
+  the whole batch as the message it decides about (each earlier message
+  marked as part of it, before any optional history), and a batch can be
+  decided if any message of it can (a captionless document after a question
+  about it is decided with the question).
 - A message waiting for the lock that is edited to mention or reply to the
   bot is checked again at once, on the edited text: if the answer before it
   has sent nothing yet, it takes that over (and anything waiting between), for
-  one combined answer.
+  one combined answer. One edited so that it no longer mentions or replies to
+  the bot undoes what only the mention combined: each other person's message
+  it took over gets its own decision again (one still waiting is released;
+  one whose answer, unsent, the takeover cancelled is answered again, in its
+  place), while the same person's messages stay combined. An edit made while
+  the combining check runs is used by it: the check started on the old text
+  gives way to the one the edit starts.
 - An edit of any message of the batch an uncommitted running turn is answering
   (its own message, or one it took over that no reset retired) cancels that
   turn, applies the edit, and starts a new turn on the conversation as edited,
@@ -616,17 +632,18 @@ take it over:
   at the reset barrier until it finished, and by then everything before it
   is cancelled (`/clear`) or answered (`/characterize`), so nothing before
   the line is left to combine with, from the same person or not.
-- A message never takes over across a settings control (`/autoreply`,
-  `/system`) that has not applied yet: if one was sent after something the
-  message would take over and before the message, the takeover is put off.
-  The message waits in its place; the answer owed before the control is
-  given as it would be without the message, and once the control applied the
-  message is checked again under the new settings (a mention counts only if
-  autoreply is still on), taking over only what is then still unanswered
-  (sent after the control). A control sent before everything the message
-  would take over changes nothing: what it would take over has saved nothing
-  yet, and every owed answer is settled under the new settings. A redelivered
-  control applies nothing, so nothing waits for it.
+- A takeover is judged under the settings in force at the newer message's
+  place in line. While a settings control (`/autoreply`, `/system`) sent
+  before the message has not applied yet, wherever it is (between the
+  messages, or before them all), the message takes nothing over: the takeover
+  is put off. The message waits in its place; an answer owed before the
+  control is given as it would be without the message. As soon as the
+  control applied, the message is checked again under the new settings (a
+  mention counts only if autoreply is on then), taking over what is then
+  still unanswered: with autoreply turned off, a mention combines with
+  nothing; turned on, it combines with the messages before it. A redelivered
+  control applies nothing, so nothing waits for it, nor for a second delivery
+  of one still queued.
 - Bot-wide settings (`/temperature`, the model picker) are not ordered within
   a topic: they apply at once, without the topic's lock, so a message already
   waiting (at the barrier or behind another answer) is answered with them.
@@ -635,7 +652,9 @@ take it over:
   minutes before the turn engages is not answered, whether it would decide or
   an answer was owed to it, by a mention after a `/clear` or by a takeover.
   Commands and button presses are exempt. An album is measured from its newest
-  photo, like the one message it is judged as; an edit restart from the edit.
+  photo, like the one message it is judged as; an edit restart from the edit;
+  a combined batch from its freshest message, so a delayed message that
+  combined with a fresh one never makes the fresh one go unanswered.
   A message already past the cutoff takes nothing over: it will not be
   answered, so the message before it answers for itself (a delayed delivery
   never silences a fresh question).
@@ -699,7 +718,10 @@ Album items arrive as separate updates. The first one starts a
 `SECTOR_AI_ALBUM_WAIT` timer that restarts with each new item, and the album is
 answered as one message holding every photo and every caption (rule 6 under
 [Debouncing](#debouncing)), with the first caption-bearing item as the reply
-target. The album's history entry keeps all captions, in message order, one per
+target. Albums of documents or audio files are collected the same way: one
+message with every file and every caption, one answer (each file loaded as
+such; such an album has no picture slots, while a video in a photo album
+keeps its slot). The album's history entry keeps all captions, in message order, one per
 line; engagement and the model see them all. An entry stored before every
 caption was kept (it holds only the caption-bearing item's caption) is
 upgraded by the first edit of any of its items: that caption stays, the
@@ -1546,8 +1568,11 @@ Invariants:
   (`debounce.leave`, in every handler's `finally`, a reset's place included); a
   watermark when its edit commits or exits (`_apply_bound_edit`'s `finally`).
   A takeover put off for a settings control (`take_over_put_off`) is tried
-  again only while no pending control is crossed, so a check that puts it off
-  again ends the loop. An edit handler that tries a waiting turn's takeover
+  again only while no settings control before it is pending, so a check that
+  puts it off again ends the loop; a control retrying the takeovers put off
+  for it (`retry_put_off`) has left its place and the lock first. A turn
+  answered again after an undone takeover (`_redo`) takes the place of the
+  turn it answers for, which never waits on a later one. An edit handler that tries a waiting turn's takeover
   again (`take_over_again`) holds nothing: it has left its place (the turn
   carries its edit) before it awaits. A control's place stored only after its
   work is done delays nothing it could deadlock with: nothing in a control's
@@ -1592,7 +1617,14 @@ Invariants:
   the staleness cutoff, a pending settings control, the restart cap, the
   reason) without awaiting, so nothing it reads changes under it, and two
   calls for one turn never take the same target twice: the second finds it
-  no longer live. No model call happens outside the lock: the relevance
+  no longer live. If the turn's message was edited while it awaited (its
+  `edit_counts` moved), it gives way: the check the edit started reads the
+  edited text. If the message no longer addresses the bot, it first undoes
+  what only the mention combined (`_release_withdrawn`): every turn it took
+  over from another sender leaves its `replaced`; one still waiting (no
+  graph task yet) is no longer superseded, and one whose answer the takeover
+  cancelled is answered again by a turn of its own in its place (`_redo`, an
+  edit restart in all but name: it stores nothing and decides afresh). No model call happens outside the lock: the relevance
   decision (`should_respond`) runs only in the turn's own engagement node,
   under the lock, on the stored message as edited and the settings then in
   force, and records the message it judged (`record_decision`: `decided_on`,
@@ -1600,25 +1632,39 @@ Invariants:
   every message of what the turn took over that no reset retired, since the
   decision read the combined input; the `clear_epoch`, `decided_epoch`; and
   how many edits those messages had, `decided_edits`, each counted on the
-  turn of the batch that saved it, `batch_edits`). A turn waiting for the lock is tried again by the edit
+  turn of the batch that saved it, `batch_edits`). The decision prompt
+  presents that batch as the input (`engagement.batch_entries`, from
+  `debounce.batch_members`: the stored entries of what the turn took over,
+  each marked, budgeted before the optional recent history and taken out of
+  it), and `autoreply.should_respond` asks the model if any message of the
+  batch has something to judge. A turn waiting for the lock is tried again by the edit
   handler as soon as an edit reaches it (`_queue_unstored_edit`, then
   `take_over_again`, which runs `Turn.retake`: `run_agent`'s takeover, on the
   message as edited now, with the handler's context), since an answer still
   preparing holds the lock and the turn would look again only once it was
   sent. A takeover never happens for a message already past the staleness
-  cutoff (`debounce.waited_too_long`). A settings control's place is marked
+  cutoff (`debounce.waited_too_long`); under the lock the cutoff is measured
+  from the batch's freshest message (`waited_too_long` with the epoch: its
+  survivors' `filed_update`s count). A sender is `sender_chat.id` when there
+  is one, else `from_user.id` (`_sender_id`). A settings control's place is marked
   (`Turn.changes_settings`, set by `history.settings_control`: `/autoreply`,
   `/system`; not for a redelivery, which applies nothing, `is_processed`
-  checked as it registers); `take_over` takes nothing over while one that is
-  not stored yet lies after the first turn it would take over and before the
-  message (`across_pending_settings`), and puts it off (`Turn.deferred`)
-  instead. `take_over_put_off` tries a put-off takeover again once no such
-  control is pending and something before the message is still live: by
-  `run_agent` after `wait_for_earlier`, the control's place stored only once
-  its change applied, by which time every answer before the control has
-  finished. An edit while the control is pending puts it off again; the later
-  check reads the message as edited. An answer that was asked for, owed to a
-  mention, or passed along records no decision. `edit_counts` counts every changed edit by message ID
+  checked as it registers, nor for a second delivery of one still holding a
+  place, `holds_place` by update ID); `take_over` takes nothing over while
+  one that is not stored yet was sent before the message
+  (`pending_settings_before`), and puts it off (`Turn.deferred`) instead.
+  The control tries the takeovers put off for it again as soon as it applied
+  (`retry_put_off`, after `in_place`), and `run_agent` does after
+  `wait_for_earlier` (`take_over_put_off`), once no such control is pending
+  and something before the message is still live. An edit while the control
+  is pending puts it off again; the later check reads the message as edited.
+  An answer that was asked for, owed to a mention, or passed along records no decision.
+  A tool commits its turn right before its first Telegram write
+  (`commit_or_stop`, where it marks `side_effect_started`, and before a
+  reaction); the tool node only refuses to start a tool for a superseded
+  turn (`stop_if_superseded`). The tool requests and results a turn recorded
+  while uncommitted (`unsent` in `_run_turn`) are removed if it is
+  superseded (`_discard_pending`). `edit_counts` counts every changed edit by message ID
   until the turn answers: one queued before storage, or one applied to a saved
   message (`saved_turns_for_message` finds each registered turn, or turn in a
   registered turn's lineage, that saved it). Ingestion records the epoch it
@@ -1773,6 +1819,10 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     exception, combining only on clear signals (no model outside the lock):
     `test_another_senders_message_combines_only_by_addressing_the_bot`,
     `test_a_same_person_burst_while_the_bot_is_busy_gets_one_combined_decision`,
+    `test_a_combined_batch_is_decided_as_one_message`,
+    `test_a_question_and_a_captionless_document_are_decided_together`,
+    `test_posts_on_behalf_of_different_channels_are_different_senders`,
+    `test_an_edit_withdrawing_a_mention_undoes_its_takeover_of_another_persons_message`,
     `test_a_message_edited_to_address_the_bot_while_it_waits_takes_the_earlier_question_over`,
     and in `tests/test_debounce.py` `test_an_irrelevant_message_does_not_restart`,
     `test_a_burst_waiting_for_the_lock_collapses_into_one_answer`,
@@ -1874,6 +1924,15 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_a_redelivered_settings_control_holds_no_message_back`;
   an album entry stored before every caption was kept, upgraded by an edit,
   `test_an_album_stored_before_every_caption_was_kept_keeps_an_edited_caption_in_full`;
+  a settings control before both messages, or delivered twice while queued,
+  `test_a_takeover_waits_for_a_settings_control_sent_before_both_messages`
+  and `test_a_second_delivery_of_a_queued_settings_control_is_not_another_change`;
+  a /clear while a tool still generates, and a tool without a visible effect,
+  `test_a_clear_cancels_an_answer_whose_tool_is_still_generating` and, in
+  `tests/test_debounce.py`, `test_a_tool_without_a_visible_effect_does_not_commit_the_turn`;
+  a batch as fresh as its freshest message,
+  `test_a_delayed_message_never_drops_the_fresh_one_it_combined_with`;
+  an album of documents or audio files, `test_files_sent_together_are_one_message_with_one_answer`;
   the staleness cutoff before a takeover,
   `test_a_stale_message_never_takes_over_a_fresh_one` and
   `test_staleness_cutoff_applies_to_every_answer_not_asked_for`.

@@ -10,6 +10,10 @@ from .history import plain_history
 from .message_text import message_text
 
 LATEST_PREFIX = "Latest incoming message (decide about this):\n"
+#: A combined batch is judged as one input: its earlier messages come first,
+#: each marked as part of it, then the latest.
+BATCH_PREFIX = "Incoming message, part of the same batch as the latest (decide about them together):\n"
+BATCH_LATEST_PREFIX = "Latest incoming message of the batch (decide about the whole batch):\n"
 
 
 def clip_message(message, budget: int, estimate):
@@ -107,10 +111,10 @@ def transcript_trim(message, keep: int):
     return message.model_copy(update={"additional_kwargs": {**message.additional_kwargs, "audio": trimmed}})
 
 
-def latest_message(message, text: str, budget: int, estimate):
+def latest_message(message, text: str, budget: int, estimate, prefix: str = LATEST_PREFIX):
     """Reserve raw incoming text first; sender identity stays optional metadata."""
     body = without_metadata(message)
-    body = body.model_copy(update={"content": LATEST_PREFIX + text})
+    body = body.model_copy(update={"content": prefix + text})
     variants = metadata_variants(message.additional_kwargs.get("telegram")) or [None]
     fallback = body
     # The media markers are rendered after the text was measured, so a long
@@ -191,6 +195,34 @@ def stored_records(context, message) -> tuple[list[dict] | None, list[dict] | No
     return None, None
 
 
+def batch_entries(context, message) -> list:
+    """The stored entries of the earlier messages of the batch the running turn decides about, oldest first.
+
+    A combined batch (a takeover, or an edit restart's) is judged as one input
+    (rule 3): its earlier messages are part of what is decided about, not
+    optional history. ``message``'s own items are left out.
+    """
+    from .debounce import batch_members, judged_ids
+
+    own = set(judged_ids(message))
+    identifiers = {
+        identifier for item in batch_members(context) for identifier in item.message_ids - item.retired_ids
+    } - own
+    if not identifiers:
+        return []
+    entries = []
+    for item in context.chat_message_history:
+        if item.type != "human":
+            continue
+        telegram = item.additional_kwargs.get("telegram") or {}
+        if telegram.get("kind") == "chat_event" or telegram.get("message_id") in own:
+            continue
+        album = set(item.additional_kwargs.get("album_message_ids") or ())
+        if telegram.get("message_id") in identifiers or album & identifiers:
+            entries.append(item)
+    return entries
+
+
 async def engagement_messages(update, context, instructions: str):
     estimate = context._estimate_token_count
     budget = min(context.settings.autoreply_context_tokens, int(await context.get_context_budget() * 0.75))
@@ -209,8 +241,20 @@ async def engagement_messages(update, context, instructions: str):
     incoming = update.effective_message.text or getattr(update.effective_message, "caption", None) or ""
     if not isinstance(incoming, str):
         incoming = ""
-    latest = latest_message(latest, incoming, max(48, remaining // 2), estimate)
+    batch = batch_entries(context, update.effective_message)
+    prefix = BATCH_LATEST_PREFIX if batch else LATEST_PREFIX
+    latest = latest_message(latest, incoming, max(48, remaining // 2), estimate, prefix)
     remaining -= estimate([latest])
+    # The batch's earlier messages are part of what is decided about: kept
+    # whole where they fit, before any optional history, never left out.
+    earlier = []
+    share = max(48, (remaining * 2 // 3) // len(batch)) if batch else 0
+    for entry in batch:
+        rendered = render_prompt_message(entry)
+        item = rendered.model_copy(update={"content": BATCH_PREFIX + message_text(rendered)})
+        item = clip_message(item, share, estimate)
+        earlier.append(item)
+        remaining -= estimate([item])
     summary = []
     if context.context_summary and remaining > 64:
         item = HumanMessage(
@@ -219,7 +263,7 @@ async def engagement_messages(update, context, instructions: str):
         item = clip_message(item, min(remaining // 3, 256), estimate)
         summary.append(item)
         remaining -= estimate([item])
-    history = list(context.chat_message_history)
+    history = [item for item in context.chat_message_history if all(item is not entry for entry in batch)]
     # The graph has already ingested the incoming message. Do not include it a
     # second time, but also support standalone should_respond calls.
     current = context.make_user_message(update.effective_message, audios=audios, documents=documents)
@@ -252,12 +296,12 @@ async def engagement_messages(update, context, instructions: str):
         item = clip_message(render_prompt_message(item), min(remaining, 320), estimate)
         recent.append(item)
         remaining -= estimate([item])
-    result = [*messages, *summary, *reversed(recent), *tail, latest]
+    result = [*messages, *summary, *reversed(recent), *tail, *earlier, latest]
     # Per-message estimates round independently. Account for separators and
     # rounding again over the actual complete prompt before any model call.
     while recent and estimate(result) > budget:
         recent.pop()
-        result = [*messages, *summary, *reversed(recent), *tail, latest]
+        result = [*messages, *summary, *reversed(recent), *tail, *earlier, latest]
     if estimate(result) > budget:
         raise ValueError("The engagement prompt exceeds its context budget.")
     return result

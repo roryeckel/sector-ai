@@ -705,14 +705,33 @@ def remember_ingested_album(context, message):
 
 async def handle_photo(update, context) -> None:
     """Route photos into the agent, collecting an album into a single turn."""
+    from .agent import run_agent
+
+    message = update.effective_message
+    if not album_group(message):
+        await run_agent(update, context, photos=[message], debounce=True)
+        return
+    await handle_album_item(update, context)
+
+
+def album_group(message) -> str | None:
+    """The album (Telegram media group) a message belongs to, if any."""
+    group = getattr(message, "media_group_id", None)
+    return group if isinstance(group, str) and group else None
+
+
+async def handle_album_item(update, context) -> None:
+    """Collect one item of an album into a single turn, whatever its media.
+
+    Photos and videos, documents, or audio files sent together are one message
+    with every caption (rule 6), answered once: each kind is loaded as such
+    (``agent._load_turn_media``).
+    """
     from . import debounce
     from .agent import run_agent
 
     message = update.effective_message
-    group = getattr(message, "media_group_id", None)
-    if not isinstance(group, str) or not group:
-        await run_agent(update, context, photos=[message], debounce=True)
-        return
+    group = album_group(message)
 
     # Hydrate before looking up or creating an album: two cold updates can
     # arrive together while the first is awaiting SQL.
@@ -862,4 +881,10 @@ async def handle_photo(update, context) -> None:
                 flushed.pop(key, None)
                 album_turns.pop(key, None)
 
-    context.application.create_task(flush(), update=update)
+    create = getattr(context.application, "create_task", None)
+    if create is None:
+        # No application to own the flush (a bare context): this handler waits
+        # for its album, while the other items' handlers join it.
+        await flush()
+    else:
+        create(flush(), update=update)
