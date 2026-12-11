@@ -789,7 +789,12 @@ edit of any item restarts an album answer that has not been sent yet; the
 restarted answer is judged on all captions as edited, and replies to the first
 caption-bearing item, which an edit can change. The wait is capped at 10 seconds after the first photo, or at
 the configured wait if that is longer (up to its 30-second maximum): while the
-album waits, later turns in the chat queue behind it. The album claims its place
+album waits, later turns in the chat queue behind it. An item whose caption
+mentions or replies to the bot takes over the unanswered messages before the
+album as it arrives, while the album still collects, as any mention does (the
+staleness cutoff, the restart cap, a pending settings control and resets
+apply as usual): an earlier answer not sent yet is not sent while the album
+waits for its other items. The album claims its place
 in arrival order when its first photo arrives, so a text sent right after it is
 stored after the album and answers both. A photo that arrives after its album
 was answered is stored as context without starting another turn, in arrival
@@ -802,10 +807,16 @@ message with every caption, so a mention it carries, maybe the album's only
 one, is answered with the album); after that, while the album is stored,
 decided or even decided against, the late item is judged as any message (a
 mention in it takes the album's unsent answer over, or is answered on its
-own, once), and that answer is the album's, so a later item is context. The
-album's straggler window, kept across a restart, records whether it was
-answered: after a restart a late mention of an album decided against is
-judged too, and a late item of an answered album stays context. A
+own, once), and that answer is the album's, so a later item is context. A
+late item judged so that waits its turn (behind another, or a settings
+control) checks again where it would answer, under the lock: if another
+answer covered the album meanwhile, it is context. Only an answer that holds
+the album itself counts: an album a `/clear` put before its line is not the
+album sent after it, though Telegram gives both the same group. The album's
+straggler window, kept across a restart, records whether it was answered,
+saved before the answer's first message goes out: after a restart a late
+mention of an album decided against is judged too, and a late item of an
+answered album stays context. A
 `/clear` puts an album answered before it before the line (rule 1), whether
 the `/clear` has run or is still queued (it always clears): a photo of it that
 arrives afterwards is new conversation and starts an album of its own, which
@@ -1837,8 +1848,19 @@ Invariants:
   it has started for is not context. In memory that is `Turn.answered`, set
   as a turn commits on it and on every turn it took over (`try_commit`); an
   album's turn, and a late item run as a message of its own, carry the
-  album's group (`Turn.album_group`), so either one's answer marks the album
-  answered (`_album_answered`: its flushed turn, and its persisted window).
+  album's group (`Turn.album_group`), and a late item its album's own turn
+  (`Turn.album_turn`; none after a restart), so either one's answer marks
+  that album answered (`_album_answered`: by identity, the album's own turn,
+  never the group alone, and its persisted window only while that album
+  still holds the group in `flushed_album_turns`). A turn a `/clear` retired
+  marks nothing (`_retired`): Telegram keeps a group's ID across a `/clear`,
+  and the album sent after it is another one. A window the commit marked is
+  saved before the turn's first Telegram write (`Turn.album_answer_unsaved`;
+  `commit_durably`, used by every commit that precedes a write: replies,
+  notices, error replies, tool deliveries, reactions, a gated command reply;
+  `save_answered_albums` for the failed-turn reply; an external tool's
+  commit, which awaits nothing before the tool starts, leaves the save to the
+  turn's next write, as no write comes before its result).
   The persisted straggler window (`album_expiries[group]`, written as the
   album or a late item of it is stored, `remember_ingested_album`) is
   `{"until": ..., "answered": ...}`; an older entry, a bare number, counts as
@@ -1853,7 +1875,17 @@ Invariants:
   runs as a message of its own, registered with the album's group (`engage`
   left to the decision), which a mention makes take the album's unsent
   answer over, or be answered on its own: its answer is the album's, and a
-  later item is context.
+  later item is context. Judged on arrival, it checks again under the lock,
+  once stored (`run_agent`'s `context_only_once`): if the album was answered
+  meanwhile (by another late item, or an answer that took the album over),
+  and its batch holds nothing but the album's own items, it is context only.
+  An item reaching an album still collecting whose caption addresses the bot
+  tries the album's takeover at once (`_take_over_while_collecting`: on the
+  album as one message so far, without items a queued `/clear` will retire,
+  through `debounce.take_over`, so the staleness cutoff, the restart cap, a
+  pending settings control and the reset rules apply; put off, it is tried
+  again at the flush); an album that took something over so keeps `engaged`
+  at its flush (`run_agent`).
   Otherwise (answered in memory, or a window answered, or a flushed album
   whose turn is not known) it runs as context only, with `context_only_if`:
   under the lock, after any reset queued before it has run or not, it is
@@ -2010,7 +2042,12 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     `test_a_late_album_item_carrying_its_only_mention_is_answered` and
     `test_a_late_album_item_mentioning_the_bot_is_context_only_once_the_album_answered`,
     one answer per album, after a restart too,
-    `test_one_answer_covers_an_album_and_its_late_items`, and in
+    `test_one_answer_covers_an_album_and_its_late_items`,
+    `test_an_albums_answer_is_saved_before_its_first_visible_write`,
+    `test_late_album_items_waiting_their_turn_get_one_answer_between_them`,
+    `test_an_answer_marks_answered_only_the_album_it_answers`, a mention
+    reaching an album still collecting,
+    `test_an_album_mentioning_the_bot_while_it_collects_takes_over_an_unsent_answer`, and in
     `tests/test_images.py` `test_editing_a_later_album_photo_matches_the_album`.
   - Rule 7 (a post-clear message to the bot is answered, within the staleness
     cutoff): `test_follow_up_answers_an_album_addressed_on_a_later_caption_after_a_clear`,

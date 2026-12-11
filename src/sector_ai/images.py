@@ -822,6 +822,7 @@ async def handle_album_item(update, context) -> None:
         album["last"] = loop.time()
         if album["turn"] is not None and type(getattr(message, "message_id", None)) is int:
             album["turn"].message_ids.add(message.message_id)
+        await _take_over_while_collecting(update, context, album)
         return
 
     flushed = context.bot_data.setdefault("flushed_albums", {})
@@ -871,8 +872,31 @@ async def handle_album_item(update, context) -> None:
         late = debounce.register(update, context, photos=[message])
         if late is None:
             return
-        late.album_group = group
-        await run_agent(update, context, photos=[message], debounce=True, topic_bound=True, turn=late)
+        late.album_group, late.album_turn = group, album_turn
+
+        def answered_meanwhile(epoch) -> bool:
+            # Checked under the lock, where it would answer: another item of
+            # the album, or an answer that took the album over, may have
+            # answered it while this one waited (behind a settings control,
+            # the restart cap, or an answer still running). Then this one is
+            # context, as any late item of an answered album, unless its batch
+            # holds more than the album's own items.
+            if album_turn is not None:
+                answered = album_turn.answered
+            else:
+                current = context.conversation_data.get("album_expiries", {}).get(group)
+                answered = current is not None and window_answered(current)
+            return answered and all(item.album_group == group for item in debounce.survivors(late, epoch))
+
+        await run_agent(
+            update,
+            context,
+            photos=[message],
+            debounce=True,
+            topic_bound=True,
+            turn=late,
+            context_only_once=answered_meanwhile,
+        )
         return
     if answered:
         # The album's answer started (it committed); a late photo is context,
@@ -966,6 +990,7 @@ async def handle_album_item(update, context) -> None:
                 flushed.pop(key, None)
                 album_turns.pop(key, None)
 
+    await _take_over_while_collecting(update, context, album)
     create = getattr(context.application, "create_task", None)
     if create is None:
         # No application to own the flush (a bare context): this handler waits
@@ -973,3 +998,38 @@ async def handle_album_item(update, context) -> None:
         await flush()
     else:
         create(flush(), update=update)
+
+
+async def _take_over_while_collecting(update, context, album) -> None:
+    """An item mentioning or replying to the bot reaches an album still collecting: the album's takeover is tried now.
+
+    A mention takes over the unanswered messages before it (rule 3's
+    exception), and an album is one message (rule 6): waiting for the flush
+    would let an earlier answer still unsent go out first. Tried on the album
+    as one message so far (items a queued /clear will retire, or retired, left
+    out), through ``debounce.take_over``: the staleness cutoff, the restart
+    cap, a pending settings control (it is put off, and tried again at the
+    flush) and the reset rules apply as for any message. The flush tries it
+    again, on every item.
+    """
+    from . import debounce
+    from .agent import _album_primary
+
+    turn = album["turn"]
+    if turn is None or not turn.collecting or turn.superseded:
+        return
+    if not await debounce.addressed_to_bot(update, context):
+        return
+    kept = [
+        member
+        for member in sorted(
+            album["updates"], key=lambda item: _int(getattr(item.effective_message, "message_id", None))
+        )
+        if not context.is_processed(member)
+        and not debounce.before_a_queued_clear(context, member.effective_message.message_id)
+    ]
+    if kept and turn.collecting and not turn.superseded:
+        if await debounce.take_over(_album_primary(kept, turn.edits), context, turn):
+            # It answers on the takeover while what made it combine is owed
+            # (``debounce.settle_takeover``), as at its flush.
+            turn.engaged = True

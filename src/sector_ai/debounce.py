@@ -144,6 +144,14 @@ class Turn:
     #: Once an answer covering it starts, the album counts as answered, in
     #: memory and in its persisted straggler window (``_album_answered``).
     album_group: str | None = None
+    #: A late album item's album: that album's own turn (None after a restart,
+    #: when only its persisted window is known). An album is marked answered
+    #: by identity, never by its group alone: Telegram keeps a group's ID
+    #: across a /clear, so an album before the line and one after can share it.
+    album_turn: "Turn | None" = field(default=None, repr=False)
+    #: Its commit marked an album answered that is not saved yet: saved before
+    #: its first Telegram write (``commit_durably``).
+    album_answer_unsaved: bool = False
     #: A newer message took over; this turn only records its message.
     superseded: bool = False
     done: bool = False
@@ -397,31 +405,61 @@ def try_commit(context) -> bool:
     if not turn.committed:
         turn.committed = True
         # Everything it answers is being answered: a late album item of any
-        # of them is context from now on (``images.handle_album_item``).
-        groups = set()
+        # of them is context from now on (``images.handle_album_item``). Only
+        # what it actually answers: a turn a /clear retired is before the line.
+        epoch = context.conversation_data.get("clear_epoch", 0)
         for item in (turn, *_lineage(turn)):
             item.answered = True
-            if item.album_group is not None:
-                groups.add(item.album_group)
-        for group in groups:
-            _album_answered(context, group)
+            if item.album_group is not None and not _retired(item, epoch) and _album_answered(context, item):
+                turn.album_answer_unsaved = True
     return True
 
 
-def _album_answered(context, group: str) -> None:
-    """An answer covering an album started: its flushed turn and its persisted straggler window say so.
+def _album_answered(context, item: Turn) -> bool:
+    """An answer covering ``item``'s album started: that album's own turn, and its straggler window, say so.
 
-    So one answer covers an album: the album's own, or that of a late item of
-    it judged as a message of its own (the album was decided against); a
-    late item after that is context, after a restart too.
+    ``item`` is the album's own turn, or a late item of it judged as a message
+    of its own (``Turn.album_turn``; after a restart, only the window is
+    known). So one answer covers an album: its own, or that of a late item of
+    it; a late item after that is context, after a restart too. The window,
+    kept by group, is marked only while this album still holds its group (no
+    newer album of the group, after a /clear, has been flushed since).
+    Returns whether the window changed, which must then be saved before the
+    first Telegram write (``commit_durably``).
     """
+    album = item.album_turn or item
+    album.answered = True
     chat = getattr(context, "_chat_id", None)
-    album = getattr(context, "bot_data", {}).get("flushed_album_turns", {}).get((chat, group))
-    if album is not None:
-        album.answered = True
-    window = context.conversation_data.get("album_expiries", {}).get(group)
-    if isinstance(window, dict):
+    current = getattr(context, "bot_data", {}).get("flushed_album_turns", {}).get((chat, item.album_group))
+    if current is not None and current is not album:
+        return False
+    window = context.conversation_data.get("album_expiries", {}).get(item.album_group)
+    if isinstance(window, dict) and not window.get("answered"):
         window["answered"] = True
+        return True
+    return False
+
+
+async def commit_durably(context) -> None:
+    """``commit_or_stop``, right before a Telegram write, then save what must outlast a restart first.
+
+    A commit that marked an album answered (``try_commit``) saves that before
+    the write it precedes, so a restart right after the album's first visible
+    answer never lets a late item of it get a second one. Every other commit
+    awaits nothing more.
+    """
+    commit_or_stop(context)
+    await save_answered_albums(context)
+
+
+async def save_answered_albums(context) -> None:
+    """Save a straggler window the running turn's commit marked answered (``Turn.album_answer_unsaved``), if any."""
+    turn = getattr(context, "_turn", None)
+    if turn is not None and turn.album_answer_unsaved:
+        from .storage.hooks import persist
+
+        turn.album_answer_unsaved = False
+        await persist(context)
 
 
 def commit_or_stop(context) -> None:
@@ -542,7 +580,7 @@ class _GatedMessage:
         if name.startswith("reply_") and name != "reply_chat_action" and callable(value):
 
             async def claimed(*args, **kwargs):
-                commit_or_stop(self._context)
+                await commit_durably(self._context)
                 return await value(*args, **kwargs)
 
             return claimed

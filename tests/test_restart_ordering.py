@@ -4532,6 +4532,184 @@ async def test_one_answer_covers_an_album_and_its_late_items(
     assert [message_id for message_id, _ in decisions] == ([] if album == "answered" else [10])
 
 
+async def test_an_albums_answer_is_saved_before_its_first_visible_write(boot, topic_photo, monkeypatch):
+    """An album's answered state is saved before its answer's first write: a restart right after it keeps one answer (rule 6).
+
+    An album mentioning the bot is answered; the bot stops right after the
+    answer's first message went out, before anything else was saved. After
+    the restart the album's straggler window says it was answered, so a late
+    photo of it mentioning the bot is context.
+    """
+    from sector_ai.streaming_handler import LazyReply
+
+    ctx = await boot(*(["Original"] * 6))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.album_wait = 0
+    ctx.settings.debounce_max_restarts = 3
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    original = topic_photo(10, 110, "a", "@testbot look", album="group")
+    await bind_update(ctx, original)
+    await handle_photo(original, handler(ctx))
+    delivered = asyncio.Event()
+    write = LazyReply._write_real
+
+    async def stop_after_the_send(self, *args, **kwargs):
+        result = await write(self, *args, **kwargs)
+        delivered.set()
+        await asyncio.Future()  # The bot stops here.
+        return result
+
+    with monkeypatch.context() as patched:
+        patched.setattr(LazyReply, "_write_real", stop_after_the_send)
+        running = asyncio.create_task(held.pop())
+        await asyncio.wait_for(delivered.wait(), 5)
+        assert original.message.shown()
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+    restarted = await boot(*(["Second"] * 6))
+    late = topic_photo(11, 111, "b", "@testbot another", album="group")
+    await bind_update(restarted, late)
+    assert restarted.conversation_data["album_expiries"]["group"]["answered"] is True
+    await handle_photo(late, handler(restarted))
+
+    assert late.message.shown() == []
+
+
+@pytest.mark.parametrize("waits", ["behind-each-other", "behind-a-settings-control"])
+async def test_late_album_items_waiting_their_turn_get_one_answer_between_them(
+    boot, make_update, topic_photo, monkeypatch, waits
+):
+    """Late items of an album decided against, each judged as a message, get one answer: the first; then they are context (rules 6, 7).
+
+    Each was judged on arrival, while nothing had answered the album. They
+    wait: behind each other (the restart cap keeps them from all combining),
+    or behind a settings control sent before the second one. Under the lock,
+    where each would answer, it checks again: once one answered the album,
+    the others are context.
+    """
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.album_wait = 0
+    ctx.settings.debounce_max_restarts = 3
+    judge(monkeypatch, lambda message_id, history: False)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    original = topic_photo(10, 110, "a", "FYI", album="group")
+    await bind_update(ctx, original)
+    await handle_photo(original, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+    assert not original.message.shown()  # Decided against.
+    if waits == "behind-each-other":
+        late = [topic_photo(index, index + 100, str(index), "@testbot look", album="group") for index in range(11, 16)]
+        tasks = []
+        async with ctx.conversation_lock:  # A busy topic: all wait.
+            for update in late:
+                tasks.append(asyncio.create_task(handle_photo(update, handler(ctx))))
+                identifier = update.effective_message.message_id
+                await until(lambda identifier=identifier: turn_for(ctx, identifier) is not None)
+        await asyncio.wait_for(asyncio.gather(*tasks), 10)
+    else:
+        ctx.settings.admin_user_ids = [99]
+        late = [topic_photo(11, 111, "b", "@testbot explain", album="group")]
+        late.append(topic_photo(13, 113, "c", "@testbot compare", album="group"))
+        control = post(make_update, 12, "/system Be brief")
+        entered, release = hold_first_answer(monkeypatch)
+        tasks = [asyncio.create_task(handle_photo(late[0], handler(ctx)))]
+        await asyncio.wait_for(entered.wait(), 5)  # The first late item's answer, preparing.
+        tasks.append(asyncio.create_task(system_prompt_cmd(control, handler(ctx))))
+        await until(lambda: any(turn.changes_settings for turn in ctx.conversation_data["turns"]))
+        tasks.append(asyncio.create_task(handle_photo(late[1], handler(ctx))))
+        await until(lambda: (turn := turn_for(ctx, 13)) is not None and turn.deferred)  # Put off for the control.
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), 10)
+        assert control.message.shown() == ["Updated the system prompt."]
+
+    answers = [update.message.shown() for update in late]
+    assert [answer for answer in answers if answer] == [["Answer"]]
+
+
+async def test_an_album_mentioning_the_bot_while_it_collects_takes_over_an_unsent_answer(
+    boot, make_update, topic_photo, monkeypatch
+):
+    """A caption mentioning the bot reaching an album still collecting takes over an earlier answer not sent yet (rules 3, 6).
+
+    A question to the bot is being answered, nothing sent yet, when a member
+    sends an album; its second caption mentions the bot. The mention takes
+    the question over as it arrives, not only at the album's flush, by which
+    time the question's answer would have gone out: one answer covers both.
+    """
+    ctx = await boot(*(["Answer"] * 8))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.album_wait = 0.5
+    ctx.settings.debounce_max_restarts = 3
+    entered, release = hold_first_answer(monkeypatch)
+    question = post(make_update, 9, "@testbot first question?", sender=123)
+    first = topic_photo(10, 110, "a", "FYI", album="group")
+    second = topic_photo(11, 111, "b", "@testbot follow-up", album="group")
+    flushes = []
+    ctx.application.create_task = lambda coro, **kwargs: flushes.append(asyncio.create_task(coro))
+    await bind_update(ctx, question)
+    running = asyncio.create_task(handle_message(question, handler(ctx)))
+    await asyncio.wait_for(entered.wait(), 5)  # Its answer, preparing.
+    await handle_photo(first, handler(ctx))
+    await handle_photo(second, handler(ctx))
+    album = turn_for(ctx, 10)
+    assert album.collecting and [sorted(item.message_ids) for item in album.replaced] == [[9]]
+    release.set()
+    await asyncio.wait_for(asyncio.gather(running, *flushes), 10)
+
+    assert question.message.shown() == []
+    assert first.message.shown() + second.message.shown() == ["Answer"]
+
+
+async def test_an_answer_marks_answered_only_the_album_it_answers(boot, make_update, topic_photo, monkeypatch):
+    """An answer marks answered only an album it holds, not a newer album sharing its group's ID across a /clear (rules 1, 6).
+
+    An album collects; a /clear runs, retiring it; a member's mention takes
+    the retired album over. Another photo of the same group starts the album
+    sent after the /clear, decided against while the mention's answer is
+    held. That answer then goes out: it answers nothing of the new album, so
+    a late photo of it mentioning the bot is answered.
+    """
+    ctx = await boot(*(["Answer"] * 6))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 6
+    ctx.settings.album_wait = 0.05
+    judge(monkeypatch, lambda message_id, history: False)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    one = topic_photo(10, 110, "one", "pre-clear", album="G")
+    await bind_update(ctx, one)
+    await handle_photo(one, handler(ctx))
+    retired = turn_for(ctx, 10)
+    assert retired.collecting
+    reset = post(make_update, 11, "/clear", sender=555)
+    await clear_cmd(reset, handler(ctx))
+    assert retired.retired_ids
+    entered, release = hold_first_answer(monkeypatch)
+    mention = post(make_update, 12, "@testbot hello", sender=333)
+    answering = asyncio.create_task(handle_message(mention, handler(ctx)))
+    await until(lambda: turn_for(ctx, 12) is not None)
+    two = topic_photo(13, 113, "two", "FYI", album="G")
+    await handle_photo(two, handler(ctx))
+    newer = turn_for(ctx, 13)
+    assert newer is not retired
+    flushes = [asyncio.create_task(coro) for coro in held]
+    held.clear()
+    await asyncio.wait_for(entered.wait(), 5)
+    await until(lambda: ctx.bot_data.get("flushed_album_turns", {}).get((1, "G")) is newer)  # It holds the group.
+    release.set()
+    await asyncio.wait_for(asyncio.gather(answering, *flushes), 10)
+    assert mention.message.shown() == ["Answer"] and not newer.answered
+    three = topic_photo(14, 114, "three", "@testbot what is this", album="G")
+    await handle_photo(three, handler(ctx))
+    await asyncio.wait_for(asyncio.gather(*held), 10)
+
+    assert three.message.shown() == ["Answer"]
+
+
 @pytest.mark.parametrize("command", ["/chat", "/html"])
 @pytest.mark.parametrize("delivery", ["after-it-was-sent", "after-a-clear-and-a-restart"])
 async def test_a_usage_reply_is_not_sent_again_on_redelivery(boot, make_update, command, delivery):
@@ -5032,7 +5210,8 @@ async def test_a_photo_after_a_reset_starts_its_album_at_its_own_place(boot, mak
     question and then another photo of that album are sent while the /clear
     is queued. The photo does not join the old album, which would put it
     before the question: it starts the album sent after the /clear, behind
-    the question, which it takes over (rules 1, 6 and 7).
+    the question, which its mention takes over as it arrives, before the
+    question's answer starts (rules 1, 3, 6 and 7).
     """
     ctx = await boot(*(["Answer"] * 5))
     ctx.settings.agent_tools_enabled = False
@@ -5056,12 +5235,13 @@ async def test_a_photo_after_a_reset_starts_its_album_at_its_own_place(boot, mak
         await until(lambda: queued(ctx, first))
         tasks.append(asyncio.create_task(handle_photo(late, handler(ctx))))
         await until(lambda: queued(ctx, late))
-    await asyncio.wait_for(entered.wait(), 5)  # The question is answering: nothing sent yet.
+    # The new album's mention took the question over as it arrived.
+    await until(lambda: (album := turn_for(ctx, 11)) is not None and album.replaced and len(held) == 2)
     album = turn_for(ctx, 11)
-    assert album is not turn_for(ctx, 8) and album.sequence > turn_for(ctx, 10).sequence
-    assert len(held) == 2  # The old album's flush, and the new one's.
-    tasks.append(asyncio.create_task(held.pop()))  # The new album takes the question over.
-    await until(lambda: turn_for(ctx, 10) is None or turn_for(ctx, 10).superseded)
+    (question,) = album.replaced
+    assert question.message_ids == {10} and question.superseded and album.sequence > question.sequence
+    assert album is not turn_for(ctx, 8) and not entered.is_set()  # The question's answer never started.
+    tasks.append(asyncio.create_task(held.pop()))  # The new album answers both.
     release.set()
     tasks.append(asyncio.create_task(held.pop()))  # The old album saves nothing.
     await asyncio.wait_for(asyncio.gather(*tasks), 10)

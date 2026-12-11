@@ -116,6 +116,7 @@ async def run_agent(
     interaction=None,
     topic_bound=False,
     context_only_if=None,
+    context_only_once=None,
 ) -> None:
     """Run one turn. ``photos`` lists the messages whose photos belong to it (an album).
 
@@ -131,7 +132,10 @@ async def run_agent(
     (with ``engage=False``) is checked under the lock with the current
     clear_epoch: once it is false, the message is not context only but new
     conversation, and decides for itself (a late photo of an album a /clear
-    has since put before its line).
+    has since put before its line). ``context_only_once`` is its opposite,
+    checked under the lock once the message is stored, with the clear_epoch:
+    once it is true, the message is context only, whatever it says (a late
+    album item whose album another answer covered while it waited).
     """
     if is_message_edit(update) and not edited:
         from .chat_events import handle_message_edit
@@ -170,7 +174,11 @@ async def run_agent(
                 # What it writes was produced by the update it answers (an
                 # album's, an edit restart's edit), whichever task runs it.
                 ARRIVAL.set(turn.ticket)
-            turn.engaged = True if force else engage
+            # An album that took something over while it collected (a mention
+            # in one of its captions) answers on that takeover, as one that
+            # takes over below does (``images._take_over_while_collecting``).
+            took_over_already = turn.ingests and bool(turn.replaced) and engage is not False
+            turn.engaged = True if force or took_over_already else engage
             if turn.ingests:
                 # Only its caller asking owns an answer. An edit restart keeps
                 # what it copied: engagement passed along to it is not owned.
@@ -247,6 +255,7 @@ async def run_agent(
             engage=engage,
             interaction=interaction,
             context_only_if=context_only_if,
+            context_only_once=context_only_once,
         )
 
 
@@ -283,6 +292,7 @@ async def _run_turn(
     engage,
     interaction,
     context_only_if=None,
+    context_only_once=None,
 ) -> None:
     async with _changing_turn(context, turn):
         epoch = context.conversation_data.get("clear_epoch", 0)
@@ -880,7 +890,10 @@ async def _run_turn(
                             # one step, with nothing awaited between: a /clear or
                             # a newer message that arrived while the record was
                             # saved stops it here, before it runs (rule 1); the
-                            # record is then dropped with the turn's others.
+                            # record is then dropped with the turn's others. No
+                            # Telegram write comes before the tool's result: an
+                            # album the commit marked answered is saved with the
+                            # turn's next one (``commit_durably``).
                             debounce_turns.commit_or_stop(context)
                         try:
                             async with asyncio.timeout(tool.timeout):
@@ -983,7 +996,7 @@ async def _run_turn(
                     # A reply like any other: it commits the turn before it is
                     # sent, so a /clear before then stops it, and once sending
                     # it finishes (rule 1).
-                    debounce_turns.commit_or_stop(context)
+                    await debounce_turns.commit_durably(context)
                     await update.effective_message.reply_text(
                         last.get("error", "The tool could not complete the request.")
                     )
@@ -1023,6 +1036,10 @@ async def _run_turn(
                 # A /clear stopped the combining: it decides for itself, on the
                 # conversation it replies from.
                 turn.engaged = True if force else engage
+        if turn is not None and context_only_once is not None and context_only_once(epoch):
+            # Covered meanwhile (a late album item whose album another answer
+            # took while it waited): context only, whatever it says.
+            engage = turn.engaged = False
 
         builder = StateGraph(AgentState)
         builder.add_node("should_respond", engagement_node)
@@ -1109,6 +1126,7 @@ async def _run_turn(
             elif debounce_turns.try_commit(context):
                 # Committed before it is sent: once sending, it finishes.
                 try:
+                    await debounce_turns.save_answered_albums(context)
                     await update.effective_message.reply_text(text)
                 except TelegramError as reply_error:
                     logger.error("Could not report a failed turn: %s", reply_error)
