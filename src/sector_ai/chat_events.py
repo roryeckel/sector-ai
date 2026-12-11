@@ -327,9 +327,15 @@ async def _edited_album_item(message, settings, entry, album_ids, slots):
 
 
 def _in_history(context, message_id: int) -> bool:
-    """Whether the transcript still holds this message (or an album holding it)."""
+    """Whether the transcript still holds this message (or an album holding it).
+
+    Its own saved entry only: an event about it (an edit of it, made after a
+    /clear forgot it) is not the message.
+    """
     for item in context.chat_message_history:
         telegram = item.additional_kwargs.get("telegram", {})
+        if telegram.get("kind") == "chat_event":
+            continue
         if telegram.get("message_id") == message_id:
             return True
         if message_id in (item.additional_kwargs.get("album_message_ids") or []):
@@ -550,9 +556,19 @@ async def _turn_for_edit(context, update, version, place):
     # while a newer unchanged snapshot is waiting for that same lock.
     message_id = update.effective_message.message_id
     order = version["at"], version["sequence"]
-    # An item of an album restarts the album's unsent answer, wherever it is held.
-    album = _album_in_conversation(context, update.effective_message)
-    while (turn := turn_for_message(context, message_id, album=album)) is not None:
+    while True:
+        # An item of an album restarts the album's unsent answer, wherever it is held.
+        album = _album_in_conversation(context, update.effective_message)
+        if (turn := turn_for_message(context, message_id, album=album)) is None:
+            return None
+        if turn.ingests and not turn.stored and turn_for_message(context, message_id) is None:
+            # Reached through its album only, and still storing its own message
+            # (a late item downloading): restarting it now would cancel that,
+            # and lose the error a failed download reports. Wait until it stored
+            # (then restart it) or left, and look again.
+            with context.waiting_edit(update, version):
+                await turn.stored_event.wait()
+            continue
         if not turn.pending_watermarks or _edit_status(update, context, version) != "changed":
             return turn
         for settled, (identifier, at, sequence, owner) in turn.pending_watermarks.items():
@@ -565,7 +581,6 @@ async def _turn_for_edit(context, update, version, place):
         # This edit keeps its place meanwhile: what was sent after it waits.
         with context.waiting_edit(update, version):
             await settled.wait()
-    return None
 
 
 async def _apply_bound_edit(update, context, version, place, *, replacement=None, ahead=None):

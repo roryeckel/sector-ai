@@ -858,8 +858,11 @@ edited: one answer, and it reads the edit (rule 5). So too after a restart,
 the album known only by its saved window. Only within the restart cap: if
 yielding would take the late item's chain past `SECTOR_AI_DEBOUNCE_MAX_RESTARTS`,
 the late item answers in its own place instead, as any edit beyond the cap
-leaves the answer it would restart, and the restart, finding the album
-answered, is context. Only an answer that holds
+leaves the answer it would restart. A restart holding nothing but the
+album's items then finds the album answered and is context; one that also
+holds other messages (a text that took the album over) gets its own
+decision on them (rule 3), and its answer may cover the album, as edited.
+Only an answer that holds
 the album itself counts: an album a `/clear` put before its line is not the
 album sent after it, though Telegram gives both the same group. The album's
 straggler window, kept across a restart, records whether it was answered,
@@ -1901,10 +1904,18 @@ Invariants:
   an album decided against, answering as a message of its own, holds only
   its own message): the album is the edited message's group
   (`chat_events._album_in_conversation`), and only while history holds the
-  edited message and no reset queued after it will retire it. History keeps
-  only what came after the last reset that cleared, so the group then names
-  the album sent after that line, never one before it with the same group,
-  whose edit restarts nothing. The
+  edited message's own saved entry (`_in_history`: an edit event that refers
+  to it, recorded when it was edited after a `/clear` forgot it, does not
+  count) and no reset queued after it will retire it. History keeps only what
+  came after the last reset that cleared, so the group then names the album
+  sent after that line, never one before it with the same group, whose edit
+  restarts nothing. An item that left without saving its message counts for
+  nothing (`_never_saved`): it connects no edit to whatever took it over. A
+  turn reached so that is still storing its own message (a late item
+  downloading) is not restarted at once, which would cancel the download and
+  lose the error a failed one reports: the edit waits, in its place, until
+  that turn stored or left (`_turn_for_edit`), then looks again, so a stored
+  item's answer restarts and a failed one's error is reported. The
   replacement covers that turn's messages, copies its sender and what it saved
   and decided (`saved_epoch`, `addressed_ids`, the decision fields,
   `edit_counts`) and answers its `filed_update`, as edited (`agent.with_edit`: an edit of that
@@ -2025,9 +2036,14 @@ Invariants:
   answer for the album and the late item, as edited (rule 5). Beyond the
   cap the turn does not yield: it answers in its own place, from history
   before the edit, as any edit beyond the cap leaves the answer it would
-  restart, and the restart finds the album answered (`album_answered_meanwhile`)
-  and is context, its charge unchanged. So no answer ever moves past what
-  was sent after it (a `/help`, say) through a chain longer than the cap. An album still collecting has its
+  restart, and the restart's charge is unchanged. A restart whose batch
+  holds nothing but the album's items then finds the album answered
+  (`album_answered_meanwhile`) and is context; one whose batch also holds
+  other messages (the restart of a text that took the album over) is not
+  silenced by that check: it is settled, or decided on its own, as any batch
+  is (rule 3), and its answer may cover the album, as edited. So no answer
+  ever moves past what was sent after it (a `/help`, say) through a chain
+  longer than the cap. An album still collecting has its
   own takeover (`Turn.retake`, `_collecting_retake`, from its registration
   until its flush's `run_agent` sets its own): on the album as one message so
   far, as edited, without items a queued `/clear` will retire, through
@@ -2263,7 +2279,14 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     after a restart too (an album before a `/clear` with the same group: a
     guard), `test_an_edit_of_any_album_item_restarts_the_answer_a_late_item_of_it_holds`,
     a late item yielding to the restart of a text that took its album over,
-    `test_an_edit_restart_of_a_text_that_took_an_album_over_takes_a_late_item_of_it`, and in
+    `test_an_edit_restart_of_a_text_that_took_an_album_over_takes_a_late_item_of_it`,
+    an edit event never making an album a `/clear` forgot look current,
+    `test_an_edit_event_never_makes_an_album_before_a_clear_current`,
+    an album edit waiting for a late item still downloading (its error
+    reported if it fails, its answer restarted if it stores),
+    `test_an_edit_of_an_album_item_waits_for_a_late_item_still_downloading`,
+    a late item that never saved connecting no album edit to what took it
+    over, `test_an_album_item_that_never_saved_connects_no_edit_to_what_took_it_over`, and in
     `tests/test_images.py` `test_editing_a_later_album_photo_matches_the_album`.
   - Rule 7 (a post-clear message to the bot is answered, within the staleness
     cutoff): `test_follow_up_answers_an_album_addressed_on_a_later_caption_after_a_clear`,

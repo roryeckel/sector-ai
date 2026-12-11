@@ -683,8 +683,11 @@ def album_restart_after(context, turn: Turn, epoch: int) -> Turn | None:
     the album over holds it too. Only a restart whose allowance permits taking
     ``turn`` over (``DEBOUNCE_MAX_RESTARTS``, counted as any takeover is):
     beyond the cap, ``turn`` answers in its own place, as any edit beyond the
-    cap leaves the answer it would restart, and the restart then finds the
-    album answered.
+    cap leaves the answer it would restart. A restart holding nothing but
+    the album's items then finds the album answered and is context
+    (``album_answered_meanwhile``); one that also holds other messages (a
+    text that took the album over) gets its own decision on them (rule 3),
+    and its answer may cover the album, as edited.
     """
     albums = [album for item in (turn, *survivors(turn, epoch)) if (album := _album_of(item)) is not None]
     if not albums:
@@ -1424,7 +1427,9 @@ def turn_for_message(context, message_id: int, *, album: str | None = None) -> T
     holds another item: a late item of it judged as a message of its own,
     once the album's own turn has finished (decided against), or a batch
     holding such an item. History holds only the items of the album sent
-    after the last reset, so the group names that album.
+    after the last reset, so the group names that album. An item that left
+    without saving its message counts for nothing (``_never_saved``): it
+    connects no edit to the batch that took it over.
     """
     epoch = context.conversation_data.get("clear_epoch", 0)
     turns = [turn for turn in context.conversation_data.get(TURNS, []) if turn.live]
@@ -1437,7 +1442,10 @@ def turn_for_message(context, message_id: int, *, album: str | None = None) -> T
             return turn
     if album is not None:
         for turn in turns:
-            if any(item.album_group == album and not _retired(item, epoch) for item in (turn, *survivors(turn, epoch))):
+            if any(
+                item.album_group == album and not _retired(item, epoch) and not _never_saved(item)
+                for item in (turn, *survivors(turn, epoch))
+            ):
                 return turn
     return None
 
