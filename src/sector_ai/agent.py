@@ -46,7 +46,7 @@ from .prompts import agent_system_prompt
 from .stickers import sticker_record
 from .storage.hooks import bind_update, changing, persist
 from .streaming_handler import LazyReply, handle_streaming_response
-from .tools import result_content
+from .tools import NONE, TELEGRAM, result_content
 from .typing_indicator import typing
 
 logger = logging.getLogger(__name__)
@@ -851,10 +851,17 @@ async def _run_turn(
                             raise UserFacingError("This tool is not permitted in this conversation.")
                         # Disable JSON Schema's legacy remote-ref retrieval.
                         validator_for(tool.parameters)(tool.parameters, registry=Registry()).validate(call["args"])
-                        # Starting a tool is no visible effect: the tool commits
-                        # the turn right before its first Telegram write, so a
-                        # /clear or a newer message before that still cancels it.
-                        debounce_turns.stop_if_superseded(context)
+                        if tool.effects in (TELEGRAM, NONE):
+                            # A built-in Telegram tool commits the turn itself,
+                            # right before its write and after its own checks,
+                            # and a lookup never does: a /clear or a newer
+                            # message before that still cancels it.
+                            debounce_turns.stop_if_superseded(context)
+                        else:
+                            # It may change something outside this chat (an MCP
+                            # tool): from its start the turn is no longer
+                            # cancelled, so nothing is done twice or lost.
+                            debounce_turns.commit_or_stop(context)
                         context.conversation_data["active_tool_call_id"] = call["id"]
                         context.conversation_data.pop("side_effect_started", None)
                         started = context.conversation_data.setdefault("started_tool_call_ids", [])
@@ -961,6 +968,10 @@ async def _run_turn(
             if command:
                 last = result
                 if last.get("status") != "delivered":
+                    # A reply like any other: it commits the turn before it is
+                    # sent, so a /clear before then stops it, and once sending
+                    # it finishes (rule 1).
+                    debounce_turns.commit_or_stop(context)
                     await update.effective_message.reply_text(
                         last.get("error", "The tool could not complete the request.")
                     )
@@ -1072,9 +1083,11 @@ async def _run_turn(
                 raise
             text = "Agent execution timed out." if isinstance(error, TimeoutError) else user_error_text(error)
             if placeholder is not None:
-                # Posted separately when an answer is already on screen.
+                # Posted separately when an answer is already on screen (the
+                # notice commits the turn before it is sent).
                 await placeholder.notify(f"Error processing chat response: {text}")
-            else:
+            elif debounce_turns.try_commit(context):
+                # Committed before it is sent: once sending, it finishes.
                 try:
                     await update.effective_message.reply_text(text)
                 except TelegramError as reply_error:

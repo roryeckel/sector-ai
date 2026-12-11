@@ -36,9 +36,6 @@ SEQUENCE = "turn_sequence"
 #: /characterize that may not): for each, the message IDs pending at its
 #: arrival and the last arrival number before it. Both are before its line.
 CLEAR_LINES = "pending_clear_lines"
-#: Answers started outside any handler (``_redo``) without an application to
-#: own them: kept referenced until they finish.
-_BACKGROUND: set = set()
 
 
 def arrival_number(update, context) -> int:
@@ -78,6 +75,9 @@ class Turn:
     sender_id: int | None
     sequence: int = 0
     restarts: int = 0
+    #: The restarts it was registered with (an edit restart's): what its
+    #: takeovers charge comes on top of, and what undoing them returns to.
+    base_restarts: int = 0
     #: True once an answer is promised; False for explicit context-only turns.
     #: None lets the engagement decision consider the current message.
     engaged: bool | None = None
@@ -580,6 +580,7 @@ def register(update, context, *, photos=None, restarts: int = 0, edited: bool = 
         sender_id=_sender_id(update.effective_message),
         sequence=sequence,
         restarts=restarts,
+        base_restarts=restarts,
         ingests=not edited,
         ticket=context.reset_ticket(update) if hasattr(context, "reset_ticket") else None,
     )
@@ -591,78 +592,36 @@ def register(update, context, *, photos=None, restarts: int = 0, edited: bool = 
 
 
 def _release_withdrawn(context, turn: Turn, update, epoch: int) -> None:
-    """Undo what only a mention combined, once an edit withdrew the mention (rules 3 and 5).
+    """Undo what only a mention combined, once an edit withdrew the mention, while it can be (rules 3 and 5).
 
     A message from another person that does not address the bot combines only
     by a mention or reply (``_combines``): the same person's messages stay
-    combined. Each other person's message this turn took over gets its own
-    decision again: one still waiting is released (it decides for itself in
-    its place); one whose answer the takeover cancelled, unsent, is answered
-    again from its place by a turn of its own (``_redo``).
+    combined. Each other person's message this turn took over that is still
+    waiting (its answer never started) is released and decides for itself in
+    its place, and the restarts it charged are taken back. One whose answer
+    the takeover cancelled stays combined: that answer is not run again (a
+    documented limit), as the combining stands once this turn stored its
+    message (this runs only before then).
     """
     sender = _sender_id(update.effective_message)
-    released = [item for item in turn.replaced if sender is None or item.sender_id != sender]
+    released = [
+        item
+        for item in turn.replaced
+        if (sender is None or item.sender_id != sender) and item.task is None and not item.done
+    ]
     if not released:
         return
     turn.replaced = [item for item in turn.replaced if item not in released]
+    for item in released:
+        item.superseded = False
+    turn.restarts = max(turn.base_restarts, restarts_through(turn.replaced, epoch))
     if not turn.replaced:
         turn.engaged = None
-    for item in released:
-        if item.task is None and not item.done:
-            item.superseded = False
-        elif not _retired(item, epoch):
-            _redo(context, item)
     logger.info(
-        "Message %s no longer addresses the bot: released %d message(s) it took over",
+        "Message %s no longer addresses the bot: released %d waiting message(s) it took over",
         sorted(turn.message_ids),
         len(released),
     )
-
-
-def _redo(context, item: Turn) -> None:
-    """Answer ``item`` again, in its place: a takeover cancelled its answer before it sent anything, and was undone.
-
-    Like an edit restart, the new turn stores nothing (``item`` stored its
-    message) and answers ``item``'s message as saved and edited, with a
-    decision of its own; every later turn waits for it.
-    """
-    from .agent import run_agent
-
-    if item.filed_update is None:
-        return
-    redo = Turn(
-        message_ids=set(item.message_ids),
-        sender_id=item.sender_id,
-        sequence=item.sequence,
-        restarts=item.restarts,
-        ingests=False,
-        ticket=item.ticket,
-        replaced=[item],
-        filed_update=item.filed_update,
-    )
-    redo.reply_target = item.reply_target
-    redo.reply_target_owner = redo if item.replied_itself() else item.reply_target_owner
-    turns = context.conversation_data.setdefault(TURNS, [])
-    later = next((index for index, other in enumerate(turns) if other.sequence > item.sequence), len(turns))
-    turns.insert(later, redo)
-    answering = run_agent(
-        item.filed_update,
-        context,
-        ingest=False,
-        debounce=True,
-        engage=None,
-        edited=True,
-        restarts=item.restarts,
-        turn=redo,
-        topic_bound=True,
-    )
-    create = getattr(context.application, "create_task", None)
-    if create is not None:
-        create(answering, update=item.filed_update)
-    else:
-        task = asyncio.get_running_loop().create_task(answering)
-        _BACKGROUND.add(task)
-        task.add_done_callback(_BACKGROUND.discard)
 
 
 async def take_over(update, context, turn: Turn) -> bool:
@@ -713,7 +672,7 @@ async def take_over(update, context, turn: Turn) -> bool:
         return False
     supersede(targets)
     turn.replaced.extend(targets)
-    turn.restarts = max(turn.restarts, restarts_through(targets, epoch))
+    turn.restarts = max(turn.base_restarts, restarts_through(turn.replaced, epoch))
     logger.info(
         "Message %s superseded %d unanswered turn(s) (%s); restart %d",
         sorted(turn.message_ids),

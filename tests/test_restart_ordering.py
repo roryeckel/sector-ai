@@ -4,6 +4,7 @@ import asyncio
 import time
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from telegram import Update
@@ -3524,20 +3525,19 @@ async def test_a_delayed_message_never_drops_the_fresh_one_it_combined_with(boot
     assert question.message.shown() + late.message.shown() == ["Answer"]
 
 
-@pytest.mark.parametrize("case", ["edited-while-waiting", "edited-during-its-check", "taken-over-while-answering"])
+@pytest.mark.parametrize("case", ["edited-while-waiting", "edited-during-its-check"])
 async def test_an_edit_withdrawing_a_mention_undoes_its_takeover_of_another_persons_message(
     boot, make_update, monkeypatch, case
 ):
-    """An edit that withdraws the mention that combined another person's message undoes the combining (rules 3 and 5).
+    """An edit that withdraws the mention that combined another person's waiting message undoes the combining (rules 3 and 5).
 
-    Another member's plain message is unanswered when someone mentions the
-    bot, which combines the two; the mention is then edited away before the
-    answer. Without it the two do not combine: the other member's message is
-    decided on its own (answered: it is relevant), and so is the edited one
-    (not answered). Whether the edit arrives while the mention waits for the
-    lock, while its combining check is still running (it then uses the
-    edited text), or after the other message's answer, still unsent, was
-    cancelled by the takeover (it is then answered again, in its place).
+    Another member's plain message waits, unanswered, when someone mentions
+    the bot, which combines the two; the mention is then edited away while
+    both still wait. Without it the two do not combine: the other member's
+    message is decided on its own (answered: it is relevant), and so is the
+    edited one (not answered). Whether the edit arrives while the mention
+    waits for the lock, or while its combining check is still running (it
+    then uses the edited text).
     """
     ctx = await boot("Answer", "Another answer")
     ctx.settings.agent_tools_enabled = False
@@ -3548,46 +3548,135 @@ async def test_an_edit_withdrawing_a_mention_undoes_its_takeover_of_another_pers
     await bind_update(ctx, other)
     seen = judge(monkeypatch, lambda message_id, history: message_id == 10)
     tasks = []
-    if case == "taken-over-while-answering":
-        entered, release = hold_first_answer(monkeypatch, keep_lock=True)
-        tasks.append(asyncio.create_task(handle_message(other, handler(ctx))))
-        await asyncio.wait_for(entered.wait(), 5)  # Its answer, preparing.
-        answering = turn_for(ctx, 10)
-        tasks.append(asyncio.create_task(handle_message(mention, handler(ctx))))
-        await until(lambda: answering.superseded)  # Its answer cancelled, unsent.
+    checking, resume = asyncio.Event(), asyncio.Event()
+    username = SectorContext.get_username
+
+    async def slow_username(self):
+        if case == "edited-during-its-check" and not checking.is_set():
+            checking.set()
+            await resume.wait()
+        return await username(self)
+
+    monkeypatch.setattr(SectorContext, "get_username", slow_username)
+    async with ctx.conversation_lock:  # A busy topic: both wait.
+        for update in (other, mention):
+            tasks.append(asyncio.create_task(handle_message(update, handler(ctx))))
+            identifier = update.message.message_id
+            await until(lambda identifier=identifier: turn_for(ctx, identifier) is not None)
+        waiting = turn_for(ctx, 10)
+        if case == "edited-during-its-check":
+            await asyncio.wait_for(checking.wait(), 5)  # The mention's check awaits the bot's name.
+            await handle_edited_message(edit, handler(ctx))
+            resume.set()
+        else:
+            await until(lambda: waiting.superseded)
+            await handle_edited_message(edit, handler(ctx))
+        await settle_loop()
+        assert not waiting.superseded
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert (other.message.shown(), mention.message.shown() + edit.effective_message.shown()) == (["Answer"], [])
+    assert [entry for entry in seen if entry[0] == 11] == [(11, [10, 11])]  # Decided on its own, as edited.
+
+
+async def test_undoing_a_takeover_takes_back_its_restart_charge(boot, make_update, monkeypatch):
+    """A takeover undone by an edited-away mention no longer counts against the restart cap.
+
+    With one restart allowed, a mention takes another member's waiting message
+    over (one restart), then is edited away, which releases it. The same
+    person's follow-up then combines with the edited message: the undone
+    takeover charged nothing, so this is within the cap, and the two are
+    decided, and answered, as one.
+    """
+    ctx = await boot("Combined", "Spare", "Spare")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 1
+    other = post(make_update, 10, "notice", sender=333)
+    mention = post(make_update, 11, "@testbot B")
+    follow = post(make_update, 12, "C")
+    edit = edit_of(make_update, 11, 114, "B")
+    await bind_update(ctx, other)
+    seen = judge(monkeypatch, lambda message_id, history: message_id != 10)
+    tasks = []
+    async with ctx.conversation_lock:  # A busy topic: everything waits.
+        for update in (other, mention):
+            tasks.append(asyncio.create_task(handle_message(update, handler(ctx))))
+            identifier = update.message.message_id
+            await until(lambda identifier=identifier: turn_for(ctx, identifier) is not None)
+        await until(lambda: turn_for(ctx, 10).superseded)
         await handle_edited_message(edit, handler(ctx))
-        release.set()
-    else:
-        checking, resume = asyncio.Event(), asyncio.Event()
-        username = SectorContext.get_username
+        assert not turn_for(ctx, 10).superseded and turn_for(ctx, 11).restarts == 0
+        tasks.append(asyncio.create_task(handle_message(follow, handler(ctx))))
+        await until(lambda: turn_for(ctx, 12) is not None)
+        await settle_loop()
+        assert turn_for(ctx, 11).superseded  # Within the cap: combined with the edited message.
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
 
-        async def slow_username(self):
-            if case == "edited-during-its-check" and not checking.is_set():
-                checking.set()
-                await resume.wait()
-            return await username(self)
+    assert other.message.shown() == []
+    assert mention.message.shown() + edit.effective_message.shown() == []
+    assert follow.message.shown() == ["Combined"]
+    assert [message_id for message_id, _ in seen] == [10, 12]
 
-        monkeypatch.setattr(SectorContext, "get_username", slow_username)
-        async with ctx.conversation_lock:  # A busy topic: both wait.
-            for update in (other, mention):
+
+@pytest.mark.parametrize("case", ["its-answer-already-cancelled", "taken-over-again", "after-the-takeover-stored"])
+async def test_a_withdrawn_mention_leaves_the_combining_standing_once_it_cannot_be_undone(
+    boot, make_update, monkeypatch, case
+):
+    """The documented limit: an edited-away mention releases another person's message only while it is still waiting.
+
+    Someone's mention combines another member's message with theirs, then is
+    edited away. The other member's message is not released, and the
+    combining stands, one answer covering both: if the takeover already
+    cancelled its answer (that answer is not run again); if the mention was
+    itself taken over by its sender's follow-up (the edit reaches a turn that
+    no longer answers); or once the combined turn stored its message (the edit
+    then restarts the combined answer, as any edit of a batch does).
+    """
+    ctx = await boot("Answer", "Another answer", "Third answer")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 5
+    other = post(make_update, 10, "please help with this", sender=333)
+    mention = post(make_update, 11, "@testbot and this")
+    follow = post(make_update, 12, "also this")
+    edit = edit_of(make_update, 11, 113, "unrelated chatter")
+    await bind_update(ctx, other)
+    judge(monkeypatch, lambda message_id, history: 10 in history)  # The other message is worth answering.
+    tasks = []
+    if case == "taken-over-again":
+        async with ctx.conversation_lock:  # A busy topic: all three wait.
+            for update in (other, mention, follow):
                 tasks.append(asyncio.create_task(handle_message(update, handler(ctx))))
                 identifier = update.message.message_id
                 await until(lambda identifier=identifier: turn_for(ctx, identifier) is not None)
             waiting = turn_for(ctx, 10)
-            if case == "edited-during-its-check":
-                await asyncio.wait_for(checking.wait(), 5)  # The mention's check awaits the bot's name.
-                await handle_edited_message(edit, handler(ctx))
-                resume.set()
-            else:
-                await until(lambda: waiting.superseded)
-                await handle_edited_message(edit, handler(ctx))
+            await until(lambda: turn_for(ctx, 11).superseded)  # The follow-up took the mention over.
+            await handle_edited_message(edit, handler(ctx))
             await settle_loop()
-            assert not waiting.superseded
+            assert waiting.superseded  # Not released.
+    else:
+        entered, release = hold_answers(monkeypatch, 2)
+        tasks.append(asyncio.create_task(handle_message(other, handler(ctx))))
+        await asyncio.wait_for(entered[0].wait(), 5)  # The other member's answer, preparing.
+        answering = turn_for(ctx, 10)
+        tasks.append(asyncio.create_task(handle_message(mention, handler(ctx))))
+        await until(lambda: answering.superseded)  # Its answer cancelled, unsent.
+        if case == "its-answer-already-cancelled":
+            await handle_edited_message(edit, handler(ctx))
+            release[0].set()
+            release[1].set()
+        else:
+            release[0].set()
+            await asyncio.wait_for(entered[1].wait(), 5)  # The mention stored; the combined answer preparing.
+            combined = turn_for(ctx, 11)
+            tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
+            await until(lambda: combined.superseded)  # Restarted with the edit (rule 5).
+            release[1].set()
     await asyncio.wait_for(asyncio.gather(*tasks), 10)
-    await until(lambda: not debounce_module._BACKGROUND)  # The other message answered again, finished.
+    await until(lambda: not ctx.conversation_data.get(debounce_module.TURNS))  # Nothing else runs.
 
-    assert (other.message.shown(), mention.message.shown() + edit.effective_message.shown()) == (["Answer"], [])
-    assert [entry for entry in seen if entry[0] == 11] == [(11, [10, 11])]  # Decided on its own, as edited.
+    assert other.message.shown() == []  # Not answered on its own.
+    answers = mention.message.shown() + edit.effective_message.shown() + follow.message.shown()
+    assert answers == ["Answer"]  # One answer, covering both.
 
 
 async def test_a_combined_batch_is_decided_as_one_message(boot, make_update):
@@ -3748,6 +3837,244 @@ async def test_files_sent_together_are_one_message_with_one_answer(boot, make_up
     assert entry.content.endswith("@testbot compare the two\nthe second file")
     assert len(entry.additional_kwargs[key]) == 2 and "images" not in entry.additional_kwargs
     assert first.message.shown() + second.message.shown() == ["Answer"]
+
+
+async def test_an_external_tool_commits_its_turn_when_it_starts(boot, make_update, monkeypatch):
+    """A tool that may change something outside the chat (an MCP tool) commits its turn as it starts.
+
+    The answer calls an external tool, which is still running when the same
+    person writes again. The follow-up cannot take the answer over: the tool
+    is never cancelled mid-flight or run twice, its result is recorded, and
+    the answer is given; the follow-up is decided after it.
+    """
+    from langchain_core.messages import AIMessage, ToolMessage
+
+    from sector_ai.tools import AgentTool
+    from tests.test_agent import ToolModel, tool_call
+
+    model = ToolModel(
+        responses=[tool_call("mcp_notes__write", identifier="call-a", text="buy eggs"), AIMessage(content="Saved.")]
+    )
+    model.received = []
+    ctx = await boot(model=model)
+    ctx.settings.debounce_max_restarts = 3
+    ctx.settings.agent_tools_enabled = True
+    ctx.settings.mcp_config = "configured"
+    judge(monkeypatch, lambda message_id, history: False)
+    writes, running, finish = [], asyncio.Event(), asyncio.Event()
+
+    async def invoke(arguments):
+        writes.append(arguments)
+        running.set()
+        await finish.wait()  # The remote write's response, still in flight.
+        return {"status": "success", "result": "note saved"}
+
+    tool = AgentTool("mcp_notes__write", "Write a note", {"type": "object"}, invoke, 30)
+    ctx.bot_data["mcp_registry"] = SimpleNamespace(tools_for_chat=AsyncMock(return_value=[tool]))
+    first = post(make_update, 10, "@testbot note: buy eggs")
+    second = post(make_update, 11, "and milk")
+    await bind_update(ctx, first)
+    tasks = [asyncio.create_task(handle_message(first, handler(ctx)))]
+    await asyncio.wait_for(running.wait(), 5)
+    answering = turn_for(ctx, 10)
+    tasks.append(asyncio.create_task(handle_message(second, handler(ctx))))
+    await until(lambda: turn_for(ctx, 11) is not None)
+    await settle_loop()
+    assert answering.committed and not answering.superseded
+    finish.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert writes == [{"text": "buy eggs"}]
+    assert any(isinstance(item, ToolMessage) and item.tool_call_id == "call-a" for item in ctx.chat_message_history)
+    assert first.message.shown() == ["Saved."]
+
+
+@pytest.mark.parametrize("case", ["clear-before-the-reply", "clear-while-it-is-sent"])
+async def test_an_error_reply_commits_its_turn_as_it_is_sent(boot, make_update, monkeypatch, case):
+    """A turn's error reply is a reply like any other: a /clear before it stops it; once it is being sent, it finishes (rule 1).
+
+    /poll's tool refuses the poll before sending anything (its close time is
+    too soon), so it commits nothing: a /clear arriving before the error
+    reply is sent cancels the answer, and nothing goes out. When the poll
+    could not be generated and the error reply is already being sent, the
+    answer is committed: a /clear arriving meanwhile lets it finish.
+    """
+    import sector_ai.capabilities as capabilities_module
+
+    ctx = await boot("unused")
+    command = post(make_update, 10, "/poll A question")
+    clear = post(make_update, 11, "/clear")
+    await bind_update(ctx, command)
+    paused, resume = asyncio.Event(), asyncio.Event()
+    if case == "clear-before-the-reply":
+        refused = capabilities_module.GeneratedOutput(
+            kind="poll",
+            caption="",
+            content={
+                "question": "Question",
+                "options": ["A", "B"],
+                "close_date": (datetime.now(UTC) + timedelta(seconds=3)).isoformat(),
+            },
+        )
+        monkeypatch.setattr(capabilities_module, "generate_output", AsyncMock(return_value=refused))
+        persist_now = agent_module.persist
+
+        async def paused_after_the_tool(context, **kwargs):
+            result = await persist_now(context, **kwargs)
+            history = context.chat_message_history
+            if not paused.is_set() and history and history[-1].type == "tool":
+                paused.set()  # The tool refused the poll; the error reply comes next.
+                await resume.wait()
+            return result
+
+        monkeypatch.setattr(agent_module, "persist", paused_after_the_tool)
+    else:
+        failure = AsyncMock(side_effect=ValueError("could not generate"))
+        monkeypatch.setattr(capabilities_module, "generate_output", failure)
+        reply = command.message.reply_text
+
+        async def slow_reply(*args, **kwargs):
+            paused.set()  # The error reply is being sent.
+            await resume.wait()
+            return await reply(*args, **kwargs)
+
+        command.message.reply_text = slow_reply
+    task = asyncio.create_task(poll_cmd(command, handler(ctx)))
+    await asyncio.wait_for(paused.wait(), 5)
+    reset = asyncio.create_task(clear_cmd(clear, handler(ctx)))
+    await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+    resume.set()
+    await asyncio.wait_for(asyncio.gather(task, reset), 10)
+
+    assert command.message.calls_to("reply_poll") == []
+    assert bool(command.message.shown()) is (case == "clear-while-it-is-sent")
+    assert clear.message.shown() == [CLEARED]
+
+
+@pytest.mark.parametrize("position", [0, 1], ids=["caption-bearing-file", "other-file"])
+async def test_an_edit_replacing_one_file_of_an_album_keeps_the_others(boot, make_update, make_document, position):
+    """Replacing one file of a stored album updates that file's record in place; every other file keeps its own (rules 5, 6)."""
+    ctx = await boot("Answer", "Another answer")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.album_wait = 0
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    captions = ("@testbot compare", "second")
+    files = []
+    for index, name in enumerate(("one", "two")):
+        update = post(
+            make_update,
+            10 + index,
+            None,
+            caption=captions[index],
+            document=make_document(file_unique_id=name, file_name=f"{name}.txt"),
+        )
+        update.message.media_group_id = "files"
+        files.append(update)
+    await bind_update(ctx, files[0])
+    for update in files:
+        await handle_document(update, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+    edit = post(
+        make_update,
+        10 + position,
+        None,
+        caption=captions[position],
+        document=make_document(file_unique_id="new", file_name="new.txt"),
+    )
+    edit.update_id = 130
+    edit.edited_message, edit.message = edit.message, None
+    edit.edited_message.media_group_id = "files"
+    edit.edited_message.edit_date = datetime.now(UTC) + timedelta(seconds=5)
+    await handle_edited_message(edit, handler(ctx))
+
+    entry = ctx.chat_message_history[0]
+    expected = ["one", "two"]
+    expected[position] = "new"
+    assert [record["id"] for record in entry.additional_kwargs["documents"]] == expected
+    assert entry.content.endswith("@testbot compare\nsecond")
+
+
+async def test_a_video_carrying_an_albums_only_caption_is_part_of_it(boot, make_update, make_photo):
+    """A video in an album is one of its items: its caption, here the album's only mention, counts (rule 6)."""
+    from sector_ai.images import handle_video
+
+    ctx = await boot("Answer")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.album_wait = 0
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    photo = post(make_update, 10, None, photos=[make_photo(file_unique_id="picture", data=b"p")])
+    video = post(make_update, 11, None, caption="@testbot what happens in the video?")
+    video.message.video = SimpleNamespace(file_id="clip", file_unique_id="clip", width=32, height=32, duration=4)
+    for update in (photo, video):
+        update.message.media_group_id = "clip"
+    await bind_update(ctx, photo)
+    await handle_photo(photo, handler(ctx))
+    await handle_video(video, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+
+    (entry,) = [item for item in ctx.chat_message_history if item.type == "human"]
+    assert entry.additional_kwargs["album_message_ids"] == [10, 11]
+    assert entry.content.endswith("@testbot what happens in the video?")
+    assert photo.message.shown() + video.message.shown() == ["Answer"]
+
+
+async def test_a_gif_sent_as_a_file_in_an_album_is_part_of_it(boot, make_update, make_document):
+    """A GIF sent as a file among an album's files is one of its items, not a separate animation (rule 6)."""
+    ctx = await boot("Answer", "Another answer")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.album_wait = 0
+    ctx.settings.default_model_vision = False
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    gif = post(
+        make_update,
+        10,
+        None,
+        caption="@testbot compare",
+        document=make_document(file_unique_id="moving", file_name="x.gif", mime_type="image/gif"),
+    )
+    text = post(
+        make_update, 11, None, caption="this too", document=make_document(file_unique_id="notes", file_name="x.txt")
+    )
+    for update in (gif, text):
+        update.message.media_group_id = "files"
+    await bind_update(ctx, gif)
+    for update in (gif, text):
+        await handle_document(update, handler(ctx))
+    await asyncio.wait_for(asyncio.gather(*held), 10)
+
+    (entry,) = [item for item in ctx.chat_message_history if item.type == "human"]
+    assert entry.additional_kwargs["album_message_ids"] == [10, 11]
+    assert gif.message.shown() + text.message.shown() == ["Answer"]
+
+
+async def test_a_combined_batch_is_decided_whole_whatever_history_keeps(boot, make_update):
+    """The decision on a combined batch sees all of it even when the retained history no longer holds its earlier messages (rule 3).
+
+    History keeps a single message; a question and its fragment combine. The
+    decision still sees the question, taken from the batch's own turns.
+    """
+    ctx = await boot('{"result":false}')
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 4
+    ctx.settings.compaction_max_messages = 1
+    ctx.settings.autoreply_history_messages = 0
+    question = post(make_update, 10, "Which treaty ended the war?")
+    fragment = post(make_update, 11, "in 1648")
+    await bind_update(ctx, question)
+    async with ctx.conversation_lock:
+        tasks = []
+        for update in (question, fragment):
+            tasks.append(asyncio.create_task(handle_message(update, handler(ctx))))
+            identifier = update.message.message_id
+            await until(lambda identifier=identifier: turn_for(ctx, identifier) is not None)
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    prompt = [str(item.content) for item in ctx.bot_llm.received[0]]
+    assert any("Which treaty ended the war?" in text for text in prompt)
+    assert "in 1648" in prompt[-1]
 
 
 async def test_a_stale_message_never_takes_over_a_fresh_one(boot, make_update, monkeypatch):

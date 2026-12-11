@@ -61,7 +61,7 @@ from .documents import handle_document
 from .emoji import emoji_cmd
 from .errors import StoreStopped
 from .gifs import find_ffmpeg, handle_animation
-from .images import handle_photo, image_mode
+from .images import handle_photo, handle_video, image_mode
 from .interactions import handle_interaction_callback
 from .logging_utils import configure_logging, user_error_text
 from .mcp_tools import MCPRegistry
@@ -431,6 +431,9 @@ def main(argv: list[str] | None = None) -> None:
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message, block=False))
     # Photos join the same agent turn as text; albums become one turn.
     application.add_handler(MessageHandler(filters.PHOTO, handle_photo, block=False))
+    # A video has no pipeline of its own, but an album's video item is part of
+    # the album (its caption may be the only one): it joins the collector.
+    application.add_handler(MessageHandler(filters.VIDEO, handle_video, block=False))
     application.add_handler(MessageHandler(filters.ANIMATION, handle_animation, block=False))
     # Documents (PDF, DOCX and text-like files) join the same agent turn as
     # text; a GIF document is routed to the animation handler inside

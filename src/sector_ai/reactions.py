@@ -10,7 +10,7 @@ from telegram.error import BadRequest, NetworkError
 
 from .chat_metadata import actor_metadata, message_excerpt, transcript_excerpt
 from .debounce import commit_or_stop
-from .tools import AgentTool
+from .tools import TELEGRAM, AgentTool
 
 logger = logging.getLogger(__name__)
 
@@ -318,4 +318,5 @@ def reaction_tool(update, context) -> AgentTool:
         },
         invoke=invoke,
         timeout=context.settings.tool_timeout,
+        effects=TELEGRAM,
     )

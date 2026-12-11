@@ -196,30 +196,44 @@ def stored_records(context, message) -> tuple[list[dict] | None, list[dict] | No
 
 
 def batch_entries(context, message) -> list:
-    """The stored entries of the earlier messages of the batch the running turn decides about, oldest first.
+    """The earlier messages of the batch the running turn decides about, oldest first.
 
     A combined batch (a takeover, or an edit restart's) is judged as one input
     (rule 3): its earlier messages are part of what is decided about, not
-    optional history. ``message``'s own items are left out.
+    optional history, so they come from the batch's own turns, whatever the
+    retained history still holds. Each is its stored entry while history
+    keeps it (with its transcript or extracted text), else rebuilt from the
+    message the turn saved, as edited (``Turn.filed_update``). ``message``'s
+    own items are left out.
     """
-    from .debounce import batch_members, judged_ids
+    from .debounce import AlbumMessage, batch_members, judged_ids
 
     own = set(judged_ids(message))
-    identifiers = {
-        identifier for item in batch_members(context) for identifier in item.message_ids - item.retired_ids
-    } - own
-    if not identifiers:
-        return []
+    history = [
+        item
+        for item in context.chat_message_history
+        if item.type == "human" and (item.additional_kwargs.get("telegram") or {}).get("kind") != "chat_event"
+    ]
     entries = []
-    for item in context.chat_message_history:
-        if item.type != "human":
+    for member in batch_members(context):
+        identifiers = (member.message_ids - member.retired_ids) - own
+        if not identifiers:
             continue
-        telegram = item.additional_kwargs.get("telegram") or {}
-        if telegram.get("kind") == "chat_event" or telegram.get("message_id") in own:
-            continue
-        album = set(item.additional_kwargs.get("album_message_ids") or ())
-        if telegram.get("message_id") in identifiers or album & identifiers:
-            entries.append(item)
+        stored = next(
+            (
+                item
+                for item in history
+                if (item.additional_kwargs.get("telegram") or {}).get("message_id") in identifiers
+                or set(item.additional_kwargs.get("album_message_ids") or ()) & identifiers
+            ),
+            None,
+        )
+        if stored is None and member.filed_update is not None:
+            saved = member.filed_update.effective_message
+            album = list(saved.album_messages) if isinstance(saved, AlbumMessage) else None
+            stored = context.make_user_message(saved, album=album)
+        if stored is not None and all(stored is not entry for entry in entries):
+            entries.append(stored)
     return entries
 
 

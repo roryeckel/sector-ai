@@ -223,8 +223,24 @@ async def _edited_images(message, settings, images, album_ids):
     return [*images[:position], *updated, *images[position + 1 :]]
 
 
-async def _edited_records(message, settings, stored, fresh, load):
-    """Reuse the same file's text on a caption edit; otherwise load only the new attachment."""
+async def _edited_records(message, settings, stored, fresh, load, album_ids=()):
+    """Reuse the same file's text on a caption edit; otherwise load only the new attachment.
+
+    In an album of files (one record per item, in item order) only the edited
+    item's record changes; every other item keeps its own.
+    """
+    if album_ids:
+        if len(stored) != len(album_ids) or message.message_id not in album_ids:
+            # No per-item positions (an album of pictures, or an older entry):
+            # a file this edit brought in is kept beside what is there.
+            if fresh is None or any(record.get("id") == fresh.get("id") for record in stored):
+                return stored
+            return [*stored, *await load([message], settings)]
+        position = album_ids.index(message.message_id)
+        kept = await _edited_records(message, settings, stored[position : position + 1], fresh, load)
+        if not kept:
+            return stored  # A file item cannot lose its file; keep its slot.
+        return [*stored[:position], *kept, *stored[position + 1 :]]
     if fresh is None:
         return []
     if stored and stored[0].get("type") == fresh["type"]:
@@ -581,27 +597,34 @@ async def _apply_edit(update, context, version) -> bool:
         images = await _edited_images(message, context.settings, stored_images, album_ids)
         if images != stored_images:
             event["photo_replaced"] = True
+        # An album of files keeps one record per item: only this item's changes.
+        stored_documents = message_document_records(item)
+        documents = await _edited_records(
+            message, context.settings, stored_documents, document_record(message), load_documents, album_ids
+        )
+        if documents != stored_documents:
+            event["document_replaced"] = True
+        stored_audios = message_audio_records(item)
+        audios = await _edited_records(
+            message, context.settings, stored_audios, audio_record(message), load_audios, album_ids
+        )
         if original.get("message_id") != message_id:
             # Another item of an album: the entry holds every caption, so only
             # this item's changes; the edit event below says what changed.
             event["album_message_id"] = original.get("message_id")
             updated = context.with_album_caption(item, message)
+            changed = {}
             if images != stored_images:
-                updated = updated.model_copy(
-                    update={"additional_kwargs": {**updated.additional_kwargs, "images": images}}
-                )
+                changed["images"] = images
+            if documents != stored_documents:
+                changed["documents"] = documents
+            if audios != stored_audios:
+                changed["audio"] = audios
+            if changed:
+                updated = updated.model_copy(update={"additional_kwargs": {**updated.additional_kwargs, **changed}})
             context.chat_message_history[index] = updated
             break
         event["previous_excerpt"] = item.content[:600]
-        stored_documents = message_document_records(item)
-        documents = await _edited_records(
-            message, context.settings, stored_documents, document_record(message), load_documents
-        )
-        if documents != stored_documents:
-            event["document_replaced"] = True
-        audios = await _edited_records(
-            message, context.settings, message_audio_records(item), audio_record(message), load_audios
-        )
         replacement = context.make_user_message(message, include_command=True, audios=audios, documents=documents)
         if replacement is None:
             sender = actor_metadata(getattr(message, "from_user", None))

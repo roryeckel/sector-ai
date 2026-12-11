@@ -714,6 +714,16 @@ async def handle_photo(update, context) -> None:
     await handle_album_item(update, context)
 
 
+async def handle_video(update, context) -> None:
+    """A video in an album joins it, like any item: its caption (maybe the album's only one) counts.
+
+    A video on its own is not answered (there is no video pipeline); in an
+    album it is a non-image item of one message with every caption (rule 6).
+    """
+    if album_group(update.effective_message):
+        await handle_album_item(update, context)
+
+
 def album_group(message) -> str | None:
     """The album (Telegram media group) a message belongs to, if any."""
     group = getattr(message, "media_group_id", None)
