@@ -28,6 +28,7 @@ from .debounce import (
     mark_stored,
     register,
     register_place,
+    retry_released,
     saved_turns_for_message,
     supersede,
     take_over_again,
@@ -47,7 +48,7 @@ from .poll_tracking import (
     poll_vote_correct,
     poll_vote_labels,
 )
-from .sector_context import SectorContext
+from .sector_context import SectorContext, album_slot
 from .stickers import message_sticker_records, sticker_record
 from .storage.hooks import bind_update, changing, chat_admission, load_topic
 
@@ -226,13 +227,14 @@ async def _edited_images(message, settings, images, album_ids):
 async def _edited_records(message, settings, stored, fresh, load, album_ids=()):
     """Reuse the same file's text on a caption edit; otherwise load only the new attachment.
 
-    In an album of files (one record per item, in item order) only the edited
-    item's record changes; every other item keeps its own.
+    ``album_ids``: the items whose records ``stored`` holds, in item order
+    (every item of an album of files, or those of its kind: ``album_media``):
+    only the edited item's record changes; every other item keeps its own.
     """
     if album_ids:
         if len(stored) != len(album_ids) or message.message_id not in album_ids:
-            # No per-item positions (an album of pictures, or an older entry):
-            # a file this edit brought in is kept beside what is there.
+            # No per-item positions (an entry stored before items' places
+            # were kept): a file this edit brought in is kept beside what is there.
             if fresh is None or any(record.get("id") == fresh.get("id") for record in stored):
                 return stored
             return [*stored, *await load([message], settings)]
@@ -249,6 +251,75 @@ async def _edited_records(message, settings, stored, fresh, load, album_ids=()):
             # Older audio records may carry a transcript without a file identity.
             return stored
     return await load([message], settings)
+
+
+_ALBUM_LISTS = ("images", "documents", "audio")
+
+
+def _album_lists(entry) -> dict:
+    """An album entry's record lists, by name (``album_media``'s values)."""
+    return {
+        "images": list(entry.additional_kwargs.get("images") or []),
+        "documents": message_document_records(entry),
+        "audio": message_audio_records(entry),
+    }
+
+
+def _album_slots(entry, album_ids) -> list[str] | None:
+    """Which list holds each album item's record (``album_media``), if the entry knows and its lists match.
+
+    An entry stored before items' places were kept has none: its edits use
+    the older fallbacks (positions only in an album of one kind of item).
+    """
+    slots = entry.additional_kwargs.get("album_media")
+    if not isinstance(slots, list) or len(slots) != len(album_ids) or any(slot not in _ALBUM_LISTS for slot in slots):
+        return None
+    lists = _album_lists(entry)
+    if any(slots.count(name) != len(lists[name]) for name in _ALBUM_LISTS):
+        return None
+    return list(slots)
+
+
+async def _edited_album_item(message, settings, entry, album_ids, slots):
+    """An album's records with only ``message``'s item changed, wherever its record is; and its slots.
+
+    Its record is replaced in its own list, at its own place, whatever the
+    other items are. An edit that changed what the item is (a file replaced
+    by a GIF sent as a file) moves its record to the list that holds such
+    items, at its place in item order.
+    """
+    lists = _album_lists(entry)
+    position = album_ids.index(message.message_id)
+    old, new = slots[position], album_slot(message, settings)
+    if old == new:
+        same = [identifier for identifier, slot in zip(album_ids, slots, strict=True) if slot == new]
+        if new == "images":
+            lists["images"] = await _edited_images(message, settings, lists["images"], same)
+        elif new == "documents":
+            lists["documents"] = await _edited_records(
+                message, settings, lists["documents"], document_record(message), load_documents, same
+            )
+        else:
+            lists["audio"] = await _edited_records(
+                message, settings, lists["audio"], audio_record(message), load_audios, same
+            )
+        return lists, slots
+    del lists[old][slots[:position].count(old)]
+    updated = [*slots[:position], new, *slots[position + 1 :]]
+    if new == "images":
+        if photo_records([message], settings.image_max_side):
+            fresh = await load_photos([message], settings, retained=lists["images"])
+        elif animation_record(message):
+            fresh = await load_animations([message], settings, image_mode(settings))
+        else:
+            fresh = [{"type": "non_image"}]
+    elif new == "documents":
+        fresh = await load_documents([message], settings) or [document_record(message)]
+    else:
+        fresh = await load_audios([message], settings) or [audio_record(message)]
+    index = updated[:position].count(new)
+    lists[new][index:index] = fresh[:1]
+    return lists, updated
 
 
 def _in_history(context, message_id: int) -> bool:
@@ -376,8 +447,11 @@ async def _edit_in_place(update, context, version, place):
             # Its takeover is tried again now, on the edited text (a mention
             # added), while the answer before it may still be unsent: that
             # answer holds the lock, so the turn itself would only look again
-            # once it was sent (rules 5 and 7).
+            # once it was sent (rules 5 and 7). A mention withdrawn releases
+            # what only it combined, even once the turn was taken over itself;
+            # a later message of a released one's sender combines with it now.
             await take_over_again(context, waiting)
+            await retry_released(context)
         return
     turn = await _turn_for_edit(context, update, version, place)
     if turn is not None and not turn.ingests and not turn.stored:
@@ -514,9 +588,9 @@ async def _apply_bound_edit(update, context, version, place, *, replacement=None
         async with changing(context):
             mark_stored(place)
             applied = await _apply_edit(update, context, version)
-            if applied and replacement is not None:
-                from .agent import with_edit
+            from .agent import with_edit
 
+            if applied and replacement is not None:
                 replacement.latest_edit = update
                 filed = replacement.filed_update
                 if filed is None and replacement.replaced:
@@ -524,6 +598,13 @@ async def _apply_bound_edit(update, context, version, place, *, replacement=None
                     filed = replacement.replaced[0].filed_update
                 if filed is not None:
                     replacement.filed_update = with_edit(filed, update)
+            if applied:
+                for holder in saved_turns_for_message(context, message_id, owing=False):
+                    if holder.filed_update is not None:
+                        # The message it saved, as edited now, whether or not
+                        # history still holds its entry: what a decision on its
+                        # batch reads if the entry is gone (rule 5).
+                        holder.filed_update = with_edit(holder.filed_update, update)
             if applied and (holders := saved_turns_for_message(context, message_id)):
                 # A saved message counts only in its edited form, for every
                 # unanswered turn that holds it: a decision on an earlier
@@ -594,20 +675,27 @@ async def _apply_edit(update, context, version) -> bool:
             return False
         found = True
         stored_images = item.additional_kwargs.get("images") or []
-        images = await _edited_images(message, context.settings, stored_images, album_ids)
+        stored_documents = message_document_records(item)
+        stored_audios = message_audio_records(item)
+        # An album keeps one record per item: only this item's changes.
+        slots = _album_slots(item, album_ids) if album_ids and message_id in album_ids else None
+        if slots is not None:
+            lists, edited_slots = await _edited_album_item(message, context.settings, item, album_ids, slots)
+            images, documents, audios = lists["images"], lists["documents"], lists["audio"]
+        else:
+            # An entry without items' places (or not an album).
+            edited_slots = None
+            images = await _edited_images(message, context.settings, stored_images, album_ids)
+            documents = await _edited_records(
+                message, context.settings, stored_documents, document_record(message), load_documents, album_ids
+            )
+            audios = await _edited_records(
+                message, context.settings, stored_audios, audio_record(message), load_audios, album_ids
+            )
         if images != stored_images:
             event["photo_replaced"] = True
-        # An album of files keeps one record per item: only this item's changes.
-        stored_documents = message_document_records(item)
-        documents = await _edited_records(
-            message, context.settings, stored_documents, document_record(message), load_documents, album_ids
-        )
         if documents != stored_documents:
             event["document_replaced"] = True
-        stored_audios = message_audio_records(item)
-        audios = await _edited_records(
-            message, context.settings, stored_audios, audio_record(message), load_audios, album_ids
-        )
         if original.get("message_id") != message_id:
             # Another item of an album: the entry holds every caption, so only
             # this item's changes; the edit event below says what changed.
@@ -620,6 +708,8 @@ async def _apply_edit(update, context, version) -> bool:
                 changed["documents"] = documents
             if audios != stored_audios:
                 changed["audio"] = audios
+            if edited_slots is not None and edited_slots != slots:
+                changed["album_media"] = edited_slots
             if changed:
                 updated = updated.model_copy(update={"additional_kwargs": {**updated.additional_kwargs, **changed}})
             context.chat_message_history[index] = updated
@@ -651,6 +741,8 @@ async def _apply_edit(update, context, version) -> bool:
             )
         if album_ids:
             replacement.additional_kwargs["album_message_ids"] = album_ids
+            if edited_slots is not None:
+                replacement.additional_kwargs["album_media"] = edited_slots
             # Rebuilt from this item alone: put back every other caption (an
             # entry stored before every caption was kept is upgraded).
             replacement.additional_kwargs["album_captions"] = context.album_captions_of(item)

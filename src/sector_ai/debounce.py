@@ -107,6 +107,10 @@ class Turn:
     #: A settings control's place (``history.settings_control``): it may change
     #: the autoreply mode a takeover reads, or what a decision reads.
     changes_settings: bool = False
+    #: Its message, as edited, addressed the bot when its takeover was last
+    #: checked (``take_over``): what keeps another person's message it, or
+    #: anything it took over, combined (``_release_withdrawn``).
+    addresses: bool = False
     #: Tries its takeover again, on its message as edited now, with the given
     #: context (``agent.run_agent`` sets it for a turn that may combine).
     retake: Callable[[object], Awaitable[None]] | None = field(default=None, repr=False)
@@ -118,6 +122,10 @@ class Turn:
     #: reset barrier, photos sent after the /clear may still join it); it never
     #: ingests a photo before the /clear's line.
     collecting: bool = False
+    #: A flushed album's items, as its flush passed them to its turn, while a
+    #: late item may still join them: until the turn reads them, under the
+    #: lock (``agent._run_turn``), or leaves. None otherwise.
+    album_members: list | None = field(default=None, repr=False)
     #: Its message IDs whose input a /clear retired.
     retired_ids: set[int] = field(default_factory=set, repr=False)
     #: Its update's place at the reset barrier (``SectorContext.wait_for_resets``).
@@ -322,9 +330,13 @@ async def take_over_again(context, turn: "Turn") -> bool:
     before it is still unsent (that answer holds the lock, so the turn would
     only reach the lock once it was sent). Its reasons are instant
     (``_combines``): a second call meanwhile finds what the first took over
-    no longer live, so nothing is taken over twice. Returns whether it tried.
+    no longer live, so nothing is taken over twice. A turn itself taken over
+    (by its sender's next message, or by another mention) is checked too, while
+    it holds what it took over: an edit that withdrew its mention releases
+    what only that mention combined (``_release_withdrawn``). Returns whether
+    it tried.
     """
-    if turn.retake is None or turn.superseded:
+    if turn.retake is None or (turn.superseded and not turn.replaced):
         return False
     turn.deferred = False
     await turn.retake(context)
@@ -332,14 +344,18 @@ async def take_over_again(context, turn: "Turn") -> bool:
 
 
 async def take_over_put_off(context, turn: "Turn") -> bool:
-    """Try a takeover put off for a settings control (``Turn.deferred``), once none is pending and something is live.
+    """Try a takeover put off (``Turn.deferred``), once no settings control before it is pending.
 
-    Run by the turn itself, before it queues on the lock: the control's place
-    counts as stored only once its change applied (``history.in_place``).
+    Put off for a settings control, or because a withdrawn mention released a
+    message of its sender before it (``_release_withdrawn``). Tried while
+    something before it is live, or while it holds what it took over (an edit
+    may have withdrawn its mention meanwhile). Run by the turn itself, before
+    it queues on the lock: the control's place counts as stored only once its
+    change applied (``history.in_place``).
     """
-    if not turn.deferred or turn.superseded:
+    if not turn.deferred or (turn.superseded and not turn.replaced):
         return False
-    if not live_turns(context, turn) or pending_settings_before(context, turn):
+    if not (live_turns(context, turn) or turn.replaced) or pending_settings_before(context, turn):
         return False
     return await take_over_again(context, turn)
 
@@ -411,6 +427,22 @@ def batch_members(context) -> list[Turn]:
         return []
     epoch = context.conversation_data.get("clear_epoch", 0)
     return sorted(survivors(turn, epoch), key=lambda item: item.sequence)
+
+
+def pending_input_ids(context) -> set[int]:
+    """The messages a turn not done yet holds: its own and its batch's (what it took over that no reset retired).
+
+    Its decision and its answer read them from history, so the history cap
+    keeps their entries until it is done (``SectorContext._enforce_history_cap``).
+    """
+    epoch = context.conversation_data.get("clear_epoch", 0)
+    identifiers: set[int] = set()
+    for turn in context.conversation_data.get(TURNS, []):
+        if turn.command or turn.done:
+            continue
+        for item in (turn, *survivors(turn, epoch)):
+            identifiers |= item.message_ids - item.retired_ids
+    return identifiers
 
 
 def holds_place(context, update) -> bool:
@@ -591,37 +623,108 @@ def register(update, context, *, photos=None, restarts: int = 0, edited: bool = 
     return turn
 
 
-def _release_withdrawn(context, turn: Turn, update, epoch: int) -> None:
-    """Undo what only a mention combined, once an edit withdrew the mention, while it can be (rules 3 and 5).
+def _covers(holder: Turn, item: Turn) -> bool:
+    """Whether ``holder``'s reason to combine reaches ``item`` (``_combines``).
 
-    A message from another person that does not address the bot combines only
-    by a mention or reply (``_combines``): the same person's messages stay
-    combined. Each other person's message this turn took over that is still
-    waiting (its answer never started) is released and decides for itself in
-    its place, and the restarts it charged are taken back. One whose answer
-    the takeover cancelled stays combined: that answer is not run again (a
-    documented limit), as the combining stands once this turn stored its
-    message (this runs only before then).
+    It addresses the bot (a mention takes everything unanswered before it), or
+    it is the same person's message (a burst always combines).
     """
-    sender = _sender_id(update.effective_message)
-    released = [
-        item
-        for item in turn.replaced
-        if (sender is None or item.sender_id != sender) and item.task is None and not item.done
-    ]
-    if not released:
-        return
-    turn.replaced = [item for item in turn.replaced if item not in released]
+    return holder.addresses or (holder.sender_id is not None and holder.sender_id == item.sender_id)
+
+
+def _before_a_reset(context, turn: Turn) -> bool:
+    """Whether a reset retired, or a queued /clear will retire, any of this turn's input."""
+    return bool(turn.retired_ids) or any(before_a_queued_clear(context, identifier) for identifier in turn.message_ids)
+
+
+def _release_under(context, turn: Turn, above: tuple, released: list, epoch: int) -> bool:
+    """Release what nothing above it still combines, in ``turn``'s takeover tree; whether anything changed.
+
+    ``above``: the turns that took ``turn`` over, directly or not, up to the
+    tree's root. A turn it took over is released if it is still waiting (no
+    answer started, not done) and none of them, nor ``turn``, still covers it
+    (``_covers``): it then decides for itself in its place, and what it took
+    over itself is judged by its own reason alone, every level down. The
+    restarts the undone combining charged are taken back along the way.
+    """
+    path = (*above, turn)
+    kept, changed = [], False
+    for item in turn.replaced:
+        if (
+            item.task is None
+            and not item.done
+            and not _before_a_reset(context, item)
+            and not any(_covers(holder, item) for holder in path)
+        ):
+            item.superseded = False
+            released.append(item)
+            _release_under(context, item, (), released, epoch)
+            changed = True
+        else:
+            kept.append(item)
+            changed = _release_under(context, item, path, released, epoch) or changed
+    if changed:
+        turn.replaced = kept
+        turn.restarts = max(turn.base_restarts, restarts_through(kept, epoch))
+        if not kept and not turn.owns_engagement:
+            turn.engaged = None
+    return changed
+
+
+def _release_withdrawn(context, epoch: int) -> list[Turn]:
+    """Undo what only a withdrawn mention combined, at every level, while it can be (rules 3 and 5).
+
+    Run once an edit withdrew a mention (``Turn.addresses`` cleared). A
+    message from another person that does not address the bot combines only
+    by a mention or reply (``_combines``), so each turn is checked against
+    every turn above it in its takeover tree, from the root that answers for
+    all of it: one still waiting that none of them still covers is released.
+    The edited turn may have been taken over itself (by its sender's next
+    message, or by another mention, withdrawn too): what its mention brought
+    in is released all the same. One whose answer the takeover already
+    cancelled stays combined: that answer is not run again, and once the
+    combined turn stored its message (all below it stored first) nothing is
+    still waiting (the documented limit). A tree whose root a /clear cancelled
+    releases nothing: all of it is before that line.
+
+    A message of the same person sent after a released one, still waiting,
+    combines with it now (a burst always combines): its takeover is tried
+    again (``Turn.deferred``, ``retry_released``).
+    """
+    turns = context.conversation_data.get(TURNS, [])
+    taken = {id(item) for turn in turns for item in turn.replaced}
+    released: list[Turn] = []
+    for root in turns:
+        if id(root) not in taken and not root.superseded and not root.command:
+            _release_under(context, root, (), released, epoch)
     for item in released:
-        item.superseded = False
-    turn.restarts = max(turn.base_restarts, restarts_through(turn.replaced, epoch))
-    if not turn.replaced:
-        turn.engaged = None
-    logger.info(
-        "Message %s no longer addresses the bot: released %d waiting message(s) it took over",
-        sorted(turn.message_ids),
-        len(released),
-    )
+        for later in turns:
+            if (
+                later.sequence > item.sequence
+                and later.live
+                and not later.command
+                and later.sender_id is not None
+                and later.sender_id == item.sender_id
+            ):
+                later.deferred = True
+    if released:
+        logger.info(
+            "A withdrawn mention no longer combines message(s) %s: released to decide for themselves",
+            sorted(identifier for item in released for identifier in item.message_ids),
+        )
+    return released
+
+
+async def retry_released(context) -> None:
+    """Try again, now, the takeovers a withdrawn mention left something to combine with (``_release_withdrawn``).
+
+    Run by the edit handler once it has left its place, as ``retry_put_off``
+    is by a settings control: a turn still blocked by a pending settings
+    control is tried once that applied.
+    """
+    for item in list(context.conversation_data.get(TURNS, [])):
+        if item.deferred:
+            await take_over_put_off(context, item)
 
 
 async def take_over(update, context, turn: Turn) -> bool:
@@ -631,12 +734,15 @@ async def take_over(update, context, turn: Turn) -> bool:
     while what made it combine is still owed (``settle_takeover``). An
     album's ``update`` is the album as one message (``AlbumMessage``). It
     awaits only the bot's username (``addressed_to_bot``); all else is read
-    after that, without awaiting, so nothing it reads changes under it.
+    after that, without awaiting, so nothing it reads changes under it. A turn
+    already taken over takes nothing more, but records whether its message, as
+    edited now, still addresses the bot: what it took over may be released.
     """
     limit = context.settings.debounce_max_restarts
-    if turn.superseded or limit <= 0 or not (turn.replaced or live_turns(context, turn)):
-        # Taken over while it waited (an album collecting its photos), or
-        # nothing to take over (nor a takeover of its own to undo).
+    if limit <= 0 or not (turn.replaced or (not turn.superseded and live_turns(context, turn))):
+        # Nothing to take over (nor a takeover of its own to undo), or taken
+        # over while it waited (an album collecting its photos) with nothing
+        # of its own.
         return False
     if pending_settings_before(context, turn):
         # The settings in force at its place are not known yet: tried again
@@ -649,13 +755,17 @@ async def take_over(update, context, turn: Turn) -> bool:
     except Exception as error:
         logger.warning("Debounce combining check failed: %s", error)
         return False
-    if turn.superseded or edits_of(turn, turn.message_ids) != edits:
-        # Taken over meanwhile, or edited while it awaited: the check that
-        # edit started (``take_over_again``) reads the edited text.
+    if edits_of(turn, turn.message_ids) != edits:
+        # Edited while it awaited: the check that edit started
+        # (``take_over_again``) reads the edited text.
         return False
     epoch = context.conversation_data.get("clear_epoch", 0)
+    turn.addresses = addressed
     if not addressed:
-        _release_withdrawn(context, turn, update, epoch)
+        _release_withdrawn(context, epoch)
+    if turn.superseded:
+        # Taken over, before this check or while it awaited: it takes nothing more.
+        return False
     if pending_settings_before(context, turn):
         turn.deferred = True
         return False
@@ -883,19 +993,20 @@ def cancel_answers_before_clear(context) -> None:
     supersede([turn for turn in turns if turn.live and not turn.collecting])
 
 
-def saved_turns_for_message(context, message_id: int) -> list[Turn]:
+def saved_turns_for_message(context, message_id: int, *, owing: bool = True) -> list[Turn]:
     """Turns that saved ``message_id`` and may still be owed an answer for it.
 
     Registered turns and every turn in their lineage, superseded ones
     included: a turn that takes one over owes what its messages say as
-    edited (``settle_takeover``). Context-only turns (``engaged`` False) owe nothing.
+    edited (``settle_takeover``). Context-only turns (``engaged`` False) owe
+    nothing; ``owing=False`` includes them (every turn holding the message).
     """
     found = []
     for turn in context.conversation_data.get(TURNS, []):
         for item in (turn, *_lineage(turn)):
             if (
                 item.saved_epoch is not None
-                and item.engaged is not False
+                and (not owing or item.engaged is not False)
                 and message_id in item.message_ids
                 and all(item is not other for other in found)
             ):

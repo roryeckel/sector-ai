@@ -130,6 +130,27 @@ def record_content_command(function):
     return wrapped
 
 
+async def usage_reply(update, context, text: str) -> None:
+    """A command's usage or validation reply, sent in the command's place in line (rule 1).
+
+    It waits like any answer (the reset barrier, then its place among the
+    topic's turns, behind every earlier one), and a /clear arriving before it
+    is sent cancels it: a command sent before a /clear is answered before it,
+    or not at all. Nothing is stored.
+    """
+    from . import debounce
+
+    await bind_update(context, update)
+    if not await context.wait_for_resets(update, queues_on_lock=True, answers=True):
+        return  # A /clear sent after it arrived while it waited, forgetting it.
+    place = debounce.register_place(update, context, answers=True)
+    async with in_place(context, place, incoming=update):
+        if place.superseded:
+            return  # A /clear arrived before it answered.
+        place.committed = True
+        await update.effective_message.reply_text(text)
+
+
 async def _answer_content_command(function, update, context, turn, *args, **kwargs):
     """Run a content command's answer as its turn: a /clear cancels it until it sends something."""
     import asyncio

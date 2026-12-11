@@ -48,7 +48,7 @@ from .chat_metadata import (
     utc_now,
     utc_timestamp,
 )
-from .debounce import CLEAR_LINES, TURNS, Turn, cancel_answers_before_clear, retire_lineage
+from .debounce import CLEAR_LINES, TURNS, Turn, cancel_answers_before_clear, pending_input_ids, retire_lineage
 from .debounce import message_text as debounce_message_text
 from .documents import document_record, document_summary
 from .errors import UserFacingError
@@ -306,6 +306,33 @@ def _estimate_text_tokens(text: str, *, dense: bool = False) -> int:
     if not text:
         return 0
     return max(1, math.ceil(sum(_character_tokens(character, dense=dense) for character in text)))
+
+
+def album_slot(member, settings) -> str:
+    """Which list of an album's entry holds this item's record (``album_media``).
+
+    ``images`` for a photo, a GIF (one sent as a file included) or a video's
+    placeholder slot; else ``audio`` or ``documents``. The same order as the
+    loader's (``agent._load_turn_media``) and the entry's own derivation.
+    """
+    if photo_records([member], settings.image_max_side) or animation_record(member):
+        return "images"
+    if audio_record(member):
+        return "audio"
+    if document_record(member):
+        return "documents"
+    return "images"
+
+
+def _holds_input(entry, identifiers: set[int]) -> bool:
+    """Whether a history entry is the stored message of one of ``identifiers`` (an album: any of its items)."""
+    if getattr(entry, "type", None) != "human":
+        return False
+    kwargs = entry.additional_kwargs
+    telegram = kwargs.get("telegram") or {}
+    if telegram.get("kind") == "chat_event":
+        return False
+    return telegram.get("message_id") in identifiers or bool(set(kwargs.get("album_message_ids") or ()) & identifiers)
 
 
 def _retained_source_chars(messages) -> int:
@@ -1111,6 +1138,10 @@ class SectorContext(CallbackContext):
             if len(album_ids) == len(album):
                 # Each item's caption, so an edit of one keeps the others.
                 additional_kwargs["album_captions"] = [debounce_message_text(item) for item in album]
+                # Which list holds each item's record, in item order, however
+                # it loads (a GIF sent as a file is a picture): an edit that
+                # replaces one item's file replaces that record only.
+                additional_kwargs["album_media"] = [album_slot(item, self.settings) for item in album]
         if images:
             additional_kwargs["images"] = images
             # Until a turn that owns this message delivers a reply, the media
@@ -2405,7 +2436,9 @@ class SectorContext(CallbackContext):
         """Fold the oldest messages into the running summary.
 
         The most recent ``compaction_keep_messages`` messages stay verbatim so
-        the reply still sees the immediate conversation exactly.
+        the reply still sees the immediate conversation exactly, as does every
+        entry a turn not done yet holds (``debounce.pending_input_ids``): its
+        decision and its answer read its whole batch as stored (rule 3).
         """
         history = list(self.chat_message_history)
         if len(history) <= 1:
@@ -2416,9 +2449,11 @@ class SectorContext(CallbackContext):
         keep = max(1, min(self.settings.compaction_keep_messages, len(history) - 1))
 
         cut = safe_cut(history, len(history) - keep)
-        if cut == 0:
+        pending = pending_input_ids(self)
+        held = [item for item in history[:cut] if pending and _holds_input(item, pending)]
+        evicted = [item for item in history[:cut] if all(item is not entry for entry in held)]
+        if not evicted:
             return {"compacted": False, "evicted": 0, "kept": len(history), "summary": self.context_summary}
-        evicted = history[:cut]
         max_chars = self.settings.compaction_summary_max_chars
         budget = await self.get_context_budget()
         trace_id = uuid4().hex[:12]
@@ -2428,7 +2463,7 @@ class SectorContext(CallbackContext):
         # The prompt prefix changes here anyway, so this is where older photos
         # are detached without costing an extra cache miss.
         kept, detached = detach_images(
-            history[cut:],
+            [*held, *history[cut:]],
             self.settings.image_history_limit,
             preserve_pending=True,
             max_attached=self.settings.image_max_attached or None,
@@ -2643,12 +2678,21 @@ class SectorContext(CallbackContext):
         """Bound memory when compaction is off or failed.
 
         A zero cap disables this safety net entirely; startup validation then
-        requires compaction to be enabled so the token guardrail remains.
+        requires compaction to be enabled so the token guardrail remains. An
+        entry a turn not done yet holds (its own message, or one of the batch
+        it combined: ``debounce.pending_input_ids``) is kept beyond the cap
+        until that turn is done: its decision and its answer read the whole
+        batch, extracted file text and transcripts included (rule 3).
         """
         history = self.chat_message_history
         cap = self.settings.compaction_max_messages
         if cap > 0 and len(history) > cap:
-            self.chat_message_history = history[safe_cut(history, len(history) - cap) :]
+            cut = safe_cut(history, len(history) - cap)
+            pending = pending_input_ids(self)
+            kept = [item for item in history[:cut] if pending and _holds_input(item, pending)]
+            if len(kept) == cut:
+                return
+            self.chat_message_history = kept + history[cut:]
             self.conversation_data.pop("token_count", None)
             logger.warning("History exceeded %s messages; dropped the oldest ones", cap)
 

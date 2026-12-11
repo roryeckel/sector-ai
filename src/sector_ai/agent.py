@@ -317,6 +317,10 @@ async def _run_turn(
                 # The answer was passed along to it; nothing in the batch is
                 # owed one as edited (a withdrawn mention, an edited decision).
                 engage = turn.engaged = None
+        if turn is not None:
+            # Its items are read now, under the lock: no late item joins them
+            # from here on (``images.handle_album_item``).
+            turn.album_members = None
         if album_updates:
             # A clear can fall between two members of an album still collecting.
             # One still queued has not retired the members before its line yet:
@@ -851,6 +855,17 @@ async def _run_turn(
                             raise UserFacingError("This tool is not permitted in this conversation.")
                         # Disable JSON Schema's legacy remote-ref retrieval.
                         validator_for(tool.parameters)(tool.parameters, registry=Registry()).validate(call["args"])
+                        debounce_turns.stop_if_superseded(context)
+                        # The call's write-ahead record, saved before it starts:
+                        # a crash from here on reports it as uncertain.
+                        context.conversation_data["active_tool_call_id"] = call["id"]
+                        context.conversation_data.pop("side_effect_started", None)
+                        started = context.conversation_data.setdefault("started_tool_call_ids", [])
+                        if call["id"] not in started:
+                            started.append(call["id"])
+                        if tool.marks_side_effects:
+                            context.conversation_data.setdefault("marked_tool_call_ids", []).append(call["id"])
+                        await persist(context)
                         if tool.effects in (TELEGRAM, NONE):
                             # A built-in Telegram tool commits the turn itself,
                             # right before its write and after its own checks,
@@ -860,16 +875,13 @@ async def _run_turn(
                         else:
                             # It may change something outside this chat (an MCP
                             # tool): from its start the turn is no longer
-                            # cancelled, so nothing is done twice or lost.
+                            # cancelled, so nothing is done twice or lost. The
+                            # last check, the commit and the tool's start run in
+                            # one step, with nothing awaited between: a /clear or
+                            # a newer message that arrived while the record was
+                            # saved stops it here, before it runs (rule 1); the
+                            # record is then dropped with the turn's others.
                             debounce_turns.commit_or_stop(context)
-                        context.conversation_data["active_tool_call_id"] = call["id"]
-                        context.conversation_data.pop("side_effect_started", None)
-                        started = context.conversation_data.setdefault("started_tool_call_ids", [])
-                        if call["id"] not in started:
-                            started.append(call["id"])
-                        if tool.marks_side_effects:
-                            context.conversation_data.setdefault("marked_tool_call_ids", []).append(call["id"])
-                        await persist(context)
                         try:
                             async with asyncio.timeout(tool.timeout):
                                 result = await tool.invoke(call["args"])
@@ -992,7 +1004,15 @@ async def _run_turn(
 
         # Ingest runs outside the cancellable graph task: a turn superseded by a
         # newer message still leaves its own message in history.
-        await ingest_message()
+        try:
+            await ingest_message()
+        except Exception as error:
+            if isinstance(error, StoreStopped) or turn is None or not turn.superseded or turn.committed:
+                raise
+            # Cancelled (by a /clear, or a newer message that answers instead)
+            # before it could store its message: no error reply for it (rule 1).
+            logger.info("Superseded turn could not store its message: %s", error)
+            return
         if took_over:
             # Settled once its own input is saved, as edited.
             if debounce_turns.settle_takeover(turn, epoch):

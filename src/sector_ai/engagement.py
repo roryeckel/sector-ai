@@ -248,8 +248,14 @@ async def engagement_messages(update, context, instructions: str):
     remaining = budget - estimate([*messages, *tail])
     if remaining < 64:
         raise ValueError("The engagement instructions and metadata do not fit the context budget.")
+    from .debounce import AlbumMessage
+
     audios, documents = stored_records(context, update.effective_message)
-    latest = context.make_user_message(update.effective_message, audios=audios, documents=documents)
+    message = update.effective_message
+    # An album is one message (rule 6): built from every item, not only the
+    # one it is read through (a captionless album's first item may be a video).
+    album = list(message.album_messages) if isinstance(message, AlbumMessage) else None
+    latest = context.make_user_message(message, album=album, audios=audios, documents=documents)
     if latest is None:
         raise ValueError("There is no incoming message to decide about.")
     incoming = update.effective_message.text or getattr(update.effective_message, "caption", None) or ""
@@ -280,7 +286,7 @@ async def engagement_messages(update, context, instructions: str):
     history = [item for item in context.chat_message_history if all(item is not entry for entry in batch)]
     # The graph has already ingested the incoming message. Do not include it a
     # second time, but also support standalone should_respond calls.
-    current = context.make_user_message(update.effective_message, audios=audios, documents=documents)
+    current = context.make_user_message(message, album=album, audios=audios, documents=documents)
     latest_id = current.additional_kwargs.get("telegram", {}).get("message_id")
     # An edit event carries the edited message's id but is not the stored entry:
     # drop it first, so the entry below — with its transcript — is the one

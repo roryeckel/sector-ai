@@ -15,7 +15,15 @@ logger = logging.getLogger(__name__)
 
 
 def _decidable(message) -> bool:
-    """Whether a message has something the decision can judge: text, a photo, a GIF, a sticker or a voice note, and is no command."""
+    """Whether a message has something the decision can judge: text, a photo, a GIF, a sticker or a voice note, and is no command.
+
+    An album is one message (rule 6): any of its items counts, a photo after
+    a captionless video included, not only the item it is read through.
+    """
+    from .debounce import AlbumMessage
+
+    if isinstance(message, AlbumMessage):
+        return bool(message.caption) or any(_decidable(item) for item in message.album_messages)
     text = message.text or getattr(message, "caption", None) or ""
     if not isinstance(text, str):
         text = ""

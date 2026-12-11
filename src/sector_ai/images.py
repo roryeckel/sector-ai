@@ -26,6 +26,7 @@ import asyncio
 import base64
 import logging
 import math
+from bisect import bisect_right
 from contextlib import ExitStack
 from time import time
 
@@ -724,6 +725,27 @@ async def handle_video(update, context) -> None:
         await handle_album_item(update, context)
 
 
+async def _join_flushed_album(update, context, turn) -> None:
+    """A late item joins a flushed album whose turn has not read its items yet (``Turn.album_members``).
+
+    It becomes one of the items that turn stores and answers, in item order,
+    and the album's takeover is checked again with its caption (a mention it
+    brings). Its pending route is held until the album is stored, as an item
+    collected in time is held by the album.
+    """
+    from . import debounce
+
+    message = update.effective_message
+    members = turn.album_members
+    if all(getattr(item.effective_message, "message_id", None) != message.message_id for item in members):
+        order = [_int(getattr(item.effective_message, "message_id", None)) for item in members]
+        members.insert(bisect_right(order, message.message_id), update)
+    turn.message_ids.add(message.message_id)
+    with context.pending_message_routes([update], turn=turn):
+        await debounce.take_over_again(context, turn)
+        await turn.stored_event.wait()
+
+
 def album_group(message) -> str | None:
     """The album (Telegram media group) a message belongs to, if any."""
     group = getattr(message, "media_group_id", None)
@@ -805,6 +827,22 @@ async def handle_album_item(update, context) -> None:
         # after its line, new conversation as it would be once the /clear has
         # run, so it starts an album of its own too (rule 1).
         answered = False
+    if (
+        answered
+        and album_turn is not None
+        and not (album_turn.done or album_turn.stored or album_turn.committed)
+        and type(getattr(message, "message_id", None)) is int
+    ):
+        # Flushed, but neither stored nor answering yet: not answered. Until
+        # its turn reads its items it takes this one in (one message with every
+        # caption, rule 6); once it has, this one is judged as any message: a
+        # mention it carries takes the album's unsent answer over and is
+        # answered (rule 7), and a burst of its sender combines with it.
+        if album_turn.album_members is not None:
+            await _join_flushed_album(update, context, album_turn)
+        else:
+            await run_agent(update, context, photos=[message], debounce=True, topic_bound=True)
+        return
     if answered:
         # The album was answered, or is being stored; a late photo is context,
         # not a new question. Register its turn now; re-entering topic
@@ -867,6 +905,9 @@ async def handle_album_item(update, context) -> None:
                 album["updates"], key=lambda item: _int(getattr(item.effective_message, "message_id", None))
             )
             started = True
+            # A late item may still join these until its turn reads them under
+            # the lock (rule 6): the same list that turn reads.
+            turn.album_members = updates
             await run_agent(
                 updates[0],
                 context,
@@ -876,6 +917,7 @@ async def handle_album_item(update, context) -> None:
                 turn=turn,
             )
         finally:
+            turn.album_members = None
             routes.close()
             if not started:
                 if pending.get(key) is album:

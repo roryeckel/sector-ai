@@ -1759,8 +1759,11 @@ async def test_late_photo_stays_context_unless_a_clear_ran_since_its_album(
     """A late photo of an answered album is context, unless a /clear that ran since put its album before the line.
 
     An album sent after a queued /clear is after its line, though the /clear
-    has not run yet; a redelivered /clear clears nothing. Either way, a later
-    photo of the album is context only, even mentioning the bot (rule 1).
+    has not run yet; a redelivered /clear clears nothing. Either way the late
+    photo is not new conversation (rule 1). Once its album was answered it is
+    context only, even mentioning the bot; while the album, flushed, still
+    waits behind the queued /clear and has not stored anything, it is one of
+    its items (rule 6), and the album is answered once.
     """
     ctx = await boot(*(["Answer"] * 6))
     ctx.settings.agent_tools_enabled = False
@@ -1787,7 +1790,10 @@ async def test_late_photo_stays_context_unless_a_clear_ran_since_its_album(
             await until(lambda: any(key[1] == "g" for key in ctx.bot_data.get("flushed_albums", {})))
         tasks.append(asyncio.create_task(handle_photo(late, handler(ctx))))
         await until(lambda: turn_for(ctx, 11) is not None)
-        assert turn_for(ctx, 11).engaged is False  # A straggler, not an album of its own.
+        if case == "album-sent-after-a-queued-clear":
+            assert turn_for(ctx, 11) is turn_for(ctx, 10)  # One of the album's items, not stored yet.
+        else:
+            assert turn_for(ctx, 11).engaged is False  # A straggler, not an album of its own.
     await asyncio.wait_for(asyncio.gather(*tasks), 10)
 
     assert not held
@@ -1795,7 +1801,11 @@ async def test_late_photo_stays_context_unless_a_clear_ran_since_its_album(
     assert first.message.shown() == ["Answer"]
     assert not late.message.shown()
     assert seen == []
-    assert message_ids(ctx.chat_message_history) == [10, 11]
+    if case == "album-sent-after-a-queued-clear":
+        (entry,) = [item for item in ctx.chat_message_history if item.type == "human"]
+        assert entry.additional_kwargs["album_message_ids"] == [10, 11]
+    else:
+        assert message_ids(ctx.chat_message_history) == [10, 11]
 
 
 @pytest.mark.parametrize("reset_kind", ["clear", "characterize", "characterize-that-fails"])
@@ -3618,7 +3628,98 @@ async def test_undoing_a_takeover_takes_back_its_restart_charge(boot, make_updat
     assert [message_id for message_id, _ in seen] == [10, 12]
 
 
-@pytest.mark.parametrize("case", ["its-answer-already-cancelled", "taken-over-again", "after-the-takeover-stored"])
+@pytest.mark.parametrize("taker", ["its-senders-follow-up", "another-mention-withdrawn-too"])
+async def test_a_withdrawn_mention_releases_what_it_combined_whatever_took_it_over(
+    boot, make_update, monkeypatch, taker
+):
+    """An edited-away mention releases another person's waiting message even once the mention was itself taken over (rules 3 and 5).
+
+    Another member's question waits; a mention combines it, and a third
+    message takes the mention over: its sender's plain follow-up, or another
+    person's mention. Then the first mention is edited away, while everything
+    still waits. Nothing that still combines covers the question (the
+    follow-up is not its sender's, nor does it address the bot), so it is
+    released and answered on its own, and the follow-up stays combined with
+    the mention, decided with it. When the third message is another mention,
+    its mention still combines everything before it, until it too is edited
+    away: then every level is released, and each message is decided on its own.
+    """
+    ctx = await boot("First", "Second", "Third")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 5
+    other = post(make_update, 10, "Independent question?", sender=333)
+    mention = post(make_update, 11, "@testbot Another question?")
+    if taker == "its-senders-follow-up":
+        third = post(make_update, 12, "One more detail")
+    else:
+        third = post(make_update, 12, "@testbot Third question?", sender=444)
+    withdrawn = edit_of(make_update, 11, 130, "Just chatting")
+    decisions = judge(monkeypatch, lambda message_id, history: message_id == 10)
+    await bind_update(ctx, other)
+    tasks = []
+    async with ctx.conversation_lock:  # A busy topic: everything waits.
+        for update in (other, mention, third):
+            tasks.append(asyncio.create_task(handle_message(update, handler(ctx))))
+            identifier = update.message.message_id
+            await until(lambda identifier=identifier: turn_for(ctx, identifier) is not None)
+        waiting, taken = turn_for(ctx, 10), turn_for(ctx, 11)
+        await until(lambda: waiting.superseded and taken.superseded)
+        await handle_edited_message(withdrawn, handler(ctx))
+        await settle_loop()
+        if taker == "its-senders-follow-up":
+            assert not waiting.superseded  # Released, though its taker was taken over.
+            assert taken.superseded  # The same person's messages stay combined.
+        else:
+            assert waiting.superseded  # The third message's mention still combines it.
+            again = edit_of(make_update, 12, 131, "Ordinary message")
+            again.effective_message.from_user = third.effective_message.from_user
+            await handle_edited_message(again, handler(ctx))
+            await settle_loop()
+            assert not waiting.superseded and not taken.superseded  # Every level released.
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    expected = [10, 12] if taker == "its-senders-follow-up" else [10, 11, 12]
+    assert [message_id for message_id, _ in decisions] == expected
+    assert other.message.shown() == ["First"]
+    assert mention.message.shown() + third.message.shown() == []
+
+
+async def test_a_released_message_combines_with_its_senders_later_message(boot, make_update, monkeypatch):
+    """A message released by a withdrawn mention combines with its sender's later message that still waits (rule 3).
+
+    Another member's question was combined by a mention; that member then
+    adds a detail, which has nothing of its own to combine with. Once the
+    mention is edited away the question is released, and the same person's
+    burst gets one decision and one answer.
+    """
+    ctx = await boot("Both", "Spare", "Spare")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 5
+    question = post(make_update, 10, "Which treaty ended the war?", sender=333)
+    mention = post(make_update, 11, "@testbot and this")
+    detail = post(make_update, 12, "in 1648", sender=333)
+    withdrawn = edit_of(make_update, 11, 130, "never mind")
+    decisions = judge(monkeypatch, lambda message_id, history: message_id == 12)
+    await bind_update(ctx, question)
+    tasks = []
+    async with ctx.conversation_lock:  # A busy topic: everything waits.
+        for update in (question, mention, detail):
+            tasks.append(asyncio.create_task(handle_message(update, handler(ctx))))
+            identifier = update.message.message_id
+            await until(lambda identifier=identifier: turn_for(ctx, identifier) is not None)
+        await until(lambda: turn_for(ctx, 10).superseded)
+        assert not turn_for(ctx, 12).replaced  # The question was not live: nothing to combine with.
+        await handle_edited_message(withdrawn, handler(ctx))
+        await settle_loop()
+        assert turn_for(ctx, 12).replaced == [turn_for(ctx, 10)]  # Combined now.
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert [message_id for message_id, _ in decisions] == [11, 12]
+    assert question.message.shown() + mention.message.shown() == []
+    assert detail.message.shown() == ["Both"]
+
+
+@pytest.mark.parametrize("case", ["its-answer-already-cancelled", "after-the-takeover-stored"])
 async def test_a_withdrawn_mention_leaves_the_combining_standing_once_it_cannot_be_undone(
     boot, make_update, monkeypatch, case
 ):
@@ -3627,56 +3728,41 @@ async def test_a_withdrawn_mention_leaves_the_combining_standing_once_it_cannot_
     Someone's mention combines another member's message with theirs, then is
     edited away. The other member's message is not released, and the
     combining stands, one answer covering both: if the takeover already
-    cancelled its answer (that answer is not run again); if the mention was
-    itself taken over by its sender's follow-up (the edit reaches a turn that
-    no longer answers); or once the combined turn stored its message (the edit
-    then restarts the combined answer, as any edit of a batch does).
+    cancelled its answer (that answer is not run again), or once the combined
+    turn stored its message (the edit then restarts the combined answer, as
+    any edit of a batch does).
     """
     ctx = await boot("Answer", "Another answer", "Third answer")
     ctx.settings.agent_tools_enabled = False
     ctx.settings.debounce_max_restarts = 5
     other = post(make_update, 10, "please help with this", sender=333)
     mention = post(make_update, 11, "@testbot and this")
-    follow = post(make_update, 12, "also this")
     edit = edit_of(make_update, 11, 113, "unrelated chatter")
     await bind_update(ctx, other)
     judge(monkeypatch, lambda message_id, history: 10 in history)  # The other message is worth answering.
     tasks = []
-    if case == "taken-over-again":
-        async with ctx.conversation_lock:  # A busy topic: all three wait.
-            for update in (other, mention, follow):
-                tasks.append(asyncio.create_task(handle_message(update, handler(ctx))))
-                identifier = update.message.message_id
-                await until(lambda identifier=identifier: turn_for(ctx, identifier) is not None)
-            waiting = turn_for(ctx, 10)
-            await until(lambda: turn_for(ctx, 11).superseded)  # The follow-up took the mention over.
-            await handle_edited_message(edit, handler(ctx))
-            await settle_loop()
-            assert waiting.superseded  # Not released.
+    entered, release = hold_answers(monkeypatch, 2)
+    tasks.append(asyncio.create_task(handle_message(other, handler(ctx))))
+    await asyncio.wait_for(entered[0].wait(), 5)  # The other member's answer, preparing.
+    answering = turn_for(ctx, 10)
+    tasks.append(asyncio.create_task(handle_message(mention, handler(ctx))))
+    await until(lambda: answering.superseded)  # Its answer cancelled, unsent.
+    if case == "its-answer-already-cancelled":
+        await handle_edited_message(edit, handler(ctx))
+        release[0].set()
+        release[1].set()
     else:
-        entered, release = hold_answers(monkeypatch, 2)
-        tasks.append(asyncio.create_task(handle_message(other, handler(ctx))))
-        await asyncio.wait_for(entered[0].wait(), 5)  # The other member's answer, preparing.
-        answering = turn_for(ctx, 10)
-        tasks.append(asyncio.create_task(handle_message(mention, handler(ctx))))
-        await until(lambda: answering.superseded)  # Its answer cancelled, unsent.
-        if case == "its-answer-already-cancelled":
-            await handle_edited_message(edit, handler(ctx))
-            release[0].set()
-            release[1].set()
-        else:
-            release[0].set()
-            await asyncio.wait_for(entered[1].wait(), 5)  # The mention stored; the combined answer preparing.
-            combined = turn_for(ctx, 11)
-            tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
-            await until(lambda: combined.superseded)  # Restarted with the edit (rule 5).
-            release[1].set()
+        release[0].set()
+        await asyncio.wait_for(entered[1].wait(), 5)  # The mention stored; the combined answer preparing.
+        combined = turn_for(ctx, 11)
+        tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
+        await until(lambda: combined.superseded)  # Restarted with the edit (rule 5).
+        release[1].set()
     await asyncio.wait_for(asyncio.gather(*tasks), 10)
     await until(lambda: not ctx.conversation_data.get(debounce_module.TURNS))  # Nothing else runs.
 
     assert other.message.shown() == []  # Not answered on its own.
-    answers = mention.message.shown() + edit.effective_message.shown() + follow.message.shown()
-    assert answers == ["Answer"]  # One answer, covering both.
+    assert mention.message.shown() + edit.effective_message.shown() == ["Answer"]  # One answer, covering both.
 
 
 async def test_a_combined_batch_is_decided_as_one_message(boot, make_update):
@@ -4075,6 +4161,370 @@ async def test_a_combined_batch_is_decided_whole_whatever_history_keeps(boot, ma
     prompt = [str(item.content) for item in ctx.bot_llm.received[0]]
     assert any("Which treaty ended the war?" in text for text in prompt)
     assert "in 1648" in prompt[-1]
+
+
+@pytest.mark.parametrize("arrives", ["a-clear", "its-senders-follow-up"])
+async def test_an_external_tool_never_starts_once_cancelled_while_its_call_is_recorded(
+    boot, make_update, monkeypatch, arrives
+):
+    """An external tool's turn is checked, committed and the tool started in one step, once its call is recorded (rule 1).
+
+    The answer calls an MCP tool. While the call's write-ahead record is being
+    saved, a /clear arrives, or the same person writes again: nothing outside
+    the chat has happened yet, so the tool never runs and nothing is sent; the
+    follow-up is answered instead.
+    """
+    from langchain_core.messages import AIMessage
+
+    from sector_ai.tools import AgentTool
+    from tests.test_agent import ToolModel, tool_call
+
+    model = ToolModel(
+        responses=[tool_call("mcp_notes__write", identifier="call-a", text="buy eggs"), AIMessage(content="Noted.")]
+    )
+    model.received = []
+    ctx = await boot(model=model)
+    ctx.settings.agent_tools_enabled = True
+    ctx.settings.mcp_config = "configured"
+    ctx.settings.debounce_max_restarts = 3
+    invoke = AsyncMock(return_value={"status": "success", "result": "note saved"})
+    tool = AgentTool("mcp_notes__write", "Write a note", {"type": "object"}, invoke, 30)
+    ctx.bot_data["mcp_registry"] = SimpleNamespace(tools_for_chat=AsyncMock(return_value=[tool]))
+    recording, resume = asyncio.Event(), asyncio.Event()
+    persist_now = agent_module.persist
+
+    async def slow_persist(context, **kwargs):
+        if context.conversation_data.get("active_tool_call_id") == "call-a" and not recording.is_set():
+            recording.set()  # The call's record, being saved.
+            await resume.wait()
+        return await persist_now(context, **kwargs)
+
+    monkeypatch.setattr(agent_module, "persist", slow_persist)
+    first = post(make_update, 10, "@testbot save this")
+    later = post(make_update, 11, "/clear" if arrives == "a-clear" else "and this too")
+    await bind_update(ctx, first)
+    tasks = [asyncio.create_task(handle_message(first, handler(ctx)))]
+    await asyncio.wait_for(recording.wait(), 5)
+    if arrives == "a-clear":
+        tasks.append(asyncio.create_task(clear_cmd(later, handler(ctx))))
+        await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+    else:
+        tasks.append(asyncio.create_task(handle_message(later, handler(ctx))))
+        await until(lambda: turn_for(ctx, 10).superseded)
+    resume.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert invoke.await_count == 0
+    assert first.message.shown() == []
+    assert later.message.shown() == ([CLEARED] if arrives == "a-clear" else ["Noted."])
+
+
+@pytest.mark.parametrize(
+    ("edited", "replacement", "images", "documents"),
+    [
+        (10, "gif", ["new"], ["two", "three"]),
+        (10, "txt", [], ["new", "two", "three"]),
+        (11, "txt", ["moving"], ["new", "three"]),
+        (11, "gif", ["moving", "new"], ["three"]),
+        ("legacy", "txt", ["moving"], ["two", "three", "new"]),
+    ],
+    ids=["gif-by-a-gif", "gif-by-a-file", "file-by-a-file", "file-by-a-gif", "entry-without-items-places"],
+)
+async def test_an_edit_replacing_one_item_of_an_album_holding_a_gif_file_replaces_only_that_item(
+    boot, make_update, make_document, edited, replacement, images, documents
+):
+    """Replacing one item of an album of files that holds a GIF sent as a file replaces that item's record only (rules 5, 6).
+
+    The GIF is loaded as a picture, the other files as files. Each item's
+    record is found by its place among the album's items, whichever list
+    holds it, and an edit that changes what the item is moves its record to
+    the other list, at its place. Only an entry stored before items' places
+    were kept falls back to keeping the new file beside the others.
+    """
+    ctx = await boot("Answer", "Another answer")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.album_wait = 0
+    ctx.settings.default_model_vision = False
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    captions = {10: "@testbot compare", 11: "two", 12: None}
+
+    def item(message_id, name, kind):
+        gif = kind == "gif"
+        document = make_document(
+            file_unique_id=name,
+            file_name=f"{name}.{'gif' if gif else 'txt'}",
+            mime_type="image/gif" if gif else "text/plain",
+        )
+        update = post(make_update, message_id, None, caption=captions[message_id], document=document)
+        update.message.media_group_id = "files"
+        return update
+
+    album = [item(10, "moving", "gif"), item(11, "two", "txt"), item(12, "three", "txt")]
+    await bind_update(ctx, album[0])
+    for update in album:
+        await handle_document(update, handler(ctx))
+    await asyncio.wait_for(asyncio.gather(*held), 10)
+    if edited == "legacy":
+        entry = next(entry for entry in ctx.chat_message_history if entry.additional_kwargs.get("album_message_ids"))
+        entry.additional_kwargs.pop("album_media", None)
+        edited = 11
+    edit = item(edited, "new", replacement)
+    edit.update_id = 130
+    edit.edited_message, edit.message = edit.message, None
+    edit.edited_message.edit_date = datetime.now(UTC) + timedelta(seconds=5)
+    await handle_edited_message(edit, handler(ctx))
+
+    entry = next(entry for entry in ctx.chat_message_history if entry.additional_kwargs.get("album_message_ids"))
+    assert [record["id"] for record in entry.additional_kwargs.get("images") or []] == images
+    assert [record["id"] for record in entry.additional_kwargs.get("documents") or []] == documents
+
+
+@pytest.mark.parametrize("lost", ["history-capped", "entry-gone"])
+async def test_a_restarted_decision_reads_the_batch_as_edited_whatever_history_keeps(
+    boot, make_update, monkeypatch, lost
+):
+    """A decision on a combined batch reads each of its messages as last edited, whatever history still holds (rules 3, 5).
+
+    A question and its fragment combine; while the answer prepares, the
+    question is edited, which restarts it. History keeps a single message
+    (its cap keeps a pending batch's entries), or the question's entry is
+    gone before the restarted decision (rebuilt from the message its turn
+    saved, as edited): either way the decision reads the edited question.
+    """
+    ctx = await boot('{"result":true}', '{"result":false}')
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 4
+    ctx.settings.autoreply_history_messages = 0
+    if lost == "history-capped":
+        ctx.settings.compaction_max_messages = 1
+    else:
+        decide = agent_module.should_respond
+        decisions = []
+
+        async def without_the_question(update, context):
+            decisions.append(update.effective_message.message_id)
+            if len(decisions) == 2:  # The restarted decision: the question's entry is gone.
+                context.chat_message_history = [
+                    item
+                    for item in context.chat_message_history
+                    if item.type != "human"
+                    or (item.additional_kwargs.get("telegram") or {}).get("kind") == "chat_event"
+                    or item.additional_kwargs["telegram"].get("message_id") != 10
+                ]
+            return await decide(update, context)
+
+        monkeypatch.setattr(agent_module, "should_respond", without_the_question)
+    question = post(make_update, 10, "WHERE IS PARIS?")
+    fragment = post(make_update, 11, "on the map")
+    edit = edit_of(make_update, 10, 130, "WHERE IS BERLIN?")
+    await bind_update(ctx, question)
+    started, _ = hold_first_answer(monkeypatch)
+    tasks = []
+    async with ctx.conversation_lock:
+        for update in (question, fragment):
+            tasks.append(asyncio.create_task(handle_message(update, handler(ctx))))
+            identifier = update.message.message_id
+            await until(lambda identifier=identifier: turn_for(ctx, identifier) is not None)
+    await asyncio.wait_for(started.wait(), 5)  # Decided; the answer preparing.
+    tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    prompts = ["\n".join(str(item.content) for item in prompt) for prompt in ctx.bot_llm.received]
+    assert len(prompts) == 2
+    assert "WHERE IS BERLIN?" in prompts[1] and "WHERE IS PARIS?" not in prompts[1]
+
+
+@pytest.mark.parametrize("earlier", ["question", "document"])
+async def test_a_combined_batch_is_answered_whole_whatever_history_keeps(boot, make_update, make_document, earlier):
+    """The decision and the answer on a combined batch see all of it, extracted file text included, though history keeps one message (rule 3).
+
+    The history cap, and compaction, keep the entries a turn not done yet
+    holds: the batch is read as stored, never as a bare marker.
+    """
+    ctx = await boot('{"result":true}', "Answer")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 4
+    ctx.settings.compaction_max_messages = 1
+    ctx.settings.autoreply_history_messages = 0
+    if earlier == "question":
+        first, handle, content = post(make_update, 10, "Which treaty ended the war?"), handle_message, "Which treaty"
+        second = post(make_update, 11, "in 1648")
+    else:
+        document = make_document(file_name="notes.txt", data=b"PLATYPUS QUOTATION")
+        first, handle, content = post(make_update, 10, None, document=document), handle_document, "PLATYPUS QUOTATION"
+        second = post(make_update, 11, "Does this need action?")
+    await bind_update(ctx, first)
+    tasks = []
+    async with ctx.conversation_lock:  # A busy topic: both wait, and combine.
+        tasks.append(asyncio.create_task(handle(first, handler(ctx))))
+        await until(lambda: turn_for(ctx, 10) is not None)
+        tasks.append(asyncio.create_task(handle_message(second, handler(ctx))))
+        await until(lambda: turn_for(ctx, 10).superseded)
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    decision, answer = (
+        "\n".join(str(item.content) for item in prompt)
+        for prompt in (ctx.bot_llm.received[0], ctx.bot_llm.received[-1])
+    )
+    assert content in decision and content in answer
+    assert second.message.shown() == ["Answer"]
+
+
+@pytest.mark.parametrize("arrives", ["before-the-album-reads-its-items", "while-the-album-is-stored"])
+async def test_a_late_album_item_carrying_its_only_mention_is_answered(
+    boot, make_update, topic_photo, monkeypatch, arrives
+):
+    """A late item of an album not answered yet, carrying its only mention, is answered (rules 6, 7).
+
+    After a /clear, an album's only photo says "FYI"; its flush has started
+    and its turn waits. Another photo of it then arrives, mentioning the bot.
+    Until the album's turn reads its items, the late photo is one of them: one
+    message with both captions, answered once. Once the album is being stored,
+    the late photo is judged as any message: its mention takes the album's
+    unsent answer over, and it is answered, once.
+    """
+    ctx = await boot(*(["Answer"] * 4))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 4
+    ctx.settings.album_wait = 0
+    judge(monkeypatch, lambda message_id, history: False)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    reset = post(make_update, 9, "/clear")
+    one = topic_photo(10, 110, "a", "FYI", album="album")
+    two = topic_photo(11, 111, "b", "@testbot compare these", album="album")
+    await bind_update(ctx, reset)
+    await clear_cmd(reset, handler(ctx))
+    loading, resume = asyncio.Event(), asyncio.Event()
+    load = agent_module._load_turn_media
+
+    async def slow_load(*args, **kwargs):
+        if arrives == "while-the-album-is-stored" and not loading.is_set():
+            loading.set()  # The album read its items; storing them.
+            await resume.wait()
+        return await load(*args, **kwargs)
+
+    monkeypatch.setattr(agent_module, "_load_turn_media", slow_load)
+    async with ctx.conversation_lock:  # A busy topic: the flushed album waits.
+        await handle_photo(one, handler(ctx))
+        flush = asyncio.create_task(held.pop())
+        await until(lambda: not ctx.bot_data["pending_albums"])
+        album = turn_for(ctx, 10)
+        assert not album.stored and not album.committed
+        if arrives == "before-the-album-reads-its-items":
+            late = asyncio.create_task(handle_photo(two, handler(ctx)))
+            await until(lambda: turn_for(ctx, 11) is album)  # One of its items.
+    if arrives == "while-the-album-is-stored":
+        await asyncio.wait_for(loading.wait(), 5)
+        late = asyncio.create_task(handle_photo(two, handler(ctx)))
+        await until(lambda: album.superseded)  # Its mention took the album over.
+        resume.set()
+    await asyncio.wait_for(asyncio.gather(flush, late), 10)
+
+    entries = [
+        item.additional_kwargs.get("album_message_ids") for item in ctx.chat_message_history if item.type == "human"
+    ]
+    if arrives == "before-the-album-reads-its-items":
+        assert entries == [[10, 11]]
+        assert one.message.shown() == ["Answer"]
+    else:
+        assert entries == [None, None]
+        assert two.message.shown() == ["Answer"]
+    assert len(one.message.shown() + two.message.shown()) == 1
+
+
+@pytest.mark.parametrize("first", ["video", "photo"])
+async def test_a_captionless_album_is_decided_on_every_item(boot, make_update, make_photo, first):
+    """A captionless album can be decided if any item can: a photo after a video counts as one before it (rules 3, 6)."""
+    from sector_ai.images import handle_video
+
+    ctx = await boot('{"result":true}', "Answer")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.album_wait = 0
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    video = post(make_update, 10 if first == "video" else 11, None)
+    video.message.video = SimpleNamespace(file_id="v", file_unique_id="v", width=32, height=32, duration=4)
+    photo = post(make_update, 11 if first == "video" else 10, None, photos=[make_photo(file_unique_id="p", data=b"p")])
+    items = [(video, handle_video), (photo, handle_photo)]
+    if first == "photo":
+        items.reverse()
+    await bind_update(ctx, items[0][0])
+    for update, handle in items:
+        update.message.media_group_id = "clip"
+        await handle(update, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+
+    assert video.message.shown() + photo.message.shown() == ["Answer"]
+
+
+@pytest.mark.parametrize("then", ["another-clear", "nothing"])
+@pytest.mark.parametrize("command", ["/chat", "/html"])
+async def test_a_usage_reply_keeps_its_place_in_line(boot, make_update, command, then):
+    """A command's usage reply waits in its place like any answer (rule 1).
+
+    A bare /chat or /html sent while a /clear is queued replies only once
+    that /clear ran; a second /clear sent after it, arriving before the reply
+    is sent, cancels it.
+    """
+    ctx = await boot()
+    reset = post(make_update, 10, "/clear")
+    bare = post(make_update, 11, command)
+    next_reset = post(make_update, 12, "/clear")
+    handle = chat_cmd if command == "/chat" else html_cmd
+    await bind_update(ctx, reset)
+    tasks = []
+    async with ctx.conversation_lock:  # A busy topic: the /clear queues.
+        tasks.append(asyncio.create_task(clear_cmd(reset, handler(ctx))))
+        await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+        tasks.append(asyncio.create_task(handle(bare, handler(ctx))))
+        await settle_loop()
+        assert bare.message.shown() == []  # Behind the /clear.
+        if then == "another-clear":
+            tasks.append(asyncio.create_task(clear_cmd(next_reset, handler(ctx))))
+            await until(lambda: len(ctx.conversation_data.get("pending_history_resets", [])) == 2)
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    usage = "Please enter your message to me." if command == "/chat" else "No prompt provided."
+    assert bare.message.shown() == ([] if then == "another-clear" else [usage])
+    assert reset.message.shown() == [CLEARED]
+
+
+async def test_a_turn_cancelled_while_storing_its_message_reports_no_failure(boot, make_update, monkeypatch):
+    """A turn a /clear cancelled while it stored its message sends nothing, even when storing then fails (rule 1)."""
+    from telegram.error import TimedOut
+
+    from sector_ai.__main__ import error_handler
+
+    ctx = await boot()
+    first = post(make_update, 10, "@testbot question")
+    reset = post(make_update, 11, "/clear")
+    paused, release = asyncio.Event(), asyncio.Event()
+
+    async def failing_name(self):
+        paused.set()
+        await release.wait()
+        raise TimedOut()
+
+    monkeypatch.setattr(SectorContext, "get_username", failing_name)
+    await bind_update(ctx, first)
+
+    async def dispatch():
+        try:
+            await handle_message(first, handler(ctx))
+        except Exception as error:  # As the application reports a handler's error.
+            await error_handler(first, SimpleNamespace(error=error))
+
+    task = asyncio.create_task(dispatch())
+    await asyncio.wait_for(paused.wait(), 5)
+    clear = asyncio.create_task(clear_cmd(reset, handler(ctx)))
+    await until(lambda: turn_for(ctx, 10).superseded)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(task, clear), 10)
+
+    assert first.message.shown() == []
+    assert reset.message.shown() == [CLEARED]
 
 
 async def test_a_stale_message_never_takes_over_a_fresh_one(boot, make_update, monkeypatch):
