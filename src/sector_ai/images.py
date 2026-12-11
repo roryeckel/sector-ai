@@ -696,7 +696,8 @@ def remember_ingested_album(context, message):
     """Retain only the remaining straggler window, not the pending album or its timer.
 
     The window (``album_expiries``) also says whether an answer covering the
-    album has started (``debounce._album_answered`` sets it as one commits),
+    album has started (``debounce.try_commit_durably`` sets it, and saves it,
+    as one commits),
     so after a restart a late item of an album that was decided against is
     judged as a message, and one of an answered album is context.
     """
@@ -822,7 +823,7 @@ async def handle_album_item(update, context) -> None:
         album["last"] = loop.time()
         if album["turn"] is not None and type(getattr(message, "message_id", None)) is int:
             album["turn"].message_ids.add(message.message_id)
-        await _take_over_while_collecting(update, context, album)
+        await _take_over_while_collecting(context, album["turn"])
         return
 
     flushed = context.bot_data.setdefault("flushed_albums", {})
@@ -872,31 +873,10 @@ async def handle_album_item(update, context) -> None:
         late = debounce.register(update, context, photos=[message])
         if late is None:
             return
-        late.album_group, late.album_turn = group, album_turn
-
-        def answered_meanwhile(epoch) -> bool:
-            # Checked under the lock, where it would answer: another item of
-            # the album, or an answer that took the album over, may have
-            # answered it while this one waited (behind a settings control,
-            # the restart cap, or an answer still running). Then this one is
-            # context, as any late item of an answered album, unless its batch
-            # holds more than the album's own items.
-            if album_turn is not None:
-                answered = album_turn.answered
-            else:
-                current = context.conversation_data.get("album_expiries", {}).get(group)
-                answered = current is not None and window_answered(current)
-            return answered and all(item.album_group == group for item in debounce.survivors(late, epoch))
-
-        await run_agent(
-            update,
-            context,
-            photos=[message],
-            debounce=True,
-            topic_bound=True,
-            turn=late,
-            context_only_once=answered_meanwhile,
-        )
+        # Under the lock, where it would answer, it checks again whether another
+        # answer covered the album while it waited (``debounce.album_answered_meanwhile``).
+        late.album_group, late.album_turn, late.late_album_item = group, album_turn, True
+        await run_agent(update, context, photos=[message], debounce=True, topic_bound=True, turn=late)
         return
     if answered:
         # The album's answer started (it committed); a late photo is context,
@@ -937,6 +917,9 @@ async def handle_album_item(update, context) -> None:
     routes.enter_context(context.pending_message_routes([update], turn=turn))
     album = {"updates": [update], "first": loop.time(), "last": loop.time(), "turn": turn, "routes": routes}
     pending[key] = album
+    # Its takeover, tried as each item arrives and as an edit reaches it while
+    # it collects (``debounce.take_over_again``), until its flush's own.
+    turn.retake = _collecting_retake(turn, album)
 
     async def flush():
         started = False
@@ -975,6 +958,7 @@ async def handle_album_item(update, context) -> None:
             )
         finally:
             turn.album_members = None
+            turn.retake = None
             routes.close()
             if not started:
                 if pending.get(key) is album:
@@ -990,7 +974,7 @@ async def handle_album_item(update, context) -> None:
                 flushed.pop(key, None)
                 album_turns.pop(key, None)
 
-    await _take_over_while_collecting(update, context, album)
+    await _take_over_while_collecting(context, turn)
     create = getattr(context.application, "create_task", None)
     if create is None:
         # No application to own the flush (a bare context): this handler waits
@@ -1000,36 +984,48 @@ async def handle_album_item(update, context) -> None:
         create(flush(), update=update)
 
 
-async def _take_over_while_collecting(update, context, album) -> None:
-    """An item mentioning or replying to the bot reaches an album still collecting: the album's takeover is tried now.
+def _collecting_retake(turn, album):
+    """An album's takeover while it collects (``Turn.retake``, until its flush's ``run_agent`` sets its own).
 
-    A mention takes over the unanswered messages before it (rule 3's
-    exception), and an album is one message (rule 6): waiting for the flush
-    would let an earlier answer still unsent go out first. Tried on the album
-    as one message so far (items a queued /clear will retire, or retired, left
-    out), through ``debounce.take_over``: the staleness cutoff, the restart
-    cap, a pending settings control (it is put off, and tried again at the
-    flush) and the reset rules apply as for any message. The flush tries it
-    again, on every item.
+    Tried on the album as one message so far, as edited (items a queued
+    /clear will retire, or retired, left out), through ``debounce.take_over``:
+    a mention or reply in any caption takes over the unanswered messages
+    before it, and its sender's own earlier unanswered messages combine with
+    it (rule 3's exception), with the staleness cutoff, the restart cap, a
+    pending settings control (put off, and tried again once it applied) and
+    the reset rules as for any message. An edit that withdraws its mention
+    releases what only that mention combined, still unsaved; once its
+    sender's next message took it over, a mention a later item brings still
+    takes what is unanswered before it over for that batch.
     """
     from . import debounce
     from .agent import _album_primary
 
-    turn = album["turn"]
-    if turn is None or not turn.collecting or turn.superseded:
-        return
-    if not await debounce.addressed_to_bot(update, context):
-        return
-    kept = [
-        member
-        for member in sorted(
-            album["updates"], key=lambda item: _int(getattr(item.effective_message, "message_id", None))
-        )
-        if not context.is_processed(member)
-        and not debounce.before_a_queued_clear(context, member.effective_message.message_id)
-    ]
-    if kept and turn.collecting and not turn.superseded:
-        if await debounce.take_over(_album_primary(kept, turn.edits), context, turn):
+    async def retake(judging) -> None:
+        members = turn.album_members if turn.album_members is not None else album["updates"]
+        kept = [
+            member
+            for member in sorted(members, key=lambda item: _int(getattr(item.effective_message, "message_id", None)))
+            if not judging.is_processed(member)
+            and not debounce.before_a_queued_clear(judging, member.effective_message.message_id)
+        ]
+        if kept and await debounce.take_over(_album_primary(kept, turn.edits), judging, turn):
             # It answers on the takeover while what made it combine is owed
             # (``debounce.settle_takeover``), as at its flush.
             turn.engaged = True
+
+    return retake
+
+
+async def _take_over_while_collecting(context, turn) -> None:
+    """An item reaches an album still collecting: the album's takeover is tried now, not only at its flush.
+
+    A mention takes over the unanswered messages before it, and a burst of
+    one person combines (rule 3's exception); an album is one message (rule
+    6): waiting for the flush would let an earlier answer still unsent go out
+    first. The flush tries it again, on every item.
+    """
+    from . import debounce
+
+    if turn is not None and turn.collecting:
+        await debounce.take_over_again(context, turn)

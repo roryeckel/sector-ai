@@ -503,6 +503,12 @@ async def _edit_in_place(update, context, version, place):
         replacement.decided_epoch, replacement.decided_on = turn.decided_epoch, turn.decided_on
         replacement.decided_ids, replacement.decided_edits = turn.decided_ids, turn.decided_edits
         replacement.edit_counts = dict(turn.edit_counts)
+        if turn.late_album_item:
+            # A late album item's: under the lock it still checks whether
+            # another answer covered the album meanwhile, so the album keeps
+            # one answer (``debounce.album_answered_meanwhile``).
+            replacement.late_album_item = True
+            replacement.album_group, replacement.album_turn = turn.album_group, turn.album_turn
     logger.info("Edit of message %s restarted its unanswered turn", message_id)
     try:
         applied = await _apply_bound_edit(update, context, version, place, replacement=replacement)

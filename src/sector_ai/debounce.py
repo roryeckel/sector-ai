@@ -142,8 +142,13 @@ class Turn:
     #: The album (Telegram media group) whose answer its answer is: an
     #: album's own turn, or a late item of one judged as a message of its own.
     #: Once an answer covering it starts, the album counts as answered, in
-    #: memory and in its persisted straggler window (``_album_answered``).
+    #: memory and in its persisted straggler window (``try_commit``,
+    #: ``try_commit_durably``).
     album_group: str | None = None
+    #: A late item of an album, judged as a message of its own (or an edit
+    #: restart of one): under the lock it checks again whether another answer
+    #: covered its album while it waited (``album_answered_meanwhile``).
+    late_album_item: bool = False
     #: A late album item's album: that album's own turn (None after a restart,
     #: when only its persisted window is known). An album is marked answered
     #: by identity, never by its group alone: Telegram keeps a group's ID
@@ -187,6 +192,9 @@ class Turn:
     #: The turn whose own message replied to ``reply_target``.
     reply_target_owner: "Turn | None" = field(default=None, repr=False)
     stored_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    #: Set while it is superseded (``supersede``; cleared by ``unsupersede``):
+    #: a reset waiting for it stops waiting then (``SectorContext.wait_in_reset_place``).
+    superseded_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
 
     @property
     def live(self) -> bool:
@@ -410,56 +418,118 @@ def try_commit(context) -> bool:
         epoch = context.conversation_data.get("clear_epoch", 0)
         for item in (turn, *_lineage(turn)):
             item.answered = True
-            if item.album_group is not None and not _retired(item, epoch) and _album_answered(context, item):
-                turn.album_answer_unsaved = True
+            if item.album_group is not None and not _retired(item, epoch):
+                (item.album_turn or item).answered = True
+        windows = _unanswered_windows(context, turn)
+        for window in windows:
+            window["answered"] = True
+        if windows:
+            # Marked by a commit that saves nothing first (an external tool's):
+            # saved before the turn's first Telegram write (``try_commit_durably``).
+            turn.album_answer_unsaved = True
     return True
 
 
-def _album_answered(context, item: Turn) -> bool:
-    """An answer covering ``item``'s album started: that album's own turn, and its straggler window, say so.
+def _unanswered_windows(context, turn: Turn) -> list[dict]:
+    """The straggler windows an answer by ``turn`` would mark answered, not marked yet.
 
-    ``item`` is the album's own turn, or a late item of it judged as a message
-    of its own (``Turn.album_turn``; after a restart, only the window is
-    known). So one answer covers an album: its own, or that of a late item of
-    it; a late item after that is context, after a restart too. The window,
-    kept by group, is marked only while this album still holds its group (no
-    newer album of the group, after a /clear, has been flushed since).
-    Returns whether the window changed, which must then be saved before the
-    first Telegram write (``commit_durably``).
+    The albums it answers: its own turn, or a late item of one judged as a
+    message of its own (``Turn.album_turn``; after a restart only the window
+    is known), anywhere in what it answers that a /clear did not retire. An
+    album is matched by identity, never by its group alone (Telegram keeps a
+    group's ID across a /clear): its window, kept by group, only while that
+    album still holds the group (no newer album of it flushed since).
     """
-    album = item.album_turn or item
-    album.answered = True
+    epoch = context.conversation_data.get("clear_epoch", 0)
     chat = getattr(context, "_chat_id", None)
-    current = getattr(context, "bot_data", {}).get("flushed_album_turns", {}).get((chat, item.album_group))
-    if current is not None and current is not album:
-        return False
-    window = context.conversation_data.get("album_expiries", {}).get(item.album_group)
-    if isinstance(window, dict) and not window.get("answered"):
-        window["answered"] = True
+    flushed = getattr(context, "bot_data", {}).get("flushed_album_turns", {})
+    expiries = context.conversation_data.get("album_expiries", {})
+    windows: list[dict] = []
+    for item in (turn, *_lineage(turn)):
+        if item.album_group is None or _retired(item, epoch):
+            continue
+        current = flushed.get((chat, item.album_group))
+        if current is not None and current is not (item.album_turn or item):
+            continue
+        window = expiries.get(item.album_group)
+        if isinstance(window, dict) and not window.get("answered") and all(window is not other for other in windows):
+            windows.append(window)
+    return windows
+
+
+async def try_commit_durably(context) -> bool:
+    """``try_commit``, right before a Telegram write, once what must outlast a restart is saved.
+
+    An answer covering an album marks its straggler window answered: saved
+    first, while the turn can still be cancelled, so a restart right after the
+    album's first visible answer never lets a late item of it get a second
+    one. Then the turn is checked again and committed, with nothing awaited
+    between that and the write its caller makes next (rule 1: a /clear or a
+    newer message that arrived while the window was saved stops it here). A
+    turn stopped so sent nothing: its marks are taken back (saved with the
+    next save); a /clear drops the window anyway, and a newer message that
+    took it over marks it again only if its own answer starts. A window a
+    commit that saved nothing first marked (an external tool's) is saved
+    before the turn's first write. Every other commit awaits nothing.
+    """
+    turn = getattr(context, "_turn", None)
+    if turn is None:
         return True
-    return False
+    from .storage.hooks import persist
+
+    if turn.committed:
+        if turn.album_answer_unsaved:
+            turn.album_answer_unsaved = False
+            await persist(context)
+        return True
+    if turn.superseded:
+        return False
+    windows = _unanswered_windows(context, turn)
+    if windows:
+        for window in windows:
+            window["answered"] = True
+        try:
+            await persist(context)
+        except BaseException:
+            if not turn.committed:
+                for window in windows:
+                    window["answered"] = False
+            raise
+        if turn.superseded:
+            for window in windows:
+                window["answered"] = False
+            return False
+    return try_commit(context)
+
+
+def album_answered_meanwhile(context, turn: Turn, epoch: int) -> bool:
+    """Whether a late album item's album was answered while it waited, its batch holding nothing else; under the lock.
+
+    A late item judged as a message of its own (``Turn.late_album_item``; an
+    edit restart of one carries it) checks where it would answer: another
+    late item of the album, or an answer that took the album over, may have
+    answered it meanwhile (it waited behind a settings control, the restart
+    cap, or an answer still running). Then it is context, as any late item of
+    an answered album, unless its batch holds more than the album's items.
+    The album is its own turn's (``Turn.album_turn``) or, after a restart,
+    its persisted window's.
+    """
+    if not turn.late_album_item:
+        return False
+    if turn.album_turn is not None:
+        answered = turn.album_turn.answered
+    else:
+        from .images import window_answered
+
+        window = context.conversation_data.get("album_expiries", {}).get(turn.album_group)
+        answered = window is not None and window_answered(window)
+    return answered and all(item.album_group == turn.album_group for item in survivors(turn, epoch))
 
 
 async def commit_durably(context) -> None:
-    """``commit_or_stop``, right before a Telegram write, then save what must outlast a restart first.
-
-    A commit that marked an album answered (``try_commit``) saves that before
-    the write it precedes, so a restart right after the album's first visible
-    answer never lets a late item of it get a second one. Every other commit
-    awaits nothing more.
-    """
-    commit_or_stop(context)
-    await save_answered_albums(context)
-
-
-async def save_answered_albums(context) -> None:
-    """Save a straggler window the running turn's commit marked answered (``Turn.album_answer_unsaved``), if any."""
-    turn = getattr(context, "_turn", None)
-    if turn is not None and turn.album_answer_unsaved:
-        from .storage.hooks import persist
-
-        turn.album_answer_unsaved = False
-        await persist(context)
+    """``commit_or_stop`` through ``try_commit_durably``: right before a Telegram write."""
+    if not await try_commit_durably(context):
+        raise Superseded()
 
 
 def commit_or_stop(context) -> None:
@@ -726,7 +796,7 @@ def _release_under(context, turn: Turn, above: tuple, released: list, epoch: int
     kept, changed = [], False
     for item in turn.replaced:
         if not item.stored and not _before_a_reset(context, item) and not any(_covers(holder, item) for holder in path):
-            item.superseded = False
+            unsupersede(item)
             released.append(item)
             _release_under(context, item, (), released, epoch)
             changed = True
@@ -1067,8 +1137,15 @@ def mark_stored(turn: Turn | None) -> None:
 def supersede(turns: list[Turn]) -> None:
     for item in turns:
         item.superseded = True
+        item.superseded_event.set()
         if item.task is not None and not item.task.done():
             item.task.cancel()
+
+
+def unsupersede(turn: Turn) -> None:
+    """Undo a supersede: the turn answers, or is taken over, on its own again."""
+    turn.superseded = False
+    turn.superseded_event.clear()
 
 
 def leave(context, turn: Turn) -> None:
@@ -1112,7 +1189,7 @@ def cancel_answers_before_clear(context) -> None:
     turns = context.conversation_data.get(TURNS, [])
     for turn in turns:
         if turn.collecting:
-            turn.superseded = False
+            unsupersede(turn)
     supersede([turn for turn in turns if turn.live and not turn.collecting])
 
 

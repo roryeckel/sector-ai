@@ -48,7 +48,15 @@ from .chat_metadata import (
     utc_now,
     utc_timestamp,
 )
-from .debounce import CLEAR_LINES, TURNS, Turn, cancel_answers_before_clear, pending_input_ids, retire_lineage
+from .debounce import (
+    CLEAR_LINES,
+    TURNS,
+    Turn,
+    cancel_answers_before_clear,
+    pending_input_ids,
+    retire_lineage,
+    unsupersede,
+)
 from .debounce import message_text as debounce_message_text
 from .documents import document_record, document_summary
 from .errors import UserFacingError
@@ -595,7 +603,10 @@ class SectorContext(CallbackContext):
         and it retires them. Those it waits for wait only for lower ticket
         numbers, for the lock, or for their own Telegram call, never for this
         reset (it holds nothing yet), so no cycle forms. Each wait is on an
-        event its holder sets on every exit path (``passed``, ``stored_event``).
+        event its holder sets on every exit path (``passed``, ``stored_event``),
+        or, for a turn, on its being superseded meanwhile (``superseded_event``:
+        a turn taken over after the reset arrived is waited for no longer,
+        whatever turn it waits on first).
         """
         barrier = self._reset_barrier()
         while True:
@@ -610,7 +621,14 @@ class SectorContext(CallbackContext):
             ]
             if not pending:
                 return
-            await pending[0].stored_event.wait()
+            waits = [
+                asyncio.ensure_future(event.wait()) for event in (pending[0].stored_event, pending[0].superseded_event)
+            ]
+            try:
+                await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for wait in waits:
+                    wait.cancel()
 
     def message_at_reset_barrier(self, message_id) -> int | None:
         """The topic of a new message waiting at a reset barrier, if one is waiting."""
@@ -1543,7 +1561,7 @@ class SectorContext(CallbackContext):
                 # (rules 2 and 7). A /clear already released it at arrival.
                 takers = [item for item in turns if turn in item.replaced]
                 if all(item.retired_ids and item.message_ids <= item.retired_ids for item in takers):
-                    turn.superseded = False
+                    unsupersede(turn)
         # Keep edit ordering receipts alongside processed update IDs: a
         # delayed intermediate snapshot must not recreate cleared content.
         for key in (

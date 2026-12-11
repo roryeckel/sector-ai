@@ -494,7 +494,9 @@ sending finishes, an error reply included:
   message), it combines with every unanswered message before it. If it comes
   from the same sender as unanswered messages before it, decided yet or not,
   it combines with those: one person's burst while the bot is busy always
-  gets one answer. The sender is the chat a message was sent on behalf of (a
+  gets one answer. An album is checked as each of its items arrives, and as
+  an edit reaches one, while it still collects, not only once it is complete
+  (see Albums under [Photos](#photos)). The sender is the chat a message was sent on behalf of (a
   channel, an anonymous admin's group) when there is one, else the user:
   posts on behalf of two channels are two senders. Nothing else combines: a message from someone else that
   does not address the bot waits (also between a person's burst), and gets
@@ -789,9 +791,14 @@ edit of any item restarts an album answer that has not been sent yet; the
 restarted answer is judged on all captions as edited, and replies to the first
 caption-bearing item, which an edit can change. The wait is capped at 10 seconds after the first photo, or at
 the configured wait if that is longer (up to its 30-second maximum): while the
-album waits, later turns in the chat queue behind it. An item whose caption
-mentions or replies to the bot takes over the unanswered messages before the
-album as it arrives, while the album still collects, as any mention does (the
+album waits, later turns in the chat queue behind it. While the album still
+collects, it combines as any message does, as each item arrives: an item
+whose caption mentions or replies to the bot takes over the unanswered
+messages before the album, and the album takes over its sender's own earlier
+unanswered messages (a burst); an edit of an item that adds a mention takes
+over at once, and one that withdraws it releases another person's message
+not saved yet; once the sender's next message took the album over, a mention
+a later item brings still combines what is before it into that batch (the
 staleness cutoff, the restart cap, a pending settings control and resets
 apply as usual): an earlier answer not sent yet is not sent while the album
 waits for its other items. The album claims its place
@@ -1498,7 +1505,10 @@ Invariants:
   register as they pass), then until every turn and place with a lower
   sequence is stored, except what it cancelled at arrival (a superseded turn)
   and, for a `/clear`, an album still collecting: their input is before its
-  line, and it retires it. Then it queues on the lock, marks its place stored
+  line, and it retires it. A turn it waits for that is superseded meanwhile
+  is waited for no longer (`Turn.superseded_event`, set by `supersede`,
+  cleared by `unsupersede`): it waits on its stored event or that, whichever
+  comes first. Then it queues on the lock, marks its place stored
   and runs. Everything after it waits for its place (`wait_for_earlier`) or
   at the barrier. So it runs after every earlier control, event, edit,
   reaction, Delete, answer already sending (and, before a `/characterize`,
@@ -1850,17 +1860,23 @@ Invariants:
   album's turn, and a late item run as a message of its own, carry the
   album's group (`Turn.album_group`), and a late item its album's own turn
   (`Turn.album_turn`; none after a restart), so either one's answer marks
-  that album answered (`_album_answered`: by identity, the album's own turn,
-  never the group alone, and its persisted window only while that album
-  still holds the group in `flushed_album_turns`). A turn a `/clear` retired
-  marks nothing (`_retired`): Telegram keeps a group's ID across a `/clear`,
-  and the album sent after it is another one. A window the commit marked is
-  saved before the turn's first Telegram write (`Turn.album_answer_unsaved`;
-  `commit_durably`, used by every commit that precedes a write: replies,
-  notices, error replies, tool deliveries, reactions, a gated command reply;
-  `save_answered_albums` for the failed-turn reply; an external tool's
-  commit, which awaits nothing before the tool starts, leaves the save to the
-  turn's next write, as no write comes before its result).
+  that album answered (`_unanswered_windows`: by identity, the album's own
+  turn, never the group alone, and its persisted window only while that
+  album still holds the group in `flushed_album_turns`). A turn a `/clear`
+  retired marks nothing (`_retired`): Telegram keeps a group's ID across a
+  `/clear`, and the album sent after it is another one. The window is saved
+  before the turn's first Telegram write and before it commits
+  (`try_commit_durably`, used by every commit that precedes a write through
+  `commit_durably`: replies, notices, error replies, tool deliveries,
+  reactions, a gated command reply, the failed-turn reply): marked and saved
+  while the turn can still be cancelled, then the turn is checked again and
+  committed with nothing awaited before the write. A turn a `/clear` or a
+  newer message stopped during that save sent nothing: its marks are taken
+  back in memory (saved with the next save; a `/clear` drops the window
+  anyway, and a newer message that took it over marks it again only once its
+  own answer starts). An external tool's commit, which awaits nothing before
+  the tool starts, marks the window as it commits (`Turn.album_answer_unsaved`)
+  and saves it before the turn's next write; no write comes before its result.
   The persisted straggler window (`album_expiries[group]`, written as the
   album or a late item of it is stored, `remember_ingested_album`) is
   `{"until": ..., "answered": ...}`; an older entry, a bare number, counts as
@@ -1876,16 +1892,27 @@ Invariants:
   left to the decision), which a mention makes take the album's unsent
   answer over, or be answered on its own: its answer is the album's, and a
   later item is context. Judged on arrival, it checks again under the lock,
-  once stored (`run_agent`'s `context_only_once`): if the album was answered
-  meanwhile (by another late item, or an answer that took the album over),
-  and its batch holds nothing but the album's own items, it is context only.
-  An item reaching an album still collecting whose caption addresses the bot
-  tries the album's takeover at once (`_take_over_while_collecting`: on the
-  album as one message so far, without items a queued `/clear` will retire,
-  through `debounce.take_over`, so the staleness cutoff, the restart cap, a
-  pending settings control and the reset rules apply; put off, it is tried
-  again at the flush); an album that took something over so keeps `engaged`
-  at its flush (`run_agent`).
+  once stored (`Turn.late_album_item`, `debounce.album_answered_meanwhile`,
+  in `_run_turn`): if the album was answered meanwhile (by another late
+  item, or an answer that took the album over), and its batch holds nothing
+  but the album's own items, it is context only. An edit restart of a late
+  item carries this check (`late_album_item`, `album_group` and
+  `album_turn` copied to the replacement). An album still collecting has its
+  own takeover (`Turn.retake`, `_collecting_retake`, from its registration
+  until its flush's `run_agent` sets its own): on the album as one message so
+  far, as edited, without items a queued `/clear` will retire, through
+  `debounce.take_over`, so the staleness cutoff, the restart cap, a pending
+  settings control (put off, it is tried again once that applied) and the
+  reset rules apply. It is tried as each item arrives
+  (`_take_over_while_collecting`, through `take_over_again`): a mention or
+  reply in any caption takes over what is unanswered before it, and its
+  sender's own earlier unanswered messages combine with it. An edit that
+  reaches it while it collects tries it too (`take_over_again`): a mention
+  added takes over at once, one withdrawn releases what only it combined,
+  still unsaved (`_release_withdrawn`); and once its sender's next message
+  took it over, a mention a later item brings still takes what is unanswered
+  before it over for that batch (`_take_over_for_batch`). An album that took
+  something over so keeps `engaged` at its flush (`run_agent`).
   Otherwise (answered in memory, or a window answered, or a flushed album
   whose turn is not known) it runs as context only, with `context_only_if`:
   under the lock, after any reset queued before it has run or not, it is
@@ -2047,7 +2074,14 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     `test_late_album_items_waiting_their_turn_get_one_answer_between_them`,
     `test_an_answer_marks_answered_only_the_album_it_answers`, a mention
     reaching an album still collecting,
-    `test_an_album_mentioning_the_bot_while_it_collects_takes_over_an_unsent_answer`, and in
+    `test_an_album_mentioning_the_bot_while_it_collects_takes_over_an_unsent_answer`,
+    `test_an_album_still_collecting_takes_over_an_unsent_answer`,
+    `test_a_withdrawn_mention_releases_an_unsaved_message_while_the_album_collects`,
+    `test_a_mention_reaching_a_collecting_album_already_taken_over_brings_in_what_is_before_it`,
+    a late item's edit restart,
+    `test_an_edit_restart_of_a_late_album_item_keeps_one_answer_for_the_album`,
+    an album's answered state saved while its answer can still be cancelled,
+    `test_an_answer_saving_its_albums_answered_state_can_still_be_cancelled`, and in
     `tests/test_images.py` `test_editing_a_later_album_photo_matches_the_album`.
   - Rule 7 (a post-clear message to the bot is answered, within the staleness
     cutoff): `test_follow_up_answers_an_album_addressed_on_a_later_caption_after_a_clear`,
