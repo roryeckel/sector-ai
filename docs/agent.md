@@ -461,7 +461,10 @@ and one combined answer covers it.
 Documented limits (clarification): handlers are cancelled only when the bot is
 stopping; a message cancelled mid-way (e.g. during a photo download) promises no
 reply across the stop, and after a restart Telegram's redelivery is judged
-again.
+again. One instance: an album's answer saves the album as answered just before
+its first message goes out; if the process dies between that save and the
+message, nothing was sent, yet after the restart the album counts as answered,
+and a late item of it is context.
 
 The mechanics:
 
@@ -473,10 +476,11 @@ notice, reaction, poll, image, page, file, sticker, voice, a poll closed), or
 starts a tool that may change something outside the chat. Each tool says
 which it is: an external tool (an MCP tool, or any tool not known to be
 otherwise) commits the turn as it starts, so nothing outside is ever done
-twice or left unrecorded. Its call is recorded first; the last check for a
-`/clear` or a newer message, the commit and the tool's start then happen in
-one step, with nothing awaited between, so one that arrived while the call
-was recorded stops it before it runs. A built-in tool whose only effect is a Telegram
+twice or left unrecorded. Its call is recorded first, in the same save that
+records the album its answer covers as answered (see Albums under
+[Photos](#photos)); the last check for a `/clear` or a newer message, the
+commit and the tool's start then happen in one step, with nothing awaited
+between, so one that arrived during that save stops it before it runs. A built-in tool whose only effect is a Telegram
 write commits it right before that write, after its own checks (a poll it
 refuses sends nothing and commits nothing); a lookup (the SVG font list, a
 sticker's description, staging buttons) never does. The flag is set before
@@ -821,9 +825,15 @@ answer covered the album meanwhile, it is context. Only an answer that holds
 the album itself counts: an album a `/clear` put before its line is not the
 album sent after it, though Telegram gives both the same group. The album's
 straggler window, kept across a restart, records whether it was answered,
-saved before the answer's first message goes out: after a restart a late
-mention of an album decided against is judged too, and a late item of an
-answered album stays context. A
+saved before the answer's first message goes out (or, for an answer that
+runs an MCP tool, before the tool starts): after a restart a late mention of
+an album decided against is judged too, and a late item of an answered album
+stays context. An answer counts only once it has started: while it is still
+saving that window, a late item arriving is judged as usual, and an answer
+stopped before it started (a `/clear`, a newer message, the bot stopping)
+saves the album back as unanswered. A late item keeps the window it arrived
+in: once admitted, it decides by it even if that window expires before its
+turn comes. A
 `/clear` puts an album answered before it before the line (rule 1), whether
 the `/clear` has run or is still queued (it always clears): a photo of it that
 arrives afterwards is new conversation and starts an album of its own, which
@@ -1776,22 +1786,27 @@ Invariants:
   is pending puts it off again; the later check reads the message as edited.
   An answer that was asked for, owed to a mention, or passed along records no decision.
   When a tool commits its turn follows its `AgentTool.effects`
-  (`tools.EXTERNAL`, the default, `TELEGRAM` or `NONE`). The tool node
-  saves the call's write-ahead record first (`active_tool_call_id`,
-  `started_tool_call_ids`, `persist`), then commits the turn as an
-  `EXTERNAL` tool starts (`commit_or_stop`: every MCP tool, and any tool not
-  marked otherwise), with nothing awaited between that last check, the
-  commit and the tool's start; a turn superseded while the record was saved
-  stops there, and its record is dropped with its others. For a `TELEGRAM` tool (images,
+  (`tools.EXTERNAL`, the default, `TELEGRAM` or `NONE`). For an `EXTERNAL`
+  tool (every MCP tool, and any tool not marked otherwise) the tool node
+  records the call's write-ahead record (`active_tool_call_id`,
+  `started_tool_call_ids`) and commits the turn as the tool starts
+  (`debounce.commit_before_external_effect`): one save holds the record and
+  any album window its answer marks answered, then the last check, the commit
+  and the tool's start run with nothing awaited between; a turn superseded
+  during that save stops there, its record is dropped with its others and
+  its marks taken back. Every Telegram write later in the turn (the answer
+  after the tool's result, or the failure notice when the tool outlasts the
+  agent deadline) finds the album already saved. For a `TELEGRAM` tool (images,
   pages, polls, files, voice, stickers, reactions, closing a poll) or a
-  `NONE` one (`describe_sticker`, `search_svg_fonts`, `offer_actions`) it
-  only refuses to start for a superseded turn (`stop_if_superseded`), and a
-  `TELEGRAM` tool commits it itself right before its first write, after its
-  local checks (`commit_or_stop`, where it marks `side_effect_started`; a
-  poll is validated first, `_checked_poll`, so one refused commits nothing).
-  An error or notice reply commits the turn before it is sent: a command's
-  error reply in the tool node (`commit_or_stop`), the failed-turn reply in
-  `_run_turn` (`try_commit`), a notice (`LazyReply.notify`). A turn
+  `NONE` one (`describe_sticker`, `search_svg_fonts`, `offer_actions`) the
+  record is saved (`persist`) and the tool node only refuses to start for a
+  superseded turn (`stop_if_superseded`), and a `TELEGRAM` tool commits it
+  itself right before its first write, after its local checks
+  (`commit_durably`, where it marks `side_effect_started`; a poll is
+  validated first, `_checked_poll`, so one refused commits nothing). An
+  error or notice reply commits the turn before it is sent: a command's
+  error reply in the tool node (`commit_durably`), the failed-turn reply in
+  `_run_turn` (`try_commit_durably`), a notice (`LazyReply.notify`). A turn
   superseded while it stored its message, whose storing then fails, ends
   quietly (`_run_turn` around `ingest_message`): no error reply reaches
   `error_handler` for a message a `/clear` or a newer one cancelled. The tool requests and results a turn recorded
@@ -1859,27 +1874,38 @@ Invariants:
   as a turn commits on it and on every turn it took over (`try_commit`); an
   album's turn, and a late item run as a message of its own, carry the
   album's group (`Turn.album_group`), and a late item its album's own turn
-  (`Turn.album_turn`; none after a restart), so either one's answer marks
-  that album answered (`_unanswered_windows`: by identity, the album's own
-  turn, never the group alone, and its persisted window only while that
-  album still holds the group in `flushed_album_turns`). A turn a `/clear`
-  retired marks nothing (`_retired`): Telegram keeps a group's ID across a
-  `/clear`, and the album sent after it is another one. The window is saved
-  before the turn's first Telegram write and before it commits
-  (`try_commit_durably`, used by every commit that precedes a write through
-  `commit_durably`: replies, notices, error replies, tool deliveries,
-  reactions, a gated command reply, the failed-turn reply): marked and saved
-  while the turn can still be cancelled, then the turn is checked again and
-  committed with nothing awaited before the write. A turn a `/clear` or a
-  newer message stopped during that save sent nothing: its marks are taken
-  back in memory (saved with the next save; a `/clear` drops the window
-  anyway, and a newer message that took it over marks it again only once its
-  own answer starts). An external tool's commit, which awaits nothing before
-  the tool starts, marks the window as it commits (`Turn.album_answer_unsaved`)
-  and saves it before the turn's next write; no write comes before its result.
+  (`Turn.album_turn`; none after a restart, when a late item keeps the
+  window it was admitted with instead, `Turn.album_window`), so either one's
+  answer marks that album answered (`_album_windows`: by identity, the
+  album's own turn, never the group alone, and its persisted window only
+  while that album still holds the group in `flushed_album_turns`; a kept
+  window as kept, whatever a prune did since). A turn a `/clear` retired marks
+  nothing (`_retired`): Telegram keeps a group's ID across a `/clear`, and
+  the album sent after it is another one. Every commit saves first
+  (`_commit_saved_first`: through `commit_durably` and `try_commit_durably`
+  before every Telegram write, replies, notices, error replies, tool
+  deliveries, reactions, a gated command reply, the failed-turn reply; and
+  through `commit_before_external_effect` before an external tool starts):
+  the windows its answer covers are marked answered and saved while the turn
+  can still be cancelled (a window pruned since needs no save), then the turn
+  is checked again and committed with nothing awaited before its effect.
+  Until it commits, a mark it made counts as unanswered
+  (`Turn.saving_windows`, `window_answer_started`): every check, on arrival
+  and under the lock, counts an album as answered only once an answer
+  covering it has committed, so a late item arriving during that save is
+  judged as usual (its mention may take the unsent answer over). A turn
+  stopped during or after that save sent nothing: its marks are taken back
+  and that is saved too (`_take_back`). Cancelled (the bot stopping), the
+  save still runs, shielded, and the cancellation goes on; a save that fails
+  is logged, and the turn ends anyway. The store is still open then: PTB's
+  `Application.stop` waits for every handler task before `post_shutdown`
+  (`stop_storage`) disposes of the engine. A stop between the save and the
+  first message is the documented stop-time limit under
+  [Debouncing](#debouncing).
   The persisted straggler window (`album_expiries[group]`, written as the
   album or a late item of it is stored, `remember_ingested_album`) is
-  `{"until": ..., "answered": ...}`; an older entry, a bare number, counts as
+  `{"until": ..., "answered": ...}`, updated in place so a late item's kept
+  window stays the saved one; an older entry, a bare number, counts as
   answered, as it always did (`window_end`, `window_answered`). While the
   album's turn has not read its items (`Turn.album_members`, the list its
   flush passed it, cleared by `_run_turn` as it reads them under the lock,
@@ -1896,8 +1922,8 @@ Invariants:
   in `_run_turn`): if the album was answered meanwhile (by another late
   item, or an answer that took the album over), and its batch holds nothing
   but the album's own items, it is context only. An edit restart of a late
-  item carries this check (`late_album_item`, `album_group` and
-  `album_turn` copied to the replacement). An album still collecting has its
+  item carries this check (`late_album_item`, `album_group`, `album_turn`
+  and `album_window` copied to the replacement). An album still collecting has its
   own takeover (`Turn.retake`, `_collecting_retake`, from its registration
   until its flush's `run_agent` sets its own): on the album as one message so
   far, as edited, without items a queued `/clear` will retire, through
@@ -1916,8 +1942,10 @@ Invariants:
   Otherwise (answered in memory, or a window answered, or a flushed album
   whose turn is not known) it runs as context only, with `context_only_if`:
   under the lock, after any reset queued before it has run or not, it is
-  context only if its album saved in the current epoch (or its window is still
-  in `album_expiries`), and otherwise decides as new conversation. A flush that
+  context only if its album saved in the current epoch (or, known only by
+  its window, the window it was admitted with still says a committed answer
+  covered the album and the clear_epoch has not moved since its admission),
+  and otherwise decides as new conversation. A flush that
   saved nothing (cancelled, or emptied by a `/clear`) forgets its album in its
   `finally`, unless a newer album of the group has claimed its entries by
   then, and `clear_history` drops the persisted windows
@@ -2081,7 +2109,15 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     a late item's edit restart,
     `test_an_edit_restart_of_a_late_album_item_keeps_one_answer_for_the_album`,
     an album's answered state saved while its answer can still be cancelled,
-    `test_an_answer_saving_its_albums_answered_state_can_still_be_cancelled`, and in
+    `test_an_answer_saving_its_albums_answered_state_can_still_be_cancelled`,
+    an external tool's album answer saved before the tool starts,
+    `test_an_albums_answer_by_an_external_tool_is_saved_before_the_tool_starts`,
+    a stopped answer's mark taken back and saved,
+    `test_an_albums_answer_stopped_while_saving_it_saves_that_nothing_answered_it`,
+    only a committed answer counting,
+    `test_a_late_mention_arriving_while_another_saves_the_albums_answer_is_judged_as_usual`,
+    a late item's kept window,
+    `test_late_album_items_keep_the_window_they_were_admitted_with`, and in
     `tests/test_images.py` `test_editing_a_later_album_photo_matches_the_album`.
   - Rule 7 (a post-clear message to the bot is answered, within the staleness
     cutoff): `test_follow_up_answers_an_album_addressed_on_a_later_caption_after_a_clear`,

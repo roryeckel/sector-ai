@@ -23,6 +23,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
+from .errors import StoreStopped
+
 logger = logging.getLogger(__name__)
 
 #: A message that waited longer than this before its turn engaged is not answered.
@@ -142,8 +144,7 @@ class Turn:
     #: The album (Telegram media group) whose answer its answer is: an
     #: album's own turn, or a late item of one judged as a message of its own.
     #: Once an answer covering it starts, the album counts as answered, in
-    #: memory and in its persisted straggler window (``try_commit``,
-    #: ``try_commit_durably``).
+    #: memory and in its persisted straggler window (``_commit_saved_first``).
     album_group: str | None = None
     #: A late item of an album, judged as a message of its own (or an edit
     #: restart of one): under the lock it checks again whether another answer
@@ -154,9 +155,15 @@ class Turn:
     #: by identity, never by its group alone: Telegram keeps a group's ID
     #: across a /clear, so an album before the line and one after can share it.
     album_turn: "Turn | None" = field(default=None, repr=False)
-    #: Its commit marked an album answered that is not saved yet: saved before
-    #: its first Telegram write (``commit_durably``).
-    album_answer_unsaved: bool = False
+    #: A late album item's straggler window, when only that is known (after a
+    #: restart): the one it was admitted with. Its checks and marks go through
+    #: it, so a prune of the window afterwards changes nothing it decided.
+    album_window: dict | None = field(default=None, repr=False)
+    #: Straggler windows it marked answered and is saving before its commit
+    #: (``_commit_saved_first``). Until it commits they count as unanswered
+    #: (``window_answer_started``): it may still be stopped, and they are then
+    #: taken back (``_take_back``).
+    saving_windows: list = field(default_factory=list, repr=False)
     #: A newer message took over; this turn only records its message.
     superseded: bool = False
     done: bool = False
@@ -401,7 +408,8 @@ async def retry_put_off(context, after: int) -> None:
 def try_commit(context) -> bool:
     """Claim the turn's first visible effect; False once a newer message took over.
 
-    Called right before every outgoing Telegram call and tool execution. Commit
+    Called by ``_commit_saved_first`` right before every outgoing Telegram
+    call and external tool, once what must outlast a restart is saved. Commit
     and supersede both run on the event loop without awaiting in between, so
     exactly one of them wins.
     """
@@ -420,22 +428,18 @@ def try_commit(context) -> bool:
             item.answered = True
             if item.album_group is not None and not _retired(item, epoch):
                 (item.album_turn or item).answered = True
-        windows = _unanswered_windows(context, turn)
-        for window in windows:
-            window["answered"] = True
-        if windows:
-            # Marked by a commit that saves nothing first (an external tool's):
-            # saved before the turn's first Telegram write (``try_commit_durably``).
-            turn.album_answer_unsaved = True
+        # The windows it marked and saved now hold an answer that started.
+        turn.saving_windows = []
     return True
 
 
-def _unanswered_windows(context, turn: Turn) -> list[dict]:
-    """The straggler windows an answer by ``turn`` would mark answered, not marked yet.
+def _album_windows(context, turn: Turn) -> list[dict]:
+    """The straggler windows of the albums an answer by ``turn`` covers, not marked answered yet.
 
     The albums it answers: its own turn, or a late item of one judged as a
-    message of its own (``Turn.album_turn``; after a restart only the window
-    is known), anywhere in what it answers that a /clear did not retire. An
+    message of its own, anywhere in what it answers that a /clear did not
+    retire. A late item admitted after a restart uses the window it was
+    admitted with (``Turn.album_window``), whatever a prune did since. Else an
     album is matched by identity, never by its group alone (Telegram keeps a
     group's ID across a /clear): its window, kept by group, only while that
     album still holds the group (no newer album of it flushed since).
@@ -448,58 +452,137 @@ def _unanswered_windows(context, turn: Turn) -> list[dict]:
     for item in (turn, *_lineage(turn)):
         if item.album_group is None or _retired(item, epoch):
             continue
-        current = flushed.get((chat, item.album_group))
-        if current is not None and current is not (item.album_turn or item):
-            continue
-        window = expiries.get(item.album_group)
+        if item.album_window is not None:
+            window = item.album_window
+        else:
+            current = flushed.get((chat, item.album_group))
+            if current is not None and current is not (item.album_turn or item):
+                continue
+            window = expiries.get(item.album_group)
         if isinstance(window, dict) and not window.get("answered") and all(window is not other for other in windows):
             windows.append(window)
     return windows
 
 
-async def try_commit_durably(context) -> bool:
-    """``try_commit``, right before a Telegram write, once what must outlast a restart is saved.
+def window_answer_started(context, window) -> bool:
+    """Whether a straggler window says an answer covering its album started: a committed one.
 
-    An answer covering an album marks its straggler window answered: saved
-    first, while the turn can still be cancelled, so a restart right after the
-    album's first visible answer never lets a late item of it get a second
-    one. Then the turn is checked again and committed, with nothing awaited
-    between that and the write its caller makes next (rule 1: a /clear or a
-    newer message that arrived while the window was saved stops it here). A
-    turn stopped so sent nothing: its marks are taken back (saved with the
-    next save); a /clear drops the window anyway, and a newer message that
-    took it over marks it again only if its own answer starts. A window a
-    commit that saved nothing first marked (an external tool's) is saved
-    before the turn's first write. Every other commit awaits nothing.
+    Its saved value, except that a window a turn marked and is still saving
+    before its commit (``Turn.saving_windows``) counts as unanswered here: that
+    turn has sent nothing, and may still be stopped and take its mark back. A
+    late item arriving meanwhile is judged as usual (it may take that unsent
+    answer over). After a restart the saved value stands.
     """
-    turn = getattr(context, "_turn", None)
-    if turn is None:
-        return True
+    from .images import window_answered
+
+    if window is None or not window_answered(window):
+        return False
+    return not any(
+        window is saving for item in context.conversation_data.get(TURNS, []) for saving in item.saving_windows
+    )
+
+
+def _saved(context, window) -> bool:
+    """Whether ``window`` is in the topic's saved straggler windows (a pruned one is not)."""
+    return any(window is kept for kept in context.conversation_data.get("album_expiries", {}).values())
+
+
+async def _persist(context) -> None:
     from .storage.hooks import persist
 
-    if turn.committed:
-        if turn.album_answer_unsaved:
-            turn.album_answer_unsaved = False
-            await persist(context)
+    await persist(context)
+
+
+async def _commit_saved_first(context, *, save: bool) -> bool:
+    """Commit the running turn once what must outlast a restart is saved; False once it was taken over.
+
+    An answer covering an album marks the album's straggler window answered
+    (``Turn.saving_windows``) and saves it first, while the turn can still be
+    cancelled, so once its effect has started a restart never lets a late item
+    of the album get a second answer. ``save``: save the turn's state even
+    with no album to mark (an external tool's write-ahead record). Then the
+    turn is checked again and committed, with nothing awaited between that and
+    the effect its caller starts next (rule 1: a /clear or a newer message that
+    arrived during the save stops it here). A turn stopped during or after the
+    save sent nothing: its marks are taken back, and that is saved too
+    (``_take_back``). A window no longer saved (pruned since its late item was
+    admitted) needs no save.
+    """
+    turn = getattr(context, "_turn", None)
+    if turn is None or turn.committed:
+        if save:
+            await _persist(context)
         return True
     if turn.superseded:
         return False
-    windows = _unanswered_windows(context, turn)
-    if windows:
-        for window in windows:
+    while True:
+        marked = _album_windows(context, turn)
+        for window in marked:
             window["answered"] = True
+            turn.saving_windows.append(window)
+        if not (save or any(_saved(context, window) for window in marked)):
+            break
+        save = False
         try:
-            await persist(context)
-        except BaseException:
-            if not turn.committed:
-                for window in windows:
-                    window["answered"] = False
+            await _persist(context)
+        except BaseException as error:
+            await _take_back(context, turn, error)
             raise
         if turn.superseded:
-            for window in windows:
-                window["answered"] = False
+            await _take_back(context, turn)
             return False
     return try_commit(context)
+
+
+async def _take_back(context, turn: Turn, error: BaseException | None = None) -> None:
+    """A turn stopped before its commit takes back the album marks it saved, and saves that (rules 5, 7).
+
+    It sent nothing, so its albums are not answered: a fresh mention of one is
+    judged as usual, after a restart too. Stopped by a cancellation (the bot
+    stopping), the save still runs, shielded, and the cancellation goes on. A
+    save that fails is logged and the turn ends anyway; a crash before it
+    leaves the album saved as answered (the stop-time limit).
+    """
+    marked, turn.saving_windows = turn.saving_windows, []
+    for window in marked:
+        window["answered"] = False
+    if isinstance(error, StoreStopped) or not any(_saved(context, window) for window in marked):
+        return
+    try:
+        await asyncio.shield(_persist(context))
+    except asyncio.CancelledError:
+        if error is None:
+            raise
+        # Cancelled again: the shielded save goes on, and the first error is raised.
+    except StoreStopped:
+        pass  # The store stopped, and said so.
+    except Exception as failure:
+        logger.warning("Could not save that an album was not answered after all: %s", failure)
+
+
+async def try_commit_durably(context) -> bool:
+    """``try_commit`` right before a Telegram write, once what must outlast a restart is saved (``_commit_saved_first``)."""
+    return await _commit_saved_first(context, save=False)
+
+
+async def commit_durably(context) -> None:
+    """Commit the running turn right before a Telegram write, or stop it (``Superseded``)."""
+    if not await try_commit_durably(context):
+        raise Superseded()
+
+
+async def commit_before_external_effect(context) -> None:
+    """Commit the running turn right before an external tool starts, or stop it (``Superseded``).
+
+    One save holds the call's write-ahead record and the album windows its
+    answer marks; then the turn is checked and committed, and its caller starts
+    the tool with nothing awaited between. So the tool never starts for a turn
+    a /clear or a newer message took over during that save, and once it has
+    started its album counts as answered after a restart too: a late item of
+    it never runs the tool again.
+    """
+    if not await _commit_saved_first(context, save=True):
+        raise Superseded()
 
 
 def album_answered_meanwhile(context, turn: Turn, epoch: int) -> bool:
@@ -512,36 +595,26 @@ def album_answered_meanwhile(context, turn: Turn, epoch: int) -> bool:
     cap, or an answer still running). Then it is context, as any late item of
     an answered album, unless its batch holds more than the album's items.
     The album is its own turn's (``Turn.album_turn``) or, after a restart,
-    its persisted window's.
+    the window it was admitted with (``Turn.album_window``), answered by a
+    committed answer (``window_answer_started``).
     """
     if not turn.late_album_item:
         return False
     if turn.album_turn is not None:
         answered = turn.album_turn.answered
     else:
-        from .images import window_answered
-
-        window = context.conversation_data.get("album_expiries", {}).get(turn.album_group)
-        answered = window is not None and window_answered(window)
+        window = turn.album_window
+        if window is None:
+            window = context.conversation_data.get("album_expiries", {}).get(turn.album_group)
+        answered = window_answer_started(context, window)
     return answered and all(item.album_group == turn.album_group for item in survivors(turn, epoch))
-
-
-async def commit_durably(context) -> None:
-    """``commit_or_stop`` through ``try_commit_durably``: right before a Telegram write."""
-    if not await try_commit_durably(context):
-        raise Superseded()
-
-
-def commit_or_stop(context) -> None:
-    if not try_commit(context):
-        raise Superseded()
 
 
 def stop_if_superseded(context) -> None:
     """Stop a turn that a newer message or a /clear took over, without committing it.
 
-    Starting a tool is not a visible effect: a tool commits the turn right
-    before its first Telegram write (``commit_or_stop``), so a /clear arriving
+    Starting a built-in tool is not a visible effect: it commits the turn right
+    before its first Telegram write (``commit_durably``), so a /clear arriving
     while it still generates cancels it (rule 1).
     """
     turn = getattr(context, "_turn", None)
@@ -637,7 +710,7 @@ class _GatedMessage:
     """A message whose replies first claim the answering turn's first visible effect.
 
     A content command (``/code``, ``/emoji``, ...) sends through its message's
-    ``reply_*`` shortcuts. Each claims the turn (``commit_or_stop``) first, so a
+    ``reply_*`` shortcuts. Each claims the turn (``commit_durably``) first, so a
     /clear that cancelled it before it sent anything stops it there (rule 1).
     The typing indicator is not an answer.
     """

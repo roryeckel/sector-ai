@@ -860,8 +860,8 @@ async def _run_turn(
                         # Disable JSON Schema's legacy remote-ref retrieval.
                         validator_for(tool.parameters)(tool.parameters, registry=Registry()).validate(call["args"])
                         debounce_turns.stop_if_superseded(context)
-                        # The call's write-ahead record, saved before it starts:
-                        # a crash from here on reports it as uncertain.
+                        # The call's write-ahead record, saved before it starts
+                        # (below): a crash from here on reports it as uncertain.
                         context.conversation_data["active_tool_call_id"] = call["id"]
                         context.conversation_data.pop("side_effect_started", None)
                         started = context.conversation_data.setdefault("started_tool_call_ids", [])
@@ -869,8 +869,8 @@ async def _run_turn(
                             started.append(call["id"])
                         if tool.marks_side_effects:
                             context.conversation_data.setdefault("marked_tool_call_ids", []).append(call["id"])
-                        await persist(context)
                         if tool.effects in (TELEGRAM, NONE):
+                            await persist(context)
                             # A built-in Telegram tool commits the turn itself,
                             # right before its write and after its own checks,
                             # and a lookup never does: a /clear or a newer
@@ -879,16 +879,19 @@ async def _run_turn(
                         else:
                             # It may change something outside this chat (an MCP
                             # tool): from its start the turn is no longer
-                            # cancelled, so nothing is done twice or lost. The
-                            # last check, the commit and the tool's start run in
-                            # one step, with nothing awaited between: a /clear or
-                            # a newer message that arrived while the record was
-                            # saved stops it here, before it runs (rule 1); the
-                            # record is then dropped with the turn's others. No
-                            # Telegram write comes before the tool's result: an
-                            # album the commit marked answered is saved with the
-                            # turn's next one (``commit_durably``).
-                            debounce_turns.commit_or_stop(context)
+                            # cancelled, so nothing is done twice or lost. One
+                            # save holds the record and any album window its
+                            # answer marks answered; then the last check, the
+                            # commit and the tool's start run in one step, with
+                            # nothing awaited between: a /clear or a newer
+                            # message that arrived during the save stops it
+                            # here, before it runs (rule 1); the record is then
+                            # dropped with the turn's others, and the window
+                            # taken back. Its album is saved as answered before
+                            # the tool starts, so a later write needs no save of
+                            # its own: the answer after its result, or the
+                            # failure notice if it outlasts the agent deadline.
+                            await debounce_turns.commit_before_external_effect(context)
                         try:
                             async with asyncio.timeout(tool.timeout):
                                 result = await tool.invoke(call["args"])

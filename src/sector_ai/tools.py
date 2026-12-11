@@ -37,10 +37,11 @@ class AgentTool:
     #: What running it may change, which decides when it commits its turn (from
     #: then on, neither a newer message nor a /clear cancels the turn):
     #: ``EXTERNAL`` (the default: an MCP tool, anything that may change the
-    #: world outside this chat) commits when it starts, so nothing outside is
-    #: ever done twice or left unrecorded; ``TELEGRAM`` (a built-in tool whose
-    #: only effect is a Telegram write) commits itself right before that write,
-    #: after its own checks (``debounce.commit_or_stop``), so a /clear while it
+    #: world outside this chat) commits when it starts
+    #: (``debounce.commit_before_external_effect``), so nothing outside is ever
+    #: done twice or left unrecorded; ``TELEGRAM`` (a built-in tool whose only
+    #: effect is a Telegram write) commits itself right before that write,
+    #: after its own checks (``debounce.commit_durably``), so a /clear while it
     #: still generates cancels it; ``NONE`` (a lookup) never commits.
     effects: str = "external"
 

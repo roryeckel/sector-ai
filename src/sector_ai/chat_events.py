@@ -509,6 +509,7 @@ async def _edit_in_place(update, context, version, place):
             # one answer (``debounce.album_answered_meanwhile``).
             replacement.late_album_item = True
             replacement.album_group, replacement.album_turn = turn.album_group, turn.album_turn
+            replacement.album_window = turn.album_window
     logger.info("Edit of message %s restarted its unanswered turn", message_id)
     try:
         applied = await _apply_bound_edit(update, context, version, place, replacement=replacement)

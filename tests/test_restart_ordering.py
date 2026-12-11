@@ -4191,15 +4191,16 @@ async def test_an_external_tool_never_starts_once_cancelled_while_its_call_is_re
     tool = AgentTool("mcp_notes__write", "Write a note", {"type": "object"}, invoke, 30)
     ctx.bot_data["mcp_registry"] = SimpleNamespace(tools_for_chat=AsyncMock(return_value=[tool]))
     recording, resume = asyncio.Event(), asyncio.Event()
-    persist_now = agent_module.persist
+    store = ctx.bot_data["chat_store"]
+    fence = store._fence
 
-    async def slow_persist(context, **kwargs):
-        if context.conversation_data.get("active_tool_call_id") == "call-a" and not recording.is_set():
+    async def slow_fence(connection):
+        await fence(connection)
+        if ctx.conversation_data.get("active_tool_call_id") == "call-a" and not recording.is_set():
             recording.set()  # The call's record, being saved.
             await resume.wait()
-        return await persist_now(context, **kwargs)
 
-    monkeypatch.setattr(agent_module, "persist", slow_persist)
+    monkeypatch.setattr(store, "_fence", slow_fence)
     first = post(make_update, 10, "@testbot save this")
     later = post(make_update, 11, "/clear" if arrives == "a-clear" else "and this too")
     await bind_update(ctx, first)
@@ -4936,6 +4937,384 @@ async def test_an_edit_restart_of_a_late_album_item_keeps_one_answer_for_the_alb
     answers = first.message.shown() + edit.effective_message.shown() + second.message.shown()
     assert answers == ["Answer"]
     assert second.message.shown() == ["Answer"]
+
+
+@pytest.mark.parametrize("at", ["the-tool-starts", "its-answer-is-shown", "the-tool-outlasts-the-deadline"])
+async def test_an_albums_answer_by_an_external_tool_is_saved_before_the_tool_starts(boot, topic_photo, monkeypatch, at):
+    """An answer that runs an external tool saves its album as answered before the tool starts (rules 1, 6).
+
+    An album mentioning the bot is answered with an MCP tool. One save holds
+    the call's record and the album's straggler window, marked answered,
+    before the tool runs: a restart while it runs never lets a late item of the
+    album run it again. So the window is saved when the tool starts, when the
+    answer is shown, and when the tool outlasts the agent's deadline and a
+    failure notice goes out instead; after a restart a late mention is context.
+    """
+    import copy
+
+    from langchain_core.messages import AIMessage
+
+    from sector_ai.streaming_handler import LazyReply
+    from sector_ai.tools import AgentTool
+    from tests.test_agent import ToolModel, tool_call
+
+    # Token-count probes for the image prompt must not use the scripted responses.
+    monkeypatch.setattr(SectorContext, "_probe_token_count", AsyncMock(return_value=500))
+    monkeypatch.setattr(SectorContext, "maybe_compact", AsyncMock())
+    runs, saved, seen = [], [], {}
+
+    async def invoke(arguments):
+        runs.append(arguments["text"])
+        seen.setdefault("the-tool-starts", saved[-1] if saved else None)
+        if at == "the-tool-outlasts-the-deadline":
+            await asyncio.Future()  # Never returns: the agent's deadline ends the answer.
+        return {"status": "success", "result": "note saved"}
+
+    tool = AgentTool("mcp_notes__write", "Write a note", {"type": "object"}, invoke, 30)
+
+    async def started(model_responses):
+        model = ToolModel(responses=model_responses)
+        model.received = []
+        ctx = await boot(model=model)
+        ctx.settings.agent_tools_enabled = True
+        ctx.settings.mcp_config = "configured"
+        ctx.settings.album_wait = 0
+        ctx.settings.debounce_max_restarts = 3
+        ctx.bot_data["mcp_registry"] = SimpleNamespace(tools_for_chat=AsyncMock(return_value=[tool]))
+        held = []
+        ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+        return ctx, held
+
+    ctx, held = await started(
+        [tool_call("mcp_notes__write", identifier="call-a", text="buy eggs"), AIMessage("Saved.")]
+    )
+    if at == "the-tool-outlasts-the-deadline":
+        ctx.settings.agent_timeout = 1.0
+    store = ctx.bot_data["chat_store"]
+    save = store._save
+
+    async def recorded(context, *args):
+        window = copy.deepcopy(context.conversation_data.get("album_expiries", {}).get("group"))
+        result = await save(context, *args)
+        saved.append(window)  # Written: what a restart from here would read.
+        return result
+
+    monkeypatch.setattr(store, "_save", recorded)
+    write = LazyReply._write_real
+
+    async def shown(self, *args, **kwargs):
+        seen.setdefault("its-first-write", saved[-1] if saved else None)
+        return await write(self, *args, **kwargs)
+
+    monkeypatch.setattr(LazyReply, "_write_real", shown)
+    album = topic_photo(10, 110, "a", "@testbot note: buy eggs", album="group")
+    await bind_update(ctx, album)
+    await handle_photo(album, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+
+    window = seen["the-tool-starts" if at == "the-tool-starts" else "its-first-write"]
+    assert window is not None and window["answered"] is True
+    if at == "the-tool-outlasts-the-deadline":
+        assert len(album.message.shown()) == 1 and "timed out" in album.message.shown()[0]
+    else:
+        assert album.message.shown() == ["Saved."]
+    restarted, _ = await started([tool_call("mcp_notes__write", identifier="call-b", text="buy eggs")])
+    late = topic_photo(11, 111, "b", "@testbot note: buy eggs", album="group")
+    await bind_update(restarted, late)
+    await handle_photo(late, handler(restarted))
+
+    assert (runs, late.message.shown()) == (["buy eggs"], [])  # Context: the tool never runs again.
+
+
+@pytest.mark.parametrize(
+    "stopped_by", ["the-bot-stopping", "an-edit-withdrawing-its-mention", "an-edit-during-its-failure-notice"]
+)
+async def test_an_albums_answer_stopped_while_saving_it_saves_that_nothing_answered_it(
+    boot, make_update, topic_photo, monkeypatch, stopped_by
+):
+    """An answer stopped while it saves its album as answered sent nothing, and that is saved too (rules 5, 7).
+
+    An album mentioning the bot is answered. While its straggler window is
+    being saved as answered, nothing sent yet, the bot stops (the handler is
+    cancelled), or an edit withdraws the mention: the answer is cancelled, or,
+    when it had failed and only its failure notice was coming, stopped before
+    that. Its mark is taken back and saved: after a restart the album is not
+    answered, and a late item mentioning the bot is answered.
+    """
+    ctx = await boot(*(["old"] * 6))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.album_wait = 0
+    ctx.settings.debounce_max_restarts = 5
+    judge(monkeypatch, lambda message_id, history: False)  # The edited album, without its mention, is declined.
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    first = topic_photo(10, 110, "a", "@testbot first", album="group")
+    await bind_update(ctx, first)
+    await handle_photo(first, handler(ctx))
+    store = ctx.bot_data["chat_store"]
+    fence = store._fence
+    saving, finish = asyncio.Event(), asyncio.Event()
+
+    async def held_save(connection):
+        await fence(connection)
+        if ctx.conversation_data.get("album_expiries", {}).get("group", {}).get("answered") and not saving.is_set():
+            saving.set()  # The window, being saved as answered; nothing sent.
+            await finish.wait()
+
+    def broken_typing(message):
+        raise RuntimeError("typing failed")  # The answer fails before it shows anything.
+
+    with monkeypatch.context() as patched:
+        patched.setattr(store, "_fence", held_save)
+        if stopped_by == "an-edit-during-its-failure-notice":
+            patched.setattr(agent_module, "typing", broken_typing)
+        answering = asyncio.create_task(held.pop())
+        await asyncio.wait_for(saving.wait(), 5)
+        album = turn_for(ctx, 10)
+        assert not album.committed and not first.message.shown()
+        if stopped_by == "the-bot-stopping":
+            answering.cancel()
+            finish.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(answering, 5)
+        else:
+            edit = topic_photo(10, 140, "a", "first", album="group", edited=True)
+            edit.edited_message.edit_date = datetime.now(UTC) + timedelta(seconds=5)
+            editing = asyncio.create_task(handle_edited_message(edit, handler(ctx)))
+            await until(lambda: album.superseded)
+            finish.set()
+            await asyncio.wait_for(asyncio.gather(answering, editing), 10)
+            assert edit.effective_message.shown() == []
+    assert first.message.shown() == []  # No answer, no failure notice.
+    assert ctx.conversation_data["album_expiries"]["group"]["answered"] is False
+    restarted = await boot(*(["fresh"] * 6))
+    restarted.settings.agent_tools_enabled = False
+    late = topic_photo(11, 111, "b", "@testbot what about this one?", album="group")
+    await bind_update(restarted, late)
+    assert restarted.conversation_data["album_expiries"]["group"]["answered"] is False  # As saved.
+    await handle_photo(late, handler(restarted))
+
+    assert late.message.shown() == ["fresh"]
+
+
+@pytest.mark.parametrize("then", ["the-bot-stops-again", "that-save-fails"])
+async def test_a_taken_back_album_answer_is_saved_whatever_happens_to_that_save(
+    boot, topic_photo, monkeypatch, caplog, then
+):
+    """Taking back a stopped answer's album mark never swallows the stop, and a failed save of it is only logged (rule 5).
+
+    The bot stops while an album's answer saves the album as answered; its
+    mark is taken back and saved. If the bot stops again during that save,
+    the save still lands (it is shielded) and the stop goes on. If the save
+    fails, that is logged, and the answer still stops, having sent nothing.
+    """
+    import sector_ai.debounce as debounce
+
+    ctx = await boot(*(["old"] * 6))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.album_wait = 0
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    first = topic_photo(10, 110, "a", "@testbot first", album="group")
+    await bind_update(ctx, first)
+    await handle_photo(first, handler(ctx))
+    store = ctx.bot_data["chat_store"]
+    fence, save = store._fence, store._save
+    saving, finish = asyncio.Event(), asyncio.Event()
+    taking_back, finish_taking_back, taken_back = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def held_save(connection):
+        await fence(connection)
+        answered = ctx.conversation_data.get("album_expiries", {}).get("group", {}).get("answered")
+        if answered and not saving.is_set():
+            saving.set()  # The window, being saved as answered; nothing sent.
+            await finish.wait()
+        elif answered is False and saving.is_set() and not taking_back.is_set():
+            taking_back.set()  # The mark, being saved as taken back.
+            await finish_taking_back.wait()
+
+    async def recorded(context, *args):
+        result = await save(context, *args)
+        if taking_back.is_set():
+            taken_back.set()
+        return result
+
+    monkeypatch.setattr(store, "_fence", held_save)
+    monkeypatch.setattr(store, "_save", recorded)
+    if then == "that-save-fails":
+        persist = debounce._persist
+        calls = []
+
+        async def failing(context):
+            calls.append(context)
+            if len(calls) == 2:  # The save of the taken-back mark.
+                raise RuntimeError("database unreachable")
+            return await persist(context)
+
+        monkeypatch.setattr(debounce, "_persist", failing)
+    answering = asyncio.create_task(held.pop())
+    await asyncio.wait_for(saving.wait(), 5)
+    answering.cancel()  # The bot stops.
+    finish.set()
+    if then == "the-bot-stops-again":
+        await asyncio.wait_for(taking_back.wait(), 5)
+        answering.cancel()  # And again, during that save.
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(answering, 5)
+    assert first.message.shown() == []
+    assert ctx.conversation_data["album_expiries"]["group"]["answered"] is False
+    if then == "that-save-fails":
+        assert "Could not save that an album was not answered after all" in caplog.text
+        return
+    finish_taking_back.set()
+    await asyncio.wait_for(taken_back.wait(), 5)  # The shielded save landed anyway.
+    restarted = await boot()
+    late = topic_photo(11, 111, "b", "@testbot what about this one?", album="group")
+    await bind_update(restarted, late)
+
+    assert restarted.conversation_data["album_expiries"]["group"]["answered"] is False
+
+
+async def _declined_album_after_a_restart(boot, topic_photo, monkeypatch, replies):
+    """A topic whose album (group "group", message 10) was decided against, as a restarted bot sees it."""
+    ctx = await boot(*(["old"] * 6))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.album_wait = 0
+    judge(monkeypatch, lambda message_id, history: False)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    album = topic_photo(10, 110, "a", "FYI", album="group")
+    await bind_update(ctx, album)
+    await handle_photo(album, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+    assert not album.message.shown()  # Decided against.
+    restarted = await boot(*replies)
+    restarted.settings.agent_tools_enabled = False
+    restarted.settings.album_wait = 0
+    restarted.settings.debounce_max_restarts = 5
+    held = []
+    restarted.application.create_task = lambda coro, **kwargs: held.append(coro)
+    return restarted, held
+
+
+@pytest.mark.parametrize("then", ["nothing", "an-edit-withdraws-the-first-mention"])
+async def test_a_late_mention_arriving_while_another_saves_the_albums_answer_is_judged_as_usual(
+    boot, make_update, topic_photo, monkeypatch, then
+):
+    """An album counts as answered only once an answer covering it has committed (rules 3, 6, 7).
+
+    After a restart a declined album is known only by its saved window. A late
+    item mentioning the bot is answered; while its answer saves the window as
+    answered, before it commits or sends anything, a second late item
+    mentioning the bot arrives. It is not context: its mention takes the
+    unsent answer over, and one answer covers both, the second's. So when an
+    edit then withdraws the first item's mention, the second's is still
+    answered.
+    """
+    ctx, _ = await _declined_album_after_a_restart(boot, topic_photo, monkeypatch, ["Answer"] * 6)
+    first = topic_photo(11, 111, "b", "@testbot first question", album="group")
+    second = topic_photo(12, 112, "c", "@testbot answer this one too", album="group")
+    await bind_update(ctx, first)
+    assert ctx.conversation_data["album_expiries"]["group"]["answered"] is False
+    store = ctx.bot_data["chat_store"]
+    fence = store._fence
+    saving, finish = asyncio.Event(), asyncio.Event()
+
+    async def held_save(connection):
+        await fence(connection)
+        if ctx.conversation_data["album_expiries"]["group"]["answered"] and not saving.is_set():
+            saving.set()  # The first's answer, saving the window as answered; nothing sent.
+            await finish.wait()
+
+    monkeypatch.setattr(store, "_fence", held_save)
+    tasks = [asyncio.create_task(handle_photo(first, handler(ctx)))]
+    await asyncio.wait_for(saving.wait(), 5)
+    answering = turn_for(ctx, 11)
+    assert not answering.committed and not first.message.shown()
+    tasks.append(asyncio.create_task(handle_photo(second, handler(ctx))))
+    await until(lambda: answering.superseded)  # The second's mention took the unsent answer over.
+    assert turn_for(ctx, 12).engaged is not False  # Not context.
+    edit = None
+    if then == "an-edit-withdraws-the-first-mention":
+        edit = topic_photo(11, 140, "b", "first question", album="group", edited=True)
+        edit.edited_message.edit_date = datetime.now(UTC) + timedelta(seconds=5)
+        tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
+        await until(lambda: any(not turn.ingests for turn in ctx.conversation_data["turns"]))  # Restarted.
+    finish.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert first.message.shown() + (edit.effective_message.shown() if edit else []) == []
+    assert second.message.shown() == ["Answer"]
+
+
+@pytest.mark.parametrize("admitted", ["two-late-mentions", "a-late-item-as-context"])
+async def test_late_album_items_keep_the_window_they_were_admitted_with(
+    boot, make_update, topic_photo, monkeypatch, admitted
+):
+    """A late album item decides by the straggler window it was admitted with, whatever a prune does later (rule 6).
+
+    After a restart an album is known only by its saved window. Late items of
+    it are admitted inside the window; before they answer, the window expires
+    and an unrelated album's arrival prunes it. Of a declined album, two late
+    mentions still get one answer: the first's answer is the album's, and the
+    second is context. Of an answered album, an item admitted as context stays
+    context.
+    """
+    from sector_ai import images
+
+    if admitted == "two-late-mentions":
+        ctx, held = await _declined_album_after_a_restart(boot, topic_photo, monkeypatch, ["Answer"] * 6)
+    else:
+        ctx = await boot(*(["Original"] * 6))
+        ctx.settings.agent_tools_enabled = False
+        ctx.settings.album_wait = 0
+        judge(monkeypatch, lambda message_id, history: False)
+        held = []
+        ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+        album = topic_photo(10, 110, "a", "@testbot original question", album="group")
+        await bind_update(ctx, album)
+        await handle_photo(album, handler(ctx))
+        await asyncio.wait_for(held.pop(), 10)
+        assert album.message.shown() == ["Original"]
+        ctx = await boot(*(["Duplicate"] * 6))
+        ctx.settings.agent_tools_enabled = False
+        ctx.settings.album_wait = 0
+        held = []
+        ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    ctx.settings.debounce_max_restarts = 0  # Each late item answers, or not, on its own.
+    first = topic_photo(11, 111, "b", "@testbot compare", album="group")
+    second = topic_photo(12, 112, "c", "@testbot explain", album="group")
+    await bind_update(ctx, first)
+    window = ctx.conversation_data["album_expiries"]["group"]
+    assert window["answered"] is (admitted == "a-late-item-as-context")
+    monkeypatch.setattr(images, "time", lambda: window["until"] - 0.01)  # Inside the window.
+    unrelated = topic_photo(13, 113, "d", "FYI", album="unrelated")
+    if admitted == "two-late-mentions":
+        entered, finish = hold_first_answer(monkeypatch)
+        tasks = [asyncio.create_task(handle_photo(first, handler(ctx)))]
+        await asyncio.wait_for(entered.wait(), 5)  # The first's answer, preparing.
+        tasks.append(asyncio.create_task(handle_photo(second, handler(ctx))))
+        await until(lambda: turn_for(ctx, 12) is not None)
+        assert turn_for(ctx, 11).late_album_item and turn_for(ctx, 12).late_album_item
+        monkeypatch.setattr(images, "time", lambda: window["until"] + 0.01)  # The window expires...
+        await handle_photo(unrelated, handler(ctx))  # ...and this arrival prunes it.
+        assert "group" not in ctx.conversation_data["album_expiries"]
+        finish.set()
+    else:
+        async with ctx.conversation_lock:  # A busy topic: the late item waits.
+            tasks = [asyncio.create_task(handle_photo(first, handler(ctx)))]
+            await until(lambda: turn_for(ctx, 11) is not None)
+            assert turn_for(ctx, 11).engaged is False  # Context.
+            monkeypatch.setattr(images, "time", lambda: window["until"] + 0.01)
+            await handle_photo(unrelated, handler(ctx))
+            assert "group" not in ctx.conversation_data["album_expiries"]
+    tasks.append(asyncio.create_task(held.pop()))  # The unrelated album's flush.
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    if admitted == "two-late-mentions":
+        assert (first.message.shown(), second.message.shown()) == (["Answer"], [])
+    else:
+        assert first.message.shown() == []
 
 
 @pytest.mark.parametrize("command", ["/chat", "/html"])

@@ -696,10 +696,11 @@ def remember_ingested_album(context, message):
     """Retain only the remaining straggler window, not the pending album or its timer.
 
     The window (``album_expiries``) also says whether an answer covering the
-    album has started (``debounce.try_commit_durably`` sets it, and saves it,
-    as one commits),
-    so after a restart a late item of an album that was decided against is
-    judged as a message, and one of an answered album is context.
+    album has started (``debounce._commit_saved_first`` sets it, and saves it,
+    before that answer's first effect), so after a restart a late item of an
+    album that was decided against is judged as a message, and one of an
+    answered album is context. An existing window is updated in place: a late
+    item admitted with it (``Turn.album_window``) keeps seeing what is saved.
     """
     group = getattr(message, "media_group_id", None)
     if not isinstance(group, str) or not context.bot_data.get("chat_store"):
@@ -713,7 +714,10 @@ def remember_ingested_album(context, message):
             previous = windows.get(group)
             album = context.bot_data.get("flushed_album_turns", {}).get(key)
             answered = (previous is not None and window_answered(previous)) or bool(album and album.answered)
-            windows[group] = {"until": time() + remaining, "answered": answered}
+            if isinstance(previous, dict):
+                previous.update(until=time() + remaining, answered=answered)
+            else:
+                windows[group] = {"until": time() + remaining, "answered": answered}
 
 
 def window_end(window) -> float:
@@ -852,10 +856,13 @@ async def handle_album_item(update, context) -> None:
         # after its line, new conversation as it would be once the /clear has
         # run, so it starts an album of its own too (rule 1).
         answered = False
+    # Answered only once an answer covering it has committed: a window a turn
+    # marked and is still saving before its commit counts as unanswered
+    # (``debounce.window_answer_started``), as that turn has sent nothing.
     unanswered = (
         not album_turn.answered
         if album_turn is not None
-        else window is not None and key not in flushed and not window_answered(window)
+        else window is not None and key not in flushed and not debounce.window_answer_started(context, window)
     )
     if answered and unanswered and type(getattr(message, "message_id", None)) is int:
         # Flushed, but no answer covering it has started (its own, that of a
@@ -875,7 +882,10 @@ async def handle_album_item(update, context) -> None:
             return
         # Under the lock, where it would answer, it checks again whether another
         # answer covered the album while it waited (``debounce.album_answered_meanwhile``).
+        # Known only by its window (after a restart), it keeps that window:
+        # its check and its answer's mark go through it, whatever a prune does.
         late.album_group, late.album_turn, late.late_album_item = group, album_turn, True
+        late.album_window = window if album_turn is None else None
         await run_agent(update, context, photos=[message], debounce=True, topic_bound=True, turn=late)
         return
     if answered:
@@ -890,7 +900,11 @@ async def handle_album_item(update, context) -> None:
         def still_context(current):
             if album_turn is not None:
                 return album_turn.saved_epoch == current
-            return group in context.conversation_data.get("album_expiries", {})
+            # Known only by its window (after a restart): the window it was
+            # admitted with, whatever a prune did since, still saying a
+            # committed answer covered the album, and no reset cleared since
+            # (a /clear drops every window and moves the clear_epoch on).
+            return current == epoch and debounce.window_answer_started(context, window)
 
         logger.info("A photo arrived after its album was answered; storing it as context")
         await run_agent(
