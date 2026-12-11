@@ -1475,7 +1475,9 @@ async def test_completed_album_straggler_stays_silent_after_restart(boot, make_u
     )
     assert len(tasks) == 1
     await tasks[0]
-    assert first.chat_data["topics"][7]["album_expiries"]["album"] > time.time()
+    window = first.chat_data["topics"][7]["album_expiries"]["album"]
+    # Nothing answered the album (autoreply is off): a late item is judged, silently.
+    assert window["until"] > time.time() and window["answered"] is False
     second = await boot()
     await handle_photo(photo(14), second)
     assert [m.additional_kwargs.get("album_message_ids") for m in second.chat_message_history] == [[12, 13], None]

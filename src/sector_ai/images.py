@@ -693,15 +693,37 @@ ALBUM_STRAGGLER_WINDOW = 60.0
 
 
 def remember_ingested_album(context, message):
-    """Retain only the remaining straggler window, not the pending album or its timer."""
+    """Retain only the remaining straggler window, not the pending album or its timer.
+
+    The window (``album_expiries``) also says whether an answer covering the
+    album has started (``debounce._album_answered`` sets it as one commits),
+    so after a restart a late item of an album that was decided against is
+    judged as a message, and one of an answered album is context.
+    """
     group = getattr(message, "media_group_id", None)
     if not isinstance(group, str) or not context.bot_data.get("chat_store"):
         return
-    flushed_at = context.bot_data.get("flushed_albums", {}).get((context._chat_id, group))
+    key = (context._chat_id, group)
+    flushed_at = context.bot_data.get("flushed_albums", {}).get(key)
     if flushed_at is not None:
         remaining = flushed_at + ALBUM_STRAGGLER_WINDOW - asyncio.get_running_loop().time()
         if remaining > 0:
-            context.conversation_data.setdefault("album_expiries", {})[group] = time() + remaining
+            windows = context.conversation_data.setdefault("album_expiries", {})
+            previous = windows.get(group)
+            album = context.bot_data.get("flushed_album_turns", {}).get(key)
+            answered = (previous is not None and window_answered(previous)) or bool(album and album.answered)
+            windows[group] = {"until": time() + remaining, "answered": answered}
+
+
+def window_end(window) -> float:
+    """When a persisted straggler window ends: a number in older entries, else its ``until``."""
+    value = window.get("until") if isinstance(window, dict) else window
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
+
+
+def window_answered(window) -> bool:
+    """Whether an answer covering the window's album started; an older entry (a number) counts as answered, as before."""
+    return bool(window.get("answered")) if isinstance(window, dict) else True
 
 
 async def handle_photo(update, context) -> None:
@@ -810,11 +832,12 @@ async def handle_album_item(update, context) -> None:
         album_turns.pop(stale, None)
     expiries = context.conversation_data.get("album_expiries", {})
     now = time()
-    for expired in [name for name, end in expiries.items() if end <= now]:
+    for expired in [name for name, window in expiries.items() if window_end(window) <= now]:
         del expiries[expired]
     epoch = context.conversation_data.get("clear_epoch", 0)
     album_turn = album_turns.get(key) if key in flushed else None
-    answered = key in flushed or group in expiries
+    window = expiries.get(group)
+    answered = key in flushed or window is not None
     if album_turn is not None and (
         album_turn.saved_epoch not in (None, epoch) or debounce.retired(album_turn, context)
     ):
@@ -827,23 +850,29 @@ async def handle_album_item(update, context) -> None:
         # after its line, new conversation as it would be once the /clear has
         # run, so it starts an album of its own too (rule 1).
         answered = False
-    if (
-        answered
-        and album_turn is not None
-        and not album_turn.answered
-        and type(getattr(message, "message_id", None)) is int
-    ):
-        # Flushed, but no answer covering it has started (its own, or that of
-        # a turn that took it over: ``Turn.answered``): not answered, whether
-        # still being stored, deciding, or decided against. Until its turn
-        # reads its items it takes this one in (one message with every
-        # caption, rule 6); after that, this one is judged as any message: a
-        # mention it carries takes the album's unsent answer over and is
-        # answered (rule 7), and a burst of its sender combines with it.
-        if not album_turn.done and album_turn.album_members is not None:
+    unanswered = (
+        not album_turn.answered
+        if album_turn is not None
+        else window is not None and key not in flushed and not window_answered(window)
+    )
+    if answered and unanswered and type(getattr(message, "message_id", None)) is int:
+        # Flushed, but no answer covering it has started (its own, that of a
+        # turn that took it over, or that of a late item of it: ``Turn.answered``,
+        # or its persisted window after a restart): not answered, whether still
+        # being stored, deciding, or decided against. Until its turn reads its
+        # items it takes this one in (one message with every caption, rule 6);
+        # after that, this one is judged as any message: a mention it carries
+        # takes the album's unsent answer over, or is answered on its own (rule
+        # 7), and a burst of its sender combines with it. Its answer is then the
+        # album's (``Turn.album_group``): a later item is context.
+        if album_turn is not None and not album_turn.done and album_turn.album_members is not None:
             await _join_flushed_album(update, context, album_turn)
-        else:
-            await run_agent(update, context, photos=[message], debounce=True, topic_bound=True)
+            return
+        late = debounce.register(update, context, photos=[message])
+        if late is None:
+            return
+        late.album_group = group
+        await run_agent(update, context, photos=[message], debounce=True, topic_bound=True, turn=late)
         return
     if answered:
         # The album's answer started (it committed); a late photo is context,
@@ -878,6 +907,8 @@ async def handle_album_item(update, context) -> None:
     if turn is None:
         return
     turn.collecting = True
+    # Its answer is the album's: a late item after it started is context.
+    turn.album_group = group
     routes = ExitStack()
     routes.enter_context(context.pending_message_routes([update], turn=turn))
     album = {"updates": [update], "first": loop.time(), "last": loop.time(), "turn": turn, "routes": routes}

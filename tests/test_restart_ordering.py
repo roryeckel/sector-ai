@@ -4489,6 +4489,49 @@ async def test_a_late_album_item_mentioning_the_bot_is_context_only_once_the_alb
         assert (one.message.shown(), two.message.shown()) == ([], ["Answer"])
 
 
+@pytest.mark.parametrize("restart", [False, True], ids=["same-process", "after-a-restart"])
+@pytest.mark.parametrize("album", ["decided-against", "answered"])
+async def test_one_answer_covers_an_album_and_its_late_items(
+    boot, make_update, topic_photo, monkeypatch, album, restart
+):
+    """An album gets one answer, its own or a late item's: after it started, a late item is context, after a restart too (rules 6, 7).
+
+    An album is answered, or decided against. Two late photos of it then
+    mention the bot, maybe after a restart. Of an answered album, both are
+    context. Of one decided against, nothing answered it, so the first late
+    mention is answered; that answer is the album's, and the second is
+    context. The straggler window persisted for the album says which.
+    """
+    ctx = await boot(*(["Answer"] * 6))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.album_wait = 0
+    ctx.settings.debounce_max_restarts = 6
+    reset = post(make_update, 9, "/clear")
+    await bind_update(ctx, reset)
+    await clear_cmd(reset, handler(ctx))
+    decisions = judge(monkeypatch, lambda message_id, history: False)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    caption = "@testbot look at this" if album == "answered" else "FYI"
+    one = topic_photo(10, 110, "one", caption, album="group")
+    await handle_photo(one, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+    assert one.message.shown() == (["Answer"] if album == "answered" else [])
+    if restart:
+        ctx = await boot(*(["Answer"] * 6))
+        ctx.settings.agent_tools_enabled = False
+        ctx.settings.album_wait = 0
+        ctx.settings.debounce_max_restarts = 6
+    two = topic_photo(11, 111, "two", "@testbot compare these", album="group")
+    three = topic_photo(12, 112, "three", "@testbot another angle", album="group")
+    await handle_photo(two, handler(ctx))
+    await handle_photo(three, handler(ctx))
+
+    assert two.message.shown() == ([] if album == "answered" else ["Answer"])
+    assert three.message.shown() == []
+    assert [message_id for message_id, _ in decisions] == ([] if album == "answered" else [10])
+
+
 @pytest.mark.parametrize("command", ["/chat", "/html"])
 @pytest.mark.parametrize("delivery", ["after-it-was-sent", "after-a-clear-and-a-restart"])
 async def test_a_usage_reply_is_not_sent_again_on_redelivery(boot, make_update, command, delivery):
@@ -4607,40 +4650,46 @@ async def test_an_edit_adding_a_mention_to_a_message_already_taken_over_combines
     assert other.message.shown() == (["Answer"] if between else [])
 
 
-@pytest.mark.parametrize("then", ["nothing", "a-clear"])
-@pytest.mark.parametrize("its_own_verdict", [False, True])
-async def test_a_withdrawn_mention_releases_a_message_stored_before_the_combined_one_is(
-    boot, make_update, monkeypatch, its_own_verdict, then
-):
-    """The documented limit, exactly: a message whose answer never started is released until the combined turn stored its message (rule 3).
-
-    Another member's question waits; a mention combines it. The topic frees
-    up: the question is stored, as taken over, and its turn is done, having
-    started no answer of its own; the mention is still being stored. The
-    mention is then edited away. The question is released all the same: it
-    is decided and answered in its own place, before the edited message,
-    which is decided on its own. A /clear arriving after that release, before
-    anything was sent, cancels both answers (rule 1).
-    """
-    ctx = await boot("First", "Second", "Third")
-    ctx.settings.agent_tools_enabled = False
-    ctx.settings.debounce_max_restarts = 5
-    question = post(make_update, 10, "Independent question?", sender=333)
-    mention = post(make_update, 11, "@testbot Another question?")
-    withdrawn = edit_of(make_update, 11, 130, "Just chatting")
-    decisions = judge(monkeypatch, lambda message_id, history: message_id == 10 or its_own_verdict)
+def _hold_the_nth_store(monkeypatch, nth):
+    """The ``nth`` message stored waits, mid-storing, until ``resume`` is set (``storing`` is set as it waits)."""
     storing, resume = asyncio.Event(), asyncio.Event()
     load = agent_module._load_turn_media
     loads = []
 
     async def slow_load(*args, **kwargs):
         loads.append(args)
-        if len(loads) == 2:  # The mention's own: still being stored.
+        if len(loads) == nth:
             storing.set()
             await resume.wait()
         return await load(*args, **kwargs)
 
     monkeypatch.setattr(agent_module, "_load_turn_media", slow_load)
+    return storing, resume
+
+
+@pytest.mark.parametrize(
+    "case", ["combined-decides-yes", "combined-decides-no", "its-own-mention-is-owed", "then-a-clear"]
+)
+async def test_a_withdrawn_mention_leaves_a_message_already_saved_combined(boot, make_update, monkeypatch, case):
+    """The documented limit: once a taken-over message was saved into the combined batch, the combining stands (rule 3).
+
+    Another member's question waits; a mention combines it. The topic frees
+    up: the question is saved, as taken over, and its turn is done; the
+    mention is still being saved. The mention is then edited away. The
+    question is not released: one combined answer covers it, decided once on
+    the combined batch, or owed without a decision if the question itself
+    mentions the bot. A /clear arriving before anything was sent cancels that
+    answer (rule 1).
+    """
+    ctx = await boot("Combined", "Second", "Third")
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 5
+    text = "@testbot Independent question?" if case == "its-own-mention-is-owed" else "Independent question?"
+    question = post(make_update, 10, text, sender=333)
+    mention = post(make_update, 11, "@testbot Another question?")
+    withdrawn = edit_of(make_update, 11, 130, "Just chatting")
+    decisions = judge(monkeypatch, lambda message_id, history: case == "combined-decides-yes")
+    storing, resume = _hold_the_nth_store(monkeypatch, 2)  # The mention's own.
     await bind_update(ctx, question)
     tasks = []
     async with ctx.conversation_lock:  # A busy topic: both wait, and combine.
@@ -4652,23 +4701,64 @@ async def test_a_withdrawn_mention_releases_a_message_stored_before_the_combined
         await until(lambda: taken.superseded)
     await asyncio.wait_for(storing.wait(), 5)
     await until(lambda: taken.done)
-    assert taken.stored and not taken.committed and not combined.stored  # Its own turn done; no answer of its own.
+    assert taken.stored and not combined.stored  # Saved into the batch; the batch not saved yet.
     await handle_edited_message(withdrawn, handler(ctx))
-    if then == "a-clear":
+    assert combined.replaced == [taken] and taken.superseded  # Not released.
+    if case == "then-a-clear":
         reset = post(make_update, 12, "/clear")
         tasks.append(asyncio.create_task(clear_cmd(reset, handler(ctx))))
         await until(lambda: ctx.conversation_data.get("pending_history_resets"))
     resume.set()
     await asyncio.wait_for(asyncio.gather(*tasks), 10)
 
-    if then == "a-clear":
-        assert decisions == []
-        assert question.message.shown() + mention.message.shown() + withdrawn.effective_message.shown() == []
+    assert question.message.shown() == []  # Never on its own.
+    answer = mention.message.shown() + withdrawn.effective_message.shown()
+    if case == "then-a-clear":
+        assert (decisions, answer) == ([], [])
         assert not ctx.conversation_data.get(debounce_module.TURNS)  # Nothing left waiting.
-        return
-    assert [message_id for message_id, _ in decisions] == [10, 11]
-    assert question.message.shown() == ["First"]  # Answered first, in its place.
-    assert mention.message.shown() + withdrawn.effective_message.shown() == (["Second"] if its_own_verdict else [])
+    elif case == "its-own-mention-is-owed":
+        assert (decisions, answer) == ([], ["Combined"])  # Owed: no decision.
+    else:
+        assert decisions == [(11, [10, 11])]  # Once, on the combined batch.
+        assert answer == (["Combined"] if case == "combined-decides-yes" else [])
+
+
+async def test_a_withdrawn_mention_releases_only_the_messages_not_saved_yet(boot, make_update, monkeypatch):
+    """The documented limit, both sides: what was saved into the batch stays combined; what was not is released (rules 3, 5).
+
+    Two other members' messages wait; a mention combines both. The first is
+    saved, the second is still being saved, when the mention is edited away.
+    The second is released and decided on its own (answered: it is worth it);
+    the first stays combined with the edited message, decided once with it.
+    """
+    ctx = await boot(*(["Answer"] * 6))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 6
+    first = post(make_update, 10, "First question?", sender=333)
+    middle = post(make_update, 11, "Middle question?", sender=444)
+    mention = post(make_update, 12, "@testbot Last question?")
+    withdrawn = edit_of(make_update, 12, 130, "Just chatting")
+    decisions = judge(monkeypatch, lambda message_id, history: message_id == 11)
+    storing, resume = _hold_the_nth_store(monkeypatch, 2)  # The middle message's own.
+    await bind_update(ctx, first)
+    tasks = []
+    async with ctx.conversation_lock:  # A busy topic: everything waits.
+        for update in (first, middle, mention):
+            tasks.append(asyncio.create_task(handle_message(update, handler(ctx))))
+            identifier = update.message.message_id
+            await until(lambda identifier=identifier: turn_for(ctx, identifier) is not None)
+        saved, saving, combined = turn_for(ctx, 10), turn_for(ctx, 11), turn_for(ctx, 12)
+        await until(lambda: saved.superseded and saving.superseded)
+    await asyncio.wait_for(storing.wait(), 5)
+    assert saved.stored and not saving.stored
+    await handle_edited_message(withdrawn, handler(ctx))
+    assert combined.replaced == [saved] and not saving.superseded
+    resume.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert [message_id for message_id, _ in decisions] == [11, 12]
+    assert (first.message.shown(), middle.message.shown()) == ([], ["Answer"])
+    assert mention.message.shown() + withdrawn.effective_message.shown() == []
 
 
 @pytest.mark.parametrize("first", ["video", "photo"])

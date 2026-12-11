@@ -139,15 +139,11 @@ class Turn:
     #: An answer covering its message started: its own (``committed``) or
     #: that of a turn that took it over, directly or not (``try_commit``).
     answered: bool = False
-    #: Its own answer started: its decision began while nothing had taken it
-    #: over (``agent``'s engagement node). A takeover that comes later cancels
-    #: that answer, which is never run again (the documented limit).
-    answering: bool = False
-    #: Turns that answer, in their own places, messages a withdrawn mention
-    #: released once they were stored (``_release_under``): this turn runs
-    #: them under the lock, right after storing its own message and before
-    #: its answer (``agent._answer_released``).
-    released_answers: list = field(default_factory=list, repr=False)
+    #: The album (Telegram media group) whose answer its answer is: an
+    #: album's own turn, or a late item of one judged as a message of its own.
+    #: Once an answer covering it starts, the album counts as answered, in
+    #: memory and in its persisted straggler window (``_album_answered``).
+    album_group: str | None = None
     #: A newer message took over; this turn only records its message.
     superseded: bool = False
     done: bool = False
@@ -399,12 +395,33 @@ def try_commit(context) -> bool:
     if turn.superseded:
         return False
     if not turn.committed:
-        turn.committed = turn.answered = True
+        turn.committed = True
         # Everything it answers is being answered: a late album item of any
         # of them is context from now on (``images.handle_album_item``).
-        for item in _lineage(turn):
+        groups = set()
+        for item in (turn, *_lineage(turn)):
             item.answered = True
+            if item.album_group is not None:
+                groups.add(item.album_group)
+        for group in groups:
+            _album_answered(context, group)
     return True
+
+
+def _album_answered(context, group: str) -> None:
+    """An answer covering an album started: its flushed turn and its persisted straggler window say so.
+
+    So one answer covers an album: the album's own, or that of a late item of
+    it judged as a message of its own (the album was decided against); a
+    late item after that is context, after a restart too.
+    """
+    chat = getattr(context, "_chat_id", None)
+    album = getattr(context, "bot_data", {}).get("flushed_album_turns", {}).get((chat, group))
+    if album is not None:
+        album.answered = True
+    window = context.conversation_data.get("album_expiries", {}).get(group)
+    if isinstance(window, dict):
+        window["answered"] = True
 
 
 def commit_or_stop(context) -> None:
@@ -655,75 +672,29 @@ def _before_a_reset(context, turn: Turn) -> bool:
     return bool(turn.retired_ids) or any(before_a_queued_clear(context, identifier) for identifier in turn.message_ids)
 
 
-def _answer_in_place(context, item: Turn) -> Turn:
-    """A turn that answers ``item``'s message, already stored, in its place: its own decision, its own answer.
-
-    An edit restart in all but name: it stores nothing, decides afresh on the
-    message as edited, and replies to it. Registered at once, in ``item``'s
-    place in line and as stored (nothing waits for it), so a /clear cancels
-    it, an edit restarts it and a mention after it takes it over, as any
-    turn; it is run by the turn holding the lock next among those that took
-    ``item`` over (``Turn.released_answers``).
-    """
-    answer = Turn(
-        message_ids=item.message_ids - item.retired_ids,
-        sender_id=item.sender_id,
-        sequence=item.sequence,
-        restarts=item.restarts,
-        base_restarts=item.restarts,
-        ingests=False,
-        stored=True,
-        ticket=item.ticket,
-        saved_epoch=item.saved_epoch,
-        filed_update=item.filed_update,
-        addressed_ids=set(item.addressed_ids),
-        edit_counts=dict(item.edit_counts),
-        replaced=[item],
-        reply_target=item.reply_target,
-    )
-    answer.reply_target_owner = answer if item.replied_itself() else item.reply_target_owner
-    answer.stored_event.set()
-    turns = context.conversation_data.setdefault(TURNS, [])
-    position = next((index for index, other in enumerate(turns) if other.sequence > item.sequence), len(turns))
-    turns.insert(position, answer)
-    return answer
-
-
-def _release_under(context, turn: Turn, above: tuple, released: list, epoch: int, runner: Turn) -> bool:
+def _release_under(context, turn: Turn, above: tuple, released: list, epoch: int) -> bool:
     """Release what nothing above it still combines, in ``turn``'s takeover tree; whether anything changed.
 
     ``above``: the turns that took ``turn`` over, directly or not, up to the
-    tree's root, which has not stored its message (the combining does not
-    stand yet). A turn it took over is released if its own answer never
-    started (``Turn.answering``: one the takeover cancelled is not run again)
-    and none of them, nor ``turn``, still covers it (``_covers``): it then
-    decides for itself, in its place. One still to store its message does so
-    with its own handler; one already stored (its handler may be done) is
-    answered by a turn of its own (``_answer_in_place``), which ``runner``
-    runs: the earliest turn above it still to store, so before any answer
-    after it. What a released turn took over is then judged by its own
-    reason alone, every level down. The restarts the undone combining charged
-    are taken back along the way.
+    tree's root. A turn it took over is released if it has not saved its
+    message yet (it is still waiting for the lock, or storing it) and none of
+    them, nor ``turn``, still covers it (``_covers``): it then decides for
+    itself, in its place, with its own handler. One already saved into the
+    combined batch stays in it (the documented limit). What a released turn
+    took over is then judged by its own reason alone, every level down. The
+    restarts the undone combining charged are taken back along the way.
     """
     path = (*above, turn)
-    here = runner if turn.stored else turn
     kept, changed = [], False
     for item in turn.replaced:
-        if (
-            not item.answering
-            and not _before_a_reset(context, item)
-            and not any(_covers(holder, item) for holder in path)
-        ):
-            if item.stored:
-                here.released_answers.append(_answer_in_place(context, item))
-            else:
-                item.superseded = False
+        if not item.stored and not _before_a_reset(context, item) and not any(_covers(holder, item) for holder in path):
+            item.superseded = False
             released.append(item)
-            _release_under(context, item, (), released, epoch, here)
+            _release_under(context, item, (), released, epoch)
             changed = True
         else:
             kept.append(item)
-            changed = _release_under(context, item, path, released, epoch, here) or changed
+            changed = _release_under(context, item, path, released, epoch) or changed
     if changed:
         turn.replaced = kept
         turn.restarts = max(turn.base_restarts, restarts_through(kept, epoch))
@@ -742,13 +713,11 @@ def _release_withdrawn(context, epoch: int) -> list[Turn]:
     all of it: one that none of them still covers is released. The edited
     turn may have been taken over itself (by its sender's next message, or by
     another mention, withdrawn too): what its mention brought in is released
-    all the same. The documented limit: one whose own answer had started
-    stays combined (the takeover cancelled it; it is not run again), and once
-    the combined turn (the root) stored its message the combining stands.
-    Until then a message is released even if it is stored already, its own
-    turn done: it is answered in its place (``_answer_in_place``). A tree
-    whose root a /clear cancelled releases nothing: all of it is before that
-    line.
+    all the same. The documented limit: only a message not saved yet is
+    released; once a taken-over message was saved into the combined batch (or
+    its answer was cancelled, which only happens after it was saved), the
+    combining stands and one combined answer covers it. A tree whose root a
+    /clear cancelled releases nothing: all of it is before that line.
 
     A message of the same person sent after a released one, still waiting,
     combines with it now (a burst always combines): its takeover is tried
@@ -757,9 +726,9 @@ def _release_withdrawn(context, epoch: int) -> list[Turn]:
     turns = context.conversation_data.get(TURNS, [])
     taken = {id(item) for turn in turns for item in turn.replaced}
     released: list[Turn] = []
-    for root in list(turns):
-        if id(root) not in taken and not (root.superseded or root.command or root.stored):
-            _release_under(context, root, (), released, epoch, root)
+    for root in turns:
+        if id(root) not in taken and not (root.superseded or root.command):
+            _release_under(context, root, (), released, epoch)
     for item in released:
         for later in turns:
             if (
@@ -1070,10 +1039,6 @@ def leave(context, turn: Turn) -> None:
     turns = context.conversation_data.get(TURNS)
     if turns is not None and turn in turns:
         turns.remove(turn)
-    # Answers in place it was to run and never did (it stopped first) leave with it.
-    for answer in turn.released_answers:
-        leave(context, answer)
-    turn.released_answers.clear()
 
 
 def turn_for_message(context, message_id: int) -> Turn | None:
