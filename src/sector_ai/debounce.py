@@ -678,7 +678,13 @@ def album_restart_after(context, turn: Turn, epoch: int) -> Turn | None:
     otherwise answer the album from history as it stood before the edit, and
     the restart would find it answered: the edit, sent before any reply,
     would never count (rule 5). The album is matched by identity
-    (``_album_of``): its own turn, or after a restart the window kept.
+    (``_album_of``: its own turn, or after a restart the window kept),
+    anywhere in the restart's batch: the restart of a text message that took
+    the album over holds it too. Only a restart whose allowance permits taking
+    ``turn`` over (``DEBOUNCE_MAX_RESTARTS``, counted as any takeover is):
+    beyond the cap, ``turn`` answers in its own place, as any edit beyond the
+    cap leaves the answer it would restart, and the restart then finds the
+    album answered.
     """
     albums = [album for item in (turn, *survivors(turn, epoch)) if (album := _album_of(item)) is not None]
     if not albums:
@@ -690,10 +696,16 @@ def album_restart_after(context, turn: Turn, epoch: int) -> Turn | None:
             and not item.command
             and item.live
             and not _retired(item, epoch)
-            and any(_album_of(item) is album for album in albums)
+            and any(_album_of(held) is album for held in (item, *survivors(item, epoch)) for album in albums)
         ):
-            return item
+            within = _folded_restarts(item, turn, epoch) <= context.settings.debounce_max_restarts
+            return item if within else None
     return None
+
+
+def _folded_restarts(restart: Turn, turn: Turn, epoch: int) -> int:
+    """The restart count ``restart`` would have once it took ``turn`` over (``fold_into_album_restart``)."""
+    return max(restart.restarts, restarts_through([*restart.replaced, turn], epoch))
 
 
 def fold_into_album_restart(context, turn: Turn, restart: Turn, epoch: int) -> None:
@@ -706,9 +718,10 @@ def fold_into_album_restart(context, turn: Turn, restart: Turn, epoch: int) -> N
     restart holding more than the turn it restarted). Nothing else adds to an
     edit restart's batch: a takeover is only ever an ingesting turn's.
     """
+    restarts = _folded_restarts(restart, turn, epoch)
     supersede([turn])
     restart.replaced.append(turn)
-    restart.restarts = max(restart.restarts, restarts_through(restart.replaced, epoch))
+    restart.restarts = restarts
     logger.info(
         "Message(s) %s yielded to the edit restart of their album: it answers both",
         sorted(turn.message_ids),
@@ -1446,22 +1459,33 @@ def leave(context, turn: Turn) -> None:
         turns.remove(turn)
 
 
-def turn_for_message(context, message_id: int) -> Turn | None:
+def turn_for_message(context, message_id: int, *, album: str | None = None) -> Turn | None:
     """The live turn answering ``message_id``, if any: its own, or one in the batch it took over.
 
     An edit of any message in a batch being combined restarts the answer
-    (rule 5); a message a /clear retired is in no batch after it.
+    (rule 5); a message a /clear retired is in no batch after it. ``album``:
+    the group of the album the message is an item of, when it is one in the
+    conversation now (its caller checks that history holds it, after any
+    reset). An album is one message (rule 6), so an edit of any of its items
+    restarts the album's unsent answer wherever it is held, though its turn
+    holds another item: a late item of it judged as a message of its own,
+    once the album's own turn has finished (decided against), or a batch
+    holding such an item. History holds only the items of the album sent
+    after the last reset, so the group names that album.
     """
     epoch = context.conversation_data.get("clear_epoch", 0)
-    for turn in context.conversation_data.get(TURNS, []):
-        if not turn.live:
-            continue
+    turns = [turn for turn in context.conversation_data.get(TURNS, []) if turn.live]
+    for turn in turns:
         if message_id in turn.message_ids:
             return turn
         if any(
             message_id in item.message_ids and message_id not in item.retired_ids for item in survivors(turn, epoch)
         ):
             return turn
+    if album is not None:
+        for turn in turns:
+            if any(item.album_group == album and not _retired(item, epoch) for item in (turn, *survivors(turn, epoch))):
+                return turn
     return None
 
 

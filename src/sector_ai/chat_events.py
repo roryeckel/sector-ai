@@ -22,6 +22,7 @@ from .chat_metadata import (
 )
 from .debounce import (
     addressed_to_bot,
+    before_a_queued_clear,
     chain_restarts,
     count_edit,
     leave,
@@ -336,6 +337,22 @@ def _in_history(context, message_id: int) -> bool:
     return False
 
 
+def _album_in_conversation(context, message) -> str | None:
+    """The album (group) an edited message is an item of, while the conversation holds it.
+
+    None for a message no album holds, or one before a reset: history keeps
+    only what came after the last reset that cleared, and one before a reset
+    still queued is before its line. So the group names the album sent after
+    that line (``debounce.turn_for_message``), never an earlier one Telegram
+    gave the same group.
+    """
+    group = album_group(message)
+    message_id = getattr(message, "message_id", None)
+    if group is None or not _in_history(context, message_id) or before_a_queued_clear(context, message_id):
+        return None
+    return group
+
+
 def _queue_unstored_edit(update, context, version, waiting):
     """Let the collector store this edit with its input and commit their receipts together."""
     if update in waiting.edit_updates:
@@ -533,7 +550,9 @@ async def _turn_for_edit(context, update, version, place):
     # while a newer unchanged snapshot is waiting for that same lock.
     message_id = update.effective_message.message_id
     order = version["at"], version["sequence"]
-    while (turn := turn_for_message(context, message_id)) is not None:
+    # An item of an album restarts the album's unsent answer, wherever it is held.
+    album = _album_in_conversation(context, update.effective_message)
+    while (turn := turn_for_message(context, message_id, album=album)) is not None:
         if not turn.pending_watermarks or _edit_status(update, context, version) != "changed":
             return turn
         for settled, (identifier, at, sequence, owner) in turn.pending_watermarks.items():
@@ -558,7 +577,7 @@ async def _apply_bound_edit(update, context, version, place, *, replacement=None
     if version is None:
         return False
     message_id = update.effective_message.message_id
-    turn = turn_for_message(context, message_id)
+    turn = turn_for_message(context, message_id, album=_album_in_conversation(context, update.effective_message))
     done = None
     if turn is not None and turn.stored and _edit_status(update, context, version) == "advance":
         done = asyncio.Event()
