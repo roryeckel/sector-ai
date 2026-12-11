@@ -136,7 +136,10 @@ async def usage_reply(update, context, text: str) -> None:
     It waits like any answer (the reset barrier, then its place among the
     topic's turns, behind every earlier one), and a /clear arriving before it
     is sent cancels it: a command sent before a /clear is answered before it,
-    or not at all. Nothing is stored.
+    or not at all. Its update's receipt is taken with the reply, as any
+    command's (``accept_update``), and saved before it is sent: a redelivery,
+    after a restart too, is not answered again, nor is one a reset retired
+    (the reset recorded it as processed). Nothing else is stored.
     """
     from . import debounce
 
@@ -145,8 +148,11 @@ async def usage_reply(update, context, text: str) -> None:
         return  # A /clear sent after it arrived while it waited, forgetting it.
     place = debounce.register_place(update, context, answers=True)
     async with in_place(context, place, incoming=update):
+        if place.superseded or not context.accept_update(update):
+            return  # A /clear arrived before it answered, or it was handled (or forgotten) already.
+        await persist(context)
         if place.superseded:
-            return  # A /clear arrived before it answered.
+            return  # A /clear arrived while its receipt was saved.
         place.committed = True
         await update.effective_message.reply_text(text)
 

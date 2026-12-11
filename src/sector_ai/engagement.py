@@ -162,6 +162,13 @@ def _reclose_document_fences(message):
     return message.model_copy(update={"content": content + "\n" + "\n".join(missing)})
 
 
+def _holds(entry, identifiers) -> bool:
+    """Whether a history entry is keyed by one of ``identifiers``, or is an album holding one of them."""
+    kwargs = getattr(entry, "additional_kwargs", {})
+    metadata = kwargs.get("telegram") or {}
+    return metadata.get("message_id") in identifiers or bool(set(kwargs.get("album_message_ids") or ()) & identifiers)
+
+
 def stored_records(context, message) -> tuple[list[dict] | None, list[dict] | None]:
     """The voice/audio and document records already stored for this message.
 
@@ -169,10 +176,14 @@ def stored_records(context, message) -> tuple[list[dict] | None, list[dict] | No
     carries the transcript and the extracted document text; building the
     decision's latest message from them keeps the model from deciding about
     words it cannot see. ``None`` means no stored entry was found (a
-    standalone call), and a metadata-only record is derived instead.
+    standalone call), and a metadata-only record is derived instead. An
+    album's entry is found by any of its items (``_holds``): it stays keyed by
+    the item it was stored under when an edit moves its caption-bearing item.
     """
-    identifier = getattr(message, "message_id", None)
-    if type(identifier) is not int:
+    from .debounce import judged_ids
+
+    identifiers = set(judged_ids(message))
+    if not identifiers:
         return None, None
     for item in reversed(context.chat_message_history):
         metadata = getattr(item, "additional_kwargs", {}).get("telegram") or {}
@@ -180,7 +191,7 @@ def stored_records(context, message) -> tuple[list[dict] | None, list[dict] | No
         # the transcript sits earlier.
         if metadata.get("kind") == "chat_event":
             continue
-        if metadata.get("message_id") == identifier:
+        if _holds(item, identifiers):
             audio = getattr(item, "additional_kwargs", {}).get("audio")
             audio_records = (
                 [record for record in audio if isinstance(record, dict)] if isinstance(audio, list) and audio else None
@@ -248,7 +259,7 @@ async def engagement_messages(update, context, instructions: str):
     remaining = budget - estimate([*messages, *tail])
     if remaining < 64:
         raise ValueError("The engagement instructions and metadata do not fit the context budget.")
-    from .debounce import AlbumMessage
+    from .debounce import AlbumMessage, judged_ids
 
     audios, documents = stored_records(context, update.effective_message)
     message = update.effective_message
@@ -287,21 +298,23 @@ async def engagement_messages(update, context, instructions: str):
     # The graph has already ingested the incoming message. Do not include it a
     # second time, but also support standalone should_respond calls.
     current = context.make_user_message(message, album=album, audios=audios, documents=documents)
-    latest_id = current.additional_kwargs.get("telegram", {}).get("message_id")
+    # Its items' IDs: an album's entry stays keyed by the item it was stored
+    # under, whichever item carries its caption now.
+    own = set(judged_ids(message))
     # An edit event carries the edited message's id but is not the stored entry:
     # drop it first, so the entry below — with its transcript — is the one
     # deduplicated instead of being left in `recent` beside `latest`.
-    if history and history[-1].type == "human" and latest_id is not None:
+    if history and history[-1].type == "human" and own:
         trailing = history[-1].additional_kwargs.get("telegram") or {}
-        if trailing.get("kind") == "chat_event" and trailing.get("message_id") == latest_id:
+        if trailing.get("kind") == "chat_event" and trailing.get("message_id") in own:
             history.pop()
     if history and history[-1].type == "human":
         previous_meta = history[-1].additional_kwargs.get("telegram") or {}
         previous_id = previous_meta.get("message_id")
         # Matching IDs suffice: an album's ingested entry carries every photo,
         # so its content differs from the single update being decided about.
-        if (latest_id is not None and latest_id == previous_id) or (
-            latest_id is None
+        if (own and _holds(history[-1], own)) or (
+            not own
             and previous_id is None
             and history[-1].content == current.content
             and current.additional_kwargs.get("telegram") == previous_meta

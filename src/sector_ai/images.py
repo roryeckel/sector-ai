@@ -830,21 +830,23 @@ async def handle_album_item(update, context) -> None:
     if (
         answered
         and album_turn is not None
-        and not (album_turn.done or album_turn.stored or album_turn.committed)
+        and not album_turn.answered
         and type(getattr(message, "message_id", None)) is int
     ):
-        # Flushed, but neither stored nor answering yet: not answered. Until
-        # its turn reads its items it takes this one in (one message with every
-        # caption, rule 6); once it has, this one is judged as any message: a
+        # Flushed, but no answer covering it has started (its own, or that of
+        # a turn that took it over: ``Turn.answered``): not answered, whether
+        # still being stored, deciding, or decided against. Until its turn
+        # reads its items it takes this one in (one message with every
+        # caption, rule 6); after that, this one is judged as any message: a
         # mention it carries takes the album's unsent answer over and is
         # answered (rule 7), and a burst of its sender combines with it.
-        if album_turn.album_members is not None:
+        if not album_turn.done and album_turn.album_members is not None:
             await _join_flushed_album(update, context, album_turn)
         else:
             await run_agent(update, context, photos=[message], debounce=True, topic_bound=True)
         return
     if answered:
-        # The album was answered, or is being stored; a late photo is context,
+        # The album's answer started (it committed); a late photo is context,
         # not a new question. Register its turn now; re-entering topic
         # admission would let a queued reaction pass before the message has a
         # pending route. Whether its album is still in this conversation is

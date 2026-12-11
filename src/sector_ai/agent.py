@@ -283,8 +283,11 @@ async def _run_turn(
     engage,
     interaction,
     context_only_if=None,
+    held=False,
 ) -> None:
-    async with _changing_turn(context, turn):
+    # ``held``: run under the lock its caller holds (an answer in place, run
+    # by the turn holding the lock: ``_answer_released``).
+    async with contextlib.nullcontext() if held else _changing_turn(context, turn):
         epoch = context.conversation_data.get("clear_epoch", 0)
         took_over = turn is not None and turn.ingests and bool(turn.replaced)
         if took_over:
@@ -510,6 +513,10 @@ async def _run_turn(
             if turn is not None and turn.superseded:
                 # A newer message took over; this one is context for its answer.
                 return {"engage": False}
+            if turn is not None:
+                # Its own answer starts here: a takeover from now on cancels
+                # it, and it is not run again (the documented limit).
+                turn.answering = True
             result = await decide()
             if turn is not None:
                 if turn.superseded:
@@ -1013,6 +1020,15 @@ async def _run_turn(
             # before it could store its message: no error reply for it (rule 1).
             logger.info("Superseded turn could not store its message: %s", error)
             return
+        if turn is not None and turn.released_answers:
+            # A withdrawn mention released messages it took over that were
+            # stored already: each is answered in its own place, so before
+            # this one, under this lock (the documented limit's other side).
+            await _answer_released(context, turn)
+            context._request_model_name = context.get_model()
+            context._request_model = model
+        # What it holds once stored: a withdrawn mention may have released some of it.
+        took_over = turn is not None and turn.ingests and bool(turn.replaced)
         if took_over:
             # Settled once its own input is saved, as edited.
             if debounce_turns.settle_takeover(turn, epoch):
@@ -1141,6 +1157,52 @@ async def _run_turn(
             context._turn = None
             context._request_model = None
             context._request_model_name = None
+
+
+async def _answer_released(context, turn) -> None:
+    """Answer, in their places, the stored messages a withdrawn mention released from ``turn``'s batch (rule 3's exception).
+
+    Each is a turn of its own (``debounce._answer_in_place``) that decides on
+    its message as edited and answers it, oldest first, under the lock
+    ``turn`` holds: right after ``turn`` stored its own message and before its
+    answer, so answers keep arrival order. What each writes belongs to its own
+    message's update (``ARRIVAL``). One a /clear cancelled meanwhile, or a
+    later message took over, runs silent, as any superseded turn.
+    """
+    while turn.released_answers:
+        answers = sorted(turn.released_answers, key=lambda item: item.sequence)
+        turn.released_answers.clear()
+        for answer in answers:
+            token = ARRIVAL.set(answer.ticket)
+            try:
+                await _run_turn(
+                    answer.filed_update,
+                    context,
+                    answer,
+                    command=None,
+                    prompt=None,
+                    force=False,
+                    ingest=False,
+                    system_prompt=None,
+                    save_ai_message=True,
+                    photos=None,
+                    album_updates=None,
+                    animations=None,
+                    audios=None,
+                    documents=None,
+                    stickers=None,
+                    engage=None,
+                    interaction=None,
+                    held=True,
+                )
+            except StoreStopped:
+                raise
+            except Exception as error:
+                # Its own failure: the turn holding the lock still answers.
+                logger.warning("Answering a released message failed: %s", error)
+            finally:
+                ARRIVAL.reset(token)
+                debounce_turns.leave(context, answer)
 
 
 def _answered_message_ids(turn, update, photos, animations, extra=(), *, epoch=0) -> set[int]:
