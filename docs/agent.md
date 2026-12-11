@@ -1915,7 +1915,14 @@ Invariants:
   downloading) is not restarted at once, which would cancel the download and
   lose the error a failed one reports: the edit waits, in its place, until
   that turn stored or left (`_turn_for_edit`), then looks again, so a stored
-  item's answer restarts and a failed one's error is reported. The
+  item's answer restarts and a failed one's error is reported. Only a turn
+  ahead of the edit is reached so (`turn_for_message(before=)`, the edit's
+  place): one registered after it (another member's question, a same-sender
+  follow-up or one more late item that took the downloading item over while
+  the edit waited) waits behind the edit's place, so waiting on it would be a
+  deadlock; it reads the edit, applied in its place, when it answers. The
+  watermark wait that follows never reaches such a turn: watermarks are only
+  put on stored turns, and nothing after the edit's place stores before it. The
   replacement covers that turn's messages, copies its sender and what it saved
   and decided (`saved_epoch`, `addressed_ids`, the decision fields,
   `edit_counts`) and answers its `filed_update`, as edited (`agent.with_edit`: an edit of that
@@ -2285,6 +2292,9 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     an album edit waiting for a late item still downloading (its error
     reported if it fails, its answer restarted if it stores),
     `test_an_edit_of_an_album_item_waits_for_a_late_item_still_downloading`,
+    and never on a turn sent after it that took that item over (another
+    member's question, a same-sender follow-up, one more late item),
+    `test_an_album_edit_never_waits_on_a_turn_sent_after_it`,
     a late item that never saved connecting no album edit to what took it
     over, `test_an_album_item_that_never_saved_connects_no_edit_to_what_took_it_over`, and in
     `tests/test_images.py` `test_editing_a_later_album_photo_matches_the_album`.

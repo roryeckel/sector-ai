@@ -557,9 +557,12 @@ async def _turn_for_edit(context, update, version, place):
     message_id = update.effective_message.message_id
     order = version["at"], version["sequence"]
     while True:
-        # An item of an album restarts the album's unsent answer, wherever it is held.
+        # An item of an album restarts the album's unsent answer, wherever it
+        # is held ahead of this edit: a turn sent after it (that took a late
+        # item over meanwhile, say) waits behind it and reads it applied, and
+        # waiting on it here would wait on what waits for this edit.
         album = _album_in_conversation(context, update.effective_message)
-        if (turn := turn_for_message(context, message_id, album=album)) is None:
+        if (turn := turn_for_message(context, message_id, album=album, before=place.sequence)) is None:
             return None
         if turn.ingests and not turn.stored and turn_for_message(context, message_id) is None:
             # Reached through its album only, and still storing its own message
@@ -592,7 +595,8 @@ async def _apply_bound_edit(update, context, version, place, *, replacement=None
     if version is None:
         return False
     message_id = update.effective_message.message_id
-    turn = turn_for_message(context, message_id, album=_album_in_conversation(context, update.effective_message))
+    album = _album_in_conversation(context, update.effective_message)
+    turn = turn_for_message(context, message_id, album=album, before=place.sequence)
     done = None
     if turn is not None and turn.stored and _edit_status(update, context, version) == "advance":
         done = asyncio.Event()

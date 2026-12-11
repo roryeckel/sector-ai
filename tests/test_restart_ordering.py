@@ -6357,6 +6357,62 @@ async def test_an_album_item_that_never_saved_connects_no_edit_to_what_took_it_o
     assert (question.message.shown(), follow_up.message.shown()) == ([], ["Answer"])
 
 
+@pytest.mark.parametrize("then", ["a-question", "a-same-sender-follow-up", "another-late-item"])
+async def test_an_album_edit_never_waits_on_a_turn_sent_after_it(boot, make_update, topic_photo, monkeypatch, then):
+    """An album edit waiting for a late item's download never waits on, or restarts, a turn sent after it (rule 5).
+
+    An album was decided against; a late item of it mentioning the bot is
+    downloading when the album's caption is edited, and the edit waits for
+    it. Meanwhile a turn sent after the edit takes the late item over: another
+    member's question, the late item's sender's follow-up, or one more late
+    item of the album. That turn waits behind the edit, which applies in its
+    place without restarting it: nothing deadlocks, and its answer, the only
+    one, reads the edit.
+    """
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.album_wait = 0
+    ctx.settings.debounce_max_restarts = 3
+    ctx.settings.agent_tools_enabled = False
+    judge(monkeypatch, lambda message_id, history: False)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    album = topic_photo(10, 110, "a", "background", album="group")
+    await bind_update(ctx, album)
+    await handle_photo(album, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+    assert not album.message.shown()  # Decided against.
+    downloading, finish = _hold_the_nth_store(monkeypatch, 1)
+    late = topic_photo(12, 112, "b", "@testbot inspect this download", album="group")
+    tasks = [asyncio.create_task(handle_photo(late, handler(ctx)))]
+    await asyncio.wait_for(downloading.wait(), 5)  # The late item, downloading.
+    edit = album_edit(topic_photo, 10, 115, "a", "background revised")
+    tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
+    await until(lambda: any(turn.filed_update is edit for turn in ctx.conversation_data["turns"]))
+    await settle_loop()  # The edit waits for the late item's download.
+    if then == "a-question":
+        later = post(make_update, 13, "@testbot different question", sender=555)
+        tasks.append(asyncio.create_task(handle_message(later, handler(ctx))))
+    elif then == "a-same-sender-follow-up":
+        later = post(make_update, 13, "also check this", sender=late.message.from_user.id)
+        tasks.append(asyncio.create_task(handle_message(later, handler(ctx))))
+    else:
+        later = topic_photo(13, 113, "c", "another angle", album="group")
+        tasks.append(asyncio.create_task(handle_photo(later, handler(ctx))))
+    await until(lambda: turn_for(ctx, 12).superseded)  # Sent after the edit, it took the late item over.
+    since = len(ctx.bot_llm.received)
+    finish.set()
+    done, pending = await asyncio.wait(tasks, timeout=10)
+    for task in pending:  # Deadlocked: fail, rather than hang.
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    assert not pending, [tasks.index(task) for task in pending]
+
+    assert late.message.shown() + later.message.shown() + edit.effective_message.shown() == ["Answer"]
+    calls = model_inputs(ctx, since)
+    assert calls and all("background revised" in call for call in calls)  # Its answer reads the edit.
+    assert "inspect this download" in calls[-1]
+
+
 @pytest.mark.parametrize("command", ["/chat", "/html"])
 @pytest.mark.parametrize("delivery", ["after-it-was-sent", "after-a-clear-and-a-restart"])
 async def test_a_usage_reply_is_not_sent_again_on_redelivery(boot, make_update, command, delivery):

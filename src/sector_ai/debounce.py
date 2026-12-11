@@ -1415,7 +1415,7 @@ def leave(context, turn: Turn) -> None:
         turns.remove(turn)
 
 
-def turn_for_message(context, message_id: int, *, album: str | None = None) -> Turn | None:
+def turn_for_message(context, message_id: int, *, album: str | None = None, before: int | None = None) -> Turn | None:
     """The live turn answering ``message_id``, if any: its own, or one in the batch it took over.
 
     An edit of any message in a batch being combined restarts the answer
@@ -1429,7 +1429,9 @@ def turn_for_message(context, message_id: int, *, album: str | None = None) -> T
     holding such an item. History holds only the items of the album sent
     after the last reset, so the group names that album. An item that left
     without saving its message counts for nothing (``_never_saved``): it
-    connects no edit to the batch that took it over.
+    connects no edit to the batch that took it over. ``before``: the edit's
+    place in line; a turn registered after it is never reached through the
+    album (it waits behind the edit, and reads the edit applied in its place).
     """
     epoch = context.conversation_data.get("clear_epoch", 0)
     turns = [turn for turn in context.conversation_data.get(TURNS, []) if turn.live]
@@ -1442,6 +1444,8 @@ def turn_for_message(context, message_id: int, *, album: str | None = None) -> T
             return turn
     if album is not None:
         for turn in turns:
+            if before is not None and turn.sequence > before:
+                continue
             if any(
                 item.album_group == album and not _retired(item, epoch) and not _never_saved(item)
                 for item in (turn, *survivors(turn, epoch))
