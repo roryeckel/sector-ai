@@ -39,7 +39,7 @@ from .debounce import (
 from .documents import document_record, load_documents, message_document_records
 from .gifs import animation_record, load_animations
 from .history import conversation_event, in_place
-from .images import image_mode, load_photos, message_photos, photo_records
+from .images import album_group, image_mode, load_photos, message_photos, photo_records
 from .poll_tracking import (
     MAX_POLL_OPTIONS,
     correct_option_ids,
@@ -208,8 +208,9 @@ async def _edited_images(message, settings, images, album_ids):
     # any rendition of the edited photo identifies the same picture.
     renditions = {getattr(size, "file_unique_id", None) for size in message_photos(message) or ()} if photos else set()
     if fresh is None:
-        # Only albums need a slot when an edit removes the image.
-        updated = [{"type": "non_image"}] if album_ids else []
+        # Only albums need a slot when an edit removes the image (a late
+        # item of one, stored on its own, too).
+        updated = [{"type": "non_image"}] if album_ids or album_group(message) else []
     elif (
         old
         and fresh.get("type") == old.get("type")
@@ -503,13 +504,16 @@ async def _edit_in_place(update, context, version, place):
         replacement.decided_epoch, replacement.decided_on = turn.decided_epoch, turn.decided_on
         replacement.decided_ids, replacement.decided_edits = turn.decided_ids, turn.decided_edits
         replacement.edit_counts = dict(turn.edit_counts)
-        if turn.late_album_item:
-            # A late album item's: under the lock it still checks whether
-            # another answer covered the album meanwhile, so the album keeps
-            # one answer (``debounce.album_answered_meanwhile``).
-            replacement.late_album_item = True
-            replacement.album_group, replacement.album_turn = turn.album_group, turn.album_turn
-            replacement.album_window = turn.album_window
+        if turn.album_group is not None:
+            # An album's answer (its own turn's, or a late item's): the
+            # restart's answer is that album's, and marks the same album. Under
+            # the lock it still checks whether another answer covered the album
+            # meanwhile, so the album keeps one answer, the edit counting as
+            # edited (``debounce.album_answered_meanwhile``). The album's own
+            # turn is the one it restarted.
+            replacement.late_album_item = turn.late_album_item
+            replacement.album_group, replacement.album_window = turn.album_group, turn.album_window
+            replacement.album_turn = turn.album_turn or (None if turn.late_album_item else turn)
     logger.info("Edit of message %s restarted its unanswered turn", message_id)
     try:
         applied = await _apply_bound_edit(update, context, version, place, replacement=replacement)

@@ -64,6 +64,7 @@ from .generation import GenerationRequest
 from .gifs import animation_record, is_gif, record_data
 from .history import history_groups, history_text, plain_history, prompt_history_text, safe_cut
 from .images import (
+    album_group,
     attach_images,
     attached_count,
     describe_pending_images,
@@ -1109,8 +1110,11 @@ class SectorContext(CallbackContext):
                     images.extend(photos)
                 elif animation := animation_record(member):
                     images.append(animation)
-                elif album and len(album) > 1 and not (document_record(member) or audio_record(member)):
-                    # A video keeps its slot in a photo album; a file is no picture.
+                elif (len(album or ()) > 1 or album_group(member)) and not (
+                    document_record(member) or audio_record(member)
+                ):
+                    # A video keeps its slot in a photo album, even as a late
+                    # item stored on its own; a file is no picture.
                     images.append({"type": "non_image"})
         if stickers is None:
             derived_sticker = sticker_record(message)

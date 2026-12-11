@@ -140,20 +140,25 @@ class Turn:
     committed: bool = False
     #: An answer covering its message started: its own (``committed``) or
     #: that of a turn that took it over, directly or not (``try_commit``).
+    #: Never for a message it did not save: no answer covers that.
     answered: bool = False
     #: The album (Telegram media group) whose answer its answer is: an
-    #: album's own turn, or a late item of one judged as a message of its own.
-    #: Once an answer covering it starts, the album counts as answered, in
+    #: album's own turn, an edit restart of it, or a late item of one judged
+    #: as a message of its own. Once an answer covering it (and holding an
+    #: item of it that was saved) starts, the album counts as answered, in
     #: memory and in its persisted straggler window (``_commit_saved_first``).
     album_group: str | None = None
     #: A late item of an album, judged as a message of its own (or an edit
     #: restart of one): under the lock it checks again whether another answer
     #: covered its album while it waited (``album_answered_meanwhile``).
     late_album_item: bool = False
-    #: A late album item's album: that album's own turn (None after a restart,
-    #: when only its persisted window is known). An album is marked answered
-    #: by identity, never by its group alone: Telegram keeps a group's ID
-    #: across a /clear, so an album before the line and one after can share it.
+    #: A late album item's album, or an edit restart's of an album's own turn:
+    #: that album's own turn (for a late item, None after a restart, when only
+    #: its persisted window is known). An edit restart of it checks, as a late
+    #: item does, whether another answer covered the album while it waited.
+    #: An album is marked answered by identity, never by its group alone:
+    #: Telegram keeps a group's ID across a /clear, so an album before the
+    #: line and one after can share it.
     album_turn: "Turn | None" = field(default=None, repr=False)
     #: A late album item's straggler window, when only that is known (after a
     #: restart): the one it was admitted with. Its checks and marks go through
@@ -422,9 +427,13 @@ def try_commit(context) -> bool:
         turn.committed = True
         # Everything it answers is being answered: a late album item of any
         # of them is context from now on (``images.handle_album_item``). Only
-        # what it actually answers: a turn a /clear retired is before the line.
+        # what it actually answers: a turn a /clear retired is before the
+        # line, and one that never saved its message (its ingestion failed,
+        # or was cancelled) is not in what it answers.
         epoch = context.conversation_data.get("clear_epoch", 0)
         for item in (turn, *_lineage(turn)):
+            if item.saved_epoch is None:
+                continue
             item.answered = True
             if item.album_group is not None and not _retired(item, epoch):
                 (item.album_turn or item).answered = True
@@ -436,9 +445,10 @@ def try_commit(context) -> bool:
 def _album_windows(context, turn: Turn) -> list[dict]:
     """The straggler windows of the albums an answer by ``turn`` covers, not marked answered yet.
 
-    The albums it answers: its own turn, or a late item of one judged as a
-    message of its own, anywhere in what it answers that a /clear did not
-    retire. A late item admitted after a restart uses the window it was
+    The albums it answers: its own turn, an edit restart of it, or a late
+    item of one judged as a message of its own, anywhere in what it answers
+    that a /clear did not retire and that saved its message (an item never
+    saved is not in the answer). A late item admitted after a restart uses the window it was
     admitted with (``Turn.album_window``), whatever a prune did since. Else an
     album is matched by identity, never by its group alone (Telegram keeps a
     group's ID across a /clear): its window, kept by group, only while that
@@ -450,7 +460,7 @@ def _album_windows(context, turn: Turn) -> list[dict]:
     expiries = context.conversation_data.get("album_expiries", {})
     windows: list[dict] = []
     for item in (turn, *_lineage(turn)):
-        if item.album_group is None or _retired(item, epoch):
+        if item.album_group is None or item.saved_epoch is None or _retired(item, epoch):
             continue
         if item.album_window is not None:
             window = item.album_window
@@ -586,19 +596,22 @@ async def commit_before_external_effect(context) -> None:
 
 
 def album_answered_meanwhile(context, turn: Turn, epoch: int) -> bool:
-    """Whether a late album item's album was answered while it waited, its batch holding nothing else; under the lock.
+    """Whether an album was answered while a turn answering it waited, its batch holding nothing else; under the lock.
 
     A late item judged as a message of its own (``Turn.late_album_item``; an
-    edit restart of one carries it) checks where it would answer: another
-    late item of the album, or an answer that took the album over, may have
-    answered it meanwhile (it waited behind a settings control, the restart
-    cap, or an answer still running). Then it is context, as any late item of
-    an answered album, unless its batch holds more than the album's items.
-    The album is its own turn's (``Turn.album_turn``) or, after a restart,
-    the window it was admitted with (``Turn.album_window``), answered by a
-    committed answer (``window_answer_started``).
+    edit restart of one carries it), or an edit restart of an album's own
+    turn (its ``Turn.album_turn`` is the turn it restarted), checks where it
+    would answer: another late item of the album, or an answer that took the
+    album over, may have answered it meanwhile (it waited behind a settings
+    control, the restart cap, or an answer still running). Then it is
+    context, as any late item of an answered album, unless its batch holds
+    more than the album's items: the album gets one answer, and an edit
+    restart's edit is in history for it (rule 5). The album is its own
+    turn's (``Turn.album_turn``) or, after a restart, the window it was
+    admitted with (``Turn.album_window``), answered by a committed answer
+    (``window_answer_started``).
     """
-    if not turn.late_album_item:
+    if not (turn.late_album_item or turn.album_turn is not None):
         return False
     if turn.album_turn is not None:
         answered = turn.album_turn.answered
@@ -623,11 +636,17 @@ def stop_if_superseded(context) -> None:
 
 
 def live_turns(context, before: "Turn") -> list[Turn]:
-    """Uncommitted turns that arrived before ``before``: what it may take over (never a command's answer)."""
+    """Uncommitted turns that arrived before ``before``: what it may take over.
+
+    Never a command's answer, nor a context-only turn (``engaged`` False: a
+    late item of an answered album): it is owed no answer and stores its
+    message as context anyway, so a takeover gains nothing from it and must
+    not spend a restart of the allowance on it (rule 3).
+    """
     return [
         turn
         for turn in context.conversation_data.get(TURNS, [])
-        if turn.sequence < before.sequence and turn.live and not turn.command
+        if turn.sequence < before.sequence and turn.live and not turn.command and turn.engaged is not False
     ]
 
 

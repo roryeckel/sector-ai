@@ -4946,9 +4946,10 @@ async def test_an_albums_answer_by_an_external_tool_is_saved_before_the_tool_sta
     An album mentioning the bot is answered with an MCP tool. One save holds
     the call's record and the album's straggler window, marked answered,
     before the tool runs: a restart while it runs never lets a late item of the
-    album run it again. So the window is saved when the tool starts, when the
-    answer is shown, and when the tool outlasts the agent's deadline and a
-    failure notice goes out instead; after a restart a late mention is context.
+    album run it again. So the window is saved when the tool starts, in every
+    case: whether the answer is then shown, or the tool outlasts the agent's
+    deadline and a failure notice goes out instead (both find it saved at
+    their first write); after a restart a late mention is context.
     """
     import copy
 
@@ -5012,8 +5013,12 @@ async def test_an_albums_answer_by_an_external_tool_is_saved_before_the_tool_sta
     await handle_photo(album, handler(ctx))
     await asyncio.wait_for(held.pop(), 10)
 
-    window = seen["the-tool-starts" if at == "the-tool-starts" else "its-first-write"]
-    assert window is not None and window["answered"] is True
+    # Saved as answered once the tool starts, in every case; and so at the
+    # answer's (or the failure notice's) first write, which needs no save of its own.
+    checkpoints = ["the-tool-starts"] if at == "the-tool-starts" else ["the-tool-starts", "its-first-write"]
+    for checkpoint in checkpoints:
+        window = seen[checkpoint]
+        assert window is not None and window["answered"] is True, checkpoint
     if at == "the-tool-outlasts-the-deadline":
         assert len(album.message.shown()) == 1 and "timed out" in album.message.shown()[0]
     else:
@@ -5315,6 +5320,329 @@ async def test_late_album_items_keep_the_window_they_were_admitted_with(
         assert (first.message.shown(), second.message.shown()) == (["Answer"], [])
     else:
         assert first.message.shown() == []
+
+
+async def test_an_edit_restart_of_an_albums_answer_is_still_that_albums_one_answer(
+    boot, make_update, topic_photo, monkeypatch
+):
+    """An edit restart of an album's own answer is still that album's answer: the album gets one (rules 5, 6).
+
+    An album mentioning the bot is being answered when a settings control
+    arrives, then a late item of the album mentioning the bot: judged as a
+    message of its own, it waits behind the control. Then the album's caption
+    is edited, which restarts the album's unsent answer in the edit's place,
+    behind the late item. The late item, ahead in line, answers for the
+    album; the restart then finds the album answered and is context. The edit
+    is in history as edited.
+    """
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.album_wait = 0
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 4
+    ctx.settings.admin_user_ids = [99]
+    judge(monkeypatch, lambda message_id, history: False)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    original = topic_photo(10, 110, "a", "@testbot original", album="group")
+    late = topic_photo(12, 112, "b", "@testbot another angle", album="group")
+    control = post(make_update, 11, "/system Be brief")
+    entered, release = hold_first_answer(monkeypatch)
+    await bind_update(ctx, original)
+    await handle_photo(original, handler(ctx))
+    tasks = [asyncio.create_task(held.pop())]
+    await asyncio.wait_for(entered.wait(), 5)  # The album's answer, unsent.
+    tasks.append(asyncio.create_task(system_prompt_cmd(control, handler(ctx))))
+    await until(lambda: any(turn.changes_settings for turn in ctx.conversation_data["turns"]))
+    tasks.append(asyncio.create_task(handle_photo(late, handler(ctx))))
+    await until(lambda: (turn := turn_for(ctx, 12)) is not None and turn.deferred)  # Behind the control.
+    edit = topic_photo(10, 114, "a", "@testbot original, corrected", album="group", edited=True)
+    edit.edited_message.edit_date = datetime.now(UTC) + timedelta(seconds=5)
+    tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
+    await until(lambda: any(not turn.ingests for turn in ctx.conversation_data["turns"]))  # Restarted.
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert (original.message.shown(), late.message.shown(), edit.effective_message.shown()) == ([], ["Answer"], [])
+    assert any("original, corrected" in item.content for item in ctx.chat_message_history if item.type == "human")
+
+
+@pytest.mark.parametrize("then", ["its-next-mention", "a-restart-and-its-next-mention"])
+async def test_an_album_item_never_saved_leaves_its_album_unanswered(boot, make_update, topic_photo, monkeypatch, then):
+    """An answer marks an album answered only through an item of it that was saved (rules 5, 7).
+
+    An album is decided against. A late item of it, judged as a message of its
+    own, is taken over by another member's unrelated mention while it is being
+    stored, and then fails to store. The mention's answer covers nothing of
+    the album: in memory and in its saved straggler window it is not answered,
+    so its next mention is answered, after a restart too.
+    """
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.album_wait = 0
+    ctx.settings.debounce_max_restarts = 4
+    ctx.settings.agent_tools_enabled = False
+    judge(monkeypatch, lambda message_id, history: False)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    album = topic_photo(10, 110, "a", "FYI", album="group")
+    await bind_update(ctx, album)
+    await handle_photo(album, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+    assert not album.message.shown()  # Decided against.
+    loading, release = asyncio.Event(), asyncio.Event()
+    load = agent_module._load_turn_media
+
+    async def failing(settings, edits, media, **kwargs):
+        if media and media[0].message_id == 11:
+            loading.set()
+            await release.wait()
+            raise RuntimeError("cannot ingest this attachment")
+        return await load(settings, edits, media, **kwargs)
+
+    monkeypatch.setattr(agent_module, "_load_turn_media", failing)
+    late = topic_photo(11, 111, "b", "FYI", album="group")
+    unrelated = post(make_update, 12, "@testbot unrelated question", sender=321)
+    tasks = [asyncio.create_task(handle_photo(late, handler(ctx)))]
+    await asyncio.wait_for(loading.wait(), 5)  # The late item, being stored.
+    late_turn = turn_for(ctx, 11)
+    tasks.append(asyncio.create_task(handle_message(unrelated, handler(ctx))))
+    await until(lambda: late_turn.superseded)  # Taken over.
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+    assert 11 not in message_ids(ctx.chat_message_history) and late_turn.saved_epoch is None  # Never saved.
+    assert unrelated.message.shown() == ["Answer"]
+    assert ctx.conversation_data["album_expiries"]["group"]["answered"] is False
+    if then == "a-restart-and-its-next-mention":
+        ctx = await boot(*(["Answer"] * 10))
+        ctx.settings.agent_tools_enabled = False
+    mention = topic_photo(13, 113, "c", "@testbot what is in the photo?", album="group")
+    await bind_update(ctx, mention)
+    await handle_photo(mention, handler(ctx))
+
+    assert mention.message.shown() == ["Answer"]
+
+
+async def test_a_context_only_album_item_is_never_taken_over_nor_costs_a_restart(
+    boot, make_update, topic_photo, monkeypatch
+):
+    """A late item of an answered album, context only, is no takeover target and costs no restart (rules 3, 6).
+
+    With one restart allowed, a late item of an answered album (context), a
+    new question and its sender's follow-up arrive while the topic is busy.
+    The question takes nothing over: the late item is owed no answer and is
+    stored as context anyway. So the follow-up still combines with the
+    question, and the two get one answer.
+    """
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.album_wait = 0
+    ctx.settings.debounce_max_restarts = 1
+    judge(monkeypatch, lambda message_id, history: False)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    album = topic_photo(10, 110, "a", "@testbot original question", album="group")
+    await bind_update(ctx, album)
+    await handle_photo(album, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+    assert album.message.shown() == ["Answer"]
+    late = topic_photo(11, 111, "b", "another angle", album="group")
+    question = post(make_update, 12, "@testbot new question?", sender=555)
+    follow_up = post(make_update, 13, "@testbot follow up", sender=555)
+    tasks = []
+    async with ctx.conversation_lock:  # A busy topic: they all wait.
+        for handle, update in ((handle_photo, late), (handle_message, question), (handle_message, follow_up)):
+            tasks.append(asyncio.create_task(handle(update, handler(ctx))))
+            await until(lambda: turn_for(ctx, update.message.message_id) is not None)
+        assert turn_for(ctx, 11).engaged is False  # Context.
+        assert not turn_for(ctx, 11).superseded and turn_for(ctx, 12).superseded
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert (late.message.shown(), question.message.shown(), follow_up.message.shown()) == ([], [], ["Answer"])
+    assert message_ids(ctx.chat_message_history) == [10, 11, 12, 13]
+
+
+@pytest.mark.parametrize("kind", ["video", "video-then-a-caption-edit", "document", "audio", "gif-file"])
+async def test_a_late_album_item_is_stored_with_its_marker_whatever_its_kind(
+    boot, make_update, make_document, make_voice, topic_photo, monkeypatch, kind
+):
+    """A captionless late item of an album is stored as it would be in its album: with its marker (rule 6).
+
+    An album is decided against; a captionless late item of it arrives, judged
+    as a message of its own: a video, a file, an audio file or a GIF sent as a
+    file. Each is stored with what marks it, a video its non-image slot (the
+    only thing it has), the others their records. A caption the video gets
+    later keeps its slot.
+    """
+    from sector_ai.images import handle_video
+
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.album_wait = 0
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.default_model_vision = False
+    judge(monkeypatch, lambda message_id, history: False)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    album = topic_photo(10, 110, "a", "FYI", album="group")
+    await bind_update(ctx, album)
+    await handle_photo(album, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+
+    def video_item(update):
+        update.message.video = SimpleNamespace(file_id="clip", file_unique_id="clip", width=32, height=32, duration=4)
+        return update
+
+    if kind.startswith("video"):
+        item, handle, expected = video_item(post(make_update, 11, None)), handle_video, ("images", [None])
+    elif kind == "document":
+        document = make_document(file_unique_id="notes", file_name="notes.txt")
+        item, handle, expected = (
+            post(make_update, 11, None, document=document),
+            handle_document,
+            ("documents", ["notes"]),
+        )
+    elif kind == "audio":
+        song = make_voice(kind="audio", file_unique_id="song", mime_type="audio/mpeg", file_name="song.mp3")
+        item, handle, expected = post(make_update, 11, None, audio=song), handle_audio, ("audio", ["song"])
+    else:
+        gif = make_document(file_unique_id="moving", file_name="x.gif", mime_type="image/gif")
+        item, handle, expected = post(make_update, 11, None, document=gif), handle_document, ("images", ["moving"])
+    item.message.media_group_id = "group"
+    await handle(item, handler(ctx))
+    if kind == "video-then-a-caption-edit":
+        edit = video_item(post(make_update, 11, None, caption="what happens in it"))
+        edit.update_id = 130
+        edit.edited_message, edit.message = edit.message, None
+        edit.edited_message.media_group_id = "group"
+        edit.edited_message.edit_date = datetime.now(UTC) + timedelta(seconds=5)
+        await handle_edited_message(edit, handler(ctx))
+
+    assert message_ids(ctx.chat_message_history) == [10, 11]
+    entry = next(
+        entry
+        for entry in ctx.chat_message_history
+        if entry.name != "telegram_event" and entry.additional_kwargs.get("telegram", {}).get("message_id") == 11
+    )
+    key, ids = expected
+    assert [record.get("id") for record in entry.additional_kwargs.get(key) or []] == ids
+    if kind.startswith("video"):
+        assert entry.additional_kwargs["images"] == [{"type": "non_image"}]
+        # As a decision on it reads it: with its slot, not as an empty message.
+        assert ctx.make_user_message(item.message).additional_kwargs["images"] == [{"type": "non_image"}]
+    if kind == "video-then-a-caption-edit":
+        assert entry.content.endswith("what happens in it")
+        (event,) = [entry for entry in ctx.chat_message_history if entry.name == "telegram_event"]
+        assert "photo_replaced" not in event.content  # A caption edit replaced nothing.
+    assert item.message.shown() == []
+
+
+@pytest.mark.parametrize("stopped_by", ["an-edit-withdrawing-its-mention", "a-clear", "the-bot-stopping"])
+async def test_an_external_tools_answer_stopped_during_its_one_save_never_starts_it(
+    boot, make_update, topic_photo, monkeypatch, stopped_by
+):
+    """An answer stopped while it saves an external tool's call record and its album never starts the tool (rules 1, 5, 7).
+
+    An album mentioning the bot is answered with an MCP tool. During the one
+    save that holds the call's record and the album's window marked answered,
+    an edit withdraws the mention, a /clear arrives, or the bot stops. The
+    tool never starts and nothing is sent. The album's mark is taken back and
+    that is saved (a /clear drops the window instead), so after a restart a
+    late mention of the album is judged as usual.
+    """
+    import copy
+
+    from langchain_core.messages import AIMessage
+
+    from sector_ai.tools import AgentTool
+    from tests.test_agent import ToolModel, tool_call
+
+    monkeypatch.setattr(SectorContext, "_probe_token_count", AsyncMock(return_value=500))
+    monkeypatch.setattr(SectorContext, "maybe_compact", AsyncMock())
+    runs = []
+
+    async def invoke(arguments):
+        runs.append(arguments["text"])
+        return {"status": "success", "result": "note saved"}
+
+    tool = AgentTool("mcp_notes__write", "Write a note", {"type": "object"}, invoke, 30)
+
+    async def started(responses):
+        model = ToolModel(responses=responses)
+        model.received = []
+        ctx = await boot(model=model)
+        ctx.settings.agent_tools_enabled = True
+        ctx.settings.mcp_config = "configured"
+        ctx.settings.album_wait = 0
+        ctx.settings.debounce_max_restarts = 3
+        ctx.bot_data["mcp_registry"] = SimpleNamespace(tools_for_chat=AsyncMock(return_value=[tool]))
+        held = []
+        ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+        return ctx, held
+
+    ctx, held = await started(
+        [tool_call("mcp_notes__write", identifier="call-a", text="buy eggs"), AIMessage("Saved.")] * 3
+    )
+    judge(monkeypatch, lambda message_id, history: False)
+    album = topic_photo(10, 110, "a", "@testbot note: buy eggs", album="group")
+    await bind_update(ctx, album)
+    await handle_photo(album, handler(ctx))
+    store = ctx.bot_data["chat_store"]
+    fence = store._fence
+    saving, finish = asyncio.Event(), asyncio.Event()
+
+    async def held_save(connection):
+        await fence(connection)
+        window = copy.deepcopy(ctx.conversation_data.get("album_expiries", {}).get("group"))
+        if (
+            isinstance(window, dict)
+            and window.get("answered")
+            and ctx.conversation_data.get("active_tool_call_id") == "call-a"
+            and not saving.is_set()
+        ):
+            saving.set()  # The one save: the call's record and the window marked answered.
+            await finish.wait()
+
+    monkeypatch.setattr(store, "_fence", held_save)
+    answering = asyncio.create_task(held.pop())
+    await asyncio.wait_for(saving.wait(), 5)
+    turn = turn_for(ctx, 10)
+    assert not turn.committed and runs == []
+    if stopped_by == "an-edit-withdrawing-its-mention":
+        edit = topic_photo(10, 140, "a", "note: buy eggs", album="group", edited=True)
+        edit.edited_message.edit_date = datetime.now(UTC) + timedelta(seconds=5)
+        editing = asyncio.create_task(handle_edited_message(edit, handler(ctx)))
+        await until(lambda: turn.superseded)
+        finish.set()
+        await asyncio.wait_for(asyncio.gather(answering, editing), 10)
+    elif stopped_by == "a-clear":
+        clearing = asyncio.create_task(clear_cmd(post(make_update, 20, "/clear"), handler(ctx)))
+        await until(lambda: turn.superseded)
+        finish.set()
+        await asyncio.wait_for(asyncio.gather(answering, clearing, return_exceptions=True), 10)
+    else:
+        answering.cancel()
+        finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(answering, 5)
+
+    assert runs == []  # The tool never started.
+    assert album.message.shown() == []
+    if stopped_by != "a-clear":
+        assert ctx.conversation_data["album_expiries"]["group"]["answered"] is False
+    restarted = await boot(*(["fresh"] * 3))
+    restarted.settings.agent_tools_enabled = False
+    restarted.settings.album_wait = 0
+    flushes = []
+    restarted.application.create_task = lambda coro, **kwargs: flushes.append(coro)
+    late = topic_photo(11, 111, "b", "@testbot what about this one?", album="group")
+    await bind_update(restarted, late)
+    if stopped_by == "a-clear":
+        assert "group" not in restarted.conversation_data.get("album_expiries", {})  # Forgotten: an album of its own.
+    else:
+        assert restarted.conversation_data["album_expiries"]["group"]["answered"] is False
+    await handle_photo(late, handler(restarted))
+    for flush in flushes:
+        await asyncio.wait_for(flush, 10)
+
+    assert late.message.shown() == ["fresh"]
 
 
 @pytest.mark.parametrize("command", ["/chat", "/html"])

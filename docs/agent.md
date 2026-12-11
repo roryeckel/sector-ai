@@ -721,7 +721,8 @@ reaches Telegram.
 
 `SECTOR_AI_DEBOUNCE_MAX_RESTARTS` (default 3) caps how many times one chain of
 turns can restart, so a busy chat cannot postpone an answer forever. A turn a
-reset retired counts for nothing in the chain. `0` disables debouncing; every
+reset retired counts for nothing in the chain, and a context-only turn (a
+late item of an answered album) is never in one: no takeover gathers it. `0` disables debouncing; every
 turn is still tracked, so a `/clear` can cancel it. Slash commands are never
 superseded.
 
@@ -774,7 +775,8 @@ message with every file and every caption, one answer (each file loaded as
 such, a GIF sent as a file included; such an album has no picture slots,
 while a video in a photo album keeps its slot). A video, which the bot does
 not otherwise handle, joins its album like any item, so a caption or mention
-it carries counts. An edit that replaces one item's file replaces that
+it carries counts; one arriving after its album, stored on its own, keeps
+its slot too, so even a captionless one is in history. An edit that replaces one item's file replaces that
 item's record only; every other item keeps its own. The entry records which
 list holds each item's record (`album_media`: a picture, a file or audio),
 so this holds in an album of files holding a GIF sent as a file (loaded as a
@@ -809,10 +811,12 @@ waits for its other items. The album claims its place
 in arrival order when its first photo arrives, so a text sent right after it is
 stored after the album and answers both. A photo that arrives after its album
 was answered is stored as context without starting another turn, in arrival
-order like any other message, and a mention in its caption is not answered.
-An album is answered once an answer covering it has started (its own, that
-of a message that took it over, or that of a late item of it, sent
-something): one answer per album. Until then a late item is not context:
+order like any other message, and a mention in its caption is not answered;
+a later message never takes it over, so it uses up none of the restart
+allowance. An album is answered once an answer covering it has started (its
+own, that of a message that took it over, or that of a late item of it, sent
+something), and only through an item of it that was stored: a late item that
+failed to store answers nothing of its album. One answer per album. Until then a late item is not context:
 until the album's turn reads its items, under the lock, it joins them (one
 message with every caption, so a mention it carries, maybe the album's only
 one, is answered with the album); after that, while the album is stored,
@@ -821,7 +825,11 @@ mention in it takes the album's unsent answer over, or is answered on its
 own, once), and that answer is the album's, so a later item is context. A
 late item judged so that waits its turn (behind another, or a settings
 control) checks again where it would answer, under the lock: if another
-answer covered the album meanwhile, it is context. Only an answer that holds
+answer covered the album meanwhile, it is context. So does the album's own
+answer once an edit restarted it: if a late item answered the album while
+the restart waited behind it, the restart is context (the edit is in
+history as edited), and if the restart answers first, the late item is
+context. Only an answer that holds
 the album itself counts: an album a `/clear` put before its line is not the
 album sent after it, though Telegram gives both the same group. The album's
 straggler window, kept across a restart, records whether it was answered,
@@ -1703,7 +1711,11 @@ Invariants:
   reason (`debounce._combines`: the message addresses the bot, by
   `addressed_to_bot` with the autoreply mode in force, and takes over every
   live turn before it; or live turns before it have its sender, decided or
-  not, and it takes over those only), and is settled once, under the lock, after the new turn
+  not, and it takes over those only). A live turn here (`live_turns`) is
+  never a command's answer, nor a context-only turn (`engaged` False, a late
+  item of an answered album): that is owed no answer and stores its message
+  as context anyway, so no takeover gathers it and it never counts against
+  the restart cap. The takeover is settled once, under the lock, after the new turn
   has saved its own input: `settle_takeover`, called in `_run_turn` right
   after `ingest_message`; an edit restart whose answer was passed along to it
   is settled the same way, under the lock, before it runs. `take_over`
@@ -1871,12 +1883,16 @@ Invariants:
   `/clear` arrived (`queued_clear_after`), starts an album of its own, which
   later photos of the group join. A late item of an album no answer covering
   it has started for is not context. In memory that is `Turn.answered`, set
-  as a turn commits on it and on every turn it took over (`try_commit`); an
-  album's turn, and a late item run as a message of its own, carry the
-  album's group (`Turn.album_group`), and a late item its album's own turn
+  as a turn commits on it and on every turn it took over that saved its
+  message (`try_commit`: one whose ingestion failed, `saved_epoch` None, is
+  in no answer and marks nothing); an
+  album's turn, an edit restart of it, and a late item run as a message of
+  its own carry the album's group (`Turn.album_group`), and a late item, or
+  that edit restart, its album's own turn
   (`Turn.album_turn`; none after a restart, when a late item keeps the
-  window it was admitted with instead, `Turn.album_window`), so either one's
-  answer marks that album answered (`_album_windows`: by identity, the
+  window it was admitted with instead, `Turn.album_window`), so any one's
+  answer marks that album answered (`_album_windows`, likewise only through
+  an item that saved its message: by identity, the
   album's own turn, never the group alone, and its persisted window only
   while that album still holds the group in `flushed_album_turns`; a kept
   window as kept, whatever a prune did since). A turn a `/clear` retired marks
@@ -1923,7 +1939,12 @@ Invariants:
   item, or an answer that took the album over), and its batch holds nothing
   but the album's own items, it is context only. An edit restart of a late
   item carries this check (`late_album_item`, `album_group`, `album_turn`
-  and `album_window` copied to the replacement). An album still collecting has its
+  and `album_window` copied to the replacement), and so does an edit restart
+  of an album's own answer (its `album_turn` is the turn it restarted, which
+  `flushed_album_turns` and earlier late items hold): a late item that
+  answered the album while the restart waited behind it leaves the restart
+  context, the edit in history as edited, and a restart that answers first
+  marks that same album, so the late item is context. An album still collecting has its
   own takeover (`Turn.retake`, `_collecting_retake`, from its registration
   until its flush's `run_agent` sets its own): on the album as one message so
   far, as edited, without items a queued `/clear` will retire, through
@@ -2110,14 +2131,29 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     `test_an_edit_restart_of_a_late_album_item_keeps_one_answer_for_the_album`,
     an album's answered state saved while its answer can still be cancelled,
     `test_an_answer_saving_its_albums_answered_state_can_still_be_cancelled`,
-    an external tool's album answer saved before the tool starts,
+    an external tool's album answer saved before the tool starts (checked at
+    the tool's start in every case),
     `test_an_albums_answer_by_an_external_tool_is_saved_before_the_tool_starts`,
+    an external tool's answer stopped during its one save of the call record
+    and the album window (a guard of a path no other test reaches; it passed
+    before it was added),
+    `test_an_external_tools_answer_stopped_during_its_one_save_never_starts_it`,
     a stopped answer's mark taken back and saved,
     `test_an_albums_answer_stopped_while_saving_it_saves_that_nothing_answered_it`,
+    `test_a_taken_back_album_answer_is_saved_whatever_happens_to_that_save`,
     only a committed answer counting,
     `test_a_late_mention_arriving_while_another_saves_the_albums_answer_is_judged_as_usual`,
     a late item's kept window,
-    `test_late_album_items_keep_the_window_they_were_admitted_with`, and in
+    `test_late_album_items_keep_the_window_they_were_admitted_with`,
+    an edit restart of an album's own answer still that album's,
+    `test_an_edit_restart_of_an_albums_answer_is_still_that_albums_one_answer`,
+    only an item that was saved marking its album,
+    `test_an_album_item_never_saved_leaves_its_album_unanswered`,
+    a context-only item never taken over nor costing a restart,
+    `test_a_context_only_album_item_is_never_taken_over_nor_costs_a_restart`,
+    a late item stored with its marker whatever its kind (the video cases;
+    the file, audio and GIF-file cases are guards of the same path),
+    `test_a_late_album_item_is_stored_with_its_marker_whatever_its_kind`, and in
     `tests/test_images.py` `test_editing_a_later_album_photo_matches_the_album`.
   - Rule 7 (a post-clear message to the bot is answered, within the staleness
     cutoff): `test_follow_up_answers_an_album_addressed_on_a_later_caption_after_a_clear`,
