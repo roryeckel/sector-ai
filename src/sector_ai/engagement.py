@@ -10,6 +10,10 @@ from .history import plain_history
 from .message_text import message_text
 
 LATEST_PREFIX = "Latest incoming message (decide about this):\n"
+#: A combined batch is judged as one input: its earlier messages come first,
+#: each marked as part of it, then the latest.
+BATCH_PREFIX = "Incoming message, part of the same batch as the latest (decide about them together):\n"
+BATCH_LATEST_PREFIX = "Latest incoming message of the batch (decide about the whole batch):\n"
 
 
 def clip_message(message, budget: int, estimate):
@@ -107,10 +111,10 @@ def transcript_trim(message, keep: int):
     return message.model_copy(update={"additional_kwargs": {**message.additional_kwargs, "audio": trimmed}})
 
 
-def latest_message(message, text: str, budget: int, estimate):
+def latest_message(message, text: str, budget: int, estimate, prefix: str = LATEST_PREFIX):
     """Reserve raw incoming text first; sender identity stays optional metadata."""
     body = without_metadata(message)
-    body = body.model_copy(update={"content": LATEST_PREFIX + text})
+    body = body.model_copy(update={"content": prefix + text})
     variants = metadata_variants(message.additional_kwargs.get("telegram")) or [None]
     fallback = body
     # The media markers are rendered after the text was measured, so a long
@@ -158,6 +162,13 @@ def _reclose_document_fences(message):
     return message.model_copy(update={"content": content + "\n" + "\n".join(missing)})
 
 
+def _holds(entry, identifiers) -> bool:
+    """Whether a history entry is keyed by one of ``identifiers``, or is an album holding one of them."""
+    kwargs = getattr(entry, "additional_kwargs", {})
+    metadata = kwargs.get("telegram") or {}
+    return metadata.get("message_id") in identifiers or bool(set(kwargs.get("album_message_ids") or ()) & identifiers)
+
+
 def stored_records(context, message) -> tuple[list[dict] | None, list[dict] | None]:
     """The voice/audio and document records already stored for this message.
 
@@ -165,10 +176,14 @@ def stored_records(context, message) -> tuple[list[dict] | None, list[dict] | No
     carries the transcript and the extracted document text; building the
     decision's latest message from them keeps the model from deciding about
     words it cannot see. ``None`` means no stored entry was found (a
-    standalone call), and a metadata-only record is derived instead.
+    standalone call), and a metadata-only record is derived instead. An
+    album's entry is found by any of its items (``_holds``): it stays keyed by
+    the item it was stored under when an edit moves its caption-bearing item.
     """
-    identifier = getattr(message, "message_id", None)
-    if type(identifier) is not int:
+    from .debounce import judged_ids
+
+    identifiers = set(judged_ids(message))
+    if not identifiers:
         return None, None
     for item in reversed(context.chat_message_history):
         metadata = getattr(item, "additional_kwargs", {}).get("telegram") or {}
@@ -176,7 +191,7 @@ def stored_records(context, message) -> tuple[list[dict] | None, list[dict] | No
         # the transcript sits earlier.
         if metadata.get("kind") == "chat_event":
             continue
-        if metadata.get("message_id") == identifier:
+        if _holds(item, identifiers):
             audio = getattr(item, "additional_kwargs", {}).get("audio")
             audio_records = (
                 [record for record in audio if isinstance(record, dict)] if isinstance(audio, list) and audio else None
@@ -191,6 +206,48 @@ def stored_records(context, message) -> tuple[list[dict] | None, list[dict] | No
     return None, None
 
 
+def batch_entries(context, message) -> list:
+    """The earlier messages of the batch the running turn decides about, oldest first.
+
+    A combined batch (a takeover, or an edit restart's) is judged as one input
+    (rule 3): its earlier messages are part of what is decided about, not
+    optional history, so they come from the batch's own turns, whatever the
+    retained history still holds. Each is its stored entry while history
+    keeps it (with its transcript or extracted text), else rebuilt from the
+    message the turn saved, as edited (``Turn.filed_update``). ``message``'s
+    own items are left out.
+    """
+    from .debounce import AlbumMessage, batch_members, judged_ids
+
+    own = set(judged_ids(message))
+    history = [
+        item
+        for item in context.chat_message_history
+        if item.type == "human" and (item.additional_kwargs.get("telegram") or {}).get("kind") != "chat_event"
+    ]
+    entries = []
+    for member in batch_members(context):
+        identifiers = (member.message_ids - member.retired_ids) - own
+        if not identifiers:
+            continue
+        stored = next(
+            (
+                item
+                for item in history
+                if (item.additional_kwargs.get("telegram") or {}).get("message_id") in identifiers
+                or set(item.additional_kwargs.get("album_message_ids") or ()) & identifiers
+            ),
+            None,
+        )
+        if stored is None and member.filed_update is not None:
+            saved = member.filed_update.effective_message
+            album = list(saved.album_messages) if isinstance(saved, AlbumMessage) else None
+            stored = context.make_user_message(saved, album=album)
+        if stored is not None and all(stored is not entry for entry in entries):
+            entries.append(stored)
+    return entries
+
+
 async def engagement_messages(update, context, instructions: str):
     estimate = context._estimate_token_count
     budget = min(context.settings.autoreply_context_tokens, int(await context.get_context_budget() * 0.75))
@@ -202,15 +259,33 @@ async def engagement_messages(update, context, instructions: str):
     remaining = budget - estimate([*messages, *tail])
     if remaining < 64:
         raise ValueError("The engagement instructions and metadata do not fit the context budget.")
+    from .debounce import AlbumMessage, judged_ids
+
     audios, documents = stored_records(context, update.effective_message)
-    latest = context.make_user_message(update.effective_message, audios=audios, documents=documents)
+    message = update.effective_message
+    # An album is one message (rule 6): built from every item, not only the
+    # one it is read through (a captionless album's first item may be a video).
+    album = list(message.album_messages) if isinstance(message, AlbumMessage) else None
+    latest = context.make_user_message(message, album=album, audios=audios, documents=documents)
     if latest is None:
         raise ValueError("There is no incoming message to decide about.")
     incoming = update.effective_message.text or getattr(update.effective_message, "caption", None) or ""
     if not isinstance(incoming, str):
         incoming = ""
-    latest = latest_message(latest, incoming, max(48, remaining // 2), estimate)
+    batch = batch_entries(context, update.effective_message)
+    prefix = BATCH_LATEST_PREFIX if batch else LATEST_PREFIX
+    latest = latest_message(latest, incoming, max(48, remaining // 2), estimate, prefix)
     remaining -= estimate([latest])
+    # The batch's earlier messages are part of what is decided about: kept
+    # whole where they fit, before any optional history, never left out.
+    earlier = []
+    share = max(48, (remaining * 2 // 3) // len(batch)) if batch else 0
+    for entry in batch:
+        rendered = render_prompt_message(entry)
+        item = rendered.model_copy(update={"content": BATCH_PREFIX + message_text(rendered)})
+        item = clip_message(item, share, estimate)
+        earlier.append(item)
+        remaining -= estimate([item])
     summary = []
     if context.context_summary and remaining > 64:
         item = HumanMessage(
@@ -219,25 +294,27 @@ async def engagement_messages(update, context, instructions: str):
         item = clip_message(item, min(remaining // 3, 256), estimate)
         summary.append(item)
         remaining -= estimate([item])
-    history = list(context.chat_message_history)
+    history = [item for item in context.chat_message_history if all(item is not entry for entry in batch)]
     # The graph has already ingested the incoming message. Do not include it a
     # second time, but also support standalone should_respond calls.
-    current = context.make_user_message(update.effective_message, audios=audios, documents=documents)
-    latest_id = current.additional_kwargs.get("telegram", {}).get("message_id")
+    current = context.make_user_message(message, album=album, audios=audios, documents=documents)
+    # Its items' IDs: an album's entry stays keyed by the item it was stored
+    # under, whichever item carries its caption now.
+    own = set(judged_ids(message))
     # An edit event carries the edited message's id but is not the stored entry:
     # drop it first, so the entry below — with its transcript — is the one
     # deduplicated instead of being left in `recent` beside `latest`.
-    if history and history[-1].type == "human" and latest_id is not None:
+    if history and history[-1].type == "human" and own:
         trailing = history[-1].additional_kwargs.get("telegram") or {}
-        if trailing.get("kind") == "chat_event" and trailing.get("message_id") == latest_id:
+        if trailing.get("kind") == "chat_event" and trailing.get("message_id") in own:
             history.pop()
     if history and history[-1].type == "human":
         previous_meta = history[-1].additional_kwargs.get("telegram") or {}
         previous_id = previous_meta.get("message_id")
         # Matching IDs suffice: an album's ingested entry carries every photo,
         # so its content differs from the single update being decided about.
-        if (latest_id is not None and latest_id == previous_id) or (
-            latest_id is None
+        if (own and _holds(history[-1], own)) or (
+            not own
             and previous_id is None
             and history[-1].content == current.content
             and current.additional_kwargs.get("telegram") == previous_meta
@@ -252,12 +329,12 @@ async def engagement_messages(update, context, instructions: str):
         item = clip_message(render_prompt_message(item), min(remaining, 320), estimate)
         recent.append(item)
         remaining -= estimate([item])
-    result = [*messages, *summary, *reversed(recent), *tail, latest]
+    result = [*messages, *summary, *reversed(recent), *tail, *earlier, latest]
     # Per-message estimates round independently. Account for separators and
     # rounding again over the actual complete prompt before any model call.
     while recent and estimate(result) > budget:
         recent.pop()
-        result = [*messages, *summary, *reversed(recent), *tail, latest]
+        result = [*messages, *summary, *reversed(recent), *tail, *earlier, latest]
     if estimate(result) > budget:
         raise ValueError("The engagement prompt exceeds its context budget.")
     return result

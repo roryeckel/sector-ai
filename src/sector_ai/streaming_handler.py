@@ -9,7 +9,7 @@ from telegram import Message, MessageEntity
 from telegram.error import BadRequest, Forbidden, InvalidToken, NetworkError, RetryAfter, TelegramError
 
 from .chat_metadata import strip_internal_envelope, strip_leaked_tool_calls
-from .debounce import commit_or_stop
+from .debounce import commit_durably
 from .errors import StoreStopped
 from .generation import closing_stream
 from .interactions import (
@@ -275,7 +275,7 @@ class LazyReply:
         # Claimed before the request goes out: a newer message can never cancel a
         # turn while its first send is in flight, and a write queued by a turn
         # that was just superseded never goes out.
-        commit_or_stop(self.context)
+        await commit_durably(self.context)
         if not text.strip():
             return None
         if self.draft and self.message is None:
@@ -287,7 +287,7 @@ class LazyReply:
 
     async def send_real(self, text: str, entities: list[MessageEntity] | None = None, *, delivered: bool = True):
         """Post a normal message; used for the final delivery of a draft stream."""
-        commit_or_stop(self.context)
+        await commit_durably(self.context)
         self.draft = False
         return await self._write_real(text, entities, delivered=delivered)
 
@@ -302,7 +302,7 @@ class LazyReply:
             return False
         try:
             if self.source is not None:
-                commit_or_stop(self.context)
+                await commit_durably(self.context)
                 if self.message is not None:
                     sent = await self._reply(text)
                     self.context.remember_sent(sent)

@@ -20,11 +20,27 @@ from .chat_metadata import (
     utc_now,
     utc_timestamp,
 )
-from .debounce import leave, register, supersede, turn_for_message, unstored_turn_for_message
+from .debounce import (
+    addressed_to_bot,
+    before_a_queued_clear,
+    chain_restarts,
+    count_edit,
+    leave,
+    mark_stored,
+    register_place,
+    restart_of,
+    retry_released,
+    saved_turns_for_message,
+    supersede,
+    take_over_again,
+    turn_for_message,
+    unstored_turn_for_message,
+    wait_for_earlier,
+)
 from .documents import document_record, load_documents, message_document_records
 from .gifs import animation_record, load_animations
-from .history import scoped_control
-from .images import image_mode, load_photos, message_photos, photo_records
+from .history import conversation_event, in_place
+from .images import album_group, image_mode, load_photos, message_photos, photo_records
 from .poll_tracking import (
     MAX_POLL_OPTIONS,
     correct_option_ids,
@@ -33,7 +49,7 @@ from .poll_tracking import (
     poll_vote_correct,
     poll_vote_labels,
 )
-from .sector_context import SectorContext
+from .sector_context import SectorContext, album_slot
 from .stickers import message_sticker_records, sticker_record
 from .storage.hooks import bind_update, changing, chat_admission, load_topic
 
@@ -67,7 +83,7 @@ MAX_REACTION_COUNT_STATES = 512
 MAX_REACTION_TARGET_EXCERPT = 200
 
 
-@scoped_control
+@conversation_event
 async def handle_chat_event(update, context):
     message = update.effective_message
     event = None
@@ -193,8 +209,11 @@ async def _edited_images(message, settings, images, album_ids):
     # any rendition of the edited photo identifies the same picture.
     renditions = {getattr(size, "file_unique_id", None) for size in message_photos(message) or ()} if photos else set()
     if fresh is None:
-        # Only albums need a slot when an edit removes the image.
-        updated = [{"type": "non_image"}] if album_ids else []
+        # Only albums need a slot when an edit removes the image; a late item
+        # of one, stored on its own, only if it holds one (a video: a file or
+        # an audio file is no picture, ``SectorContext.make_user_message``).
+        holds_slot = album_group(message) and not (document_record(message) or audio_record(message))
+        updated = [{"type": "non_image"}] if album_ids or holds_slot else []
     elif (
         old
         and fresh.get("type") == old.get("type")
@@ -209,8 +228,25 @@ async def _edited_images(message, settings, images, album_ids):
     return [*images[:position], *updated, *images[position + 1 :]]
 
 
-async def _edited_records(message, settings, stored, fresh, load):
-    """Reuse the same file's text on a caption edit; otherwise load only the new attachment."""
+async def _edited_records(message, settings, stored, fresh, load, album_ids=()):
+    """Reuse the same file's text on a caption edit; otherwise load only the new attachment.
+
+    ``album_ids``: the items whose records ``stored`` holds, in item order
+    (every item of an album of files, or those of its kind: ``album_media``):
+    only the edited item's record changes; every other item keeps its own.
+    """
+    if album_ids:
+        if len(stored) != len(album_ids) or message.message_id not in album_ids:
+            # No per-item positions (an entry stored before items' places
+            # were kept): a file this edit brought in is kept beside what is there.
+            if fresh is None or any(record.get("id") == fresh.get("id") for record in stored):
+                return stored
+            return [*stored, *await load([message], settings)]
+        position = album_ids.index(message.message_id)
+        kept = await _edited_records(message, settings, stored[position : position + 1], fresh, load)
+        if not kept:
+            return stored  # A file item cannot lose its file; keep its slot.
+        return [*stored[:position], *kept, *stored[position + 1 :]]
     if fresh is None:
         return []
     if stored and stored[0].get("type") == fresh["type"]:
@@ -221,15 +257,106 @@ async def _edited_records(message, settings, stored, fresh, load):
     return await load([message], settings)
 
 
+_ALBUM_LISTS = ("images", "documents", "audio")
+
+
+def _album_lists(entry) -> dict:
+    """An album entry's record lists, by name (``album_media``'s values)."""
+    return {
+        "images": list(entry.additional_kwargs.get("images") or []),
+        "documents": message_document_records(entry),
+        "audio": message_audio_records(entry),
+    }
+
+
+def _album_slots(entry, album_ids) -> list[str] | None:
+    """Which list holds each album item's record (``album_media``), if the entry knows and its lists match.
+
+    An entry stored before items' places were kept has none: its edits use
+    the older fallbacks (positions only in an album of one kind of item).
+    """
+    slots = entry.additional_kwargs.get("album_media")
+    if not isinstance(slots, list) or len(slots) != len(album_ids) or any(slot not in _ALBUM_LISTS for slot in slots):
+        return None
+    lists = _album_lists(entry)
+    if any(slots.count(name) != len(lists[name]) for name in _ALBUM_LISTS):
+        return None
+    return list(slots)
+
+
+async def _edited_album_item(message, settings, entry, album_ids, slots):
+    """An album's records with only ``message``'s item changed, wherever its record is; and its slots.
+
+    Its record is replaced in its own list, at its own place, whatever the
+    other items are. An edit that changed what the item is (a file replaced
+    by a GIF sent as a file) moves its record to the list that holds such
+    items, at its place in item order.
+    """
+    lists = _album_lists(entry)
+    position = album_ids.index(message.message_id)
+    old, new = slots[position], album_slot(message, settings)
+    if old == new:
+        same = [identifier for identifier, slot in zip(album_ids, slots, strict=True) if slot == new]
+        if new == "images":
+            lists["images"] = await _edited_images(message, settings, lists["images"], same)
+        elif new == "documents":
+            lists["documents"] = await _edited_records(
+                message, settings, lists["documents"], document_record(message), load_documents, same
+            )
+        else:
+            lists["audio"] = await _edited_records(
+                message, settings, lists["audio"], audio_record(message), load_audios, same
+            )
+        return lists, slots
+    del lists[old][slots[:position].count(old)]
+    updated = [*slots[:position], new, *slots[position + 1 :]]
+    if new == "images":
+        if photo_records([message], settings.image_max_side):
+            fresh = await load_photos([message], settings, retained=lists["images"])
+        elif animation_record(message):
+            fresh = await load_animations([message], settings, image_mode(settings))
+        else:
+            fresh = [{"type": "non_image"}]
+    elif new == "documents":
+        fresh = await load_documents([message], settings) or [document_record(message)]
+    else:
+        fresh = await load_audios([message], settings) or [audio_record(message)]
+    index = updated[:position].count(new)
+    lists[new][index:index] = fresh[:1]
+    return lists, updated
+
+
 def _in_history(context, message_id: int) -> bool:
-    """Whether the transcript still holds this message (or an album holding it)."""
+    """Whether the transcript still holds this message (or an album holding it).
+
+    Its own saved entry only: an event about it (an edit of it, made after a
+    /clear forgot it) is not the message.
+    """
     for item in context.chat_message_history:
         telegram = item.additional_kwargs.get("telegram", {})
+        if telegram.get("kind") == "chat_event":
+            continue
         if telegram.get("message_id") == message_id:
             return True
         if message_id in (item.additional_kwargs.get("album_message_ids") or []):
             return True
     return False
+
+
+def _album_in_conversation(context, message) -> str | None:
+    """The album (group) an edited message is an item of, while the conversation holds it.
+
+    None for a message no album holds, or one before a reset: history keeps
+    only what came after the last reset that cleared, and one before a reset
+    still queued is before its line. So the group names the album sent after
+    that line (``debounce.turn_for_message``), never an earlier one Telegram
+    gave the same group.
+    """
+    group = album_group(message)
+    message_id = getattr(message, "message_id", None)
+    if group is None or not _in_history(context, message_id) or before_a_queued_clear(context, message_id):
+        return None
+    return group
 
 
 def _queue_unstored_edit(update, context, version, waiting):
@@ -242,14 +369,19 @@ def _queue_unstored_edit(update, context, version, waiting):
     message = update.effective_message
     if status == "changed":
         waiting.edits[message.message_id] = message
+        count_edit(waiting, message.message_id)
         logger.info("Edit of message %s will be stored before its turn answers", message.message_id)
     waiting.edit_versions[message.message_id] = version
     waiting.edit_updates.append(update)
     del waiting.edit_updates[:-512]
 
 
-async def _edit_after_resets(update, context, version, pending, resets):
-    """Return the edit to ingestion if its resets leave the original input live."""
+async def _edit_after_resets(update, context, version, pending, resets, place):
+    """Return the edit to ingestion if its resets leave the original input live.
+
+    It keeps its place in line meanwhile: it queues on the lock once every
+    turn before it (that input's own included) is stored.
+    """
     message_id = update.effective_message.message_id
     task = asyncio.current_task()
     with context.waiting_edit(update, version) as edit:
@@ -269,7 +401,9 @@ async def _edit_after_resets(update, context, version, pending, resets):
                     collect_if_unstored()
 
         edit.on_reset_finished = reset_finished
+        await wait_for_earlier(context, place)
         async with changing(context):
+            mark_stored(place)
             # An input without a collector when the reset finished may since
             # have been retried. Otherwise apply the edit in its FIFO place.
             collect_if_unstored()
@@ -277,28 +411,75 @@ async def _edit_after_resets(update, context, version, pending, resets):
                 await _apply_edit(update, context, version)
 
 
+def _behind(target, place):
+    """What an edit announced to ``target``, an edit restart that has not run, waits for before the lock.
+
+    Every turn before its own place (``place``) except ``target`` and what
+    comes after ``target``: those wait for ``target``, which waits for this
+    edit (``agent._changing_turn``). So: what is ahead of ``target``, the
+    restart's own edit (its place, ``target``'s sequence), and the edits
+    announced to ``target`` before this one, each in its place.
+    """
+
+    def ahead(item):
+        if item is target or item.sequence >= place.sequence:
+            return False
+        if item.sequence <= target.sequence:
+            return True
+        return item.command and any(item.filed_update is edit for edit in target.edit_updates)
+
+    return ahead
+
+
 async def handle_edited_message(update, context):
     """Apply an edit; if it changes a message the bot is still silently working on, restart that turn."""
     await bind_update(context, update)
+    # The reset barrier: an edit made while a reset is queued is handled
+    # after it, so it can neither restart nor join a batch the reset forgets.
+    version = _edit_version(update)
+    if not await context.wait_for_resets(update, edit_version=version, answers=True):
+        return  # A /clear sent after it arrived while it waited, forgetting it.
+    if version is None:
+        return
+    # Its place in line, taken as it passes the barrier (no await between),
+    # and held through every wait of its own (an earlier edit's snapshot,
+    # earlier turns) until it holds the lock or its edit is handed to an
+    # earlier turn's input: nothing sent after it overtakes it.
+    place = register_place(update, context, answers=False)
+    try:
+        await _edit_in_place(update, context, version, place)
+    finally:
+        leave(context, place)
+
+
+async def _edit_in_place(update, context, version, place):
     message = update.effective_message
     message_id = getattr(message, "message_id", None)
     limit = context.settings.debounce_max_restarts
-    version = _edit_version(update)
-    if version is None:
-        return
     pending = context.chat_data.get("pending_message_routes", {}).get(message_id)
     waiting = unstored_turn_for_message(context, message_id)
     if pending is not None and (pending.discarded or (waiting is not None and context.is_processed(pending.update))):
         # /clear retired this input; neither it nor its retry can store the edit.
-        await _apply_bound_edit(update, context, version)
+        await _apply_bound_edit(update, context, version, place)
         return
     if waiting is not None:
         if pending is not None and (resets := context.pending_resets_for(message_id)):
-            await _edit_after_resets(update, context, version, pending, resets)
+            await _edit_after_resets(update, context, version, pending, resets, place)
         else:
+            # Part of that earlier turn's input now, stored with it: its place
+            # is that turn's, so it leaves its own.
             _queue_unstored_edit(update, context, version, waiting)
+            leave(context, place)
+            # Its takeover is tried again now, on the edited text (a mention
+            # added), while the answer before it may still be unsent: that
+            # answer holds the lock, so the turn itself would only look again
+            # once it was sent (rules 5 and 7). A mention withdrawn releases
+            # what only it combined, even once the turn was taken over itself;
+            # a later message of a released one's sender combines with it now.
+            await take_over_again(context, waiting)
+            await retry_released(context)
         return
-    turn = await _turn_for_edit(context, update, version)
+    turn = await _turn_for_edit(context, update, version, place)
     if turn is not None and not turn.ingests and not turn.stored:
         # Announce the edit before waiting: the replacement may already be
         # ahead of this handler in the lock queue. Only an applied correction
@@ -306,7 +487,7 @@ async def handle_edited_message(update, context):
         if not context.is_processed(update):
             turn.edit_updates.append(update)
             try:
-                await _apply_bound_edit(update, context, version, replacement=turn)
+                await _apply_bound_edit(update, context, version, place, replacement=turn, ahead=_behind(turn, place))
             finally:
                 turn.edit_updates.remove(update)
         return
@@ -317,28 +498,20 @@ async def handle_edited_message(update, context):
     if (
         turn is None
         or turn.engaged is False
-        or turn.restarts >= limit
+        or (restarts := chain_restarts(turn, context.conversation_data.get("clear_epoch", 0))) >= limit
         or _edit_status(update, context, version) != "changed"
     ):
-        await _apply_bound_edit(update, context, version)
+        await _apply_bound_edit(update, context, version, place)
         return
     supersede([turn])
-    # Registered before any await, so it keeps this edit's place in arrival order.
-    replacement = register(update, context, restarts=turn.restarts + 1, edited=True)
-    if replacement is not None:
-        replacement.engaged, replacement.owns_engagement = turn.engaged, turn.owns_engagement
-        # The restarted turn stored its message, so its reply target is settled.
-        replacement.reply_target, replacement.reply_target_owner = turn.reply_target, replacement
-        # It answers everything the restarted turn did (never an album member
-        # /clear retired: ingestion dropped those): an edit of another member
-        # must update or restart it, not wait as a correction. Through the
-        # restarted turn, its answer also covers what that turn took over.
-        replacement.message_ids |= turn.message_ids
-        replacement.replaced = [turn]
-        replacement.filed_update = turn.filed_update
+    # Registered in this edit's place (its sequence, right after it), so it
+    # keeps the edit's place in arrival order however long the edit waited.
+    # It answers what the restarted turn answered, from what it saved and
+    # decided; the edit below updates that (``debounce.restart_of``).
+    replacement = restart_of(update, context, turn, restarts=restarts + 1, place=place)
     logger.info("Edit of message %s restarted its unanswered turn", message_id)
     try:
-        applied = await _apply_bound_edit(update, context, version, replacement=replacement)
+        applied = await _apply_bound_edit(update, context, version, place, replacement=replacement)
     except BaseException:
         if replacement is not None:
             leave(context, replacement)
@@ -356,7 +529,7 @@ async def handle_edited_message(update, context):
         debounce=True,
         engage=turn.engaged,
         edited=True,
-        restarts=turn.restarts + 1,
+        restarts=restarts + 1,
         turn=replacement,
         topic_bound=True,
     )
@@ -365,45 +538,102 @@ async def handle_edited_message(update, context):
 async def handle_message_edit(update, context) -> bool:
     """Apply a passive correction without starting or restarting a turn."""
     await bind_update(context, update)
-    return await _apply_bound_edit(update, context, _edit_version(update))
+    version = _edit_version(update)
+    if not await context.wait_for_resets(update, edit_version=version, answers=True):
+        return False  # A /clear sent after it arrived while it waited, forgetting it.
+    if version is None:
+        return False
+    # Its place in line, held until it holds the lock (see handle_edited_message).
+    place = register_place(update, context, answers=False)
+    try:
+        return await _apply_bound_edit(update, context, version, place)
+    finally:
+        leave(context, place)
 
 
-async def _turn_for_edit(context, update, version):
+async def _turn_for_edit(context, update, version, place):
     # A running answer owns the lock. Don't cancel it based on an older edit
     # while a newer unchanged snapshot is waiting for that same lock.
     message_id = update.effective_message.message_id
     order = version["at"], version["sequence"]
-    while (turn := turn_for_message(context, message_id)) is not None:
+    while True:
+        # An item of an album restarts the album's unsent answer, wherever it
+        # is held ahead of this edit: a turn sent after it (that took a late
+        # item over meanwhile, say) waits behind it and reads it applied, and
+        # waiting on it here would wait on what waits for this edit.
+        album = _album_in_conversation(context, update.effective_message)
+        if (turn := turn_for_message(context, message_id, album=album, before=place.sequence)) is None:
+            return None
+        if turn.ingests and not turn.stored and turn_for_message(context, message_id) is None:
+            # Reached through its album only, and still storing its own message
+            # (a late item downloading): restarting it now would cancel that,
+            # and lose the error a failed download reports. Wait until it stored
+            # (then restart it) or left, and look again.
+            with context.waiting_edit(update, version):
+                await turn.stored_event.wait()
+            continue
         if not turn.pending_watermarks or _edit_status(update, context, version) != "changed":
             return turn
-        for settled, (identifier, at, sequence) in turn.pending_watermarks.items():
-            if identifier == message_id and order <= (at, sequence):
+        for settled, (identifier, at, sequence, owner) in turn.pending_watermarks.items():
+            # Only a snapshot sent before this edit: one sent after it waits
+            # for this edit's place, so it cannot hold this edit back.
+            if identifier == message_id and owner < place.sequence and order <= (at, sequence):
                 break
         else:
             return turn
+        # This edit keeps its place meanwhile: what was sent after it waits.
         with context.waiting_edit(update, version):
             await settled.wait()
-    return None
 
 
-async def _apply_bound_edit(update, context, version, *, replacement=None):
+async def _apply_bound_edit(update, context, version, place, *, replacement=None, ahead=None):
+    """Apply an edit in its place in line (``place``): once every update sent before it is stored.
+
+    ``ahead``: what it waits for instead (an edit of a restart that has not
+    run: ``_behind``). The place is stored once it holds the lock.
+    """
     if version is None:
         return False
     message_id = update.effective_message.message_id
-    turn = turn_for_message(context, message_id)
+    album = _album_in_conversation(context, update.effective_message)
+    turn = turn_for_message(context, message_id, album=album, before=place.sequence)
     done = None
     if turn is not None and turn.stored and _edit_status(update, context, version) == "advance":
         done = asyncio.Event()
-        turn.pending_watermarks[done] = (message_id, version["at"], version["sequence"])
+        turn.pending_watermarks[done] = (message_id, version["at"], version["sequence"], place.sequence)
     try:
+        # A reset arriving while it waits outside the lock finds it in its
+        # snapshot (``waiting_edits``), as one that arrived before it.
+        with context.waiting_edit(update, version):
+            await wait_for_earlier(context, place, ahead=ahead)
         async with changing(context):
+            mark_stored(place)
             applied = await _apply_edit(update, context, version)
+            from .agent import with_edit
+
             if applied and replacement is not None:
                 replacement.latest_edit = update
                 filed = replacement.filed_update
-                if filed is not None and filed.effective_message.message_id == message_id:
-                    # The edit is of the album's caption-bearing item itself.
-                    replacement.filed_update = update
+                if filed is None and replacement.replaced:
+                    # Registered before the restarted turn saved its message.
+                    filed = replacement.replaced[0].filed_update
+                if filed is not None:
+                    replacement.filed_update = with_edit(filed, update)
+            if applied:
+                for holder in saved_turns_for_message(context, message_id, owing=False):
+                    if holder.filed_update is not None:
+                        # The message it saved, as edited now, whether or not
+                        # history still holds its entry: what a decision on its
+                        # batch reads if the entry is gone (rule 5).
+                        holder.filed_update = with_edit(holder.filed_update, update)
+            if applied and (holders := saved_turns_for_message(context, message_id)):
+                # A saved message counts only in its edited form, for every
+                # unanswered turn that holds it: a decision on an earlier
+                # version no longer counts (debounce.settle_takeover).
+                addressed = await addressed_to_bot(update, context)
+                for holder in holders:
+                    count_edit(holder, message_id)
+                    (holder.addressed_ids.add if addressed else holder.addressed_ids.discard)(message_id)
             return applied
     finally:
         if done is not None:
@@ -436,6 +666,9 @@ async def _apply_edit(update, context, version) -> bool:
         return False
     message_id = message.message_id
     if status == "advance":
+        # An unchanged snapshot only advances the update order. (No reset sent
+        # after an edit can have cleared before it gets here: that reset waits
+        # for the edit's place in line.)
         context.accept_update(update)
         context.record_edit_version(message_id, version)
         return False
@@ -463,28 +696,46 @@ async def _apply_edit(update, context, version) -> bool:
             return False
         found = True
         stored_images = item.additional_kwargs.get("images") or []
-        images = await _edited_images(message, context.settings, stored_images, album_ids)
+        stored_documents = message_document_records(item)
+        stored_audios = message_audio_records(item)
+        # An album keeps one record per item: only this item's changes.
+        slots = _album_slots(item, album_ids) if album_ids and message_id in album_ids else None
+        if slots is not None:
+            lists, edited_slots = await _edited_album_item(message, context.settings, item, album_ids, slots)
+            images, documents, audios = lists["images"], lists["documents"], lists["audio"]
+        else:
+            # An entry without items' places (or not an album).
+            edited_slots = None
+            images = await _edited_images(message, context.settings, stored_images, album_ids)
+            documents = await _edited_records(
+                message, context.settings, stored_documents, document_record(message), load_documents, album_ids
+            )
+            audios = await _edited_records(
+                message, context.settings, stored_audios, audio_record(message), load_audios, album_ids
+            )
         if images != stored_images:
             event["photo_replaced"] = True
-        if original.get("message_id") != message_id:
-            # Another item of an album: the entry holds the album's caption, so
-            # keep it; the edit event below carries this item's new text.
-            event["album_message_id"] = original.get("message_id")
-            if images != stored_images:
-                context.chat_message_history[index] = item.model_copy(
-                    update={"additional_kwargs": {**item.additional_kwargs, "images": images}}
-                )
-            break
-        event["previous_excerpt"] = item.content[:600]
-        stored_documents = message_document_records(item)
-        documents = await _edited_records(
-            message, context.settings, stored_documents, document_record(message), load_documents
-        )
         if documents != stored_documents:
             event["document_replaced"] = True
-        audios = await _edited_records(
-            message, context.settings, message_audio_records(item), audio_record(message), load_audios
-        )
+        if original.get("message_id") != message_id:
+            # Another item of an album: the entry holds every caption, so only
+            # this item's changes; the edit event below says what changed.
+            event["album_message_id"] = original.get("message_id")
+            updated = context.with_album_caption(item, message)
+            changed = {}
+            if images != stored_images:
+                changed["images"] = images
+            if documents != stored_documents:
+                changed["documents"] = documents
+            if audios != stored_audios:
+                changed["audio"] = audios
+            if edited_slots is not None and edited_slots != slots:
+                changed["album_media"] = edited_slots
+            if changed:
+                updated = updated.model_copy(update={"additional_kwargs": {**updated.additional_kwargs, **changed}})
+            context.chat_message_history[index] = updated
+            break
+        event["previous_excerpt"] = item.content[:600]
         replacement = context.make_user_message(message, include_command=True, audios=audios, documents=documents)
         if replacement is None:
             sender = actor_metadata(getattr(message, "from_user", None))
@@ -511,6 +762,17 @@ async def _apply_edit(update, context, version) -> bool:
             )
         if album_ids:
             replacement.additional_kwargs["album_message_ids"] = album_ids
+            if edited_slots is not None:
+                replacement.additional_kwargs["album_media"] = edited_slots
+            # Rebuilt from this item alone: put back every other caption (an
+            # entry stored before every caption was kept is upgraded).
+            replacement.additional_kwargs["album_captions"] = context.album_captions_of(item)
+            replacement = context.with_album_caption(replacement, message)
+            telegram = replacement.additional_kwargs.get("telegram", {})
+            if original.get("reply_to") is not None and telegram.get("reply_to") is None:
+                # The album's reply may be another item's; an edit cannot change
+                # what any item replies to, so the album keeps it.
+                replacement.additional_kwargs["telegram"] = {**telegram, "reply_to": original["reply_to"]}
         context.chat_message_history[index] = replacement
         break
     event["original_in_recent_history"] = found
@@ -567,9 +829,16 @@ async def handle_poll_answer(update, context):
     target = SectorContext(context.application, chat_id=origin["chat_id"])
     await load_topic(target, origin.get("thread_id") or 0)
     target.bind_topic(origin.get("thread_id") or 0)
-    async with changing(target):
+    if registry.get(answer.poll_id) is not origin:
+        return  # A /clear, or bounded registry eviction, while loading.
+    # The reset barrier, then its place in line: recorded after what was sent
+    # before it, and before what was sent after it, a reset included, which
+    # then forgets it with the conversation (arrival order).
+    await target.wait_for_resets(update, queues_on_lock=True)
+    async with in_place(target, register_place(update, target, answers=False)):
         if registry.get(answer.poll_id) is not origin:
-            return  # /clear or bounded registry eviction while waiting.
+            # A /clear before it, or bounded registry eviction, while waiting.
+            return
         if not target.accept_update(update):
             return
         labels = poll_vote_labels(origin, answer)
@@ -696,9 +965,15 @@ async def handle_poll_result(update, context):
     target = SectorContext(context.application, chat_id=origin["chat_id"])
     await load_topic(target, origin["thread_id"])
     target.bind_topic(origin["thread_id"])
-    async with changing(target):
+    if registry.get(poll.id) is not origin:
+        return  # A /clear, or bounded registry eviction, while loading.
+    # The reset barrier, then its place in line: recorded after what was sent
+    # before it, and before what was sent after it, a reset included, which
+    # then forgets it with the conversation (arrival order).
+    await target.wait_for_resets(update, queues_on_lock=True)
+    async with in_place(target, register_place(update, target, answers=False)):
         if registry.get(poll.id) is not origin:
-            return  # /clear or bounded registry eviction while waiting.
+            return  # A /clear before it, or bounded registry eviction, while waiting.
         if not target.accept_update(update):
             return
         record_poll_closed(target, poll, origin)
@@ -951,74 +1226,86 @@ async def handle_message_reaction(update, context):
         return
     target = SectorContext(context.application, chat_id=chat_id)
     store = target.bot_data.get("chat_store")
-    # The root load, route lookup and routed load hold one place in the chat's
-    # load order, so a handler for the routed topic that arrived after this
-    # reaction cannot load that topic and queue on its lock first. Nothing
-    # here waits on a conversation lock.
+    # Its topic is its message's: retained, still being handled, or (a new
+    # message) waiting at a reset barrier; the store is the fallback for an
+    # evicted route. The root load, route lookup and routed load hold one
+    # place in the chat's load order, so a handler for the routed topic that
+    # arrived after this reaction cannot load that topic first. Nothing here
+    # waits on a conversation lock.
     async with chat_admission(target):
         await load_topic(target, 0, admitted=True)
         # Chat labels are recorded by accept_update below: a redelivered reaction
         # must not copy its older chat title over a later rename.
         route = target.message_route(message_id)
-        pending = target.chat_data.get("pending_message_routes", {}).get(message_id)
-        if route is None and pending is None and store is not None:
+        routes = target.chat_data.get("pending_message_routes", {})
+        pending = routes.get(message_id)
+        waiting = None if route is not None or pending is not None else target.message_at_reset_barrier(message_id)
+        if route is None and pending is None and waiting is None and store is not None:
             route = await store.route(chat_id, message_id)
-        if route is not None and store is not None:
-            await load_topic(target, route, admitted=True)
-            # Recheck against loaded state: /clear could have run during the SQL lookup.
-            route = target.message_route(message_id)
-    awaited = None
-    if route is None and pending is not None:
-        # Its handler registered the message, and its loaded topic, before this
-        # reaction arrived. Queue on that topic's lock now, in arrival order,
-        # and record only once the message was accepted there.
-        awaited, route = pending, pending.topic
-    if route is None:
+        topic = route if route is not None else pending.topic if pending is not None else waiting
+        if topic is not None and store is not None:
+            # Loaded already unless it was found in the store (a pending or
+            # waiting message's topic always is): then this loads it.
+            await load_topic(target, topic, admitted=True)
+            if route is not None:
+                # Recheck against loaded state: /clear could have run during the SQL lookup.
+                route = target.message_route(message_id)
+                if route is None:
+                    topic = pending = None
+    if topic is None:
         # Guessing would put a forum reaction in the root conversation.
         logger.debug("Ignoring reaction for message %s with no retained route", message_id)
         return
-    target.bind_topic(route)
-    # Nothing awaits between the routed load and queueing on the lock below:
-    # the epoch is read from the routed conversation as loaded, and a handler
-    # woken by the released admission queues behind this reaction.
+    # From the admission's release to its place in line below nothing awaits:
+    # a handler woken by that release takes its place behind this reaction.
+    target.bind_topic(topic)
+    # Read before the next await: a clear from now on forgets a message
+    # already stored. Ordinary trimming or route eviction does not bump it.
     epoch = target.conversation_data.get("clear_epoch", 0)
+    # The reset barrier: behind whatever was sent before it, its own message
+    # included if that is still waiting there. A reaction adds to the
+    # conversation: a reset after it waits for it, then forgets it.
+    await target.wait_for_resets(update, queues_on_lock=True)
+    if route is None and pending is None:
+        # Its message passed the barrier just before it, and registered.
+        pending = routes.get(message_id)
+        if pending is None:
+            logger.debug("Ignoring reaction for message %s forgotten before it was stored", message_id)
+            return
     sequence = getattr(update, "update_id", None)
     sequence = sequence if type(sequence) is int else -1
-
-    def record():
-        current = target.conversation_data.get("clear_epoch", 0)
-        if awaited is not None:
-            if awaited.discarded or awaited.accepted_epoch != current:
-                # Its message was retired by /clear, given up by its handler,
-                # or accepted before a /clear that has run since.
-                logger.debug("Ignoring reaction for message %s that was not kept", message_id)
+    # Its place in line, held from here: what was sent after it waits for it.
+    place = register_place(update, target, answers=False)
+    try:
+        if pending is not None:
+            # Its message is accepted (its route recorded) or forgotten: its
+            # handler may still be outside the lock (an album collecting, an
+            # engagement decision), and goes first.
+            await pending.ready.wait()
+        # Recorded once every earlier turn (its message's included) is stored.
+        async with in_place(target, place):
+            # /clear takes this lock and bumps the epoch. A reaction must not
+            # repopulate a conversation cleared since its message was stored
+            # (or, for a message stored already, since the reaction arrived):
+            # its message was retired by /clear, given up by its handler, or
+            # accepted before a /clear that has run since.
+            stored_in = epoch if pending is None else pending.accepted_epoch
+            if stored_in is None or target.conversation_data.get("clear_epoch", 0) != stored_in:
+                logger.debug("Ignoring reaction for message %s cleared before it was recorded", message_id)
                 return
-        elif current != epoch:
-            # /clear takes this lock and bumps the epoch. A reaction that looked
-            # routable before the wait must not repopulate a conversation cleared
-            # in the meantime. Ordinary trimming or route eviction does not bump it.
-            logger.debug("Ignoring reaction for message %s cleared before it was recorded", message_id)
-            return
-        if not target.accept_update(update):
-            return
-        if reaction is not None:
-            event = _direct_reaction_event(reaction, message_id)
-            if event is None:
+            if not target.accept_update(update):
                 return
-            event["target"] = reaction_target(target, message_id)
-            target.chat_message_history.append(observed_event(event, {"at": at, "source": source}))
-        elif not _record_reaction_counts(target, counts, message_id, at, source, sequence):
-            return
-        target._enforce_history_cap()
-
-    while True:
-        async with changing(target):
-            if awaited is None or awaited.ready.is_set():
-                record()
+            if reaction is not None:
+                event = _direct_reaction_event(reaction, message_id)
+                if event is None:
+                    return
+                event["target"] = reaction_target(target, message_id)
+                target.chat_message_history.append(observed_event(event, {"at": at, "source": source}))
+            elif not _record_reaction_counts(target, counts, message_id, at, source, sequence):
                 return
-        # Its handler has not reached this lock yet (an album still collecting,
-        # or an engagement decision made outside the lock): let it in first.
-        await awaited.ready.wait()
+            target._enforce_history_cap()
+    finally:
+        leave(target, place)
 
 
 def membership_state(member):
@@ -1038,7 +1325,7 @@ def membership_state(member):
     return result
 
 
-@scoped_control
+@conversation_event
 async def handle_bot_membership(update, context):
     change = getattr(update, "my_chat_member", None)
     if change is None or change.new_chat_member.user.id != context.bot.id:

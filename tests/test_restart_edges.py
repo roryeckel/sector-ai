@@ -154,10 +154,17 @@ async def test_reaction_to_a_collecting_album_is_recorded_only_with_its_photo(bo
     reaction = reaction_count_update(message_id=25, reactions=[("👍", 2)])
     reacting = asyncio.create_task(handle_message_reaction(reaction, handler(ctx)))
     await asyncio.wait_for(waiting.wait(), 5)
+    clearing = None
     if outcome == "cleared":
-        await clear_cmd(make_update(text="/clear", message_id=27, thread_id=7), handler(ctx))
+        # Sent after the reaction, it runs after it, in arrival order: the
+        # album ingests nothing before its line, so the reaction finds its
+        # photo given up and records nothing.
+        clearing = asyncio.create_task(clear_cmd(make_update(text="/clear", message_id=27, thread_id=7), handler(ctx)))
+        await until(lambda: ctx.conversation_data.get("pending_history_resets"))
     await held.pop()
     await asyncio.wait_for(reacting, 5)
+    if clearing is not None:
+        await asyncio.wait_for(clearing, 5)
     fresh = await boot()
     await load_topic(fresh, 7)
     fresh.bind_topic(7)

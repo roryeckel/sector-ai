@@ -36,6 +36,7 @@ from .chat_metadata import (
     render_prompt_message,
     strip_internal_envelope,
 )
+from .debounce import commit_durably
 from .documents import flatten_name_text
 from .errors import UserFacingError
 from .gifs import find_ffmpeg
@@ -60,7 +61,7 @@ from .speech import (
 from .stickers import MAX_STICKER_SIDE, describe_sticker, resolve_sticker, sticker_image, sticker_media_record
 from .svg_render import SvgRendererUnavailable, render_svg_png, resolve_svg_tools, search_svg_fonts
 from .svg_render import validate_svg as validate_svg
-from .tools import AgentTool
+from .tools import NONE, TELEGRAM, AgentTool
 from .usage import record_usage
 
 logger = logging.getLogger(__name__)
@@ -613,6 +614,40 @@ def _svg_fits_photo(png: BytesIO) -> bool:
     return width + height <= 10_000 and max(width, height) <= 20 * min(width, height)
 
 
+def _checked_poll(content: dict) -> "PollContent":
+    """A generated poll as Telegram would accept it, checked here: nothing is sent for one refused.
+
+    Raises ``UserFacingError`` (a precise reason) or ``ValidationError``.
+    """
+    close_raw = content.get("close_date")
+    if close_raw is not None:
+        # Check before validation, so a close time that is already past fails
+        # with the precise message, not a pydantic dump.
+        try:
+            when = parse_close_datetime(close_raw)
+        except (TypeError, ValueError, OverflowError, OSError):
+            when = None  # let the validator report the format problem
+        if when is not None and (when - datetime.now(UTC)).total_seconds() <= 0:
+            raise UserFacingError(
+                "The requested close time has already passed. Ask for a later close_date or an open_period."
+            )
+    poll = PollContent.model_validate(content, context={"relaxed_time": True})
+    poll.validate_options()
+    if poll.close_date is not None:
+        remaining = (poll.close_date - datetime.now(UTC)).total_seconds()
+        if remaining < PollLimit.MIN_OPEN_PERIOD:
+            # Telegram rejects a close time under its own 5-second floor; fail
+            # precisely instead of burning the send.
+            raise UserFacingError(
+                "The requested close time is too soon to send. Ask for a later close_date or an open_period."
+            )
+        if remaining > PollLimit.MAX_OPEN_PERIOD:
+            raise UserFacingError(
+                "The requested close time is more than 30 days ahead. Use a close_date within 30 days or an open_period."
+            )
+    return poll
+
+
 async def deliver_output(output: GeneratedOutput, update, context) -> dict:
     """One send attempt. A network error can mean Telegram accepted the send."""
     kind = output.kind
@@ -625,8 +660,30 @@ async def deliver_output(output: GeneratedOutput, update, context) -> dict:
     if kind == "html":
         result["filename"] = html_filename(output.content.get("filename"))
     # The poll content that actually reached Telegram, for the receipt: the
-    # validated model, not the caller's raw dict.
+    # validated model, not the caller's raw dict. Checked before anything is
+    # committed: a poll refused here sends nothing.
     validated_poll = None
+    if kind == "poll":
+        try:
+            validated_poll = _checked_poll(output.content)
+        except ValidationError as error:
+            # A validation failure is ours, not Telegram's; the raw pydantic
+            # dump says nothing the model or user can act on.
+            logger.warning("Telegram %s failed validation: %s", output.kind, error)
+            result.update(
+                status="delivery_failed", error="The generated content is invalid and could not be delivered."
+            )
+            return result
+        except UserFacingError as error:
+            result.update(status="delivery_failed", error=str(error))
+            return result
+        except Exception as error:
+            logger.warning("Telegram %s delivery failed: %s", output.kind, error)
+            result.update(status="delivery_failed", error=f"Could not deliver the generated {kind.upper()}.")
+            return result
+    # Its first Telegram write: from here the turn is no longer cancelled
+    # (a /clear or a newer message before it stops it here, rule 1).
+    await commit_durably(context)
     try:
         message = update.effective_message
         as_png_document = kind == "svg" and output.png is not None and not _svg_fits_photo(output.png)
@@ -649,38 +706,11 @@ async def deliver_output(output: GeneratedOutput, update, context) -> dict:
                 document=BytesIO(output.content["html"].encode("utf-8")),
             )
         else:
-            close_raw = output.content.get("close_date")
-            if close_raw is not None:
-                # Check before validation, so a close time that is already
-                # past fails with the precise message, not a pydantic dump.
-                try:
-                    when = parse_close_datetime(close_raw)
-                except (TypeError, ValueError, OverflowError, OSError):
-                    when = None  # let the validator report the format problem
-                if when is not None and (when - datetime.now(UTC)).total_seconds() <= 0:
-                    raise UserFacingError(
-                        "The requested close time has already passed. Ask for a later close_date or an open_period."
-                    )
-            poll = PollContent.model_validate(output.content, context={"relaxed_time": True})
-            poll.validate_options()
-            if poll.close_date is not None:
-                remaining = (poll.close_date - datetime.now(UTC)).total_seconds()
-                if remaining < PollLimit.MIN_OPEN_PERIOD:
-                    # Telegram rejects a close time under its own 5-second
-                    # floor; fail precisely instead of burning the send.
-                    raise UserFacingError(
-                        "The requested close time is too soon to send. Ask for a later close_date or an open_period."
-                    )
-                if remaining > PollLimit.MAX_OPEN_PERIOD:
-                    raise UserFacingError(
-                        "The requested close time is more than 30 days ahead. Use a close_date within 30 days or an open_period."
-                    )
-            validated_poll = poll
             sent = await message.reply_poll(
-                poll.question,
-                poll.options,
+                validated_poll.question,
+                validated_poll.options,
                 is_anonymous=False,
-                **poll.telegram_kwargs(),
+                **validated_poll.telegram_kwargs(),
             )
     except asyncio.CancelledError:
         # Persist this before propagating a run-level timeout/cancellation.
@@ -811,6 +841,7 @@ async def deliver_file(filename: str, mime_type: str, content: str, update, cont
         "characters": len(content),
         "status": "delivery_pending",
     }
+    await commit_durably(context)
     context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
     try:
         sent = await reply_media(
@@ -923,6 +954,7 @@ def send_file_tool(update, context) -> AgentTool:
         invoke,
         context.settings.tool_timeout,
         marks_side_effects=True,
+        effects=TELEGRAM,
     )
 
 
@@ -1000,6 +1032,7 @@ async def deliver_voice(
     }
     filename = speech_filename(audio_format)
     # From here a timeout may mean Telegram got it; before, nothing was sent.
+    await commit_durably(context)
     context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
     try:
         if sent_as == "voice":
@@ -1125,6 +1158,7 @@ def send_voice_tool(update, context) -> AgentTool:
         invoke,
         tool_timeout,
         marks_side_effects=True,
+        effects=TELEGRAM,
     )
 
 
@@ -1152,6 +1186,7 @@ async def stop_tracked_poll(context, message_id=None, *, defer=False) -> dict:
     }
     # From here a timeout may mean Telegram already closed the poll; before,
     # nothing was changed.
+    await commit_durably(context)
     context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
     try:
         poll = await context.bot.stop_poll(chat_id=origin["chat_id"], message_id=origin["message_id"])
@@ -1245,6 +1280,7 @@ def stop_poll_tool(update, context) -> AgentTool:
         invoke,
         context.settings.tool_timeout,
         marks_side_effects=True,
+        effects=TELEGRAM,
         # A no-message_id call means "the newest open poll", which changes
         # after each close: the per-turn result cache must not serve it.
         cacheable=False,
@@ -1352,6 +1388,7 @@ async def deliver_sticker(
     if source:
         result.update(artifact_source_fields("source", source, context.settings))
     # From here a timeout may mean Telegram got it; before, nothing was sent.
+    await commit_durably(context)
     context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
     try:
         sent = await reply_media(update.effective_message, "reply_sticker", sticker=sticker, emoji=emoji or None)
@@ -1438,6 +1475,7 @@ def send_sticker_tool(update, context) -> AgentTool:
         invoke,
         context.settings.tool_timeout,
         marks_side_effects=True,
+        effects=TELEGRAM,
     )
 
 
@@ -1496,6 +1534,7 @@ def generate_sticker_tool(update, context, model) -> AgentTool:
         invoke,
         context.settings.tool_timeout,
         marks_side_effects=True,
+        effects=TELEGRAM,
     )
 
 
@@ -1536,6 +1575,7 @@ def describe_sticker_tool(update, context, model) -> AgentTool:
         },
         invoke,
         context.settings.tool_timeout,
+        effects=NONE,
     )
 
 
@@ -1563,6 +1603,7 @@ def search_svg_fonts_tool(context) -> AgentTool:
         },
         invoke,
         context.settings.tool_timeout,
+        effects=NONE,
     )
 
 
@@ -1634,6 +1675,7 @@ def offer_actions_tool(update, context) -> AgentTool:
         invoke,
         context.settings.tool_timeout,
         cacheable=False,
+        effects=NONE,
     )
 
 
@@ -1699,6 +1741,7 @@ def builtin_tools(update, context, model, *, topic=False) -> list[AgentTool]:
                 invoke,
                 context.settings.tool_timeout,
                 marks_side_effects=True,
+                effects=TELEGRAM,
             )
         )
     tools.append(stop_poll_tool(update, context))

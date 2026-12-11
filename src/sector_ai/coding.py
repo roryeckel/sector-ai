@@ -153,7 +153,10 @@ async def svg_cmd(update: Update, context: SectorContext) -> None:
 async def artifact_command(update, context, command: str) -> None:
     parts = (update.effective_message.text or "").split(maxsplit=1)
     if len(parts) < 2:
-        await update.effective_message.reply_text("No prompt provided.")
+        from .history import usage_reply
+
+        # Its usage reply keeps its place in line, as an answer would (rule 1).
+        await usage_reply(update, context, "No prompt provided.")
         return
     from .agent import run_agent
 

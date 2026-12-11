@@ -22,6 +22,17 @@ from telegram.constants import MessageLimit
 from telegram.error import BadRequest, NetworkError
 from telegram.ext import Application, CallbackContext
 
+from .arrival import (
+    ARRIVAL,
+    ARRIVAL_RUN,
+    ARRIVALS,
+    CHAT_ARRIVAL,
+    HIDDEN_IN,
+    SHOWN_IN,
+    TOPIC_CLEARS,
+    HistoryList,
+    produced_before,
+)
 from .artifacts import ARTIFACT_SOURCE, ArtifactSource, with_reply_artifact
 from .audio import audio_record, duration_text
 from .chat_metadata import (
@@ -37,13 +48,23 @@ from .chat_metadata import (
     utc_now,
     utc_timestamp,
 )
-from .debounce import TURNS, Turn, retire_lineage
+from .debounce import (
+    CLEAR_LINES,
+    TURNS,
+    Turn,
+    cancel_answers_before_clear,
+    pending_input_ids,
+    retire_lineage,
+    unsupersede,
+)
+from .debounce import message_text as debounce_message_text
 from .documents import document_record, document_summary
 from .errors import UserFacingError
 from .generation import GenerationRequest
 from .gifs import animation_record, is_gif, record_data
 from .history import history_groups, history_text, plain_history, prompt_history_text, safe_cut
 from .images import (
+    album_group,
     attach_images,
     attached_count,
     describe_pending_images,
@@ -120,6 +141,93 @@ class PendingMessage:
     discarded: bool = False
     edit_version: dict | None = None
     on_reset_finished: Callable[[object], None] | None = None
+    #: The update's place at the reset barrier (``SectorContext.wait_for_resets``).
+    ticket: int | None = None
+    #: A settings or report control's own update (/system, /autoreply, /usage,
+    #: ...) or a reset's: a reset forgets what adds to the conversation, never
+    #: such a control, so no reset's snapshot includes it.
+    command: bool = False
+
+
+class ResetSnapshot(list):
+    """A reset's arrival boundary: (pending input, update keys, edit receipt) for each
+    input pending then, ``arrival``, the last arrival number before it (every
+    turn with a sequence up to it is before its line), ``ticket``, the reset's
+    own arrival number, ``reset``, its key at the reset barrier, and
+    ``forgotten``, the updates still waiting at the barrier that a /clear
+    forgot at arrival (``BarrierWaiter.forgotten``)."""
+
+    arrival: int = 0
+    ticket: int | None = None
+    reset: object = None
+    forgotten: tuple = ()
+
+
+#: conversation_data key of the topic's ``ResetBarrier`` (never persisted).
+RESET_BARRIER = "reset_barrier"
+#: chat_data key: message ID → the topic of a new message waiting at a reset barrier.
+MESSAGES_AT_RESET_BARRIER = "messages_at_reset_barrier"
+
+
+@dataclasses.dataclass(eq=False)
+class BarrierWaiter:
+    """An update holding its place at a reset barrier."""
+
+    update: object
+    #: Its edit receipt, if it is an edit: kept if a reset forgets it.
+    edit_version: dict | None = None
+    #: It only queues on the conversation lock (a control, a chat event, a
+    #: poll vote, a reaction, a Delete receipt, a content command): it waits
+    #: here only behind the updates waiting before it, not for a reset. It
+    #: waits for that reset in its place in line (the reset holds one too).
+    queues_on_lock: bool = False
+    #: It would be answered (a message, a photo, an edit, a content command,
+    #: a button press): a /clear arriving while it waits here cancels that
+    #: answer at once, as for an answer already registered (rule 1).
+    answers: bool = False
+    #: A /clear that arrived after it forgot it: its handler stops as it passes.
+    forgotten: bool = False
+    #: Its handler waits here now. One that took its place first and is still
+    #: doing its own work (a Telegram acknowledgement) holds everyone behind it.
+    ready: bool = False
+    #: Set when it may go on.
+    go: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    #: Set once it has gone on (registration follows without awaiting).
+    passed: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+
+
+@dataclasses.dataclass
+class ResetBarrier:
+    """A topic's reset barrier: updates arriving while a reset is queued wait for it.
+
+    Resets and updates take tickets, their arrival numbers, from the chat's
+    one counter (``SectorContext.next_arrival``). An update that registers
+    input waits here for every reset with an earlier ticket; one that only
+    queues on the conversation lock waits only behind the updates already
+    waiting here, and for a reset in its place in line. ``release`` lets
+    every update nothing is ahead of go, in one synchronous step in ticket
+    order, and each goes on only after the one before it, so they resume in
+    arrival order. A reset waits for every update with an earlier ticket
+    still waiting here before it runs; a /clear forgets, at its arrival, those
+    that would be answered (``BarrierWaiter.forgotten``).
+    """
+
+    #: Resets that arrived and have not finished: their ticket, by reset.
+    resets: dict = dataclasses.field(default_factory=dict)
+    #: Updates waiting here, by ticket in arrival order (``BarrierWaiter``).
+    waiting: dict = dataclasses.field(default_factory=dict)
+    #: The ticket of the latest reset that cleared history.
+    cleared: int = 0
+
+    def release(self) -> None:
+        """Let every waiting update that nothing is ahead of go, in arrival order."""
+        lowest = min(self.resets.values(), default=None)
+        for ticket, waiter in self.waiting.items():
+            if not waiter.ready:
+                break  # Still doing its own work: everyone behind it keeps waiting.
+            if not waiter.queues_on_lock and lowest is not None and lowest < ticket:
+                break  # This one, and every later one, still waits for that reset.
+            waiter.go.set()
 
 
 class _SummaryOutputLimit(RuntimeError):
@@ -209,6 +317,33 @@ def _estimate_text_tokens(text: str, *, dense: bool = False) -> int:
     return max(1, math.ceil(sum(_character_tokens(character, dense=dense) for character in text)))
 
 
+def album_slot(member, settings) -> str:
+    """Which list of an album's entry holds this item's record (``album_media``).
+
+    ``images`` for a photo, a GIF (one sent as a file included) or a video's
+    placeholder slot; else ``audio`` or ``documents``. The same order as the
+    loader's (``agent._load_turn_media``) and the entry's own derivation.
+    """
+    if photo_records([member], settings.image_max_side) or animation_record(member):
+        return "images"
+    if audio_record(member):
+        return "audio"
+    if document_record(member):
+        return "documents"
+    return "images"
+
+
+def _holds_input(entry, identifiers: set[int]) -> bool:
+    """Whether a history entry is the stored message of one of ``identifiers`` (an album: any of its items)."""
+    if getattr(entry, "type", None) != "human":
+        return False
+    kwargs = entry.additional_kwargs
+    telegram = kwargs.get("telegram") or {}
+    if telegram.get("kind") == "chat_event":
+        return False
+    return telegram.get("message_id") in identifiers or bool(set(kwargs.get("album_message_ids") or ()) & identifiers)
+
+
 def _retained_source_chars(messages) -> int:
     return sum(
         len(artifact.source)
@@ -244,8 +379,8 @@ class SectorContext(CallbackContext):
         self._context_time = None
         # The debounced turn this context is running, if any.
         self._turn = None
-        # Collects the clear_epoch of each history read (``history_reads``).
-        self._history_epochs = None
+        # Each update's ticket at the reset barrier, by id: (update, ticket).
+        self._reset_tickets = {}
 
     @staticmethod
     def update_topic(update) -> int:
@@ -328,63 +463,306 @@ class SectorContext(CallbackContext):
             # history; an unstored, textless edit changes nothing.
             self.remember_message_route(getattr(getattr(update, "effective_message", None), "message_id", None))
 
+    def _reset_barrier(self) -> ResetBarrier:
+        barrier = self.conversation_data.get(RESET_BARRIER)
+        if barrier is None:
+            barrier = self.conversation_data[RESET_BARRIER] = ResetBarrier()
+        return barrier
+
+    def next_arrival(self) -> int:
+        """A new arrival number from the chat's counter (one counter for all its topics)."""
+        number = self.chat_data.get(ARRIVALS, 0) + 1
+        self.chat_data[ARRIVALS] = number
+        return number
+
+    def _take_arrival(self, update) -> int:
+        """``update``'s arrival number, now: also the number of everything this task writes for it."""
+        ticket = self.next_arrival()
+        self._reset_tickets[id(update)] = (update, ticket)
+        ARRIVAL.set(ticket)
+        return ticket
+
+    def take_place(self, update, *, edit_version=None, queues_on_lock=False, answers=False) -> bool:
+        """Take ``update``'s place in line at the topic's reset barrier now, without waiting.
+
+        Its ticket, its arrival number, fixes its place in arrival order: the
+        sequence of the turn or place it registers, and the number of what it
+        writes to history (``arrival.ARRIVAL``). Returns True when nothing is
+        ahead of it (no reset it must wait for, no update waiting before it):
+        it has passed, and may register at once. Otherwise it holds an entry
+        in ``waiting`` that keeps everything behind it waiting until its
+        handler calls ``wait_for_resets`` (or ``abandon_place``): a handler that
+        must first do its own work (acknowledge a button press) takes its place
+        before it, and keeps it. Once per update; the arguments are those of
+        ``wait_for_resets``.
+        """
+        barrier = self._reset_barrier()
+        ticket = self.reset_ticket(update)
+        if ticket is not None:
+            return ticket not in barrier.waiting
+        ticket = self._take_arrival(update)
+        ahead = bool(barrier.waiting) or (
+            not queues_on_lock and any(reset_ticket < ticket for reset_ticket in barrier.resets.values())
+        )
+        if not ahead:
+            return True  # No suspension follows, so nothing can overtake it.
+        barrier.waiting[ticket] = BarrierWaiter(update, edit_version, queues_on_lock, answers)
+        # A reaction to a new message waiting here finds its topic here
+        # (chat-wide, as reactions name no topic; see message_at_reset_barrier).
+        message_id = getattr(getattr(update, "message", None), "message_id", None)
+        if type(message_id) is int:
+            self.chat_data.setdefault(MESSAGES_AT_RESET_BARRIER, {})[message_id] = self._message_thread_id
+        return False
+
+    async def wait_for_resets(self, update, *, edit_version=None, queues_on_lock=False, answers=False) -> bool:
+        """The reset barrier: wait until every reset that arrived in this topic before ``update`` has finished.
+
+        Called by a handler once the update is bound to its topic and before it
+        registers anything for it (a pending route, a turn, an album slot, a
+        queued edit, a place among the turns), so the update is handled as if
+        it had arrived just after those resets: succeeded, failed or cancelled.
+        Waiters pass in arrival order, each after the one before it. Takes the
+        update's place first, unless ``take_place`` already did. Never called
+        by a reset, or by anything that holds the conversation lock or has
+        already registered, so it cannot deadlock: what it waits for (a reset,
+        or an update waiting before it) waits only for the lock, for updates
+        with a lower ticket, or for its own Telegram call.
+
+        ``queues_on_lock``: the handler only queues on the conversation lock (a
+        control, a content command, a chat event, a poll vote, a reaction, a
+        Delete receipt). It waits here only behind the updates already waiting,
+        to keep its place after them, and for a reset before it in its place in
+        line (``debounce.wait_for_earlier``): that reset holds a place too.
+
+        Returns False when a /clear that arrived after ``update`` forgot it,
+        which happens only to an update that would be answered (``answers``) and
+        was still waiting here when that /clear arrived: that /clear cancels
+        its answer at its arrival, as for one already registered (rule 1), and
+        the handler stops. ``edit_version`` is an edit's receipt, kept then.
+        """
+        if self.take_place(update, edit_version=edit_version, queues_on_lock=queues_on_lock, answers=answers):
+            return True
+        barrier = self._reset_barrier()
+        ticket = self.reset_ticket(update)
+        waiter = barrier.waiting[ticket]
+        waiter.ready = True
+        barrier.release()
+        try:
+            await waiter.go.wait()
+            # Let go with every update before it: go on only once the one just
+            # before it has (it waits for its own predecessor the same way).
+            ahead = [item for key, item in barrier.waiting.items() if key < ticket]
+            if ahead:
+                await ahead[-1].passed.wait()
+        finally:
+            self._leave_barrier(barrier, ticket, waiter)
+        return not waiter.forgotten
+
+    def abandon_place(self, update) -> None:
+        """Give up a place ``take_place`` took, for an update whose handler stops before waiting."""
+        barrier = self.conversation_data.get(RESET_BARRIER)
+        ticket = self.reset_ticket(update)
+        if barrier is not None and ticket in barrier.waiting:
+            self._leave_barrier(barrier, ticket, barrier.waiting[ticket])
+
+    def _leave_barrier(self, barrier, ticket, waiter) -> None:
+        # Registration follows without awaiting, before the next waiter (or a
+        # reaction to this message) resumes.
+        del barrier.waiting[ticket]
+        message_id = getattr(getattr(waiter.update, "message", None), "message_id", None)
+        arriving = self.chat_data.get(MESSAGES_AT_RESET_BARRIER, {})
+        if type(message_id) is int and not any(
+            getattr(getattr(item.update, "message", None), "message_id", None) == message_id
+            for item in barrier.waiting.values()
+        ):
+            arriving.pop(message_id, None)
+        waiter.go.set()
+        waiter.passed.set()
+        # One that left while it held others up (cancelled, or abandoned) must not strand them.
+        barrier.release()
+
+    def finish_reset(self, inputs) -> None:
+        """Open the barrier ``inputs``' reset closed, once it has run, however it ended.
+
+        A reset's control calls it while still holding the conversation lock,
+        so what waited for the reset resumes ahead of whatever queued for the
+        lock behind it, as if sent just after the reset. Its arrival context
+        manager calls it again on exit (a reset cancelled before it ran).
+        """
+        barrier = self.conversation_data.get(RESET_BARRIER)
+        if barrier is not None and barrier.resets.pop(getattr(inputs, "reset", None), None) is not None:
+            barrier.release()
+
+    async def wait_in_reset_place(self, place, *, cancelled) -> None:
+        """A reset's wait in its place in line (``place``): everything that arrived before it is handled first.
+
+        It waits until no update with a lower ticket is still at this topic's
+        barrier (a /clear forgot those that would be answered: they stop as
+        they pass; the rest register as they pass), then until every turn and
+        place with a lower sequence is stored, except those ``cancelled`` says
+        this reset cancelled at its arrival: their input is before its line,
+        and it retires them. Those it waits for wait only for lower ticket
+        numbers, for the lock, or for their own Telegram call, never for this
+        reset (it holds nothing yet), so no cycle forms. Each wait is on an
+        event its holder sets on every exit path (``passed``, ``stored_event``),
+        or, for a turn, on its being superseded meanwhile (``superseded_event``:
+        a turn taken over after the reset arrived is waited for no longer,
+        whatever turn it waits on first).
+        """
+        barrier = self._reset_barrier()
+        while True:
+            earlier = [waiter for ticket, waiter in barrier.waiting.items() if ticket < place.sequence]
+            if earlier:
+                await earlier[0].passed.wait()
+                continue
+            pending = [
+                turn
+                for turn in self.conversation_data.get(TURNS, ())
+                if turn is not place and turn.sequence < place.sequence and not turn.stored and not cancelled(turn)
+            ]
+            if not pending:
+                return
+            waits = [
+                asyncio.ensure_future(event.wait()) for event in (pending[0].stored_event, pending[0].superseded_event)
+            ]
+            try:
+                await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for wait in waits:
+                    wait.cancel()
+
+    def message_at_reset_barrier(self, message_id) -> int | None:
+        """The topic of a new message waiting at a reset barrier, if one is waiting."""
+        return self.chat_data.get(MESSAGES_AT_RESET_BARRIER, {}).get(message_id)
+
+    def reset_ticket(self, update) -> int | None:
+        """``update``'s place at the reset barrier, once it has reached it."""
+        entry = self._reset_tickets.get(id(update))
+        return entry[1] if entry is not None and entry[0] is update else None
+
     @contextmanager
-    def pending_message_routes(self, updates, *, turn=None):
-        """Let reactions wait for queued messages without checkpointing unaccepted routes."""
+    def pending_message_routes(self, updates, *, turn=None, command=False):
+        """Let reactions wait for queued messages without checkpointing unaccepted routes.
+
+        ``command``: a settings or report control's own update, which no reset forgets.
+        """
         pending = self.chat_data.setdefault("pending_message_routes", {})
         claimed = []
         try:
             for update in updates:
                 message_id = getattr(update.effective_message, "message_id", None)
                 if type(message_id) is int and message_id not in pending and not self.is_processed(update):
-                    pending[message_id] = PendingMessage(update, self._message_thread_id, turn)
+                    pending[message_id] = PendingMessage(
+                        update, self._message_thread_id, turn, ticket=self.reset_ticket(update), command=command
+                    )
                     claimed.append(message_id)
             yield
         finally:
             for message_id in claimed:
                 pending.pop(message_id).ready.set()
 
-    def _clear_inputs(self):
-        """Freeze the edit receipts each pending input owns at the reset's arrival."""
+    def _clear_inputs(self, ticket=None):
+        """Freeze the edit receipts each pending input owns at the reset's arrival.
+
+        The snapshot also keeps the arrival point (``arrival``: the last
+        arrival number before the reset's own ``ticket``, or the last one
+        given out, for a clear without one), so an edit restart can be placed
+        on either side of the reset's line.
+        """
         messages = [
             item
             for item in self.chat_data.get("pending_message_routes", {}).values()
-            if item.topic == self._message_thread_id
+            if item.topic == self._message_thread_id and not item.command
         ]
-        inputs = []
+        inputs = ResetSnapshot()
+        inputs.arrival = ticket - 1 if ticket is not None else self.chat_data.get(ARRIVALS, 0)
         for pending in messages + self.conversation_data.get("waiting_edits", []):
-            keys = [self._update_key(pending.update)]
-            version = pending.edit_version
-            if pending.turn is not None:
-                message_id = pending.update.effective_message.message_id
-                keys.extend(
-                    self._update_key(edit)
-                    for edit in pending.turn.edit_updates
-                    if edit.effective_message.message_id == message_id
-                )
-                if not pending.turn.stored:
-                    version = pending.turn.edit_versions.get(message_id)
-            inputs.append((pending, keys, version))
+            inputs.append(self._reset_input(pending))
         return inputs
 
+    def _reset_input(self, pending):
+        """A pending input's entry in a reset's snapshot: it, its update keys, and its edit receipt."""
+        keys = [self._update_key(pending.update)]
+        version = pending.edit_version
+        if pending.turn is not None:
+            message_id = pending.update.effective_message.message_id
+            keys.extend(
+                self._update_key(edit)
+                for edit in pending.turn.edit_updates
+                if edit.effective_message.message_id == message_id
+            )
+            if not pending.turn.stored:
+                version = pending.turn.edit_versions.get(message_id)
+        return pending, keys, version
+
     @contextmanager
-    def pending_history_reset(self):
-        inputs = self._clear_inputs()
+    def pending_history_reset(self, update=None, *, cancels_answers=False):
+        """Register a queued reset's arrival boundary: the inputs pending now are before its line.
+
+        ``cancels_answers`` (/clear) also cancels, at arrival, every answer to
+        those inputs that has sent nothing yet (rule 1), unless ``update`` is a
+        redelivery, which will not clear: answers already registered
+        (``cancel_answers_before_clear``), and updates still waiting at the
+        barrier that would be answered, which it forgets (``forgotten``). A
+        reset that may not clear (/characterize) leaves them running, and they
+        answer before it runs. Every reset takes its arrival number first,
+        closes the topic's reset barrier until it finishes, however it
+        finishes, and then runs in its place in line (``wait_in_reset_place``).
+        """
+        if update is not None:
+            ticket = self.reset_ticket(update)
+            if ticket is None:
+                ticket = self._take_arrival(update)
+        else:
+            ticket = self.next_arrival()
+            ARRIVAL.set(ticket)
+        inputs = self._clear_inputs(ticket)
         # A cancelled collector can be redelivered while the reset is queued.
         # The arrival boundary belongs to its message ID, not its live Turn.
         identifiers = {pending.update.effective_message.message_id for pending, _, _ in inputs}
         resets = self.conversation_data.setdefault("pending_history_resets", {})
         reset = object()
         resets[reset] = identifiers
+        key = self._update_key(update) if update is not None else None
+        claims = self.conversation_data.setdefault("pending_reset_updates", {})
+        duplicate = key is not None and (self.is_processed(update) or key in claims.values())
+        lines = self.conversation_data.setdefault(CLEAR_LINES, {})
+        barrier = self._reset_barrier()
+        if not duplicate:
+            if key is not None:
+                claims[reset] = key
+            if cancels_answers:
+                lines[reset] = (identifiers, inputs.arrival)
+                cancel_answers_before_clear(self)
+                # Those still waiting at the barrier too: nothing of theirs is
+                # registered yet, so they stop as they pass, and this reset
+                # retires them once it clears.
+                inputs.forgotten = [
+                    waiter
+                    for waiting_ticket, waiter in barrier.waiting.items()
+                    if waiting_ticket < ticket and waiter.answers and not waiter.forgotten
+                ]
+                for waiter in inputs.forgotten:
+                    waiter.forgotten = True
+        # Closed in the same synchronous step as the snapshot above, and
+        # reopened once the reset has run (finish_reset), or in the finally
+        # below however the reset ends.
+        inputs.ticket, inputs.reset = ticket, reset
+        barrier.resets[reset] = inputs.ticket
         try:
             yield inputs
         finally:
-            del resets[reset]
-            # Synchronous even on cancellation: a flush already in the lock
-            # queue must see the returned edits before it chooses its caption.
-            for edit in self.conversation_data.get("waiting_edits", ()):
-                if edit.on_reset_finished is not None:
-                    edit.on_reset_finished(reset)
+            try:
+                del resets[reset]
+                lines.pop(reset, None)
+                claims.pop(reset, None)
+                # Synchronous even on cancellation: a flush already in the lock
+                # queue must see the returned edits before it chooses its caption.
+                for edit in self.conversation_data.get("waiting_edits", ()):
+                    if edit.on_reset_finished is not None:
+                        edit.on_reset_finished(reset)
+            finally:
+                self.finish_reset(inputs)
 
     def pending_resets_for(self, message_id: int) -> set:
         return {
@@ -397,7 +775,9 @@ class SectorContext(CallbackContext):
     def waiting_edit(self, update, version):
         """Include an edit waiting outside the lock in a subsequent /clear's arrival snapshot."""
         waiting = self.conversation_data.setdefault("waiting_edits", [])
-        pending = PendingMessage(update, self._message_thread_id, None, edit_version=version)
+        pending = PendingMessage(
+            update, self._message_thread_id, None, edit_version=version, ticket=self.reset_ticket(update)
+        )
         waiting.append(pending)
         try:
             yield pending
@@ -592,9 +972,18 @@ class SectorContext(CallbackContext):
             self.chat_data.get("bot_membership"),
         )
 
+    def arrival_run(self) -> str:
+        """This process's run: arrival numbers compare only within it (they start again after a restart)."""
+        return self.bot_data.setdefault(ARRIVAL_RUN, uuid4().hex)
+
     def shared_chat_events(self) -> list:
-        """Recent chat-wide changes, without duplicating this transcript's events."""
+        """Recent chat-wide changes, without duplicating this transcript's events.
+
+        Only those sent after this topic's last reset that cleared (rule 1),
+        whenever they were recorded (``_shows_shared_event``).
+        """
         after = self.conversation_data.get("shared_events_after", 0)
+        cleared, run = self._cleared_at(), self.arrival_run()
         present = {
             item.additional_kwargs.get("telegram", {}).get("chat_sequence") for item in self.chat_message_history
         }
@@ -604,16 +993,80 @@ class SectorContext(CallbackContext):
         return [
             item
             for item in self.chat_data.get("shared_chat_events", [])
-            if item.additional_kwargs["telegram"]["chat_sequence"] > after
-            and item.additional_kwargs["telegram"]["chat_sequence"] not in present
+            if item.additional_kwargs["telegram"]["chat_sequence"] not in present
+            and self._shows_shared_event(item, after, cleared, run)
         ][-2:]
+
+    def _clear_shared_events(self, ticket) -> None:
+        """At a clear of this topic (arrival number ``ticket``), settle which chat-wide events it shows, durably.
+
+        The cutoff it just moved (``shared_events_after``) hides every event
+        recorded so far, so earlier marks for this topic no longer count. An
+        event recorded so far that arrived after this clear (while it was
+        queued) is sent after its line: it stays visible (``SHOWN_IN``). An
+        event that arrived before it and is recorded only later is marked
+        then (``record_shared_chat_event``), from ``TOPIC_CLEARS``.
+        """
+        topic, run = self._message_thread_id, self.arrival_run()
+        if ticket is not None:
+            self.chat_data.setdefault(TOPIC_CLEARS, {})[topic] = ticket
+        for event in self.chat_data.get("shared_chat_events", ()):
+            kwargs = event.additional_kwargs
+            for key in (HIDDEN_IN, SHOWN_IN):
+                if topic in kwargs.get(key, ()):
+                    kwargs[key] = [item for item in kwargs[key] if item != topic]
+            arrival = kwargs.get(CHAT_ARRIVAL)
+            if ticket is not None and arrival is not None and kwargs.get(ARRIVAL_RUN) == run:
+                if not produced_before(arrival, ticket):
+                    kwargs[SHOWN_IN] = sorted({*kwargs.get(SHOWN_IN, ()), topic})
+
+    def _shows_shared_event(self, item, after, cleared, run) -> bool:
+        """Whether this topic shows a chat-wide event: one sent after its last clear, not before.
+
+        In the run that cleared it, by when the event arrived (its arrival
+        number) against when that clear did. Otherwise by what is persisted:
+        topics the event was recorded too late for (``HIDDEN_IN``: it arrived
+        before their clear, which had already run), topics it arrived too
+        early for (``SHOWN_IN``: it arrived after their clear, which was still
+        queued when it was recorded), and for the rest, when it was recorded,
+        against the topic's cutoff (``shared_events_after``): the only rule for
+        an event recorded without an arrival number.
+        """
+        kwargs = item.additional_kwargs
+        arrival = kwargs.get(CHAT_ARRIVAL)
+        if cleared and arrival is not None and kwargs.get(ARRIVAL_RUN) == run:
+            return not produced_before(arrival, cleared)
+        topic = self._message_thread_id
+        if topic in kwargs.get(HIDDEN_IN, ()):
+            return False
+        if topic in kwargs.get(SHOWN_IN, ()):
+            return True
+        return kwargs["telegram"]["chat_sequence"] > after
 
     def record_shared_chat_event(self, message) -> None:
         sequence = self.chat_data.get("chat_event_sequence", 0) + 1
         self.chat_data["chat_event_sequence"] = sequence
         message.additional_kwargs.setdefault("telegram", {})["chat_sequence"] = sequence
+        # When the update that produced it arrived: each topic judges it by
+        # its own last clear. Kept out of the rendered ``telegram`` metadata.
+        arrival = ARRIVAL.get()
+        if arrival is not None:
+            message.additional_kwargs[CHAT_ARRIVAL] = arrival
+            message.additional_kwargs[ARRIVAL_RUN] = self.arrival_run()
+            # A topic whose /clear it arrived before, but which has already run
+            # (this event waited behind its own topic's earlier work): that
+            # topic never shows it, after a restart too.
+            hidden = sorted(
+                topic
+                for topic, cleared in self.chat_data.get(TOPIC_CLEARS, {}).items()
+                if produced_before(arrival, cleared)
+            )
+            if hidden:
+                message.additional_kwargs[HIDDEN_IN] = hidden
         events = self.chat_data.setdefault("shared_chat_events", [])
-        events.append(message)
+        # A copy of its own: a later clear marks it per topic (``SHOWN_IN``)
+        # without touching this topic's transcript.
+        events.append(message.model_copy(deep=True))
         del events[:-16]
         stored = self.conversation_data.setdefault("stored_chat_sequences", [])
         stored.append(sequence)
@@ -639,7 +1092,14 @@ class SectorContext(CallbackContext):
         turn never ingests, so its derived records are marked failed with
         that reason instead of staying pending forever.
         """
-        text = message.text or getattr(message, "caption", None) or ""
+        # Only a text message can be a command; a caption never is (rule 6).
+        command_text = False
+        if album and len(album) > 1:
+            # An album is one message with every caption, in order.
+            text = "\n".join(caption for item in album if (caption := debounce_message_text(item)).strip())
+        else:
+            text = message.text or getattr(message, "caption", None) or ""
+            command_text = isinstance(message.text, str) and bool(message.text)
         if not isinstance(text, str):
             text = ""
         if not images:
@@ -650,7 +1110,11 @@ class SectorContext(CallbackContext):
                     images.extend(photos)
                 elif animation := animation_record(member):
                     images.append(animation)
-                elif album and len(album) > 1:
+                elif (len(album or ()) > 1 or album_group(member)) and not (
+                    document_record(member) or audio_record(member)
+                ):
+                    # A video keeps its slot in a photo album, even as a late
+                    # item stored on its own; a file is no picture.
                     images.append({"type": "non_image"})
         if stickers is None:
             derived_sticker = sticker_record(message)
@@ -680,17 +1144,12 @@ class SectorContext(CallbackContext):
             audio_records = [record for record in audios if isinstance(record, dict)]
         if not text.strip() and not images and not audio_records and not document_records and not sticker_records:
             return None
-        if text.startswith("/") and not include_command:
+        if command_text and text.startswith("/") and not include_command:
             parts = text.split(maxsplit=1)
             if len(parts) < 2 and not images and not audio_records and not document_records and not sticker_records:
                 return None
             text = parts[1] if len(parts) > 1 else ""
-        user = getattr(message, "from_user", None)
-        sender = actor_metadata(user)
-        if not sender:
-            sender = actor_metadata(getattr(message, "sender_chat", None))
-        name = sender.get("username") or f"user_{sender.get('id', 'unknown')}"
-        label = sender.get("username") or sender.get("display_name") or str(sender.get("id", "unknown"))
+        name, label = SectorContext._sender_names(message)
         additional_kwargs = {"telegram": message_metadata(message)}
         album_ids = [item.message_id for item in album or [] if type(getattr(item, "message_id", None)) is int]
         if len(album_ids) > 1:
@@ -698,6 +1157,13 @@ class SectorContext(CallbackContext):
             # can be matched to this entry. Kept out of the "telegram" envelope:
             # it is internal routing, not something the model should read.
             additional_kwargs["album_message_ids"] = album_ids
+            if len(album_ids) == len(album):
+                # Each item's caption, so an edit of one keeps the others.
+                additional_kwargs["album_captions"] = [debounce_message_text(item) for item in album]
+                # Which list holds each item's record, in item order, however
+                # it loads (a GIF sent as a file is a picture): an edit that
+                # replaces one item's file replaces that record only.
+                additional_kwargs["album_media"] = [album_slot(item, self.settings) for item in album]
         if images:
             additional_kwargs["images"] = images
             # Until a turn that owns this message delivers a reply, the media
@@ -713,6 +1179,60 @@ class SectorContext(CallbackContext):
             name=name,
             content=f"{label}: {text}" if text.strip() else f"{label}:",
             additional_kwargs=additional_kwargs,
+        )
+
+    @staticmethod
+    def _sender_names(message) -> tuple[str, str]:
+        """A message entry's name and the label its content starts with."""
+        sender = actor_metadata(getattr(message, "from_user", None))
+        if not sender:
+            sender = actor_metadata(getattr(message, "sender_chat", None))
+        name = sender.get("username") or f"user_{sender.get('id', 'unknown')}"
+        label = sender.get("username") or sender.get("display_name") or str(sender.get("id", "unknown"))
+        return name, label
+
+    @staticmethod
+    def album_captions_of(entry) -> list[str] | None:
+        """Each item's caption of an album's entry, in member order; None if it is no album's.
+
+        An entry stored before every caption was kept (``album_message_ids``
+        without ``album_captions``) holds only its caption-bearing item's
+        caption (the entry's ``message_id``): that one, the rest empty. So an
+        edit of any item upgrades it and keeps what it had.
+        """
+        kwargs = entry.additional_kwargs
+        ids = kwargs.get("album_message_ids") or []
+        if not ids:
+            return None
+        captions = kwargs.get("album_captions")
+        if isinstance(captions, list) and len(captions) == len(ids):
+            return list(captions)
+        content = entry.content if isinstance(entry.content, str) else ""
+        sender = kwargs.get("telegram", {}).get("sender") or {}
+        label = sender.get("username") or sender.get("display_name") or str(sender.get("id", "unknown"))
+        if content.startswith(label + ":"):
+            text = content[len(label) + 1 :]
+        else:
+            text = content.partition(":")[2]
+        captions = [""] * len(ids)
+        primary = kwargs.get("telegram", {}).get("message_id")
+        captions[ids.index(primary) if primary in ids else 0] = text.removeprefix(" ")
+        return captions
+
+    def with_album_caption(self, entry, message):
+        """An album's entry with ``message``'s caption, as edited; every other caption stays."""
+        ids = entry.additional_kwargs.get("album_message_ids") or []
+        captions = self.album_captions_of(entry)
+        if message.message_id not in ids or captions is None:
+            return entry
+        captions[ids.index(message.message_id)] = debounce_message_text(message)
+        text = "\n".join(caption for caption in captions if caption.strip())
+        _, label = SectorContext._sender_names(message)
+        return entry.model_copy(
+            update={
+                "content": f"{label}: {text}" if text.strip() else f"{label}:",
+                "additional_kwargs": {**entry.additional_kwargs, "album_captions": captions},
+            }
         )
 
     def save_assistant_message(
@@ -956,41 +1476,30 @@ class SectorContext(CallbackContext):
     def chat_autoreply_mode(self, mode: bool) -> None:
         self.conversation_data["autoreply_mode"] = mode
 
-    @contextmanager
-    def history_reads(self):
-        """Collect the clear_epoch of every history read inside, by a decision made outside the lock.
-
-        A /clear can run while such a decision awaits; the epoch that matters
-        is the one of the history it actually read.
-        """
-        epochs = self._history_epochs = set()
-        try:
-            yield epochs
-        finally:
-            self._history_epochs = None
-
-    def _note_history_read(self) -> None:
-        if self._history_epochs is not None:
-            self._history_epochs.add(self.conversation_data.get("clear_epoch", 0))
-
     @property
     def chat_message_history(self) -> list:
-        """The recent transcript, compacted before it can outgrow the server's window."""
-        self._note_history_read()
-        try:
-            return self.conversation_data["message_history"]
-        except KeyError:
-            self.conversation_data["message_history"] = []
-            return self.conversation_data["message_history"]
+        """The recent transcript, compacted before it can outgrow the server's window.
+
+        A ``HistoryList``: every addition passes its check that the update that
+        produced it arrived after the topic's last reset that cleared.
+        """
+        history = self.conversation_data.get("message_history")
+        if type(history) is not HistoryList:
+            history = self.conversation_data["message_history"] = HistoryList(history or (), cleared=self._cleared_at())
+        return history
 
     @chat_message_history.setter
     def chat_message_history(self, new_history: list) -> None:
-        self.conversation_data["message_history"] = new_history
+        self.conversation_data["message_history"] = HistoryList(new_history, cleared=self._cleared_at())
+
+    def _cleared_at(self) -> int:
+        """The arrival number of the reset that last cleared this topic in this process (0: none)."""
+        barrier = self.conversation_data.get(RESET_BARRIER)
+        return barrier.cleared if barrier is not None else 0
 
     @property
     def context_summary(self) -> str:
         """A terse summary of messages that were compacted out of the history."""
-        self._note_history_read()
         summary = self.conversation_data.get("context_summary")
         return summary if isinstance(summary, str) else ""
 
@@ -1003,9 +1512,23 @@ class SectorContext(CallbackContext):
 
     def clear_history(self, *, pending_before_clear=None) -> None:
         """Drop the transcript, its summary, and anything counted from them."""
-        # An album can be collecting, or a turn checking relevance, outside
-        # the lock. Retire only arrivals preceding the clear, in its own commit.
+        # An album can be collecting, or a turn waiting for the lock, outside
+        # it. Retire only arrivals preceding the clear, in its own commit.
         inputs = self._clear_inputs() if pending_before_clear is None else pending_before_clear
+        ticket = getattr(inputs, "ticket", None)
+        if ticket is not None:
+            barrier = self._reset_barrier()
+            barrier.cleared = max(barrier.cleared, ticket)
+            # Nothing that arrived before this reset is still pending, unless
+            # it is in its snapshot: it ran in its place in line, after all of
+            # it (``wait_in_reset_place``). Input a /clear forgot at its arrival
+            # while it waited at the barrier registered nothing: it is retired
+            # in this reset's commit (it stopped as it passed).
+            for waiter in getattr(inputs, "forgotten", ()):
+                self._mark_processed_key(self._update_key(waiter.update))
+                if waiter.edit_version is not None:
+                    message_id = waiter.update.effective_message.message_id
+                    self.record_edit_version(message_id, waiter.edit_version)
         retired = set()
         for pending, keys, version in inputs:
             if pending.discarded:
@@ -1024,8 +1547,25 @@ class SectorContext(CallbackContext):
         # A takeover must not carry what these turns owe to retired input
         # (debounce.settle_takeover). This includes a retry of a retired
         # message, whose turn its PendingMessage no longer names.
-        for turn in self.conversation_data.get(TURNS, ()):
+        arrival = getattr(inputs, "arrival", self.chat_data.get(ARRIVALS, 0))
+        turns = self.conversation_data.get(TURNS, ())
+        for turn in turns:
             turn.retired_ids |= turn.message_ids & retired
+            edited_before = turn.ticket is not None and ticket is not None and turn.ticket < ticket
+            if not turn.ingests and (turn.sequence <= arrival or edited_before):
+                # An edit restart registered before the reset arrived, or for
+                # an edit that arrived before it, holds no pending input of its
+                # own, and all of its batch is before the line. One for an edit
+                # after the reset keeps what came after it.
+                turn.retired_ids |= turn.message_ids
+        for turn in turns:
+            if turn.collecting and turn.superseded:
+                # What took a collecting album over is before this line now:
+                # its photos sent after the reset must not go unanswered
+                # (rules 2 and 7). A /clear already released it at arrival.
+                takers = [item for item in turns if turn in item.replaced]
+                if all(item.retired_ids and item.message_ids <= item.retired_ids for item in takers):
+                    unsupersede(turn)
         # Keep edit ordering receipts alongside processed update IDs: a
         # delayed intermediate snapshot must not recreate cleared content.
         for key in (
@@ -1039,6 +1579,9 @@ class SectorContext(CallbackContext):
             "started_tool_call_ids",
             "interrupted_delivery",
             "ingested_messages",
+            # An album answered before the /clear is forgotten with it; a later
+            # photo of it is new conversation.
+            "album_expiries",
             "reaction_count_state",
             "deferred_poll_events",
             "turn_system_suffix",
@@ -1051,6 +1594,7 @@ class SectorContext(CallbackContext):
         if registry is not None:
             registry.clear_topic(self._chat_id, self._message_thread_id)
         self.conversation_data["shared_events_after"] = self.chat_data.get("chat_event_sequence", 0)
+        self._clear_shared_events(ticket)
         # A monotonic marker lets a reaction that arrived before this clear
         # detect it after waiting for the conversation lock. Ordinary history
         # trimming does not bump it.
@@ -1914,7 +2458,9 @@ class SectorContext(CallbackContext):
         """Fold the oldest messages into the running summary.
 
         The most recent ``compaction_keep_messages`` messages stay verbatim so
-        the reply still sees the immediate conversation exactly.
+        the reply still sees the immediate conversation exactly, as does every
+        entry a turn not done yet holds (``debounce.pending_input_ids``): its
+        decision and its answer read its whole batch as stored (rule 3).
         """
         history = list(self.chat_message_history)
         if len(history) <= 1:
@@ -1925,9 +2471,11 @@ class SectorContext(CallbackContext):
         keep = max(1, min(self.settings.compaction_keep_messages, len(history) - 1))
 
         cut = safe_cut(history, len(history) - keep)
-        if cut == 0:
+        pending = pending_input_ids(self)
+        held = [item for item in history[:cut] if pending and _holds_input(item, pending)]
+        evicted = [item for item in history[:cut] if all(item is not entry for entry in held)]
+        if not evicted:
             return {"compacted": False, "evicted": 0, "kept": len(history), "summary": self.context_summary}
-        evicted = history[:cut]
         max_chars = self.settings.compaction_summary_max_chars
         budget = await self.get_context_budget()
         trace_id = uuid4().hex[:12]
@@ -1937,7 +2485,7 @@ class SectorContext(CallbackContext):
         # The prompt prefix changes here anyway, so this is where older photos
         # are detached without costing an extra cache miss.
         kept, detached = detach_images(
-            history[cut:],
+            [*held, *history[cut:]],
             self.settings.image_history_limit,
             preserve_pending=True,
             max_attached=self.settings.image_max_attached or None,
@@ -2152,12 +2700,21 @@ class SectorContext(CallbackContext):
         """Bound memory when compaction is off or failed.
 
         A zero cap disables this safety net entirely; startup validation then
-        requires compaction to be enabled so the token guardrail remains.
+        requires compaction to be enabled so the token guardrail remains. An
+        entry a turn not done yet holds (its own message, or one of the batch
+        it combined: ``debounce.pending_input_ids``) is kept beyond the cap
+        until that turn is done: its decision and its answer read the whole
+        batch, extracted file text and transcripts included (rule 3).
         """
         history = self.chat_message_history
         cap = self.settings.compaction_max_messages
         if cap > 0 and len(history) > cap:
-            self.chat_message_history = history[safe_cut(history, len(history) - cap) :]
+            cut = safe_cut(history, len(history) - cap)
+            pending = pending_input_ids(self)
+            kept = [item for item in history[:cut] if pending and _holds_input(item, pending)]
+            if len(kept) == cut:
+                return
+            self.chat_message_history = kept + history[cut:]
             self.conversation_data.pop("token_count", None)
             logger.warning("History exceeded %s messages; dropped the oldest ones", cap)
 

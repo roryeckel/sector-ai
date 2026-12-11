@@ -42,7 +42,7 @@ from sector_ai.poll import stop_poll_cmd
 from sector_ai.poll_tracking import find_open_poll
 from sector_ai.sector_context import SectorContext
 from sector_ai.storage.codec import encode_message, unpack
-from sector_ai.storage.hooks import bind_update, load_topic, persist
+from sector_ai.storage.hooks import bind_update, changing, load_topic, persist
 from sector_ai.storage.migrate import upgrade
 from sector_ai.storage.store import ChatStore
 from tests.test_additional_events import (
@@ -123,9 +123,11 @@ async def test_clear_discards_earlier_album_even_on_redelivery(boot, make_update
     await handle_edited_message(edit, SectorContext(first.application, chat_id=1))
     await clear_cmd(make_update(text="/clear", message_id=27, thread_id=7), SectorContext(first.application, chat_id=1))
     # The original turn still exists, but cannot ingest after the clear.
-    # Its unchanged snapshot must advance the durable receipt directly.
-    await handle_edited_message(unchanged, SectorContext(first.application, chat_id=1))
+    # Its unchanged snapshot must advance the durable receipt directly, in its
+    # place: once that album, sent before it, has flushed (storing nothing).
+    snapshot = asyncio.create_task(handle_edited_message(unchanged, SectorContext(first.application, chat_id=1)))
     await asyncio.wait_for(held.pop(), 5)
+    await asyncio.wait_for(snapshot, 5)
     fresh = await boot()
     await handle_photo(original, fresh)
     assert fresh.is_processed(unchanged)
@@ -244,9 +246,22 @@ async def test_collecting_album_edit_after_queued_clear_has_its_own_receipt(
         (clear_cmd, "other topic"),
     ],
 )
+@pytest.mark.parametrize("barrier", [True, False], ids=["barrier", "safety-net"])
 async def test_collector_keeps_edits_when_reset_does_not_clear(
-    boot, make_update, topic_photo, monkeypatch, command_handler, outcome
+    boot, request, make_update, topic_photo, monkeypatch, command_handler, outcome, barrier
 ):
+    """An edit made while a reset that does not clear is queued counts for the album collector it edits.
+
+    Unless the reset runs first: a /characterize cancels nothing, and runs in
+    its place in line, after the album sent before it. The album is answered
+    first, as its caption read then, and the edit sent after the reset is a
+    correction after that answer. A reset cancelled before it ran leaves the
+    edit to the collector: with the reset barrier, the edit goes on before the
+    album's flush queued behind it; without it (the safety net), the reset
+    hands the waiting edit back to the collector as it ends.
+    """
+    if not barrier:
+        request.getfixturevalue("without_reset_barrier")
     ctx = await boot("Answer to the withdrawn mention.")
     ctx.settings.album_wait = 0
     ctx.settings.agent_tools_enabled = False
@@ -307,8 +322,14 @@ async def test_collector_keeps_edits_when_reset_does_not_clear(
     elif resetting is not None and not resetting.cancelled():
         await resetting
     await asyncio.wait_for(asyncio.gather(flushing, editing, delayed), 5)
-    assert ctx.bot_llm.call_count == 0
-    assert not any(snapshot.effective_message.shown() for snapshot in (original, before, edit, late, cancelled))
+    answered_first = command_handler is characterize_cmd and outcome in {"no prompt", "send failed"}
+    if answered_first:
+        # Its mention, made before the reset, is answered before the reset.
+        assert before.effective_message.shown() == ["Answer to the withdrawn mention."]
+        assert not any(snapshot.effective_message.shown() for snapshot in (original, edit, late, cancelled))
+    else:
+        assert ctx.bot_llm.call_count == 0
+        assert not any(snapshot.effective_message.shown() for snapshot in (original, before, edit, late, cancelled))
     fresh = await boot()
     await handle_photo(original, fresh)
     assert all(fresh.is_processed(snapshot) for snapshot in (original, before, edit))
@@ -316,7 +337,13 @@ async def test_collector_keeps_edits_when_reset_does_not_clear(
     for snapshot in (before, late, edit):
         await handle_edited_message(snapshot, fresh)
     assert fresh.conversation_data["message_edits"][25]["sequence"] == 104
-    assert [message.content for message in fresh.chat_message_history] == ["testuser: withdrawn"]
+    history = [message.content for message in fresh.chat_message_history]
+    if answered_first:
+        # Then corrected, after the answer.
+        assert history[:2] == ["testuser: withdrawn", "Answer to the withdrawn mention."]
+        assert len(history) == 3 and '"event": "message_edited"' in history[2]
+    else:
+        assert history == ["testuser: withdrawn"]
     assert not fresh.conversation_data.get("clear_epoch")
 
 
@@ -358,6 +385,7 @@ async def test_retry_of_cancelled_pre_clear_input_cannot_claim_post_clear_edit(b
     assert event_payload(correction)["new_content"] == "after clear"
 
 
+@pytest.mark.usefixtures("without_reset_barrier")
 async def test_album_straddling_queued_clear_retains_only_later_member(boot, make_update, topic_photo):
     ctx = await boot()
     ctx.settings.debounce_max_restarts = 2
@@ -463,7 +491,6 @@ async def test_edit_during_ingestion_commit_answers_only_the_new_mention(
     boot, make_update, monkeypatch, texts, answers, queue_behind_usage
 ):
     from sector_ai.__main__ import handle_message
-    from sector_ai.admin import usage_cmd
 
     ctx = await boot("Answer to the corrected question.")
     ctx.settings.debounce_max_restarts = 1
@@ -500,17 +527,19 @@ async def test_edit_during_ingestion_commit_answers_only_the_new_mention(
     await asyncio.sleep(0)
     usage_release = asyncio.Event()
     if queue_behind_usage:
-        # /usage queues after the first edit's correction but before its
-        # replacement takes the lock. Later corrections queue behind that turn.
+        # Something takes the lock after the first edit's correction but
+        # before its replacement does (a control no longer can: it waits for
+        # that earlier turn). Later corrections queue behind that turn.
         usage_entered = asyncio.Event()
+        holder = SectorContext(ctx.application, chat_id=1)
 
-        async def slow_reply(*args, **kwargs):
-            usage_entered.set()
-            await usage_release.wait()
+        async def hold_the_lock():
+            await bind_update(holder, original)
+            async with changing(holder):
+                usage_entered.set()
+                await usage_release.wait()
 
-        usage = make_update(text="/usage", message_id=26, thread_id=7)
-        usage.message.reply_text = slow_reply
-        editing.append(asyncio.create_task(usage_cmd(usage, SectorContext(ctx.application, chat_id=1))))
+        editing.append(asyncio.create_task(hold_the_lock()))
         await asyncio.sleep(0)
         release.set()
         await asyncio.wait_for(usage_entered.wait(), 5)
@@ -1446,7 +1475,9 @@ async def test_completed_album_straggler_stays_silent_after_restart(boot, make_u
     )
     assert len(tasks) == 1
     await tasks[0]
-    assert first.chat_data["topics"][7]["album_expiries"]["album"] > time.time()
+    window = first.chat_data["topics"][7]["album_expiries"]["album"]
+    # Nothing answered the album (autoreply is off): a late item is judged, silently.
+    assert window["until"] > time.time() and window["answered"] is False
     second = await boot()
     await handle_photo(photo(14), second)
     assert [m.additional_kwargs.get("album_message_ids") for m in second.chat_message_history] == [[12, 13], None]
@@ -1905,7 +1936,13 @@ async def test_delete_answers_while_turn_is_busy_and_recovers_confirmation(boot,
         assert [event_payload(m)["message_ids"] for m in fresh.chat_message_history] == [[50]]
 
 
-async def test_clear_during_delete_removes_receipt_and_stops_before_next_part(boot, make_update, recording_message):
+async def test_clear_sent_during_a_delete_waits_for_it_and_forgets_its_event(boot, make_update, recording_message):
+    """A /clear sent while a Delete is still deleting runs after it, in arrival order.
+
+    The Delete was pressed first: it deletes every part (the deletion itself
+    stays done) and records its event; the /clear then forgets that event
+    with the conversation (rule 1), and its receipt with it.
+    """
     first = await boot()
     await bind_update(first, text_update(thread=7))
     state = interaction_registry(first).add(
@@ -1924,13 +1961,20 @@ async def test_clear_during_delete_removes_receipt_and_stops_before_next_part(bo
 
     first.bot.delete_message.side_effect = delete
     deleting = asyncio.create_task(handle_interaction_callback(click, first))
+    clearing = None
     try:
         await asyncio.wait_for(sending.wait(), 5)
-        await clear_cmd(make_update(text="/clear", thread_id=7), SectorContext(first.application, chat_id=1))
+        clearing = asyncio.create_task(
+            clear_cmd(make_update(text="/clear", thread_id=7), SectorContext(first.application, chat_id=1))
+        )
+        for _ in range(50):
+            await asyncio.sleep(0)
+        assert not clearing.done()  # It waits for the Delete sent before it.
     finally:
         release.set()
         await deleting
-    first.bot.delete_message.assert_awaited_once_with(chat_id=1, message_id=49)
+    await asyncio.wait_for(clearing, 5)
+    assert [call.kwargs["message_id"] for call in first.bot.delete_message.await_args_list] == [49, 50]
     fresh = await boot()
     await handle_interaction_callback(click, fresh)
     assert not fresh.chat_message_history

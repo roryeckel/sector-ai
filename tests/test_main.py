@@ -329,6 +329,47 @@ def test_main_exits_non_zero_after_the_chat_store_stops_polling(tmp_path, monkey
     assert application.post_shutdown_callback is entrypoint.stop_storage
 
 
+@pytest.mark.parametrize(
+    ("media", "callback"),
+    [("photo", "handle_photo"), ("video", "handle_video"), ("document", "handle_document"), ("audio", "handle_audio")],
+)
+def test_every_kind_of_album_item_reaches_a_handler(tmp_path, monkeypatch, media, callback):
+    """Every kind of item a Telegram album can hold is routed to a handler, so its caption counts (rule 6).
+
+    A video has no pipeline of its own, but an album's video may carry the
+    album's only caption, here its only mention of the bot.
+    """
+    from telegram import Update
+
+    application = FakeApplication()
+    monkeypatch.setattr(entrypoint, "Application", SimpleNamespace(builder=lambda: FakeBuilder(application)))
+    monkeypatch.chdir(tmp_path)  # keep a developer's .env out of the test
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    entrypoint.main([])
+    items = {
+        "photo": [{"file_id": "p", "file_unique_id": "p", "width": 32, "height": 32}],
+        "video": {"file_id": "v", "file_unique_id": "v", "width": 32, "height": 32, "duration": 4},
+        "document": {"file_id": "d", "file_unique_id": "d", "file_name": "notes.txt"},
+        "audio": {"file_id": "a", "file_unique_id": "a", "duration": 4},
+    }
+    message = {
+        "message_id": 10,
+        "media_group_id": "album",
+        "caption": "@testbot compare these",
+        "date": 1600000000,
+        "chat": {"type": "supergroup", "id": -123},
+        media: items[media],
+    }
+    update = Update.de_json({"update_id": 10, "message": message}, None)
+
+    matches = [
+        handler.callback.__name__
+        for handler in application.handlers
+        if isinstance(handler, MessageHandler) and handler.check_update(update)
+    ]
+    assert matches[:1] == [callback]
+
+
 def test_main_registers_every_command(tmp_path, monkeypatch):
     application = FakeApplication()
     monkeypatch.setattr(entrypoint, "Application", SimpleNamespace(builder=lambda: FakeBuilder(application)))
@@ -361,9 +402,11 @@ def test_main_registers_every_command(tmp_path, monkeypatch):
     # remain the fallback for every other callback.
     assert callback_handlers[0].callback is entrypoint.handle_interaction_callback
     assert callback_handlers[1].callback is entrypoint.model_callback
-    # Edits, text, photos, animations, documents (GIF documents route through
-    # the document handler), chat events, voice/audio, stickers.
-    assert len([handler for handler in application.handlers if isinstance(handler, MessageHandler)]) == 8
+    # Edits, text, photos, videos (album items only), animations, documents
+    # (GIF documents route through the document handler), chat events,
+    # voice/audio, stickers.
+    assert len([handler for handler in application.handlers if isinstance(handler, MessageHandler)]) == 9
+    assert any(handler.callback is entrypoint.handle_video for handler in application.handlers)
     assert any(handler.callback is entrypoint.handle_chat_event for handler in application.handlers)
     assert any(handler.callback is entrypoint.handle_animation for handler in application.handlers)
     assert any(handler.callback is entrypoint.handle_document for handler in application.handlers)

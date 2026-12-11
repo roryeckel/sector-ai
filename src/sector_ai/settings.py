@@ -184,8 +184,8 @@ class Settings(BaseSettings):
     speech_instructions: str = ""
     # Seconds to wait for the rest of an album before answering it as one turn.
     album_wait: float = Field(default=1.5, ge=0, le=30)
-    # How many times a newer relevant message (or an edit) may restart a turn
-    # that has not sent anything yet. 0 disables debouncing.
+    # How many times a newer message that combines with it (or an edit) may
+    # restart a turn that has not sent anything yet. 0 disables debouncing.
     debounce_max_restarts: int = Field(default=3, ge=0, le=20)
     # Reaction observation. Telegram delivers user reaction changes only in
     # chats where the bot is an administrator, and never for reactions set by

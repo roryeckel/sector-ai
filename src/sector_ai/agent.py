@@ -8,7 +8,6 @@ import asyncio
 import contextlib
 import json
 import logging
-from datetime import UTC, datetime, timedelta
 from typing import TypedDict
 from uuid import uuid4
 
@@ -20,6 +19,7 @@ from referencing import Registry
 from telegram.error import NetworkError, TelegramError
 
 from . import debounce as debounce_turns
+from .arrival import ARRIVAL
 from .artifacts import ARTIFACT_SOURCE, reply_artifact
 from .audio import audio_record, load_audios
 from .autoreply import should_respond
@@ -46,7 +46,7 @@ from .prompts import agent_system_prompt
 from .stickers import sticker_record
 from .storage.hooks import bind_update, changing, persist
 from .streaming_handler import LazyReply, handle_streaming_response
-from .tools import result_content
+from .tools import NONE, TELEGRAM, result_content
 from .typing_indicator import typing
 
 logger = logging.getLogger(__name__)
@@ -115,6 +115,7 @@ async def run_agent(
     turn=None,
     interaction=None,
     topic_bound=False,
+    context_only_if=None,
 ) -> None:
     """Run one turn. ``photos`` lists the messages whose photos belong to it (an album).
 
@@ -123,10 +124,14 @@ async def run_agent(
     transcripts (or an "unavailable" marker) join it as text. ``documents``
     lists document messages; their extracted text (or a failure marker) joins
     it as text. ``stickers`` lists sticker messages; their metadata markers join
-    it as text, and no artwork is downloaded. ``debounce`` lets a newer relevant
-    message cancel this turn while it has not sent anything yet (see
+    it as text, and no artwork is downloaded. ``debounce`` lets a newer message
+    that combines with it cancel this turn while it has not sent anything yet (see
     :mod:`sector_ai.debounce`). ``engage`` skips the engagement decision.
-    ``edited`` runs a turn for an edit that restarted one.
+    ``edited`` runs a turn for an edit that restarted one. ``context_only_if``
+    (with ``engage=False``) is checked under the lock with the current
+    clear_epoch: once it is false, the message is not context only but new
+    conversation, and decides for itself (a late photo of an album a /clear
+    has since put before its line).
     """
     if is_message_edit(update) and not edited:
         from .chat_events import handle_message_edit
@@ -135,38 +140,98 @@ async def run_agent(
         return
     if not topic_bound:
         await bind_update(context, update)
+    # A content-producing command (/chat, /summarize, /topic, an artifact
+    # command) only queues on the lock; its answer is a turn of its own that
+    # takes over nothing and that nothing takes over.
+    from_command = turn is None and not edited and interaction is None and (command is not None or bool(force))
+    if turn is None and not edited:
+        # The reset barrier: input that arrives while a reset is queued in
+        # this topic waits for it before registering anything, so it is new
+        # conversation after it. Nothing awaits between here and registration.
+        # A command waits only behind what is already waiting there.
+        if not await context.wait_for_resets(update, queues_on_lock=from_command, answers=True):
+            return  # A /clear sent after it arrived while it waited, forgetting it.
     can_restart = context.settings.debounce_max_restarts > 0
-    if turn is None and debounce and (can_restart or photos) and not command:
+    if turn is None and debounce and not command:
         # A caller may register earlier to claim its place in arrival order.
+        # Registered even with combining disabled: a /clear arriving before
+        # its first Telegram write must still be able to cancel it (rule 1).
         turn = debounce_turns.register(update, context, photos=photos, restarts=restarts, edited=edited)
         if turn is None:
             return
+    elif from_command:
+        # Its place in line, and its answer, which a /clear arriving before it
+        # has sent anything cancels (rule 1), as a message's.
+        turn = debounce_turns.register_place(update, context, answers=True)
     with contextlib.ExitStack() as cleanup:
         if turn is not None:
             cleanup.callback(debounce_turns.leave, context, turn)
-            turn.engaged = True if force else engage
-            turn.owns_engagement = turn.engaged is True
+            if turn.ticket is not None:
+                # What it writes was produced by the update it answers (an
+                # album's, an edit restart's edit), whichever task runs it.
+                ARRIVAL.set(turn.ticket)
+            # An album that took something over while it collected (a mention
+            # in one of its captions) answers on that takeover, as one that
+            # takes over below does (``images._take_over_while_collecting``).
+            took_over_already = turn.ingests and bool(turn.replaced) and engage is not False
+            turn.engaged = True if force or took_over_already else engage
+            if turn.ingests:
+                # Only its caller asking owns an answer. An edit restart keeps
+                # what it copied: engagement passed along to it is not owned.
+                turn.owns_engagement = bool(force)
         if ingest:
             cleanup.enter_context(context.pending_message_routes(album_updates or [update], turn=turn))
-        if turn is not None and can_restart:
-            candidate, members = update, ()
+        # A command's or a button press's answer combines with nothing.
+        combines = turn is not None and can_restart and not turn.command
+
+        async def take_over(judging=context) -> None:
+            # ``judging``: the context of the handler trying it (this one, or
+            # the handler of an edit that reached this turn while it waits).
+            candidate = update
             if album_updates:
-                remaining = [member for member in album_updates if not context.is_processed(member)]
-                if not remaining:
-                    return
-                candidate = _album_primary(remaining, turn.edits)
-                members = [_edited_update(member, turn.edits) for member in remaining]
+                # The album as one message, with every caption: every caption
+                # a queued /clear leaves. What it will retire (caption, reply,
+                # photo) never addresses the bot for it (rule 1).
+                kept = [
+                    member
+                    for member in album_updates
+                    if not judging.is_processed(member)
+                    and not debounce_turns.before_a_queued_clear(judging, member.effective_message.message_id)
+                ]
+                candidate = _album_primary(kept, turn.edits) if kept else None
+            elif turn.edits:
+                # As edited since it registered (an edit that added a mention).
+                candidate = _edited_update(update, turn.edits)
             # A silent straggler never takes over. An edit replacement also
             # keeps its place: it inherits or decides engagement on the corrected input.
             # The caller's engage stays as it was: _run_turn answers on the
-            # takeover unless a /clear retired what its engagement rests on.
+            # takeover only while what made it combine is still owed, as
+            # saved and edited (debounce.settle_takeover).
             if (
-                turn.ingests
+                candidate is not None
+                and turn.ingests
                 and engage is not False
-                and await debounce_turns.take_over(candidate, context, turn, members)
+                and await debounce_turns.take_over(candidate, judging, turn)
             ):
                 turn.engaged = True
+
+        if combines:
+            if album_updates and all(context.is_processed(member) for member in album_updates):
+                return
+            # Tried again while it waits, when an edit reaches it
+            # (``debounce.take_over_again``).
+            turn.retake = take_over
+            cleanup.callback(setattr, turn, "retake", None)
+            await take_over()
+        if turn is not None:
+            # Arrival order, with combining disabled too: every earlier turn,
+            # and every earlier place in line (a control, a reaction, a button
+            # press), is stored first.
             await debounce_turns.wait_for_earlier(context, turn)
+            # A takeover put off for a settings control before it is tried
+            # now that the control applied.
+            while combines and await debounce_turns.take_over_put_off(context, turn):
+                await debounce_turns.wait_for_earlier(context, turn)
         await _run_turn(
             update,
             context,
@@ -185,6 +250,7 @@ async def run_agent(
             stickers=stickers,
             engage=engage,
             interaction=interaction,
+            context_only_if=context_only_if,
         )
 
 
@@ -220,35 +286,63 @@ async def _run_turn(
     stickers,
     engage,
     interaction,
+    context_only_if=None,
 ) -> None:
     async with _changing_turn(context, turn):
         epoch = context.conversation_data.get("clear_epoch", 0)
-        requested, settled = engage, False
-        if turn is not None and turn.ingests and turn.replaced:
-            settled = debounce_turns.settle_takeover(turn, epoch)
-            if settled:
-                engage = True
-            else:
-                # Its engagement rested on input a /clear retired, or on history
-                # it erased. This message arrived after that /clear (or it is
-                # retired too), so it is kept and decides for itself.
-                turn.engaged = True if force else engage
+        took_over = turn is not None and turn.ingests and bool(turn.replaced)
+        if took_over:
+            debounce_turns.inherit_reply_target(turn, epoch)
+        if turn is not None and context_only_if is not None and not context_only_if(epoch):
+            # A late photo of an album that is now before a /clear's line, or
+            # that saved nothing: new conversation, judged for itself (rule 1).
+            engage = turn.engaged = None
         if turn is not None and not turn.ingests:
-            if turn.clear_epoch != epoch:
-                return  # /clear ran before the replacement could answer the edit.
+            if debounce_turns.retired(turn, context):
+                # A reset retired all it answers (it restarted an answer to
+                # messages before the reset). One that kept a message sent
+                # after it still answers that (rules 2 and 7).
+                return
             # No accepted correction can slip between choosing the winning
             # update and marking it stored: both run under this lock, without awaiting.
-            # An album is judged by its caption-bearing item, whichever member
-            # was edited.
-            update = turn.filed_update or turn.latest_edit or update
+            # It answers what the restarted turn answered, as edited, whichever
+            # message of the batch was edited (an album as one message). The
+            # restarted turn may have saved it only after this one registered.
+            restarted = turn.replaced[0] if turn.replaced else None
+            update = turn.filed_update or getattr(restarted, "filed_update", None) or turn.latest_edit or update
+            turn.filed_update = update
+            if restarted is not None and turn.saved_epoch is None:
+                # Registered before the restarted turn saved its message: what
+                # it copied then was empty. Take what that turn saved, as
+                # edited since, so that a decision this one makes counts.
+                debounce_turns.adopt_saved(turn, restarted)
             debounce_turns.mark_stored(turn)
+            if engage is not True and len(turn.replaced) > 1:
+                # Beside the turn it restarted, it holds an answer ahead of it
+                # covering its album, which yielded to it while it waited
+                # (``debounce.fold_into_album_restart``): it answers on that
+                # takeover, as any takeover does, while anything in its batch
+                # is still owed (settled below).
+                engage = True
+            if engage is True and not turn.owns_engagement and not debounce_turns.settle_takeover(turn, epoch):
+                # The answer was passed along to it; nothing in the batch is
+                # owed one as edited (a withdrawn mention, an edited decision).
+                engage = turn.engaged = None
+        if turn is not None:
+            # Its items are read now, under the lock: no late item joins them
+            # from here on (``images.handle_album_item``).
+            turn.album_members = None
         if album_updates:
             # A clear can fall between two members of an album still collecting.
+            # One still queued has not retired the members before its line yet:
+            # it runs in its own place, maybe after this flush, and the album
+            # ingests none of them, whichever runs first (rule 1).
             album_updates = [
                 member
                 for member in album_updates
                 if not context.is_processed(member)
                 and not context.has_ingested_album_member(member.effective_message.message_id)
+                and not debounce_turns.before_a_queued_clear(context, member.effective_message.message_id)
             ]
             if not album_updates:
                 return
@@ -309,6 +403,9 @@ async def _run_turn(
         indicator = contextlib.AsyncExitStack()
         executions = {}
         pending_message = None
+        # Tool requests and results recorded before the turn's first visible
+        # effect: a turn cancelled before it had none, so they are dropped.
+        unsent = []
         model_key = context._model_config(context.get_model())
         unsupported = context.bot_data.setdefault("non_tool_models", set())
         answered_extra: set[int] = set()
@@ -335,7 +432,9 @@ async def _run_turn(
                 # Read after the last download. An edit may have moved the
                 # album's only caption to a different photo while it waited.
                 update = _album_primary(album_updates, edits) if album_updates else _edited_update(update, edits)
-                if turn is not None and album_updates:
+                if turn is not None:
+                    # What an edit restart of this turn, or of one that takes
+                    # it over, answers: this message as saved, then as edited.
                     turn.filed_update = update
             message = update.effective_message
             reply = getattr(message, "reply_to_message", None)
@@ -404,24 +503,24 @@ async def _run_turn(
                     context.accept_update(member)
                 accept_queued_edits(context, turn, album_updates)
                 if turn is not None:
-                    # What it stored decides its own messages' mentions, not the
-                    # versions its takeover saw. Only the stored text counts: an
-                    # album is filed under its caption-bearing item. A turn that
-                    # takes this one over owes it an answer (debounce.settle_takeover),
-                    # never for context its caller ruled out answering.
-                    stored = album_updates or [original_update]
-                    turn.addressed_ids -= {getattr(member.effective_message, "message_id", None) for member in stored}
-                    if (
-                        engage is not False
-                        and type(getattr(message, "message_id", None)) is int
-                        and debounce_turns.mentions_bot(message, context, username)
-                    ):
-                        turn.addressed_ids.add(message.message_id)
+                    turn.saved_epoch = epoch
+                    if turn.album_turn is not None and turn.album_turn.saved_epoch is None:
+                        # A late item of an album whose own turn saved nothing:
+                        # the album is in history through it, and keeps its
+                        # group (``images.album_epoch``).
+                        turn.album_turn.late_saved_epoch = epoch
+                    if engage is not False:
+                        # What it saved, as edited, is what a turn that takes
+                        # this one over owes an answer to (debounce.settle_takeover);
+                        # never context its caller ruled out answering.
+                        turn.addressed_ids = _addressed_ids(message, context, username)
             if turn is None or turn.ingests:
                 # An edit replacement's input was already committed by its
                 # edit handler; it only needs to run the graph on that input.
                 debounce_turns.mark_stored(turn)
                 await persist(context)
+
+        judged = False
 
         async def engagement_node(state):
             if turn is not None and turn.superseded:
@@ -432,8 +531,14 @@ async def _run_turn(
                 if turn.superseded:
                     return {"engage": False}
                 if result:
-                    # Decided under the lock, on the current conversation.
-                    turn.engaged = turn.owns_engagement = True
+                    turn.engaged = True
+                    if judged:
+                        # A relevance decision, under the lock, on the current
+                        # conversation and this version of the message; an edit
+                        # of it since undoes it (debounce.settle_takeover). An
+                        # answer passed along, asked for or owed to a mention
+                        # is not one.
+                        debounce_turns.record_decision(turn, update.effective_message, epoch)
             if result and reply_target is not None:
                 # Only an answering turn may give the reply target priority in
                 # the image cap; a silent turn must not evict its own incoming
@@ -442,18 +547,25 @@ async def _run_turn(
             return {"engage": result}
 
         async def decide() -> bool:
-            if force or command or engage is True:
+            nonlocal judged
+            if force or command:
                 return True
             if engage is False:
                 return False
-            message = update.effective_message
-            date = getattr(message, "date", None)
-            if isinstance(date, datetime) and datetime.now(UTC) - date > timedelta(minutes=2):
+            if debounce_turns.waited_too_long(update, turn, epoch):
+                # The staleness cutoff applies to everything not asked for
+                # explicitly: an answer passed along by a takeover or an edit
+                # restart, and a message to the bot after a /clear (rule 7).
+                # A batch is as fresh as its freshest message: a delayed one
+                # that took a fresh one over never drops it.
                 return False
+            if engage is True:
+                return True
             # An explicitly addressed bot should not run an LLM just to decide
             # whether it was addressed. Respect autoreply=off for mentions.
             if await debounce_turns.addressed_to_bot(update, context):
                 return True
+            judged = True
             return bool(await should_respond(update, context))
 
         async def prepare_node(state):
@@ -700,6 +812,8 @@ async def _run_turn(
                     placeholder = LazyReply(context, update.effective_message, allow_buttons=placeholder.allow_buttons)
                 context.chat_message_history.append(response)
                 pending_message = response
+                if turn is not None and not turn.committed:
+                    unsent.append(response)
                 await persist(context)
                 return {"pending": response.tool_calls, "iterations": state.get("iterations", 0) + 1}
             if delivered_text and save_ai_message:
@@ -757,9 +871,9 @@ async def _run_turn(
                             raise UserFacingError("This tool is not permitted in this conversation.")
                         # Disable JSON Schema's legacy remote-ref retrieval.
                         validator_for(tool.parameters)(tool.parameters, registry=Registry()).validate(call["args"])
-                        # A tool may have side effects; from here the turn is no
-                        # longer cancelled by a newer message.
-                        debounce_turns.commit_or_stop(context)
+                        debounce_turns.stop_if_superseded(context)
+                        # The call's write-ahead record, saved before it starts
+                        # (below): a crash from here on reports it as uncertain.
                         context.conversation_data["active_tool_call_id"] = call["id"]
                         context.conversation_data.pop("side_effect_started", None)
                         started = context.conversation_data.setdefault("started_tool_call_ids", [])
@@ -767,7 +881,29 @@ async def _run_turn(
                             started.append(call["id"])
                         if tool.marks_side_effects:
                             context.conversation_data.setdefault("marked_tool_call_ids", []).append(call["id"])
-                        await persist(context)
+                        if tool.effects in (TELEGRAM, NONE):
+                            await persist(context)
+                            # A built-in Telegram tool commits the turn itself,
+                            # right before its write and after its own checks,
+                            # and a lookup never does: a /clear or a newer
+                            # message before that still cancels it.
+                            debounce_turns.stop_if_superseded(context)
+                        else:
+                            # It may change something outside this chat (an MCP
+                            # tool): from its start the turn is no longer
+                            # cancelled, so nothing is done twice or lost. One
+                            # save holds the record and any album window its
+                            # answer marks answered; then the last check, the
+                            # commit and the tool's start run in one step, with
+                            # nothing awaited between: a /clear or a newer
+                            # message that arrived during the save stops it
+                            # here, before it runs (rule 1); the record is then
+                            # dropped with the turn's others, and the window
+                            # taken back. Its album is saved as answered before
+                            # the tool starts, so a later write needs no save of
+                            # its own: the answer after its result, or the
+                            # failure notice if it outlasts the agent deadline.
+                            await debounce_turns.commit_before_external_effect(context)
                         try:
                             async with asyncio.timeout(tool.timeout):
                                 result = await tool.invoke(call["args"])
@@ -846,15 +982,16 @@ async def _run_turn(
                 kwargs = {"telegram": {"kind": "tool_result", "at": utc_now()}}
                 if artifact is not None:
                     kwargs[ARTIFACT_SOURCE] = artifact
-                context.append_history_message(
-                    ToolMessage(
-                        name=call["name"],
-                        tool_call_id=call["id"],
-                        content=result_content(result, context.settings),
-                        status="success" if result.get("status") in {"success", "delivered"} else "error",
-                        additional_kwargs=kwargs,
-                    )
+                record = ToolMessage(
+                    name=call["name"],
+                    tool_call_id=call["id"],
+                    content=result_content(result, context.settings),
+                    status="success" if result.get("status") in {"success", "delivered"} else "error",
+                    additional_kwargs=kwargs,
                 )
+                context.append_history_message(record)
+                if turn is not None and not turn.committed:
+                    unsent.append(record)
                 await persist(context)
             # A tool may have staged a poll-closed event; it belongs after the
             # whole batch's tool results, never between a call and its result.
@@ -865,6 +1002,10 @@ async def _run_turn(
             if command:
                 last = result
                 if last.get("status") != "delivered":
+                    # A reply like any other: it commits the turn before it is
+                    # sent, so a /clear before then stops it, and once sending
+                    # it finishes (rule 1).
+                    await debounce_turns.commit_durably(context)
                     await update.effective_message.reply_text(
                         last.get("error", "The tool could not complete the request.")
                     )
@@ -885,15 +1026,40 @@ async def _run_turn(
 
         # Ingest runs outside the cancellable graph task: a turn superseded by a
         # newer message still leaves its own message in history.
-        await ingest_message()
-        if settled:
-            if debounce_turns.touched_by_clear(turn, epoch) and not debounce_turns.keeps_engagement(turn, epoch):
-                # A mention of its own kept it across a /clear, but what it
-                # stored no longer makes it (an edit withdrew it). It decides
-                # for itself, on the stored version.
-                engage = turn.engaged = True if force else requested
+        try:
+            await ingest_message()
+        except Exception as error:
+            if isinstance(error, StoreStopped) or turn is None or not turn.superseded or turn.committed:
+                raise
+            # Cancelled (by a /clear, or a newer message that answers instead)
+            # before it could store its message: no error reply for it (rule 1).
+            logger.info("Superseded turn could not store its message: %s", error)
+            return
+        if took_over:
+            # Settled once its own input is saved, as edited.
+            if debounce_turns.settle_takeover(turn, epoch):
+                # Not owned: a turn that takes this one over judges the same
+                # reasons again, as they stand then.
+                engage = turn.engaged = True
             else:
-                turn.owns_engagement = True
+                # A /clear stopped the combining: it decides for itself, on the
+                # conversation it replies from.
+                turn.engaged = True if force else engage
+        if turn is not None and debounce_turns.album_answered_meanwhile(context, turn, epoch):
+            # A late album item (or an edit restart of one) whose album another
+            # answer covered while it waited: context only, whatever it says.
+            # It owes nothing: what took it over decides on its own.
+            engage = turn.engaged = False
+            debounce_turns.answered_as_context(context, turn, epoch)
+        elif (
+            turn is not None
+            and not turn.superseded
+            and (restart := debounce_turns.album_restart_after(context, turn, epoch)) is not None
+        ):
+            # An edit of its album, sent before any reply, restarted the
+            # album's answer behind it: that restart answers the album as
+            # edited, and this with it (rule 5). It sends nothing.
+            debounce_turns.fold_into_album_restart(context, turn, restart, epoch)
 
         builder = StateGraph(AgentState)
         builder.add_node("should_respond", engagement_node)
@@ -930,7 +1096,7 @@ async def _run_turn(
                     logger.warning("Terminal compaction reached the agent deadline")
             return result
 
-        # A separate task, so a newer relevant message can cancel the work
+        # A separate task, so a newer message that combines with it can cancel the work
         # without cancelling the handler that owns this turn.
         context._turn = turn
         graph_task = asyncio.ensure_future(run_graph())
@@ -947,10 +1113,11 @@ async def _run_turn(
                     and graph_task.cancelled()
                     and not (current is not None and current.cancelling())
                 ):
-                    # Nothing was sent or executed: drop the unanswered tool
-                    # request instead of recording interrupted results.
-                    if pending_message is not None:
-                        _discard_pending(context, pending_message)
+                    # Nothing was sent: drop its tool requests and results
+                    # (a tool still generating, or one without a visible
+                    # effect) instead of recording interrupted results.
+                    if unsent or pending_message is not None:
+                        _discard_pending(context, [*unsent, pending_message])
                     logger.info("Turn for message(s) %s was superseded before replying", sorted(turn.message_ids))
                     return
                 raise
@@ -963,8 +1130,8 @@ async def _run_turn(
             # A timed-out/cancelled batch must still have a result per call.
             if turn is not None and turn.superseded and not turn.committed:
                 # It failed while being replaced; the newer turn answers instead.
-                if pending_message is not None:
-                    _discard_pending(context, pending_message)
+                if unsent or pending_message is not None:
+                    _discard_pending(context, [*unsent, pending_message])
                 logger.info("Superseded turn ended with an error: %s", error)
                 return
             if pending_message is not None:
@@ -973,9 +1140,11 @@ async def _run_turn(
                 raise
             text = "Agent execution timed out." if isinstance(error, TimeoutError) else user_error_text(error)
             if placeholder is not None:
-                # Posted separately when an answer is already on screen.
+                # Posted separately when an answer is already on screen (the
+                # notice commits the turn before it is sent).
                 await placeholder.notify(f"Error processing chat response: {text}")
-            else:
+            elif await debounce_turns.try_commit_durably(context):
+                # Committed before it is sent: once sending, it finishes.
                 try:
                     await update.effective_message.reply_text(text)
                 except TelegramError as reply_error:
@@ -1015,13 +1184,13 @@ def _answered_message_ids(turn, update, photos, animations, extra=(), *, epoch=0
     """Messages a delivered reply can be said to have answered.
 
     A turn owns its trigger messages and everything it superseded, directly or
-    through a chain of takeovers, that a /clear left standing. Direct command
-    turns have no Turn object, so their own message and explicit media inputs
-    stand in for that set. ``extra`` covers a replied-to media message that was
+    through a chain of takeovers, that a /clear left standing. A command's (or
+    button press's) turn holds no message, so its own message and explicit
+    media inputs stand in for that set. ``extra`` covers a replied-to media message that was
     re-downloaded for this turn.
     """
     identifiers: set[int] = set(identifier for identifier in extra if type(identifier) is int)
-    if turn is not None:
+    if turn is not None and not turn.command:
         identifiers.update(turn.message_ids)
         for replaced in debounce_turns.survivors(turn, epoch):
             identifiers.update(replaced.message_ids)
@@ -1042,8 +1211,41 @@ def _edited_update(update, edits):
 
 
 def _album_primary(updates, edits):
+    """The album as one message, each item as edited: its caption-bearing item with every caption."""
     latest = [_edited_update(item, edits) for item in updates]
-    return next((item for item in latest if item.effective_message.caption), latest[0])
+    primary = next((item for item in latest if item.effective_message.caption), latest[0])
+    if len(latest) < 2:
+        return primary
+    return _WithMessage(
+        primary, debounce_turns.AlbumMessage(primary.effective_message, [item.effective_message for item in latest])
+    )
+
+
+def with_edit(update, edit):
+    """The answered ``update`` with ``edit`` applied: an edit of it (or of an album item) replaces that version.
+
+    An edit of another message of the batch leaves it as it is: that message
+    is corrected in history.
+    """
+    message = edit.effective_message
+    answered = update.effective_message
+    if isinstance(answered, debounce_turns.AlbumMessage):
+        if all(item.message_id != message.message_id for item in answered.album_messages):
+            return update
+        members = [message if item.message_id == message.message_id else item for item in answered.album_messages]
+        primary = next((item for item in members if item.caption), members[0])
+        return _WithMessage(update, debounce_turns.AlbumMessage(primary, members))
+    return edit if getattr(answered, "message_id", None) == message.message_id else update
+
+
+def _addressed_ids(message, context, username) -> set[int]:
+    """Its saved messages (each item of an album, as edited) that mention or reply to the bot."""
+    items = message.album_messages if isinstance(message, debounce_turns.AlbumMessage) else [message]
+    return {
+        item.message_id
+        for item in items
+        if type(getattr(item, "message_id", None)) is int and debounce_turns.mentions_bot(item, context, username)
+    }
 
 
 async def _load_turn_media(settings, edits, messages, *, album=False):
@@ -1102,7 +1304,8 @@ async def _load_turn_media(settings, edits, messages, *, album=False):
     for kind in member_kinds:
         if kind in by_kind:
             images.append(next(by_kind[kind]))
-        elif album:
+        elif album and kind not in ("document", "audio"):
+            # A video keeps its slot in a photo album; a file is no picture.
             images.append({"type": "non_image"})
     return images, loaded.get("audio"), loaded.get("document")
 
@@ -1124,13 +1327,14 @@ def _effect_call(effect) -> str | None:
     return effect.get("call_id") if isinstance(effect, dict) else None
 
 
-def _discard_pending(context, message) -> None:
-    """Remove a tool request whose tools never started; it had no effect."""
+def _discard_pending(context, records) -> None:
+    """Remove the tool requests and results of a turn cancelled before any visible effect; they had none."""
     history = context.chat_message_history
-    for index, item in enumerate(history):
-        if item is message:
-            del history[index]
-            break
+    for record in records:
+        for index, item in enumerate(history):
+            if item is record:
+                del history[index]
+                break
     for key in (
         "active_tool_call_id",
         "started_tool_call_ids",

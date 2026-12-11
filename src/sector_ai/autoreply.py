@@ -5,7 +5,7 @@ from telegram import Update
 from .audio import message_voice
 from .decision import make_decision
 from .gifs import message_animation
-from .history import scoped_control
+from .history import settings_control
 from .retry import retry_on_network_error
 from .sector_context import SectorContext
 from .stickers import message_sticker
@@ -14,9 +14,16 @@ from .storage.hooks import persist
 logger = logging.getLogger(__name__)
 
 
-async def should_respond(update: Update, context: SectorContext) -> bool | str:
-    """Engagement only: ingestion belongs to the graph, not this decision."""
-    message = update.effective_message
+def _decidable(message) -> bool:
+    """Whether a message has something the decision can judge: text, a photo, a GIF, a sticker or a voice note, and is no command.
+
+    An album is one message (rule 6): any of its items counts, a photo after
+    a captionless video included, not only the item it is read through.
+    """
+    from .debounce import AlbumMessage
+
+    if isinstance(message, AlbumMessage):
+        return bool(message.caption) or any(_decidable(item) for item in message.album_messages)
     text = message.text or getattr(message, "caption", None) or ""
     if not isinstance(text, str):
         text = ""
@@ -25,11 +32,26 @@ async def should_respond(update: Update, context: SectorContext) -> bool | str:
     has_animation = message_animation(message) is not None
     has_sticker = message_sticker(message) is not None
     has_voice = message_voice(message)[0] is not None
-    if (
-        context.chat_autoreply_mode
-        and (text or has_photo or has_animation or has_sticker or has_voice)
-        and not text.startswith("/")
-    ):
+    # Only a text message can be a command; a caption never is.
+    command = isinstance(message.text, str) and message.text.startswith("/")
+    return bool(text or has_photo or has_animation or has_sticker or has_voice) and not command
+
+
+async def should_respond(update: Update, context: SectorContext) -> bool | str:
+    """Engagement only: ingestion belongs to the graph, not this decision.
+
+    A combined batch is judged as one input (rule 3): it can be decided if any
+    of its messages can, not only the newest (a captionless document after a
+    question about it).
+    """
+    message = update.effective_message
+    from .debounce import batch_members
+
+    batch = [item.filed_update.effective_message for item in batch_members(context) if item.filed_update is not None]
+    text = message.text or getattr(message, "caption", None) or ""
+    if not isinstance(text, str):
+        text = ""
+    if context.chat_autoreply_mode and any(_decidable(item) for item in (message, *batch)):
         # The autoreply prompt has no {input} placeholder: the incoming text
         # only satisfies the template's input list, and the message itself
         # (with its photo/GIF/sticker/voice markers) reaches the model as the
@@ -58,7 +80,7 @@ async def should_respond(update: Update, context: SectorContext) -> bool | str:
         return should_respond
 
 
-@scoped_control
+@settings_control
 async def autoreply_cmd(update: Update, context: SectorContext) -> None:
     """Toggle autoreply for this conversation (this forum topic only)."""
     if not context.accept_update(update):
