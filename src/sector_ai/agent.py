@@ -232,26 +232,62 @@ async def run_agent(
             # now that the control applied.
             while combines and await debounce_turns.take_over_put_off(context, turn):
                 await debounce_turns.wait_for_earlier(context, turn)
-        await _run_turn(
-            update,
-            context,
-            turn,
-            command=command,
-            prompt=prompt,
-            force=force,
-            ingest=ingest,
-            system_prompt=system_prompt,
-            save_ai_message=save_ai_message,
-            photos=photos,
-            album_updates=album_updates,
-            animations=animations,
-            audios=audios,
-            documents=documents,
-            stickers=stickers,
-            engage=engage,
-            interaction=interaction,
-            context_only_if=context_only_if,
-        )
+        try:
+            await _run_turn(
+                update,
+                context,
+                turn,
+                command=command,
+                prompt=prompt,
+                force=force,
+                ingest=ingest,
+                system_prompt=system_prompt,
+                save_ai_message=save_ai_message,
+                photos=photos,
+                album_updates=album_updates,
+                animations=animations,
+                audios=audios,
+                documents=documents,
+                stickers=stickers,
+                engage=engage,
+                interaction=interaction,
+                context_only_if=context_only_if,
+            )
+        except Exception as error:
+            if turn is not None and not isinstance(error, StoreStopped):
+                await _answer_what_it_took_over(context, turn)
+            raise
+
+
+async def _answer_what_it_took_over(context, turn) -> None:
+    """A message that never saved its own counts for nothing: what it took over is answered as if it never came (rules 5, 7).
+
+    Its takeover cancelled their unsent answers. Each gets a restart in its
+    place (``debounce.restore_taken_over``), run here, once its own turn has
+    left the lock; its error is reported after, as for any failed message.
+    """
+    restored = debounce_turns.restore_taken_over(context, turn)
+    if not restored:
+        return
+    # It never stores: nothing waits for it, and nothing takes it over.
+    debounce_turns.leave(context, turn)
+    for replacement, root in restored:
+        try:
+            await run_agent(
+                root.filed_update,
+                context,
+                ingest=False,
+                debounce=True,
+                engage=root.engaged,
+                edited=True,
+                restarts=replacement.restarts,
+                turn=replacement,
+                topic_bound=True,
+            )
+        except Exception as failure:
+            if isinstance(failure, StoreStopped):
+                raise
+            logger.error("Could not answer message(s) %s again: %s", sorted(root.message_ids), failure)
 
 
 @contextlib.asynccontextmanager
@@ -317,6 +353,13 @@ async def _run_turn(
                 # edited since, so that a decision this one makes counts.
                 debounce_turns.adopt_saved(turn, restarted)
             debounce_turns.mark_stored(turn)
+            if engage is not True and len(turn.replaced) > 1:
+                # Beside the turn it restarted, it holds an answer ahead of it
+                # covering its album, which yielded to it while it waited
+                # (``debounce.fold_into_album_restart``): it answers on that
+                # takeover, as any takeover does, while anything in its batch
+                # is still owed (settled below).
+                engage = True
             if engage is True and not turn.owns_engagement and not debounce_turns.settle_takeover(turn, epoch):
                 # The answer was passed along to it; nothing in the batch is
                 # owed one as edited (a withdrawn mention, an edited decision).
@@ -497,6 +540,11 @@ async def _run_turn(
                 accept_queued_edits(context, turn, album_updates)
                 if turn is not None:
                     turn.saved_epoch = epoch
+                    if turn.album_turn is not None and turn.album_turn.saved_epoch is None:
+                        # A late item of an album whose own turn saved nothing:
+                        # the album is in history through it, and keeps its
+                        # group (``images.album_epoch``).
+                        turn.album_turn.late_saved_epoch = epoch
                     if engage is not False:
                         # What it saved, as edited, is what a turn that takes
                         # this one over owes an answer to (debounce.settle_takeover);
@@ -1036,7 +1084,18 @@ async def _run_turn(
         if turn is not None and debounce_turns.album_answered_meanwhile(context, turn, epoch):
             # A late album item (or an edit restart of one) whose album another
             # answer covered while it waited: context only, whatever it says.
+            # It owes nothing: what took it over decides on its own.
             engage = turn.engaged = False
+            debounce_turns.answered_as_context(context, turn, epoch)
+        elif (
+            turn is not None
+            and not turn.superseded
+            and (restart := debounce_turns.album_restart_after(context, turn, epoch)) is not None
+        ):
+            # An edit of its album, sent before any reply, restarted the
+            # album's answer behind it: that restart answers the album as
+            # edited, and this with it (rule 5). It sends nothing.
+            debounce_turns.fold_into_album_restart(context, turn, restart, epoch)
 
         builder = StateGraph(AgentState)
         builder.add_node("should_respond", engagement_node)

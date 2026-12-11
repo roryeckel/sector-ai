@@ -160,6 +160,11 @@ class Turn:
     #: Telegram keeps a group's ID across a /clear, so an album before the
     #: line and one after can share it.
     album_turn: "Turn | None" = field(default=None, repr=False)
+    #: An album's own turn that saved nothing (its ingestion failed): the
+    #: clear_epoch in which a late item of it saved its message instead
+    #: (``agent._run_turn``). The album is in history through that item: it
+    #: keeps its group, and later items are judged by it (``images.album_epoch``).
+    late_saved_epoch: int | None = None
     #: A late album item's straggler window, when only that is known (after a
     #: restart): the one it was admitted with. Its checks and marks go through
     #: it, so a prune of the window afterwards changes nothing it decided.
@@ -605,11 +610,13 @@ def album_answered_meanwhile(context, turn: Turn, epoch: int) -> bool:
     album over, may have answered it meanwhile (it waited behind a settings
     control, the restart cap, or an answer still running). Then it is
     context, as any late item of an answered album, unless its batch holds
-    more than the album's items: the album gets one answer, and an edit
-    restart's edit is in history for it (rule 5). The album is its own
+    more than the album's items: the album gets one answer. (An answer ahead
+    of an edit restart of its album never pre-empts it: it yields to the
+    restart, ``album_restart_after``, so the edit counts, rule 5.) The album is its own
     turn's (``Turn.album_turn``) or, after a restart, the window it was
     admitted with (``Turn.album_window``), answered by a committed answer
-    (``window_answer_started``).
+    (``window_answer_started``). Its caller then makes it context only
+    (``answered_as_context``).
     """
     if not (turn.late_album_item or turn.album_turn is not None):
         return False
@@ -621,6 +628,91 @@ def album_answered_meanwhile(context, turn: Turn, epoch: int) -> bool:
             window = context.conversation_data.get("album_expiries", {}).get(turn.album_group)
         answered = window_answer_started(context, window)
     return answered and all(item.album_group == turn.album_group for item in survivors(turn, epoch))
+
+
+def answered_as_context(context, turn: Turn, epoch: int) -> None:
+    """A turn made context only under the lock, its album answered meanwhile: it owes nothing, nor does its batch (rule 6).
+
+    Its batch is the album's items, all answered by that answer. A turn that
+    took it over while it waited (its sender's next message, say) inherits no
+    answer from it: it leaves that turn's batch, which then decides on its
+    own (``settle_takeover``), with the restart it charged given back. So its
+    saved mention is no longer one (``Turn.addressed_ids``, never recorded for
+    a context-only turn).
+    """
+    turn.addressed_ids = set()
+    path = _ancestors(context, turn)
+    if not path:
+        return
+    holder = path[-1]
+    holder.replaced = [item for item in holder.replaced if item is not turn]
+    for item in (holder, *reversed(path[:-1])):
+        item.restarts = max(item.base_restarts, restarts_through(item.replaced, epoch))
+    if not holder.replaced and not holder.owns_engagement:
+        holder.engaged = None
+    logger.info(
+        "Message(s) %s, context only (their album was answered), left the batch of %s",
+        sorted(turn.message_ids),
+        sorted(holder.message_ids),
+    )
+
+
+def _album_of(turn: Turn):
+    """Which album ``turn``'s answer is, by identity: the album's own turn, or, known only by its window (after a restart), that window."""
+    if turn.album_group is None:
+        return None
+    if turn.album_turn is not None:
+        return turn.album_turn
+    if turn.album_window is not None:
+        return turn.album_window
+    return turn
+
+
+def album_restart_after(context, turn: Turn, epoch: int) -> Turn | None:
+    """A later edit restart of an album that ``turn``'s answer would cover, still waiting; under the lock.
+
+    An edit of an album's item before any reply restarted the album's unsent
+    answer (or a late item's) in the edit's place. A turn ahead of that
+    restart whose batch holds an item of the same album (a late item judged
+    as a message of its own, waiting behind a settings control, say) would
+    otherwise answer the album from history as it stood before the edit, and
+    the restart would find it answered: the edit, sent before any reply,
+    would never count (rule 5). The album is matched by identity
+    (``_album_of``): its own turn, or after a restart the window kept.
+    """
+    albums = [album for item in (turn, *survivors(turn, epoch)) if (album := _album_of(item)) is not None]
+    if not albums:
+        return None
+    for item in context.conversation_data.get(TURNS, []):
+        if (
+            item.sequence > turn.sequence
+            and not item.ingests
+            and not item.command
+            and item.live
+            and not _retired(item, epoch)
+            and any(_album_of(item) is album for album in albums)
+        ):
+            return item
+    return None
+
+
+def fold_into_album_restart(context, turn: Turn, restart: Turn, epoch: int) -> None:
+    """``turn`` yields to a later edit restart of its album (``album_restart_after``): the restart takes it over (rules 5, 6).
+
+    Under the lock, ``turn`` has saved its message and sends nothing: it is
+    context for the restart's answer, which answers it and its batch with the
+    album, as edited, as one answer. The restart answers on that takeover
+    while anything in its batch is owed (``agent._run_turn``: an edit
+    restart holding more than the turn it restarted). Nothing else adds to an
+    edit restart's batch: a takeover is only ever an ingesting turn's.
+    """
+    supersede([turn])
+    restart.replaced.append(turn)
+    restart.restarts = max(restart.restarts, restarts_through(restart.replaced, epoch))
+    logger.info(
+        "Message(s) %s yielded to the edit restart of their album: it answers both",
+        sorted(turn.message_ids),
+    )
 
 
 def stop_if_superseded(context) -> None:
@@ -858,6 +950,97 @@ def register(update, context, *, photos=None, restarts: int = 0, edited: bool = 
     return turn
 
 
+def restart_of(update, context, turn: Turn, *, restarts: int, place=None) -> Turn | None:
+    """Register a restart of ``turn`` in ``place``: a turn that answers what ``turn`` answered, from what it saved.
+
+    An edit's (``chat_events.handle_edited_message``, in the edit's place),
+    or, when a message that had taken ``turn`` over never saved its own, that
+    message's (``restore_taken_over``, in its place). It stores nothing: it
+    takes what ``turn`` saved and decided, as it stands now, and answers it.
+    """
+    replacement = register(update, context, restarts=restarts, edited=True, place=place)
+    if replacement is None:
+        return None
+    replacement.engaged, replacement.owns_engagement = turn.engaged, turn.owns_engagement
+    # It answers the restarted turn's message, whoever edited which message
+    # of the batch: a follow-up from that sender may take it over.
+    replacement.sender_id = turn.sender_id
+    # The restarted turn stored its message, so its reply target is settled.
+    replacement.reply_target, replacement.reply_target_owner = turn.reply_target, replacement
+    # It answers everything the restarted turn did (never an album member
+    # /clear retired: ingestion dropped those): an edit of another member
+    # must update or restart it, not wait as a correction. Through the
+    # restarted turn, its answer also covers what that turn took over,
+    # where the edited message may be (rule 5).
+    replacement.message_ids |= turn.message_ids
+    replacement.replaced = [turn]
+    # What the restarted turn saved and decided; an edit updates it. A turn
+    # still waiting to save its own message passes it on when it does
+    # (agent._run_turn reads it from the restarted turn).
+    replacement.filed_update, replacement.saved_epoch = turn.filed_update, turn.saved_epoch
+    replacement.addressed_ids = set(turn.addressed_ids)
+    replacement.decided_epoch, replacement.decided_on = turn.decided_epoch, turn.decided_on
+    replacement.decided_ids, replacement.decided_edits = turn.decided_ids, turn.decided_edits
+    replacement.edit_counts = dict(turn.edit_counts)
+    if turn.album_group is not None:
+        # An album's answer (its own turn's, or a late item's): the restart's
+        # answer is that album's, and marks the same album. Under the lock it
+        # still checks whether another answer covered the album meanwhile, so
+        # the album keeps one answer (``album_answered_meanwhile``), and an
+        # answer ahead of it covering the album yields to it, so an edit
+        # counts as edited (``album_restart_after``). The album's own turn is
+        # the one it restarted.
+        replacement.late_album_item = turn.late_album_item
+        replacement.album_group, replacement.album_window = turn.album_group, turn.album_window
+        replacement.album_turn = turn.album_turn or (None if turn.late_album_item else turn)
+    return replacement
+
+
+def _standing(items, epoch: int):
+    """The turns among ``items`` that count (saved, and no reset retired them); through those that do not, what they took over."""
+    for item in items:
+        if not _counts_for_nothing(item, epoch):
+            yield item
+        elif item.ingests:
+            yield from _standing(item.replaced, epoch)
+
+
+def restore_taken_over(context, turn: Turn) -> list[tuple[Turn, Turn]]:
+    """Restarts answering what ``turn`` took over, once its message failed to save: as if it never came (rules 5, 7).
+
+    Its takeover cancelled their unsent answers, and every turn before it had
+    stored its message before it could save its own, so their handlers are
+    done. A message that never saved counts for nothing: each turn it took
+    over that counts gets a restart in its place (``restart_of``), which
+    answers that turn as it would have been answered, with the restart
+    allowance that turn had (its own chain, not this message's). Not for a
+    turn itself taken over (what took it over answers its batch), a committed
+    one, or one that saved its message. Returns each restart with the turn it
+    restarts; ``turn`` then holds nothing.
+    """
+    if not turn.ingests or turn.command or turn.superseded or turn.committed or turn.saved_epoch is not None:
+        return []
+    epoch = context.conversation_data.get("clear_epoch", 0)
+    roots = [root for root in _standing(turn.replaced, epoch) if root.filed_update is not None]
+    turn.replaced = []
+    restored = []
+    # Each is inserted right after the message's place: the last first, so
+    # they keep their order.
+    for root in reversed(roots):
+        replacement = restart_of(root.filed_update, context, root, restarts=chain_restarts(root, epoch), place=turn)
+        if replacement is not None:
+            # Its place in line, at the reset barrier too, is the message's.
+            replacement.ticket = turn.ticket
+            restored.insert(0, (replacement, root))
+    if restored:
+        logger.info(
+            "Message(s) %s never saved: what they took over is answered as if they never came, %s",
+            sorted(turn.message_ids),
+            [sorted(root.message_ids) for _, root in restored],
+        )
+    return restored
+
+
 def _covers(holder: Turn, item: Turn) -> bool:
     """Whether ``holder``'s reason to combine reaches ``item`` (``_combines``).
 
@@ -1081,14 +1264,15 @@ async def take_over(update, context, turn: Turn) -> bool:
 def restarts_through(items: list[Turn], epoch: int) -> int:
     """The restart count of combining ``items``: one more than the longest chain among them.
 
-    Counted only through input no reset has retired (rule 2): a turn a reset
-    retired passes on no restart allowance of its own, only that of what it
-    took over and the reset kept. A reset still queued retires nothing yet: it
-    may not clear (rule 3).
+    Counted only through input no reset has retired (rule 2), and that was
+    saved (rule 5): a turn a reset retired, or one that left without saving
+    its message (its ingestion failed), passes on no restart allowance of its
+    own, only that of what it took over and the reset kept. A reset still
+    queued retires nothing yet: it may not clear (rule 3).
     """
     best = 0
     for item in items:
-        if not _retired(item, epoch):
+        if not _counts_for_nothing(item, epoch):
             best = max(best, chain_restarts(item, epoch) + 1)
         elif item.ingests:
             best = max(best, restarts_through(item.replaced, epoch))
@@ -1097,10 +1281,24 @@ def restarts_through(items: list[Turn], epoch: int) -> int:
 
 def chain_restarts(turn: Turn, epoch: int) -> int:
     """How many takeovers and edit restarts led to ``turn``: as recorded, unless a
-    reset has since retired part of what led to it, which then counts for nothing."""
-    if any(_retired(item, epoch) for item in _lineage(turn)):
+    reset has since retired part of what led to it, or part of it never saved
+    its message, which then counts for nothing."""
+    if any(_counts_for_nothing(item, epoch) for item in _lineage(turn)):
         return restarts_through(turn.replaced, epoch)
     return turn.restarts
+
+
+def _never_saved(turn: Turn) -> bool:
+    """Whether a message's turn left without saving its message: its ingestion failed, or it was a duplicate.
+
+    Such a message counts for nothing (rule 5): it charges no restart, and
+    no answer covers it. One still waiting to save it counts.
+    """
+    return turn.ingests and not turn.command and turn.stored and turn.saved_epoch is None
+
+
+def _counts_for_nothing(turn: Turn, epoch: int) -> bool:
+    return _retired(turn, epoch) or _never_saved(turn)
 
 
 def _retired(turn: Turn, epoch: int) -> bool:

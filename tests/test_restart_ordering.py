@@ -112,6 +112,11 @@ def turn_for(ctx, message_id):
     return next((turn for turn in ctx.conversation_data.get("turns", []) if message_id in turn.message_ids), None)
 
 
+def model_inputs(ctx, since=0) -> list[str]:
+    """What each model call from the ``since``-th on read, as one string per call."""
+    return [repr([message.content for message in call]) for call in ctx.bot_llm.received[since:]]
+
+
 def record_decisions(monkeypatch, decision) -> list[list[int]]:
     """Stub the engagement decision; record the history each one sees, by message ID."""
     decisions = []
@@ -4892,33 +4897,41 @@ async def test_a_mention_reaching_a_collecting_album_already_taken_over_brings_i
     assert (question.message.shown(), first.message.shown(), follow.message.shown()) == ([], [], ["Answer"])
 
 
+@pytest.mark.parametrize("known", ["by-its-turn", "by-its-window-after-a-restart"])
 async def test_an_edit_restart_of_a_late_album_item_keeps_one_answer_for_the_album(
-    boot, make_update, topic_photo, monkeypatch
+    boot, make_update, topic_photo, monkeypatch, known
 ):
-    """An edit restart of a late album item still checks whether the album was answered meanwhile (rules 5, 6).
+    """An edit restart of a late album item keeps the album's one answer, which reads the edit (rules 5, 6).
 
     An album was decided against. A late item mentioning the bot is
     answering, nothing sent yet; a settings control is queued; a second late
-    item waits behind it. The first is then edited, which restarts its
-    answer, now placed after the second. The second answers the album; the
-    restarted answer, its batch nothing but the album's item, is context.
+    item waits behind it. The first is then edited, before any reply, which
+    restarts its answer, now placed after the second. The second, ahead in
+    line, yields to the restart: one answer covers both, reading the first as
+    edited. So too after a restart, the album known only by its saved window.
     """
-    ctx = await boot(*(["Answer"] * 10))
-    ctx.settings.agent_tools_enabled = False
-    ctx.settings.album_wait = 0
+    if known == "by-its-turn":
+        ctx = await boot(*(["Answer"] * 10))
+        ctx.settings.agent_tools_enabled = False
+        ctx.settings.album_wait = 0
+        judge(monkeypatch, lambda message_id, history: False)
+        held = []
+        ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+        original = topic_photo(10, 110, "a", "FYI", album="group")
+        await bind_update(ctx, original)
+        await handle_photo(original, handler(ctx))
+        await asyncio.wait_for(held.pop(), 10)
+        assert not original.message.shown()  # Decided against.
+    else:
+        ctx, _ = await _declined_album_after_a_restart(boot, topic_photo, monkeypatch, ["Answer"] * 10)
     ctx.settings.debounce_max_restarts = 3
     ctx.settings.admin_user_ids = [99]
-    judge(monkeypatch, lambda message_id, history: False)
-    held = []
-    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
-    original = topic_photo(10, 110, "a", "FYI", album="group")
-    await bind_update(ctx, original)
-    await handle_photo(original, handler(ctx))
-    await asyncio.wait_for(held.pop(), 10)
-    assert not original.message.shown()  # Decided against.
     first = topic_photo(11, 111, "b", "@testbot explain", album="group")
     second = topic_photo(13, 113, "c", "@testbot compare", album="group")
     control = post(make_update, 12, "/system Be brief")
+    await bind_update(ctx, first)
+    if known == "by-its-window-after-a-restart":
+        assert ctx.conversation_data["album_expiries"]["group"]["answered"] is False  # As saved.
     entered, release = hold_first_answer(monkeypatch)
     tasks = [asyncio.create_task(handle_photo(first, handler(ctx)))]
     await asyncio.wait_for(entered.wait(), 5)  # The first late item's answer, preparing.
@@ -4930,13 +4943,16 @@ async def test_an_edit_restart_of_a_late_album_item_keeps_one_answer_for_the_alb
     edit.edited_message.edit_date = datetime.now(UTC) + timedelta(seconds=5)
     tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
     await until(lambda: any(not turn.ingests for turn in ctx.conversation_data["turns"]))  # Restarted.
+    since = len(ctx.bot_llm.received)
     release.set()
     await asyncio.wait_for(asyncio.gather(*tasks), 15)
     assert control.message.shown() == ["Updated the system prompt."]
 
     answers = first.message.shown() + edit.effective_message.shown() + second.message.shown()
     assert answers == ["Answer"]
-    assert second.message.shown() == ["Answer"]
+    calls = model_inputs(ctx, since)
+    assert calls and all("explain please" in call for call in calls)  # Never the first as it was before the edit.
+    assert "compare" in calls[-1]  # The answer covers the second too.
 
 
 @pytest.mark.parametrize("at", ["the-tool-starts", "its-answer-is-shown", "the-tool-outlasts-the-deadline"])
@@ -5322,31 +5338,45 @@ async def test_late_album_items_keep_the_window_they_were_admitted_with(
         assert first.message.shown() == []
 
 
+@pytest.mark.parametrize("the_album", ["mentions-the-bot", "is-being-judged"])
 async def test_an_edit_restart_of_an_albums_answer_is_still_that_albums_one_answer(
-    boot, make_update, topic_photo, monkeypatch
+    boot, make_update, topic_photo, monkeypatch, the_album
 ):
-    """An edit restart of an album's own answer is still that album's answer: the album gets one (rules 5, 6).
+    """An edit restart of an album's own answer is still that album's answer: the album gets one, as edited (rules 5, 6).
 
-    An album mentioning the bot is being answered when a settings control
-    arrives, then a late item of the album mentioning the bot: judged as a
-    message of its own, it waits behind the control. Then the album's caption
-    is edited, which restarts the album's unsent answer in the edit's place,
-    behind the late item. The late item, ahead in line, answers for the
-    album; the restart then finds the album answered and is context. The edit
-    is in history as edited.
+    An album is being answered (its caption mentions the bot), or judged,
+    when a settings control arrives, then a late item of the album mentioning
+    the bot: judged as a message of its own, it waits behind the control.
+    Then the album's caption is edited, before any reply, which restarts the
+    album's unsent answer in the edit's place, behind the late item. The late
+    item, ahead in line, yields to the restart: one answer covers the album
+    and the late item, owed to the late item's mention however the album is
+    judged, and it reads the caption as edited.
     """
     ctx = await boot(*(["Answer"] * 10))
     ctx.settings.album_wait = 0
     ctx.settings.agent_tools_enabled = False
     ctx.settings.debounce_max_restarts = 4
     ctx.settings.admin_user_ids = [99]
-    judge(monkeypatch, lambda message_id, history: False)
+    caption = "@testbot original" if the_album == "mentions-the-bot" else "original"
+    if the_album == "mentions-the-bot":
+        judge(monkeypatch, lambda message_id, history: False)
+        entered, release = hold_first_answer(monkeypatch)
+    else:
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def should_respond(update, context):
+            if update.effective_message.message_id == 10 and not entered.is_set():
+                entered.set()
+                await asyncio.Event().wait()  # Judging, until the edit cancels it.
+            return False  # Declined: only a mention gets an answer.
+
+        monkeypatch.setattr(agent_module, "should_respond", should_respond)
     held = []
     ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
-    original = topic_photo(10, 110, "a", "@testbot original", album="group")
+    original = topic_photo(10, 110, "a", caption, album="group")
     late = topic_photo(12, 112, "b", "@testbot another angle", album="group")
     control = post(make_update, 11, "/system Be brief")
-    entered, release = hold_first_answer(monkeypatch)
     await bind_update(ctx, original)
     await handle_photo(original, handler(ctx))
     tasks = [asyncio.create_task(held.pop())]
@@ -5355,15 +5385,18 @@ async def test_an_edit_restart_of_an_albums_answer_is_still_that_albums_one_answ
     await until(lambda: any(turn.changes_settings for turn in ctx.conversation_data["turns"]))
     tasks.append(asyncio.create_task(handle_photo(late, handler(ctx))))
     await until(lambda: (turn := turn_for(ctx, 12)) is not None and turn.deferred)  # Behind the control.
-    edit = topic_photo(10, 114, "a", "@testbot original, corrected", album="group", edited=True)
+    edit = topic_photo(10, 114, "a", f"{caption}, corrected", album="group", edited=True)
     edit.edited_message.edit_date = datetime.now(UTC) + timedelta(seconds=5)
     tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
     await until(lambda: any(not turn.ingests for turn in ctx.conversation_data["turns"]))  # Restarted.
+    since = len(ctx.bot_llm.received)
     release.set()
     await asyncio.wait_for(asyncio.gather(*tasks), 10)
 
-    assert (original.message.shown(), late.message.shown(), edit.effective_message.shown()) == ([], ["Answer"], [])
-    assert any("original, corrected" in item.content for item in ctx.chat_message_history if item.type == "human")
+    assert original.message.shown() + late.message.shown() + edit.effective_message.shown() == ["Answer"]
+    calls = model_inputs(ctx, since)
+    assert calls and all("original, corrected" in call for call in calls)  # Never the caption before the edit.
+    assert "another angle" in calls[-1]  # The answer covers the late item too.
 
 
 @pytest.mark.parametrize("then", ["its-next-mention", "a-restart-and-its-next-mention"])
@@ -5643,6 +5676,310 @@ async def test_an_external_tools_answer_stopped_during_its_one_save_never_starts
         await asyncio.wait_for(flush, 10)
 
     assert late.message.shown() == ["fresh"]
+
+
+def failing_ingestion(monkeypatch, message_id, *, hold=False):
+    """Loading ``message_id``'s attachment fails; with ``hold``, only once ``release`` is set. Returns (loading, release)."""
+    load = agent_module._load_turn_media
+    loading, release = asyncio.Event(), asyncio.Event()
+
+    async def failing(settings, edits, media, **kwargs):
+        if media and media[0].message_id == message_id:
+            loading.set()
+            if hold:
+                await release.wait()
+            raise RuntimeError("cannot ingest this attachment")
+        return await load(settings, edits, media, **kwargs)
+
+    monkeypatch.setattr(agent_module, "_load_turn_media", failing)
+    return loading, release
+
+
+@pytest.mark.parametrize("then", ["nothing", "its-senders-follow-up"])
+async def test_what_a_message_that_never_saved_took_over_is_answered_as_if_it_never_came(
+    boot, make_update, topic_photo, monkeypatch, then
+):
+    """A message that never saved counts for nothing: what it took over is answered as if it never came (rules 5, 7).
+
+    After a /clear, a question to the bot is being answered when another
+    member's photo mentioning the bot arrives: it takes the question's unsent
+    answer over, then fails to save (its failure is reported as usual). The
+    question is answered all the same, with the restart allowance it had:
+    with one restart allowed, its sender's follow-up still takes that answer
+    over, and one answer covers both.
+    """
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 1
+    judge(monkeypatch, lambda message_id, history: False)
+    reset = post(make_update, 8, "/clear")
+    await bind_update(ctx, reset)
+    await clear_cmd(reset, handler(ctx))
+    entered, release = hold_answers(monkeypatch, 2)
+    question = post(make_update, 10, "@testbot explain", sender=555)
+    tasks = [asyncio.create_task(handle_message(question, handler(ctx)))]
+    await asyncio.wait_for(entered[0].wait(), 5)  # Its answer, unsent.
+    failing_ingestion(monkeypatch, 11)
+    broken = topic_photo(11, 111, "bad", "@testbot look")
+    newer = asyncio.create_task(handle_photo(broken, handler(ctx)))
+    await until(lambda: turn_for(ctx, 10).superseded)  # Taken over.
+    release[0].set()
+    follow_up = post(make_update, 12, "@testbot and this too", sender=555)
+    if then == "its-senders-follow-up":
+        await asyncio.wait_for(entered[1].wait(), 5)  # The question's answer again, unsent.
+        tasks.append(asyncio.create_task(handle_message(follow_up, handler(ctx))))
+        await until(lambda: (turn := turn_for(ctx, 12)) is not None and bool(turn.replaced))  # It combined.
+    release[1].set()
+    with pytest.raises(RuntimeError, match="cannot ingest"):
+        await asyncio.wait_for(newer, 10)
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert broken.message.shown() == [] and 11 not in message_ids(ctx.chat_message_history)
+    if then == "nothing":
+        assert question.message.shown() == ["Answer"]
+    else:
+        assert (question.message.shown(), follow_up.message.shown()) == ([], ["Answer"])
+
+
+async def test_taking_over_a_message_that_never_saved_charges_no_restart(boot, make_update, topic_photo, monkeypatch):
+    """A message that never saved counts for nothing: taking it over charges no restart (rules 3, 5).
+
+    With one restart allowed, a question to the bot takes over another
+    member's photo while the photo is being stored, and the photo then fails
+    to save. The restart that takeover charged is given back: the questioner's
+    correction, sent while the question's answer is unsent, still takes it
+    over, and one answer covers both.
+    """
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 1
+    judge(monkeypatch, lambda message_id, history: False)
+    broken = topic_photo(10, 110, "bad", "FYI")
+    await bind_update(ctx, broken)
+    loading, failing = failing_ingestion(monkeypatch, 10, hold=True)
+    entered, finish = hold_first_answer(monkeypatch)
+    tasks = [asyncio.create_task(handle_photo(broken, handler(ctx)))]
+    await asyncio.wait_for(loading.wait(), 5)  # The photo, being stored.
+    question = post(make_update, 11, "@testbot question", sender=555)
+    tasks.append(asyncio.create_task(handle_message(question, handler(ctx))))
+    await until(lambda: turn_for(ctx, 10).superseded)  # Taken over.
+    failing.set()
+    await asyncio.wait_for(entered.wait(), 5)  # The question's answer, unsent.
+    assert message_ids(ctx.chat_message_history) == [11]  # The photo never saved.
+    correction = post(make_update, 12, "@testbot correction", sender=555)
+    tasks.append(asyncio.create_task(handle_message(correction, handler(ctx))))
+    await until(lambda: turn_for(ctx, 12) is not None)
+    assert turn_for(ctx, 11).superseded  # Taken over: within the allowance.
+    finish.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert (broken.message.shown(), question.message.shown(), correction.message.shown()) == ([], [], ["Answer"])
+
+
+async def test_a_late_album_item_turned_context_only_passes_no_answer_on(boot, make_update, topic_photo, monkeypatch):
+    """A late album item made context only, its album answered while it waited, owes nothing to what took it over (rule 6).
+
+    An album mentioning the bot is being answered; a settings control is
+    queued, then a late item of the album mentioning the bot and its sender's
+    plain "FYI", both waiting behind it. The album's answer goes out; the FYI
+    takes the late item over. Under the lock the late item finds its album
+    answered: context only. The FYI inherits no answer from it: it is
+    decided on its own, its batch holding nothing, and declined.
+    """
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.album_wait = 0
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 4
+    ctx.settings.admin_user_ids = [99]
+    decided = []
+
+    async def should_respond(update, context):
+        batch = sorted(identifier for item in debounce_module.batch_members(context) for identifier in item.message_ids)
+        decided.append((update.effective_message.message_id, batch))
+        return False
+
+    monkeypatch.setattr(agent_module, "should_respond", should_respond)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    original = topic_photo(10, 110, "a", "@testbot original", album="group")
+    await bind_update(ctx, original)
+    entered, release = hold_first_answer(monkeypatch)
+    await handle_photo(original, handler(ctx))
+    tasks = [asyncio.create_task(held.pop())]
+    await asyncio.wait_for(entered.wait(), 5)  # The album's answer, unsent.
+    control = post(make_update, 11, "/system Be brief")
+    tasks.append(asyncio.create_task(system_prompt_cmd(control, handler(ctx))))
+    await until(lambda: any(turn.changes_settings for turn in ctx.conversation_data["turns"]))
+    late = topic_photo(12, 112, "b", "@testbot another angle", album="group")
+    tasks.append(asyncio.create_task(handle_photo(late, handler(ctx))))
+    await until(lambda: (turn := turn_for(ctx, 12)) is not None and turn.deferred)
+    fyi = post(make_update, 13, "FYI", sender=late.message.from_user.id)
+    tasks.append(asyncio.create_task(handle_message(fyi, handler(ctx))))
+    await until(lambda: (turn := turn_for(ctx, 13)) is not None and turn.deferred)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert (original.message.shown(), late.message.shown(), fyi.message.shown()) == (["Answer"], [], [])
+    assert decided == [(13, [])]  # Its own decision, on itself alone.
+
+
+@pytest.mark.parametrize("then", ["its-next-item", "a-restart-and-its-next-item", "the-late-item-fails-too"])
+async def test_an_album_answered_through_its_late_item_keeps_its_group(boot, topic_photo, monkeypatch, then):
+    """An album whose first item failed to save keeps its group once a late item of it saved: one answer (rules 5, 6).
+
+    An album's only item fails to save; a late item of it mentioning the bot,
+    admitted meanwhile, takes its unsent answer over and saves. Its answer is
+    the album's: the album keeps its group and straggler window, so its next
+    item is context, after a restart too. Only when the late item fails as
+    well is nothing of the album saved: then the next item starts an album of
+    its own, as before.
+    """
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.album_wait = 0
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 4
+    judge(monkeypatch, lambda message_id, history: False)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    first = topic_photo(10, 110, "a", "FYI", album="group")
+    await bind_update(ctx, first)
+    loading, failing = failing_ingestion(monkeypatch, 10, hold=True)
+    if then == "the-late-item-fails-too":
+        load = agent_module._load_turn_media
+
+        async def both(settings, edits, media, **kwargs):
+            if media and media[0].message_id == 11:
+                raise RuntimeError("cannot ingest this attachment either")
+            return await load(settings, edits, media, **kwargs)
+
+        monkeypatch.setattr(agent_module, "_load_turn_media", both)
+    await handle_photo(first, handler(ctx))
+    flush = asyncio.create_task(held.pop())
+    await asyncio.wait_for(loading.wait(), 5)  # The album's item, being stored.
+    late = topic_photo(11, 111, "b", "@testbot question", album="group")
+    answering = asyncio.create_task(handle_photo(late, handler(ctx)))
+    await until(lambda: turn_for(ctx, 10).superseded)  # Its unsent answer, taken over.
+    failing.set()
+    await asyncio.wait_for(asyncio.gather(flush, answering, return_exceptions=True), 10)
+    kept = [group for _, group in ctx.bot_data.get("flushed_album_turns", {})]
+    if then == "the-late-item-fails-too":
+        assert message_ids(ctx.chat_message_history) == [] and late.message.shown() == []
+        assert kept == []  # Nothing of it saved: forgotten.
+    else:
+        assert message_ids(ctx.chat_message_history) == [11] and late.message.shown() == ["Answer"]
+        assert kept == ["group"] and ctx.conversation_data["album_expiries"]["group"]["answered"] is True
+    if then == "a-restart-and-its-next-item":
+        ctx = await boot(*(["Again"] * 10))
+        ctx.settings.album_wait = 0
+        ctx.settings.agent_tools_enabled = False
+        held = []
+        ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    third = topic_photo(12, 112, "c", "@testbot another angle", album="group")
+    fourth = topic_photo(13, 113, "d", "and this", album="group")
+    await bind_update(ctx, third)
+    for item in (third, fourth):
+        await handle_photo(item, handler(ctx))
+    for pending in held:
+        await asyncio.wait_for(pending, 10)
+
+    if then == "the-late-item-fails-too":
+        # Nothing of the album saved: the next items are an album of their own, one message.
+        assert third.message.shown() + fourth.message.shown() == ["Answer"]
+        assert message_ids(ctx.chat_message_history)[-1:] == [12] and 13 not in message_ids(ctx.chat_message_history)
+    else:
+        assert third.message.shown() + fourth.message.shown() == []  # Context: the album was answered.
+
+
+@pytest.mark.parametrize("kind", ["document", "audio", "gif-file"])
+async def test_a_caption_edit_of_a_late_album_file_replaces_no_media(
+    boot, make_update, make_document, make_voice, topic_photo, monkeypatch, kind
+):
+    """A caption-only edit of a late album item that is a file keeps its records and reports no replacement (rules 5, 6).
+
+    An album is decided against; a late item of it arrives, stored on its
+    own: a file, an audio file or a GIF sent as a file. Only a video holds a
+    picture slot; a file does not get one when its caption is edited, so the
+    edit records the new caption and replaces nothing.
+    """
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.album_wait = 0
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.default_model_vision = False
+    judge(monkeypatch, lambda message_id, history: False)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    album = topic_photo(10, 110, "a", "FYI", album="group")
+    await bind_update(ctx, album)
+    await handle_photo(album, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+
+    def item(caption):
+        if kind == "document":
+            media = {"document": make_document(file_unique_id="notes", file_name="notes.txt")}
+        elif kind == "audio":
+            media = {
+                "audio": make_voice(kind="audio", file_unique_id="song", mime_type="audio/mpeg", file_name="s.mp3")
+            }
+        else:
+            media = {"document": make_document(file_unique_id="moving", file_name="x.gif", mime_type="image/gif")}
+        update = post(make_update, 11, None, caption=caption, **media)
+        update.message.media_group_id = "group"
+        return update
+
+    handle = handle_audio if kind == "audio" else handle_document
+    await handle(item("original"), handler(ctx))
+    stored = next(
+        entry for entry in ctx.chat_message_history if entry.additional_kwargs["telegram"]["message_id"] == 11
+    )
+    edit = item("corrected")
+    edit.update_id = 130
+    edit.edited_message, edit.message = edit.message, None
+    edit.edited_message.edit_date = datetime.now(UTC) + timedelta(seconds=5)
+    await handle_edited_message(edit, handler(ctx))
+
+    entry = next(
+        entry
+        for entry in ctx.chat_message_history
+        if entry.name != "telegram_event" and entry.additional_kwargs["telegram"]["message_id"] == 11
+    )
+    (event,) = [entry for entry in ctx.chat_message_history if entry.name == "telegram_event"]
+    assert entry.content.endswith("corrected")
+    for key in ("images", "documents", "audio"):
+        assert entry.additional_kwargs.get(key) == stored.additional_kwargs.get(key), key
+    assert "_replaced" not in event.content
+
+
+@pytest.mark.parametrize("command", ["/help", "/start"])
+async def test_an_onboarding_reply_waits_behind_a_clear_sent_before_it(boot, make_update, monkeypatch, command):
+    """/help and /start answer in their place in line: after a /clear sent before them (rule 1, arrival order)."""
+    from sector_ai.__main__ import help_cmd, start_cmd
+
+    ctx = await boot("Answer")
+    reset = post(make_update, 10, "/clear")
+    report = post(make_update, 11, command)
+    await bind_update(ctx, reset)
+    order = []
+
+    def record(message, label):
+        reply = message.reply_text
+
+        async def send(*args, **kwargs):
+            order.append(label)
+            return await reply(*args, **kwargs)
+
+        message.reply_text = send
+
+    record(reset.message, "clear")
+    record(report.message, command)
+    reporting = start_cmd if command == "/start" else help_cmd
+    async with ctx.conversation_lock:  # The topic is busy: the /clear queues.
+        clearing = asyncio.create_task(clear_cmd(reset, handler(ctx)))
+        await until(lambda: ctx.conversation_data.get("pending_history_resets"))
+        replying = asyncio.create_task(reporting(report, handler(ctx)))
+        await asyncio.sleep(0)
+    await asyncio.wait_for(asyncio.gather(clearing, replying), 10)
+
+    assert order == ["clear", command]
 
 
 @pytest.mark.parametrize("command", ["/chat", "/html"])

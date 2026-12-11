@@ -26,8 +26,8 @@ from .debounce import (
     count_edit,
     leave,
     mark_stored,
-    register,
     register_place,
+    restart_of,
     retry_released,
     saved_turns_for_message,
     supersede,
@@ -208,9 +208,11 @@ async def _edited_images(message, settings, images, album_ids):
     # any rendition of the edited photo identifies the same picture.
     renditions = {getattr(size, "file_unique_id", None) for size in message_photos(message) or ()} if photos else set()
     if fresh is None:
-        # Only albums need a slot when an edit removes the image (a late
-        # item of one, stored on its own, too).
-        updated = [{"type": "non_image"}] if album_ids or album_group(message) else []
+        # Only albums need a slot when an edit removes the image; a late item
+        # of one, stored on its own, only if it holds one (a video: a file or
+        # an audio file is no picture, ``SectorContext.make_user_message``).
+        holds_slot = album_group(message) and not (document_record(message) or audio_record(message))
+        updated = [{"type": "non_image"}] if album_ids or holds_slot else []
     elif (
         old
         and fresh.get("type") == old.get("type")
@@ -481,39 +483,9 @@ async def _edit_in_place(update, context, version, place):
     supersede([turn])
     # Registered in this edit's place (its sequence, right after it), so it
     # keeps the edit's place in arrival order however long the edit waited.
-    replacement = register(update, context, restarts=restarts + 1, edited=True, place=place)
-    if replacement is not None:
-        replacement.engaged, replacement.owns_engagement = turn.engaged, turn.owns_engagement
-        # It answers the restarted turn's message, whoever edited which message
-        # of the batch: a follow-up from that sender may take it over.
-        replacement.sender_id = turn.sender_id
-        # The restarted turn stored its message, so its reply target is settled.
-        replacement.reply_target, replacement.reply_target_owner = turn.reply_target, replacement
-        # It answers everything the restarted turn did (never an album member
-        # /clear retired: ingestion dropped those): an edit of another member
-        # must update or restart it, not wait as a correction. Through the
-        # restarted turn, its answer also covers what that turn took over,
-        # where the edited message may be (rule 5).
-        replacement.message_ids |= turn.message_ids
-        replacement.replaced = [turn]
-        # What the restarted turn saved and decided; the edit below updates it.
-        # A turn still waiting to save its own message passes it on when it
-        # does (agent._run_turn reads it from the restarted turn).
-        replacement.filed_update, replacement.saved_epoch = turn.filed_update, turn.saved_epoch
-        replacement.addressed_ids = set(turn.addressed_ids)
-        replacement.decided_epoch, replacement.decided_on = turn.decided_epoch, turn.decided_on
-        replacement.decided_ids, replacement.decided_edits = turn.decided_ids, turn.decided_edits
-        replacement.edit_counts = dict(turn.edit_counts)
-        if turn.album_group is not None:
-            # An album's answer (its own turn's, or a late item's): the
-            # restart's answer is that album's, and marks the same album. Under
-            # the lock it still checks whether another answer covered the album
-            # meanwhile, so the album keeps one answer, the edit counting as
-            # edited (``debounce.album_answered_meanwhile``). The album's own
-            # turn is the one it restarted.
-            replacement.late_album_item = turn.late_album_item
-            replacement.album_group, replacement.album_window = turn.album_group, turn.album_window
-            replacement.album_turn = turn.album_turn or (None if turn.late_album_item else turn)
+    # It answers what the restarted turn answered, from what it saved and
+    # decided; the edit below updates that (``debounce.restart_of``).
+    replacement = restart_of(update, context, turn, restarts=restarts + 1, place=place)
     logger.info("Edit of message %s restarted its unanswered turn", message_id)
     try:
         applied = await _apply_bound_edit(update, context, version, place, replacement=replacement)

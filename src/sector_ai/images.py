@@ -731,6 +731,38 @@ def window_answered(window) -> bool:
     return bool(window.get("answered")) if isinstance(window, dict) else True
 
 
+def album_epoch(album) -> int | None:
+    """The clear_epoch a flushed album's items are in history from: its own turn's, else a late item's.
+
+    An album whose own turn saved nothing (its ingestion failed) is in
+    history through a late item of it that saved (``Turn.late_saved_epoch``).
+    None while nothing of it saved.
+    """
+    return album.saved_epoch if album.saved_epoch is not None else album.late_saved_epoch
+
+
+def _forget_unsaved_album(context, key, album) -> None:
+    """Forget a flushed album none of whose items saved: a later item of its group starts an album of its own.
+
+    Nothing of it is in history (a /clear retired it, or its ingestion failed
+    or was cancelled), so it counts for nothing. Decided once its own turn
+    and every late item admitted to it are done: while one may still save,
+    the album keeps its group, and one that saves keeps it for good, with its
+    straggler window (``remember_ingested_album``), so later items are
+    context once its answer started. Only its own entries: a newer album of
+    the same group may have claimed the key meanwhile.
+    """
+    from . import debounce
+
+    album_turns = context.bot_data.get("flushed_album_turns", {})
+    if album_turns.get(key) is not album or album_epoch(album) is not None:
+        return
+    if any(item.album_turn is album and not item.done for item in context.conversation_data.get(debounce.TURNS, [])):
+        return
+    context.bot_data.get("flushed_albums", {}).pop(key, None)
+    album_turns.pop(key, None)
+
+
 async def handle_photo(update, context) -> None:
     """Route photos into the agent, collecting an album into a single turn."""
     from .agent import run_agent
@@ -845,11 +877,12 @@ async def handle_album_item(update, context) -> None:
     window = expiries.get(group)
     answered = key in flushed or window is not None
     if album_turn is not None and (
-        album_turn.saved_epoch not in (None, epoch) or debounce.retired(album_turn, context)
+        album_epoch(album_turn) not in (None, epoch) or debounce.retired(album_turn, context)
     ):
-        # A reset ran since the album was saved, or retired all of it while it
-        # was being stored: it is before the line, and this photo is new
-        # conversation. It starts an album of its own, which later photos join.
+        # A reset ran since the album was saved (by its own turn, or a late item
+        # of it), or retired all of it while it was being stored: it is before
+        # the line, and this photo is new conversation. It starts an album of
+        # its own, which later photos join.
         answered = False
     elif answered and debounce.queued_clear_after(context, album_turn.sequence if album_turn else 0):
         # A /clear queued after the album will forget it: the photo is already
@@ -886,7 +919,13 @@ async def handle_album_item(update, context) -> None:
         # its check and its answer's mark go through it, whatever a prune does.
         late.album_group, late.album_turn, late.late_album_item = group, album_turn, True
         late.album_window = window if album_turn is None else None
-        await run_agent(update, context, photos=[message], debounce=True, topic_bound=True, turn=late)
+        try:
+            await run_agent(update, context, photos=[message], debounce=True, topic_bound=True, turn=late)
+        finally:
+            if album_turn is not None and album_turn.done:
+                # The album's own turn saved nothing, and neither did this
+                # (nor any other late item of it): it counts for nothing.
+                _forget_unsaved_album(context, key, album_turn)
         return
     if answered:
         # The album's answer started (it committed); a late photo is context,
@@ -899,7 +938,8 @@ async def handle_album_item(update, context) -> None:
         # it new conversation.
         def still_context(current):
             if album_turn is not None:
-                return album_turn.saved_epoch == current
+                # Saved in this epoch, by its own turn or a late item of it.
+                return album_epoch(album_turn) == current
             # Known only by its window (after a restart): the window it was
             # admitted with, whatever a prune did since, still saying a
             # committed answer covered the album, and no reset cleared since
@@ -980,13 +1020,10 @@ async def handle_album_item(update, context) -> None:
                 if turn is not None:
                     debounce.leave(context, turn)
             turn.collecting = False
-            if turn.saved_epoch is None and album_turns.get(key) is turn:
-                # Nothing of it was saved (a /clear retired it, or it was
-                # cancelled): it counts for nothing, and a later photo of it
-                # starts its own album. Only its own entries: a newer album of
-                # the same group may have claimed the key meanwhile.
-                flushed.pop(key, None)
-                album_turns.pop(key, None)
+            # Nothing of it saved (a /clear retired it, or it failed or was
+            # cancelled)? Then a later photo of it starts its own album, unless
+            # a late item admitted to it may still save it.
+            _forget_unsaved_album(context, key, turn)
 
     await _take_over_while_collecting(context, turn)
     create = getattr(context.application, "create_task", None)
