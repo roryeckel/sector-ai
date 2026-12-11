@@ -5695,50 +5695,73 @@ def failing_ingestion(monkeypatch, message_id, *, hold=False):
     return loading, release
 
 
-@pytest.mark.parametrize("then", ["nothing", "its-senders-follow-up"])
-async def test_what_a_message_that_never_saved_took_over_is_answered_as_if_it_never_came(
+@pytest.mark.parametrize("then", ["its-error-is-the-only-reply", "a-clear-arrives-while-it-downloads"])
+async def test_a_message_that_fails_to_save_leaves_what_it_took_over_cancelled(
     boot, make_update, topic_photo, monkeypatch, then
 ):
-    """A message that never saved counts for nothing: what it took over is answered as if it never came (rules 5, 7).
+    """The documented limit: a message that fails to save after it took over unsent answers leaves them cancelled (rule 5).
 
-    After a /clear, a question to the bot is being answered when another
-    member's photo mentioning the bot arrives: it takes the question's unsent
-    answer over, then fails to save (its failure is reported as usual). The
-    question is answered all the same, with the restart allowance it had:
-    with one restart allowed, its sender's follow-up still takes that answer
-    over, and one answer covers both.
+    A question to the bot is being answered, and another member's question
+    waits, when a photo mentioning the bot arrives: it takes both over, then
+    its download fails. The error reply is the only reply: neither question
+    is answered. Nothing is left waiting: an edit of a cancelled question
+    then restarts nothing, and the questioner's next message is answered. A
+    /clear arriving during the failing download cancels the photo's answer
+    too: then not even the error is sent (rule 1).
     """
+    from sector_ai.__main__ import error_handler
+
     ctx = await boot(*(["Answer"] * 10))
     ctx.settings.agent_tools_enabled = False
-    ctx.settings.debounce_max_restarts = 1
+    ctx.settings.debounce_max_restarts = 4
     judge(monkeypatch, lambda message_id, history: False)
-    reset = post(make_update, 8, "/clear")
-    await bind_update(ctx, reset)
-    await clear_cmd(reset, handler(ctx))
-    entered, release = hold_answers(monkeypatch, 2)
-    question = post(make_update, 10, "@testbot explain", sender=555)
-    tasks = [asyncio.create_task(handle_message(question, handler(ctx)))]
-    await asyncio.wait_for(entered[0].wait(), 5)  # Its answer, unsent.
-    failing_ingestion(monkeypatch, 11)
-    broken = topic_photo(11, 111, "bad", "@testbot look")
-    newer = asyncio.create_task(handle_photo(broken, handler(ctx)))
-    await until(lambda: turn_for(ctx, 10).superseded)  # Taken over.
-    release[0].set()
-    follow_up = post(make_update, 12, "@testbot and this too", sender=555)
-    if then == "its-senders-follow-up":
-        await asyncio.wait_for(entered[1].wait(), 5)  # The question's answer again, unsent.
-        tasks.append(asyncio.create_task(handle_message(follow_up, handler(ctx))))
-        await until(lambda: (turn := turn_for(ctx, 12)) is not None and bool(turn.replaced))  # It combined.
-    release[1].set()
-    with pytest.raises(RuntimeError, match="cannot ingest"):
-        await asyncio.wait_for(newer, 10)
+    first = post(make_update, 10, "@testbot explain", sender=555)
+    second = post(make_update, 11, "question two", sender=556)
+    broken = topic_photo(12, 112, "bad", "@testbot look")
+    order = []
+    for message, name in ((first.message, "first"), (second.message, "second"), (broken.message, "photo")):
+        observed(order, message, name)
+    await bind_update(ctx, first)
+    entered, finish = hold_first_answer(monkeypatch)
+    tasks = [asyncio.create_task(handle_message(first, handler(ctx)))]
+    await asyncio.wait_for(entered.wait(), 5)  # Its answer, unsent.
+    tasks.append(asyncio.create_task(handle_message(second, handler(ctx))))
+    await until(lambda: turn_for(ctx, 11) is not None)  # Waiting behind it.
+    loading, failing = failing_ingestion(monkeypatch, 12, hold=True)
+
+    async def dispatched():  # As the application runs a handler: an error it raises is replied to.
+        try:
+            await handle_photo(broken, handler(ctx))
+        except RuntimeError as error:
+            context = handler(ctx)
+            context.error = error
+            await error_handler(broken, context)
+
+    tasks.append(asyncio.create_task(dispatched()))
+    await until(lambda: turn_for(ctx, 10).superseded and turn_for(ctx, 11).superseded)  # Both taken over.
+    finish.set()
+    await asyncio.wait_for(loading.wait(), 5)  # The photo, downloading.
+    if then == "a-clear-arrives-while-it-downloads":
+        reset = post(make_update, 13, "/clear")
+        observed(order, reset.message, "clear")
+        tasks.append(asyncio.create_task(clear_cmd(reset, handler(ctx))))
+        await until(lambda: turn_for(ctx, 12).superseded)  # The /clear cancelled its answer.
+    failing.set()
     await asyncio.wait_for(asyncio.gather(*tasks), 10)
 
-    assert broken.message.shown() == [] and 11 not in message_ids(ctx.chat_message_history)
-    if then == "nothing":
-        assert question.message.shown() == ["Answer"]
-    else:
-        assert (question.message.shown(), follow_up.message.shown()) == ([], ["Answer"])
+    assert ctx.conversation_data.get("turns", []) == []  # Nothing left waiting.
+    if then == "a-clear-arrives-while-it-downloads":
+        assert order == ["clear"]  # No error reply after the /clear.
+        return
+    assert order == ["photo"]  # The error reply, and nothing else.
+    assert len(broken.message.shown()) == 1 and message_ids(ctx.chat_message_history) == [10, 11]
+    await handle_edited_message(edit_of(make_update, 11, 140, "question two, corrected"), handler(ctx))
+    assert restarts_of(ctx) == [] and order == ["photo"]  # The edit restarts nothing.
+    follow_up = post(make_update, 14, "@testbot and this too", sender=555)
+    observed(order, follow_up.message, "follow-up")
+    await asyncio.wait_for(handle_message(follow_up, handler(ctx)), 10)
+
+    assert order == ["photo", "follow-up"] and follow_up.message.shown() == ["Answer"]
 
 
 async def test_taking_over_a_message_that_never_saved_charges_no_restart(boot, make_update, topic_photo, monkeypatch):

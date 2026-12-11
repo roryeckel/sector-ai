@@ -232,62 +232,26 @@ async def run_agent(
             # now that the control applied.
             while combines and await debounce_turns.take_over_put_off(context, turn):
                 await debounce_turns.wait_for_earlier(context, turn)
-        try:
-            await _run_turn(
-                update,
-                context,
-                turn,
-                command=command,
-                prompt=prompt,
-                force=force,
-                ingest=ingest,
-                system_prompt=system_prompt,
-                save_ai_message=save_ai_message,
-                photos=photos,
-                album_updates=album_updates,
-                animations=animations,
-                audios=audios,
-                documents=documents,
-                stickers=stickers,
-                engage=engage,
-                interaction=interaction,
-                context_only_if=context_only_if,
-            )
-        except Exception as error:
-            if turn is not None and not isinstance(error, StoreStopped):
-                await _answer_what_it_took_over(context, turn)
-            raise
-
-
-async def _answer_what_it_took_over(context, turn) -> None:
-    """A message that never saved its own counts for nothing: what it took over is answered as if it never came (rules 5, 7).
-
-    Its takeover cancelled their unsent answers. Each gets a restart in its
-    place (``debounce.restore_taken_over``), run here, once its own turn has
-    left the lock; its error is reported after, as for any failed message.
-    """
-    restored = debounce_turns.restore_taken_over(context, turn)
-    if not restored:
-        return
-    # It never stores: nothing waits for it, and nothing takes it over.
-    debounce_turns.leave(context, turn)
-    for replacement, root in restored:
-        try:
-            await run_agent(
-                root.filed_update,
-                context,
-                ingest=False,
-                debounce=True,
-                engage=root.engaged,
-                edited=True,
-                restarts=replacement.restarts,
-                turn=replacement,
-                topic_bound=True,
-            )
-        except Exception as failure:
-            if isinstance(failure, StoreStopped):
-                raise
-            logger.error("Could not answer message(s) %s again: %s", sorted(root.message_ids), failure)
+        await _run_turn(
+            update,
+            context,
+            turn,
+            command=command,
+            prompt=prompt,
+            force=force,
+            ingest=ingest,
+            system_prompt=system_prompt,
+            save_ai_message=save_ai_message,
+            photos=photos,
+            album_updates=album_updates,
+            animations=animations,
+            audios=audios,
+            documents=documents,
+            stickers=stickers,
+            engage=engage,
+            interaction=interaction,
+            context_only_if=context_only_if,
+        )
 
 
 @contextlib.asynccontextmanager

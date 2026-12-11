@@ -458,6 +458,12 @@ while they have not been saved yet; once a taken-over message has been saved
 into the combined batch (or its answer was cancelled), the combining stands
 and one combined answer covers it.
 
+Documented limit (approved after review round 19): when a message fails to
+save (for example, a file download error) after it took over earlier unsent
+answers, those answers stay cancelled: the error reply is the only reply. (A
+`/clear` arriving during the failing download cancels the failed message's
+answer too, so then not even the error is sent, rule 1.)
+
 Documented limits (clarification): handlers are cancelled only when the bot is
 stopping; a message cancelled mid-way (e.g. during a photo download) promises no
 reply across the stop, and after a restart Telegram's redelivery is judged
@@ -721,11 +727,10 @@ preview write queued by a turn that was just superseded is refused before it
 reaches Telegram.
 
 A message that fails to save (its attachment cannot be loaded, say) counts
-for nothing (rule 5). If it had taken unanswered messages over, their
-answers, cancelled by that takeover, are given as if it never came: each is
-answered again in the failed message's place, as it stood (judged again if
-it had not been decided, answered if it was owed an answer), and with the
-restart allowance it had. The failure itself is reported as usual.
+for nothing in the restart cap (rule 5), and its failure is reported at
+once, as usual. What it had taken over stays cancelled (the documented limit
+above); a message taken over that then fails to save is answered by what
+took it over, with the rest of its batch.
 
 `SECTOR_AI_DEBOUNCE_MAX_RESTARTS` (default 3) caps how many times one chain of
 turns can restart, so a busy chat cannot postpone an answer forever. A turn a
@@ -1751,15 +1756,12 @@ Invariants:
   (`_never_saved`: its ingestion failed, or it was a duplicate) counts for
   nothing in the restart cap, like a retired one (`_counts_for_nothing`, in
   `restarts_through` and `chain_restarts`), so taking it over charges no
-  restart. If it was the root of a takeover, its handler answers what it took
-  over as if it never came, once its own turn left the lock
-  (`agent._answer_what_it_took_over`, `debounce.restore_taken_over`): every
-  turn it took over had stored its message before it could save its own, so
-  their handlers are done; each that counts (through any that do not,
-  `_standing`) gets a restart in the failed message's place and with its
-  ticket (`restart_of`, as for an edit, with the restart allowance it had,
-  `chain_restarts`), which answers it from what it saved and decided; then the
-  failure is raised, and reported, as usual. The takeover is settled once, under the lock, after the new turn
+  restart. If it was the root of a takeover, its failure is raised where it
+  happens (`_run_turn`, around `ingest_message`; not when a `/clear` or a
+  newer message superseded it meanwhile, which then answers instead, or
+  nothing); the turns it took over stored their messages before it could
+  save its own, and their cancelled answers are not given again (the
+  documented limit under [Debouncing](#debouncing)). The takeover is settled once, under the lock, after the new turn
   has saved its own input: `settle_takeover`, called in `_run_turn` right
   after `ingest_message`; an edit restart whose answer was passed along to it
   is settled the same way, under the lock, before it runs. `take_over`
@@ -2180,11 +2182,13 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     `test_a_decision_stands_only_for_the_version_it_judged`,
     `test_edit_of_a_saved_superseded_message_counts_in_its_edited_form`,
     `test_album_edited_before_it_is_stored_is_judged_as_edited`,
-    `test_album_retried_after_a_cancelled_download_is_answered`; a message
-    that never saved, what it took over answered as if it never came, with
-    its restart allowance,
-    `test_what_a_message_that_never_saved_took_over_is_answered_as_if_it_never_came`,
-    and taking it over charging no restart,
+    `test_album_retried_after_a_cancelled_download_is_answered`; the
+    documented limit of a message that fails to save after it took unsent
+    answers over (they stay cancelled, its error the only reply, nothing left
+    waiting; a `/clear` during the failing download silencing the error, a
+    guard of the behaviour before),
+    `test_a_message_that_fails_to_save_leaves_what_it_took_over_cancelled`,
+    and taking a message that never saved over charging no restart,
     `test_taking_over_a_message_that_never_saved_charges_no_restart`.
   - Rule 6 (an album is one message with all its captions, never a command):
     `test_album_is_addressed_by_any_of_its_captions`,

@@ -964,11 +964,9 @@ def register(update, context, *, photos=None, restarts: int = 0, edited: bool = 
 
 
 def restart_of(update, context, turn: Turn, *, restarts: int, place=None) -> Turn | None:
-    """Register a restart of ``turn`` in ``place``: a turn that answers what ``turn`` answered, from what it saved.
+    """Register an edit restart of ``turn`` in the edit's ``place``: a turn that answers what ``turn`` answered.
 
-    An edit's (``chat_events.handle_edited_message``, in the edit's place),
-    or, when a message that had taken ``turn`` over never saved its own, that
-    message's (``restore_taken_over``, in its place). It stores nothing: it
+    Used by ``chat_events.handle_edited_message``. It stores nothing: it
     takes what ``turn`` saved and decided, as it stands now, and answers it.
     """
     replacement = register(update, context, restarts=restarts, edited=True, place=place)
@@ -1007,51 +1005,6 @@ def restart_of(update, context, turn: Turn, *, restarts: int, place=None) -> Tur
         replacement.album_group, replacement.album_window = turn.album_group, turn.album_window
         replacement.album_turn = turn.album_turn or (None if turn.late_album_item else turn)
     return replacement
-
-
-def _standing(items, epoch: int):
-    """The turns among ``items`` that count (saved, and no reset retired them); through those that do not, what they took over."""
-    for item in items:
-        if not _counts_for_nothing(item, epoch):
-            yield item
-        elif item.ingests:
-            yield from _standing(item.replaced, epoch)
-
-
-def restore_taken_over(context, turn: Turn) -> list[tuple[Turn, Turn]]:
-    """Restarts answering what ``turn`` took over, once its message failed to save: as if it never came (rules 5, 7).
-
-    Its takeover cancelled their unsent answers, and every turn before it had
-    stored its message before it could save its own, so their handlers are
-    done. A message that never saved counts for nothing: each turn it took
-    over that counts gets a restart in its place (``restart_of``), which
-    answers that turn as it would have been answered, with the restart
-    allowance that turn had (its own chain, not this message's). Not for a
-    turn itself taken over (what took it over answers its batch), a committed
-    one, or one that saved its message. Returns each restart with the turn it
-    restarts; ``turn`` then holds nothing.
-    """
-    if not turn.ingests or turn.command or turn.superseded or turn.committed or turn.saved_epoch is not None:
-        return []
-    epoch = context.conversation_data.get("clear_epoch", 0)
-    roots = [root for root in _standing(turn.replaced, epoch) if root.filed_update is not None]
-    turn.replaced = []
-    restored = []
-    # Each is inserted right after the message's place: the last first, so
-    # they keep their order.
-    for root in reversed(roots):
-        replacement = restart_of(root.filed_update, context, root, restarts=chain_restarts(root, epoch), place=turn)
-        if replacement is not None:
-            # Its place in line, at the reset barrier too, is the message's.
-            replacement.ticket = turn.ticket
-            restored.insert(0, (replacement, root))
-    if restored:
-        logger.info(
-            "Message(s) %s never saved: what they took over is answered as if they never came, %s",
-            sorted(turn.message_ids),
-            [sorted(root.message_ids) for _, root in restored],
-        )
-    return restored
 
 
 def _covers(holder: Turn, item: Turn) -> bool:
