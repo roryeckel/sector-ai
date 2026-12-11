@@ -1,17 +1,19 @@
-"""Restart a turn that has not said anything yet when a newer relevant message arrives.
+"""Restart a turn that has not said anything yet when a newer message combines with it.
 
 A turn is *committed* from the moment it starts its first Telegram write or
-tool execution. Until then it has no visible effect, so a newer relevant
-message (or an edit of the message it answers) can cancel it and answer
-everything at once. A committed turn is never cancelled: newer messages queue
-behind it as usual.
+tool execution. Until then it has no visible effect, so a newer message that
+combines with it (it mentions or replies to the bot, or comes from the same
+sender: ``_combines``, never the model) or an edit of the message it answers
+can cancel it and answer everything at once. A committed turn is never
+cancelled: newer messages queue behind it as usual. Whether a message is
+worth answering is decided only under the conversation lock.
 
 Turns are tracked per conversation in ``conversation_data["turns"]`` in arrival
-order. A turn waiting for the conversation lock is tracked too, so a burst of
-messages collapses into one answer to the newest of them. A turn only ever
-supersedes turns that arrived before it, and it waits until every earlier turn
-has stored its message before it takes the lock, so history keeps arrival
-order and an answer always reads what it supersedes.
+order. A turn waiting for the conversation lock is tracked too, so one
+person's burst of messages collapses into one answer to the newest of them
+(and a mention of the bot collapses everything waiting before it). A turn only ever supersedes turns that arrived before it, and it waits
+until every earlier turn has stored its message before it takes the lock, so
+history keeps arrival order and an answer always reads what it supersedes.
 """
 
 import asyncio
@@ -34,28 +36,6 @@ SEQUENCE = "turn_sequence"
 #: /characterize that may not): for each, the message IDs pending at its
 #: arrival and the last arrival number before it. Both are before its line.
 CLEAR_LINES = "pending_clear_lines"
-#: A topic's settings version (in memory): bumped whenever a settings control
-#: (/autoreply, /system, ...) changes what a relevance decision reads.
-SETTINGS_VERSION = "settings_version"
-#: What a relevance decision reads besides the history: those settings. A
-#: control that may change them is a settings control
-#: (``history.settings_control``): no message takes over across it before it
-#: applied (``Turn.changes_settings``).
-DECISION_SETTINGS = ("autoreply_mode", "system_prompt")
-
-
-def settings_version(context) -> int:
-    return context.conversation_data.get(SETTINGS_VERSION, 0)
-
-
-def topic_settings(context) -> tuple:
-    """The topic's settings a decision reads, to tell whether a control changed them."""
-    return tuple(context.conversation_data.get(key) for key in DECISION_SETTINGS)
-
-
-def settings_changed(context) -> None:
-    """A settings control changed what decisions read: every decision made before now is stale."""
-    context.conversation_data[SETTINGS_VERSION] = settings_version(context) + 1
 
 
 def arrival_number(update, context) -> int:
@@ -106,34 +86,27 @@ class Turn:
     #: Its saved messages, as last edited, that mention or reply to the bot
     #: (any caption of an album). Never recorded for context-only turns.
     addressed_ids: set[int] = field(default_factory=set, repr=False)
-    #: A relevance decision (``should_respond``), its takeover's or its own
-    #: under the lock: the clear_epoch of the history it read (-1 if it read
-    #: both sides of a /clear), the message it judged (an album's
-    #: caption-bearing item), every item it judged, and how many edits they
-    #: had then. Once one of them is edited or retired by a reset it no longer
-    #: counts. Engagement passed along is not a decision.
+    #: Its relevance decision (``should_respond``), made under the lock: the
+    #: clear_epoch of the history it read, the message it judged (an album's
+    #: caption-bearing item), every item it judged (and every message of what
+    #: it took over: the combined input), and how many edits they had then.
+    #: Once one of them is edited or retired by a reset it no longer counts.
+    #: Engagement passed along is not a decision.
     decided_epoch: int | None = None
     decided_on: int | None = None
     decided_ids: frozenset = frozenset()
     decided_edits: int = 0
-    #: The topic's settings version that decision read (``SETTINGS_VERSION``).
-    decided_settings: int | None = None
-    #: A takeover decision made outside the lock that declined: the clear_epoch
-    #: of the history it read, the settings version, what it judged and how
-    #: many edits that had. If any of that changes while something before it
-    #: is still unanswered, it is decided again (``reconsider_declined``).
-    declined: tuple | None = field(default=None, repr=False)
-    #: Its takeover was put off, undecided: a settings control after something
-    #: it would take over, and before it, had not applied yet
-    #: (``across_pending_settings``). It is decided once that control applied
-    #: (``reconsider_declined``), on what is then still unanswered.
+    #: Its takeover was put off: a settings control after something it would
+    #: take over, and before it, had not applied yet
+    #: (``across_pending_settings``). It is tried once that control applied
+    #: (``take_over_put_off``), on what is then still unanswered.
     deferred: bool = False
     #: A settings control's place (``history.settings_control``): it may change
-    #: what a relevance decision reads (``DECISION_SETTINGS``).
+    #: the autoreply mode a takeover reads, or what a decision reads.
     changes_settings: bool = False
-    #: Decides its takeover again, on its message as edited now, with the
-    #: given context (``agent.run_agent`` sets it for a turn that may combine).
-    reconsider: Callable[[object], Awaitable[None]] | None = field(default=None, repr=False)
+    #: Tries its takeover again, on its message as edited now, with the given
+    #: context (``agent.run_agent`` sets it for a turn that may combine).
+    retake: Callable[[object], Awaitable[None]] | None = field(default=None, repr=False)
     #: Changed edits of each of its messages (and of messages in what it took
     #: over), by message ID, before they were saved or after, until answered.
     edit_counts: dict = field(default_factory=dict, repr=False)
@@ -265,6 +238,16 @@ def edits_of(turn: "Turn", identifiers) -> int:
     return sum(turn.edit_counts.get(identifier, 0) for identifier in identifiers)
 
 
+def batch_edits(turn: "Turn", identifiers) -> int:
+    """How many edits ``identifiers`` had, each counted by whichever turn of ``turn``'s batch holds it.
+
+    An edit of a message a turn took over is counted on the turn that saved
+    it (``saved_turns_for_message``), not on the one that took it over.
+    """
+    holders = (turn, *_lineage(turn))
+    return sum(max(item.edit_counts.get(identifier, 0) for item in holders) for identifier in identifiers)
+
+
 def count_edit(turn: "Turn", message_id: int) -> None:
     turn.edit_counts[message_id] = turn.edit_counts.get(message_id, 0) + 1
 
@@ -275,50 +258,28 @@ def adopt_saved(turn: "Turn", restarted: "Turn") -> None:
     turn.addressed_ids = set(restarted.addressed_ids)
     turn.decided_epoch, turn.decided_on = restarted.decided_epoch, restarted.decided_on
     turn.decided_ids, turn.decided_edits = restarted.decided_ids, restarted.decided_edits
-    turn.decided_settings = restarted.decided_settings
     turn.edit_counts = dict(restarted.edit_counts)
 
 
-def record_decision(turn: "Turn", message, epoch: int, counts: dict | None = None, settings: int | None = None) -> None:
-    """A relevance decision judged ``message`` on the history of ``epoch`` (-1: both sides of a /clear).
+def record_decision(turn: "Turn", message, epoch: int) -> None:
+    """A relevance decision, under the lock, judged ``message`` (as edited now) on the history of ``epoch``.
 
-    ``counts`` are the turn's edit counts, and ``settings`` the topic's
-    settings version, when the decision started: an edit, or a settings
-    control, that ran while it did already makes it stale.
+    A turn that took others over judged their messages too (the combined
+    input, all in that history): an edit of any of them makes it stale.
     """
     turn.decided_epoch = epoch
     turn.decided_on = getattr(message, "message_id", None)
-    turn.decided_ids = judged_ids(message)
-    counts = turn.edit_counts if counts is None else counts
-    turn.decided_edits = sum(counts.get(identifier, 0) for identifier in turn.decided_ids)
-    turn.decided_settings = settings
-
-
-def declined_is_stale(context, turn: "Turn") -> bool:
-    """Whether a takeover this turn declined outside the lock must be decided again.
-
-    It is, if the conversation it read was cleared since, a settings control
-    changed what it read, or what it judged was edited since (a negative
-    decision on a withdrawn or added mention is as stale as a positive one),
-    while there is still something unanswered before it to take over.
-    """
-    if turn.declined is None or turn.superseded:
-        return False
-    epoch, settings, identifiers, edits = turn.declined
-    changed = (
-        epoch != context.conversation_data.get("clear_epoch", 0)
-        or settings != settings_version(context)
-        or edits_of(turn, identifiers) != edits
-    )
-    return changed and bool(live_turns(context, turn))
+    batch = {identifier for item in survivors(turn, epoch) for identifier in item.message_ids - item.retired_ids}
+    turn.decided_ids = judged_ids(message) | frozenset(batch)
+    turn.decided_edits = batch_edits(turn, turn.decided_ids)
 
 
 def across_pending_settings(context, turn: "Turn", targets: list["Turn"]) -> bool:
     """Whether a settings control between ``targets`` and ``turn`` has not applied yet.
 
-    A takeover across it would judge ``turn`` on settings that control is
-    about to change, and cancel an answer owed to what was sent before it:
-    ``turn`` waits in its place instead, and decides once the control applied
+    A takeover across it would read the autoreply mode that control may
+    change, and cancel an answer owed to what was sent before it: ``turn``
+    waits in its place instead, and tries again once the control applied
     (``Turn.deferred``). A control before every target is not crossed: what it
     would take over has not saved anything yet, and is settled under the new
     settings (``settle_takeover``).
@@ -330,34 +291,35 @@ def across_pending_settings(context, turn: "Turn", targets: list["Turn"]) -> boo
     )
 
 
-def _deferral_over(context, turn: "Turn") -> bool:
-    """Whether a takeover put off for a settings control (``Turn.deferred``) can be decided now."""
+async def take_over_again(context, turn: "Turn") -> bool:
+    """Try a waiting turn's takeover again, now, on its message as edited now (``Turn.retake``).
+
+    Run by the edit handler as soon as an edit reaches the turn while it
+    waits: its message may now mention or reply to the bot while the answer
+    before it is still unsent (that answer holds the lock, so the turn would
+    only reach the lock once it was sent). Its reasons are instant
+    (``_combines``): a second call meanwhile finds what the first took over
+    no longer live, so nothing is taken over twice. Returns whether it tried.
+    """
+    if turn.retake is None or turn.superseded:
+        return False
+    turn.deferred = False
+    await turn.retake(context)
+    return True
+
+
+async def take_over_put_off(context, turn: "Turn") -> bool:
+    """Try a takeover put off for a settings control (``Turn.deferred``), once none is pending and something is live.
+
+    Run by the turn itself, before it queues on the lock: the control's place
+    counts as stored only once its change applied (``history.in_place``).
+    """
     if not turn.deferred or turn.superseded:
         return False
     targets = live_turns(context, turn)
-    return bool(targets) and not across_pending_settings(context, turn, targets)
-
-
-async def reconsider_declined(context, turn: "Turn") -> bool:
-    """Decide a takeover again, now, if a declined decision is stale (``declined_is_stale``) or one was put off.
-
-    Run by the turn itself before it queues on the lock, and by whatever made
-    it stale while the turn waits for the lock: an edit of its message, which
-    may now mention the bot while the answer before it is still unsent (that
-    answer holds the lock, so the turn would only reach the lock once it was
-    sent). A takeover put off for a settings control (``Turn.deferred``) is
-    decided once the control applied. It clears the record synchronously
-    before each decision, so only one caller decides; another finds nothing
-    to decide. It decides again while what it read went stale during the
-    decision (an edit that arrived meanwhile, whose handler found nothing to
-    decide). Returns whether it decided.
-    """
-    decided = False
-    while turn.reconsider is not None and (_deferral_over(context, turn) or declined_is_stale(context, turn)):
-        turn.declined, turn.deferred = None, False
-        await turn.reconsider(context)
-        decided = True
-    return decided
+    if not targets or across_pending_settings(context, turn, targets):
+        return False
+    return await take_over_again(context, turn)
 
 
 def try_commit(context) -> bool:
@@ -496,20 +458,25 @@ def mentions_bot(message, context, username: str | None) -> bool:
     return False
 
 
-async def _relevance(update, context, targets: list[Turn]) -> str | None:
-    """Why this message is relevant to the turns it would take over, if it is.
+def _combines(update, targets: list[Turn], addressed: bool) -> tuple[str, list[Turn]] | None:
+    """Why this message combines with unanswered turns before it, and with which: instant reasons only.
 
-    Fast paths first; otherwise the normal engagement decision, on a history snapshot.
+    It mentions or replies to the bot (``addressed``: a mention counts only
+    while autoreply is on, as for any message): every one of them. Or its
+    sender has unanswered messages among them, decided yet or not: those
+    (a same-person burst always gets one answer; another member's message
+    that does not address the bot keeps its own decision). The model is never
+    asked here: whether the combined input is worth answering is decided
+    under the lock, on the stored messages as edited and the settings then in
+    force (``agent.decide``), unless something in it is owed an answer
+    (``settle_takeover``); a message that combines with nothing gets its own
+    decision after the answer before it (rule 3's exception).
     """
-    if await addressed_to_bot(update, context):
-        return "addressed"
+    if addressed:
+        return "addressed", targets
     sender = _sender_id(update.effective_message)
-    if sender is not None and any(turn.engaged and turn.sender_id == sender for turn in targets):
-        return "same sender"
-    from .autoreply import should_respond
-
-    # The message is not in history yet; engagement treats it as the latest.
-    return "decided" if await should_respond(update, context) else None
+    own = [turn for turn in targets if sender is not None and turn.sender_id == sender]
+    return ("same sender", own) if own else None
 
 
 def register(update, context, *, photos=None, restarts: int = 0, edited: bool = False, place=None) -> Turn | None:
@@ -552,71 +519,53 @@ def register(update, context, *, photos=None, restarts: int = 0, edited: bool = 
 
 
 async def take_over(update, context, turn: Turn) -> bool:
-    """Supersede older unanswered turns if this message is relevant.
+    """Supersede older unanswered turns if this message combines with them, for an instant reason (``_combines``).
 
-    Returns whether it did, in which case the turn answers without deciding
-    again, while what made it relevant is still owed (``settle_takeover``). An
-    album's ``update`` is the album as one message (``AlbumMessage``).
+    Returns whether it did, in which case the turn answers without deciding,
+    while what made it combine is still owed (``settle_takeover``). An
+    album's ``update`` is the album as one message (``AlbumMessage``). It
+    awaits only the bot's username (``addressed_to_bot``); all else is read
+    after that, without awaiting, so nothing it reads changes under it.
     """
     limit = context.settings.debounce_max_restarts
-    if turn.superseded:
-        # Taken over while it waited (an album collecting its photos).
+    if turn.superseded or limit <= 0 or not live_turns(context, turn) or waited_too_long(update, turn):
+        # Taken over while it waited (an album collecting its photos), nothing
+        # to take over, or past the staleness cutoff (below).
         return False
-    if waited_too_long(update, turn):
+    try:
+        addressed = await addressed_to_bot(update, context)
+    except Exception as error:
+        logger.warning("Debounce combining check failed: %s", error)
+        return False
+    if turn.superseded or waited_too_long(update, turn):
         # Past the staleness cutoff it will not be answered (rule 7): it must
         # not silence an answer still owed to what it would take over.
         return False
     targets = live_turns(context, turn)
     epoch = context.conversation_data.get("clear_epoch", 0)
-    if limit <= 0 or not targets:
-        return False
-    if across_pending_settings(context, turn, targets):
-        # Not across a settings control that has not applied: decided once it
-        # has, on what is then still unanswered (``reconsider_declined``).
-        turn.declined, turn.deferred = None, True
-        return False
-    if restarts_through(targets, epoch) > limit:
-        return False
-    # The state it decides on, read before it awaits: what changes while it
-    # decides already makes its verdict stale.
-    edits = dict(turn.edit_counts)
-    settings = settings_version(context)
-    judged = judged_ids(update.effective_message)
-    try:
-        # A /clear can run while the decision waits; what counts is the
-        # history it read.
-        with context.history_reads() as epochs:
-            reason = await _relevance(update, context, targets)
-    except Exception as error:
-        logger.warning("Debounce relevance check failed: %s", error)
-        return False
-    # History read on both sides of a /clear decides nothing.
-    read = -1 if len(epochs) > 1 else next(iter(epochs), epoch)
-    if reason is None:
-        # Declined, on this state: decided again if it changes while something
-        # before the turn is still unanswered (``reconsider_declined``).
-        turn.declined = (read, settings, judged, sum(edits.get(identifier, 0) for identifier in judged))
-        return False
-    turn.declined = None
-    if turn.superseded or waited_too_long(update, turn):
-        # Taken over meanwhile, or the decision ran past the staleness cutoff.
-        return False
-    # Re-check: a turn may have committed while the decision ran.
-    targets = live_turns(context, turn)
     if not targets:
         return False
-    if across_pending_settings(context, turn, targets):
+    combined = _combines(update, targets, addressed)
+    # Not across a settings control that has not applied: tried again once it
+    # has, on what is then still unanswered (``take_over_put_off``). One that
+    # combines with nothing waits for it too: the control may turn a mention
+    # into one that counts.
+    if across_pending_settings(context, turn, combined[1] if combined else targets):
         turn.deferred = True
         return False
+    if combined is None:
+        return False
+    reason, targets = combined
+    if restarts_through(targets, epoch) > limit:
+        return False
     supersede(targets)
-    if reason == "decided":
-        record_decision(turn, update.effective_message, read, counts=edits, settings=settings)
     turn.replaced.extend(targets)
     turn.restarts = max(turn.restarts, restarts_through(targets, epoch))
     logger.info(
-        "Message %s superseded %d unanswered turn(s); restart %d",
+        "Message %s superseded %d unanswered turn(s) (%s); restart %d",
         sorted(turn.message_ids),
         len(targets),
+        reason,
         turn.restarts,
     )
     return True
@@ -706,49 +655,46 @@ def _lineage(turn: Turn):
         yield from _lineage(item)
 
 
-def _owed(turn: Turn, epoch: int, settings: int | None = None) -> bool:
+def _owed(turn: Turn, epoch: int) -> bool:
     """Whether this turn is owed an answer on the conversation as it is now, judged on what it saved.
 
     Its caller asked for an answer; its message, as edited, mentions or
-    replies to the bot; or a relevance decision judged it on this history,
-    and nothing it judged was retired or edited since, nor the settings it
-    read changed (``settings``: the topic's settings version now).
+    replies to the bot; or its own decision under the lock judged it on this
+    history, and nothing it judged was retired or edited since.
     """
     if turn.saved_epoch is None or _retired(turn, epoch):
         return False
     if turn.owns_engagement or turn.addressed_ids - turn.retired_ids:
         return True
     # A decision that saw anything a reset then retired (any item of an album:
-    # caption, reply or photo) is stale (rules 1 and 4), as is one made before
-    # a settings control sent before this turn changed what it read.
+    # caption, reply or photo) is stale (rules 1 and 4), as is one on a
+    # version of its message since edited (rule 5).
     return (
         turn.decided_epoch == epoch
         and turn.decided_on is not None
         and not turn.decided_ids & turn.retired_ids
-        and edits_of(turn, turn.decided_ids) == turn.decided_edits
-        and (settings is None or turn.decided_settings in (None, settings))
+        and batch_edits(turn, turn.decided_ids) == turn.decided_edits
     )
 
 
-def settle_takeover(turn: Turn, epoch: int, settings: int | None = None) -> bool:
+def settle_takeover(turn: Turn, epoch: int) -> bool:
     """Whether an answer passed along to this turn still stands; under the lock.
 
     A takeover (once it saved its own input) or an edit restart answers
     without deciding only if it, or a turn it took over that no /clear
     retired, is still owed an answer, judged now, on what was saved as
-    edited, under the settings in force now. Without a /clear, an edit or a
-    settings change that is every takeover, as before; otherwise combining
-    stops at the /clear (rules 2 and 4) and a withdrawn reason leaves nothing
-    owed (rule 5). Else it decides for itself.
+    edited. Without a /clear or an edit that is every takeover; otherwise
+    combining stops at the /clear (rules 2 and 4) and a withdrawn reason
+    leaves nothing owed (rule 5). Else it decides for itself.
     """
-    return any(_owed(item, epoch, settings) for item in (turn, *survivors(turn, epoch)))
+    return any(_owed(item, epoch) for item in (turn, *survivors(turn, epoch)))
 
 
 async def wait_for_earlier(context, turn: Turn, *, ahead=None) -> None:
     """Store messages in arrival order: wait until every earlier turn stored its own.
 
     This covers turns this one took over and turns it did not (an earlier
-    message still being checked, while this one was judged irrelevant to it).
+    message still waiting, which this one did not combine with).
     Earlier turns never wait on a later one, so this cannot deadlock.
     ``ahead``: which turns to wait for instead of every earlier one, for an
     edit that becomes part of an earlier turn's input (it waits for what is

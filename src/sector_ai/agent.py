@@ -124,8 +124,8 @@ async def run_agent(
     transcripts (or an "unavailable" marker) join it as text. ``documents``
     lists document messages; their extracted text (or a failure marker) joins
     it as text. ``stickers`` lists sticker messages; their metadata markers join
-    it as text, and no artwork is downloaded. ``debounce`` lets a newer relevant
-    message cancel this turn while it has not sent anything yet (see
+    it as text, and no artwork is downloaded. ``debounce`` lets a newer message
+    that combines with it cancel this turn while it has not sent anything yet (see
     :mod:`sector_ai.debounce`). ``engage`` skips the engagement decision.
     ``edited`` runs a turn for an edit that restarted one. ``context_only_if``
     (with ``engage=False``) is checked under the lock with the current
@@ -181,14 +181,13 @@ async def run_agent(
         combines = turn is not None and can_restart and not turn.command
 
         async def take_over(judging=context) -> None:
-            # ``judging``: the context of the handler deciding (this one, or
-            # the handler of an edit that made a declined decision stale).
+            # ``judging``: the context of the handler trying it (this one, or
+            # the handler of an edit that reached this turn while it waits).
             candidate = update
             if album_updates:
                 # The album as one message, with every caption: every caption
                 # a queued /clear leaves. What it will retire (caption, reply,
-                # photo) never reaches the decision (rule 1); if a reset that
-                # retires one of them only runs later, that decision is stale.
+                # photo) never addresses the bot for it (rule 1).
                 kept = [
                     member
                     for member in album_updates
@@ -197,12 +196,12 @@ async def run_agent(
                 ]
                 candidate = _album_primary(kept, turn.edits) if kept else None
             elif turn.edits:
-                # Judged as edited since it registered (a decision decided again).
+                # As edited since it registered (an edit that added a mention).
                 candidate = _edited_update(update, turn.edits)
             # A silent straggler never takes over. An edit replacement also
             # keeps its place: it inherits or decides engagement on the corrected input.
             # The caller's engage stays as it was: _run_turn answers on the
-            # takeover only while what made it relevant is still owed, as
+            # takeover only while what made it combine is still owed, as
             # saved and edited (debounce.settle_takeover).
             if (
                 candidate is not None
@@ -215,22 +214,19 @@ async def run_agent(
         if combines:
             if album_updates and all(context.is_processed(member) for member in album_updates):
                 return
-            # A declined takeover can be decided again, while it waits, by
-            # what makes it stale (``debounce.reconsider_declined``).
-            turn.reconsider = take_over
-            cleanup.callback(setattr, turn, "reconsider", None)
+            # Tried again while it waits, when an edit reaches it
+            # (``debounce.take_over_again``).
+            turn.retake = take_over
+            cleanup.callback(setattr, turn, "retake", None)
             await take_over()
         if turn is not None:
             # Arrival order, with combining disabled too: every earlier turn,
             # and every earlier place in line (a control, a reaction, a button
             # press), is stored first.
             await debounce_turns.wait_for_earlier(context, turn)
-            # A takeover it declined outside the lock is decided again if what
-            # it read changed since (a reset, a settings control, an edit of
-            # what it judged), while something before it is still unanswered;
-            # one put off for a settings control before it is decided now
-            # that the control applied.
-            while combines and await debounce_turns.reconsider_declined(context, turn):
+            # A takeover put off for a settings control before it is tried
+            # now that the control applied.
+            while combines and await debounce_turns.take_over_put_off(context, turn):
                 await debounce_turns.wait_for_earlier(context, turn)
         await _run_turn(
             update,
@@ -317,11 +313,7 @@ async def _run_turn(
                 # edited since, so that a decision this one makes counts.
                 debounce_turns.adopt_saved(turn, restarted)
             debounce_turns.mark_stored(turn)
-            if (
-                engage is True
-                and not turn.owns_engagement
-                and not debounce_turns.settle_takeover(turn, epoch, debounce_turns.settings_version(context))
-            ):
+            if engage is True and not turn.owns_engagement and not debounce_turns.settle_takeover(turn, epoch):
                 # The answer was passed along to it; nothing in the batch is
                 # owed one as edited (a withdrawn mention, an edited decision).
                 engage = turn.engaged = None
@@ -523,12 +515,7 @@ async def _run_turn(
                         # of it since undoes it (debounce.settle_takeover). An
                         # answer passed along, asked for or owed to a mention
                         # is not one.
-                        debounce_turns.record_decision(
-                            turn,
-                            update.effective_message,
-                            epoch,
-                            settings=debounce_turns.settings_version(context),
-                        )
+                        debounce_turns.record_decision(turn, update.effective_message, epoch)
             if result and reply_target is not None:
                 # Only an answering turn may give the reply target priority in
                 # the image cap; a silent turn must not evict its own incoming
@@ -988,7 +975,7 @@ async def _run_turn(
         await ingest_message()
         if took_over:
             # Settled once its own input is saved, as edited.
-            if debounce_turns.settle_takeover(turn, epoch, debounce_turns.settings_version(context)):
+            if debounce_turns.settle_takeover(turn, epoch):
                 # Not owned: a turn that takes this one over judges the same
                 # reasons again, as they stand then.
                 engage = turn.engaged = True
@@ -1032,7 +1019,7 @@ async def _run_turn(
                     logger.warning("Terminal compaction reached the agent deadline")
             return result
 
-        # A separate task, so a newer relevant message can cancel the work
+        # A separate task, so a newer message that combines with it can cancel the work
         # without cancelling the handler that owns this turn.
         context._turn = turn
         graph_task = asyncio.ensure_future(run_graph())

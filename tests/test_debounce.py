@@ -1,4 +1,4 @@
-"""A newer relevant message restarts a turn that has not said anything yet."""
+"""A newer message that combines with it restarts a turn that has not said anything yet."""
 
 import asyncio
 from types import SimpleNamespace
@@ -63,8 +63,8 @@ def decide(monkeypatch, decision_gates):
         return "irrelevant" not in text
 
     mock = AsyncMock(side_effect=should_respond)
+    # Only ever asked under the lock (``agent.decide``): combining never asks.
     monkeypatch.setattr("sector_ai.agent.should_respond", mock)
-    monkeypatch.setattr("sector_ai.autoreply.should_respond", mock)
     return mock
 
 
@@ -180,6 +180,7 @@ async def test_first_text_commits_the_turn(make_context):
 
 
 async def test_an_irrelevant_message_does_not_restart(chat, make_update, decide):
+    """Another sender's message that does not address the bot takes nothing over, and is judged only under the lock."""
     gate = asyncio.Event()
     model, (first, second, *_) = chat((AIMessage(content="answer to one"), gate))
     one = make_update(text="question", message_id=10)
@@ -189,25 +190,46 @@ async def test_an_irrelevant_message_does_not_restart(chat, make_update, decide)
     task = asyncio.create_task(run_agent(one, first, debounce=True))
     await until(lambda: len(model.received) == 1)
     waiting = asyncio.create_task(run_agent(other, second, debounce=True))
-    await until(lambda: decide.await_count >= 2)
+    await until(lambda: len(first.conversation_data[debounce.TURNS]) == 2)
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert decide.await_count == 1  # Only the question's: nothing asks the model about the aside yet.
     gate.set()
     await finish(task, waiting)
 
     assert one.message.texts("reply_text") == ["answer to one"]
     assert other.message.shown() == []
+    assert decide.await_count == 2  # The aside's own decision, after the answer before it.
     assert len(model.received) == 1
 
 
-async def test_a_burst_waiting_for_the_lock_collapses_into_one_answer(chat, make_update):
+@pytest.mark.parametrize("addressed", [True, False], ids=["newest-addresses-the-bot", "plain-burst"])
+async def test_a_burst_waiting_for_the_lock_collapses_into_one_answer(chat, make_update, monkeypatch, addressed):
+    """One person's burst waiting for the lock collapses into one answer (rule 3's exception).
+
+    The earlier message has not been decided yet (that happens only under
+    the lock): the same sender's follow-up combines with it all the same, an
+    instant check. Unless something in it addresses the bot, the combined
+    input is decided once, under the lock, with both messages stored.
+    """
+    seen = []
+
+    async def should_respond(update, context):
+        seen.append(humans(context))
+        return True
+
+    monkeypatch.setattr("sector_ai.agent.should_respond", should_respond)
     model, (first, second, *_) = chat((AIMessage(content="one answer"), None))
     one = make_update(text="first half", message_id=10)
-    two = make_update(text="second half", message_id=11)
+    two = make_update(text="@testbot second half" if addressed else "second half", message_id=11)
 
     await first.conversation_lock.acquire()
     task_one = asyncio.create_task(run_agent(one, first, debounce=True))
     await until(lambda: len(first.conversation_data.get(debounce.TURNS, [])) == 1)
+    turn_one = first.conversation_data[debounce.TURNS][0]
     task_two = asyncio.create_task(run_agent(two, second, debounce=True))
-    await until(lambda: first.conversation_data[debounce.TURNS][0].superseded)
+    await until(lambda: turn_one.superseded)
+    assert seen == []  # Nothing asked the model outside the lock.
     first.conversation_lock.release()
     await finish(task_one, task_two)
 
@@ -215,6 +237,10 @@ async def test_a_burst_waiting_for_the_lock_collapses_into_one_answer(chat, make
     assert two.message.texts("reply_text") == ["one answer"]
     assert len(model.received) == 1
     assert "first half" in text_of(model.received[0])
+    # A mention is owed an answer; a plain burst is decided once, on both messages.
+    assert len(seen) == (0 if addressed else 1)
+    if not addressed:
+        assert [any(part in content for content in seen[0]) for part in ("first half", "second half")] == [True, True]
 
 
 async def test_the_restart_cap_stops_superseding(make_context, make_settings, make_update, decide):
@@ -258,12 +284,11 @@ async def test_a_write_queued_by_a_superseded_turn_never_goes_out(make_context):
     assert context._turn.committed is False
 
 
-async def test_a_newer_message_never_loses_one_still_being_checked(chat, make_update, decision_gates):
+async def test_a_reply_to_the_bot_takes_over_every_unanswered_message_before_it(chat, make_update):
     gate = asyncio.Event()
     model, (first, second, third, _) = chat((AIMessage(content="stale"), gate), (AIMessage(content="all three"), None))
     a = make_update(text="part one", message_id=10)
     b_text = "part two from someone else"
-    decision_gates[b_text] = asyncio.Event()
     b = make_update(text=b_text, message_id=11)
     b.message.from_user.id = 100
     bot_reply = SimpleNamespace(message_id=5, text="earlier bot text", from_user=SimpleNamespace(id=42))
@@ -273,15 +298,14 @@ async def test_a_newer_message_never_loses_one_still_being_checked(chat, make_up
     await until(lambda: len(model.received) == 1)
     task_b = asyncio.create_task(run_agent(b, second, debounce=True))
     await until(lambda: len(first.conversation_data[debounce.TURNS]) == 2)
-    # C replies to the bot, so it takes over A and B while B is still deciding.
-    # Hold the turn objects: the superseded turn leaves TURNS, so a positional
-    # slice would soon include C itself.
+    # B (another sender) takes nothing over and waits. C replies to the bot,
+    # so it takes over A and B. Hold the turn objects: the superseded turn
+    # leaves TURNS, so a positional slice would soon include C itself.
     turn_a = first.conversation_data[debounce.TURNS][0]
     turn_b = first.conversation_data[debounce.TURNS][1]
+    assert not turn_a.superseded
     task_c = asyncio.create_task(run_agent(c, third, debounce=True))
     await until(lambda: turn_a.superseded and turn_b.superseded)
-    # B's decision now returns "relevant", but B must not cancel the newer C.
-    decision_gates[b_text].set()
     await finish(task_a, task_b, task_c)
 
     assert a.message.shown() == [] and b.message.shown() == []
@@ -308,11 +332,10 @@ async def test_a_duplicate_delivery_does_not_cancel_the_original(chat, make_upda
     assert len(model.received) == 1
 
 
-async def test_cancelling_during_the_relevance_check_unregisters_the_turn(chat, make_update, decision_gates):
+async def test_cancelling_a_waiting_turn_unregisters_it(chat, make_update):
     gate = asyncio.Event()
     model, (first, second, *_) = chat((AIMessage(content="answer"), gate))
     one = make_update(text="question", message_id=10)
-    decision_gates["slow aside"] = asyncio.Event()
     other = make_update(text="slow aside", message_id=11)
     other.message.from_user.id = 100
 
@@ -400,14 +423,15 @@ def position(context, text):
 
 
 async def test_messages_are_stored_in_arrival_order_without_a_takeover(chat, make_update, decision_gates):
-    # A is running. B (another sender) is still being checked. C is judged
-    # irrelevant, so it takes nothing over, yet it must still be stored after B.
+    # A is answering. B and C (other senders, neither addressing the bot) take
+    # nothing over; each is stored after the one before it, then decided.
+    gate = asyncio.Event()
     model, (first, second, third, _) = chat(
-        (AIMessage(content="stale"), asyncio.Event()), (AIMessage(content="answer to A and B"), None)
+        (AIMessage(content="answer to A"), gate), (AIMessage(content="answer to B"), None)
     )
     a = make_update(text="part one", message_id=10)
     b_text = "part two from someone else"
-    decision_gates[b_text] = asyncio.Event()
+    decision_gates[b_text] = asyncio.Event()  # B's decision, under the lock, is slow.
     b = make_update(text=b_text, message_id=11)
     b.message.from_user.id = 100
     c = make_update(text="an irrelevant aside", message_id=12)
@@ -421,11 +445,18 @@ async def test_messages_are_stored_in_arrival_order_without_a_takeover(chat, mak
     await until(lambda: len(first.conversation_data[debounce.TURNS]) == 3)
     for _ in range(50):
         await asyncio.sleep(0)
+    gate.set()
+    await until(lambda: any(b_text in content for content in humans(first)))
+    for _ in range(50):
+        await asyncio.sleep(0)
+    assert not any("an irrelevant aside" in content for content in humans(first))  # Waits behind B.
     decision_gates[b_text].set()
     await finish(task_a, task_b, task_c)
 
     assert position(first, "part one") < position(first, b_text) < position(first, "an irrelevant aside")
-    assert b.message.texts("reply_text") == ["answer to A and B"]
+    assert a.message.texts("reply_text") == ["answer to A"]
+    assert b.message.texts("reply_text") == ["answer to B"]
+    assert c.message.shown() == []
 
 
 async def test_an_edit_before_the_turn_stores_its_message_is_answered_as_edited(

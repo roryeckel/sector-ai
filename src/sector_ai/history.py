@@ -177,10 +177,10 @@ def scoped_control(
     be stored before it queues on the lock. A settings or report control's
     effect outlasts a reset after it; ``conversation`` marks an event recorded
     into history (a chat event), which that reset then forgets with the
-    conversation. ``changes_settings`` marks a settings control, which may
-    change what a relevance decision reads (``debounce.DECISION_SETTINGS``):
-    a message sent after it never takes over what was sent before it until
-    it applied (``debounce.across_pending_settings``).
+    conversation. ``changes_settings`` marks a settings control (autoreply
+    mode, system prompt): a message sent after it never takes over what was
+    sent before it until it applied (``debounce.across_pending_settings``),
+    unless it is a redelivery, which applies nothing.
     """
 
     @wraps(function)
@@ -217,17 +217,13 @@ def scoped_control(
                     debounce.leave(context, place)
 
         await context.wait_for_resets(update, queues_on_lock=True)
-        place = debounce.register_place(update, context, answers=False, changes_settings=changes_settings)
+        # A redelivered control changes nothing (it finds its receipt and
+        # returns): it keeps its place in line, but no message waits for it
+        # as for a settings control that has not applied yet.
+        pending_change = changes_settings and not context.is_processed(update)
+        place = debounce.register_place(update, context, answers=False, changes_settings=pending_change)
         async with in_place(context, place, incoming=update, command=not conversation):
-            settings = debounce.topic_settings(context)
-            try:
-                return await function(update, context, *args, **kwargs)
-            finally:
-                if debounce.topic_settings(context) != settings:
-                    # What relevance decisions read changed (/autoreply,
-                    # /system): one made before now, for a message sent after
-                    # this control, is decided again (debounce.SETTINGS_VERSION).
-                    debounce.settings_changed(context)
+            return await function(update, context, *args, **kwargs)
 
     return wrapped
 
@@ -238,9 +234,9 @@ async def in_place(context, place, *, incoming=None, command=False):
 
     Queues on the lock once every earlier turn is stored, so it never
     overtakes what was sent before it. The place counts as stored once its
-    work under the lock is done (a settings control's change applied, and
-    the settings version moved): what came after it, waiting for it, resumes
-    only then, and queues behind it. ``incoming``'s pending route is
+    work under the lock is done (a settings control's change applied): what
+    came after it, waiting for it, resumes only then (a takeover put off for
+    it is tried under the new settings), and queues behind it. ``incoming``'s pending route is
     registered at once, before that wait, so a reset that runs meanwhile
     finds it (``command``: a settings or report control's, which no reset
     forgets). Always leaves the place, so nothing waits for it after.
@@ -262,7 +258,7 @@ async def in_place(context, place, *, incoming=None, command=False):
 resetting_control = partial(scoped_control, resets_history=True)
 #: /clear: a line in time from its arrival (rule 1).
 clearing_control = partial(scoped_control, resets_history=True, cancels_answers=True)
-#: A control that changes what relevance decisions read (/autoreply, /system).
+#: A control that changes the topic's autoreply mode or system prompt (/autoreply, /system).
 settings_control = partial(scoped_control, changes_settings=True)
 #: An event recorded into history (a chat event, the bot's membership): it adds
 #: to the conversation, so a reset after it forgets it.

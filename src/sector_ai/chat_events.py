@@ -26,11 +26,11 @@ from .debounce import (
     count_edit,
     leave,
     mark_stored,
-    reconsider_declined,
     register,
     register_place,
     saved_turns_for_message,
     supersede,
+    take_over_again,
     turn_for_message,
     unstored_turn_for_message,
     wait_for_earlier,
@@ -357,11 +357,11 @@ async def _edit_in_place(update, context, version, place):
             # is that turn's, so it leaves its own.
             _queue_unstored_edit(update, context, version, waiting)
             leave(context, place)
-            # A takeover that turn declined on the text before this edit is
-            # decided again now, while the answer before it may still be
-            # unsent: that answer holds the lock, so the turn itself would
-            # only look again once it was sent (rules 5 and 7).
-            await reconsider_declined(context, waiting)
+            # Its takeover is tried again now, on the edited text (a mention
+            # added), while the answer before it may still be unsent: that
+            # answer holds the lock, so the turn itself would only look again
+            # once it was sent (rules 5 and 7).
+            await take_over_again(context, waiting)
         return
     turn = await _turn_for_edit(context, update, version, place)
     if turn is not None and not turn.ingests and not turn.stored:
@@ -411,8 +411,8 @@ async def _edit_in_place(update, context, version, place):
         replacement.filed_update, replacement.saved_epoch = turn.filed_update, turn.saved_epoch
         replacement.addressed_ids = set(turn.addressed_ids)
         replacement.decided_epoch, replacement.decided_on = turn.decided_epoch, turn.decided_on
-        replacement.decided_ids, replacement.decided_settings = turn.decided_ids, turn.decided_settings
-        replacement.decided_edits, replacement.edit_counts = turn.decided_edits, dict(turn.edit_counts)
+        replacement.decided_ids, replacement.decided_edits = turn.decided_ids, turn.decided_edits
+        replacement.edit_counts = dict(turn.edit_counts)
     logger.info("Edit of message %s restarted its unanswered turn", message_id)
     try:
         applied = await _apply_bound_edit(update, context, version, place, replacement=replacement)

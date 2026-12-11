@@ -343,8 +343,6 @@ class SectorContext(CallbackContext):
         self._context_time = None
         # The debounced turn this context is running, if any.
         self._turn = None
-        # Collects the clear_epoch of each history read (``history_reads``).
-        self._history_epochs = None
         # Each update's ticket at the reset barrier, by id: (update, ticket).
         self._reset_tickets = {}
 
@@ -1424,23 +1422,6 @@ class SectorContext(CallbackContext):
     def chat_autoreply_mode(self, mode: bool) -> None:
         self.conversation_data["autoreply_mode"] = mode
 
-    @contextmanager
-    def history_reads(self):
-        """Collect the clear_epoch of every history read inside, by a decision made outside the lock.
-
-        A /clear can run while such a decision awaits; the epoch that matters
-        is the one of the history it actually read.
-        """
-        epochs = self._history_epochs = set()
-        try:
-            yield epochs
-        finally:
-            self._history_epochs = None
-
-    def _note_history_read(self) -> None:
-        if self._history_epochs is not None:
-            self._history_epochs.add(self.conversation_data.get("clear_epoch", 0))
-
     @property
     def chat_message_history(self) -> list:
         """The recent transcript, compacted before it can outgrow the server's window.
@@ -1448,7 +1429,6 @@ class SectorContext(CallbackContext):
         A ``HistoryList``: every addition passes its check that the update that
         produced it arrived after the topic's last reset that cleared.
         """
-        self._note_history_read()
         history = self.conversation_data.get("message_history")
         if type(history) is not HistoryList:
             history = self.conversation_data["message_history"] = HistoryList(history or (), cleared=self._cleared_at())
@@ -1466,7 +1446,6 @@ class SectorContext(CallbackContext):
     @property
     def context_summary(self) -> str:
         """A terse summary of messages that were compacted out of the history."""
-        self._note_history_read()
         summary = self.conversation_data.get("context_summary")
         return summary if isinstance(summary, str) else ""
 
