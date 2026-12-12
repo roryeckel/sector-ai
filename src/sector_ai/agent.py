@@ -40,7 +40,7 @@ from .interactions import (
     reset_reply_delivery,
     take_attach_to_delivered,
 )
-from .logging_utils import log_prompt, user_error_text
+from .logging_utils import log_error_reference, log_prompt, user_error_text
 from .mcp_tools import MCPRegistry
 from .prompts import agent_system_prompt
 from .stickers import sticker_record
@@ -426,9 +426,21 @@ async def _run_turn(
                 media = [*(photos or ()), *(animations or ()), *(audios or ()), *(documents or ()), *(stickers or ())]
                 if not media and getattr(update.effective_message, "message_id", None) in edits:
                     media = [update.effective_message]
-                images, audio_records, document_records = await _load_turn_media(
-                    context.settings, edits, media, album=bool(album_updates) or len(photos or ()) > 1
-                )
+                in_album = bool(album_updates) or len(photos or ()) > 1
+                try:
+                    images, audio_records, document_records = await _load_turn_media(
+                        context.settings, edits, media, album=in_album
+                    )
+                except Exception as error:
+                    if isinstance(error, StoreStopped):
+                        raise
+                    # Its attachment could not be loaded: the message is saved
+                    # all the same, with a failure marker in place of each item
+                    # (its caption kept), and goes on like any message (rules
+                    # 3, 5, 7). The model sees the marker; no error reply.
+                    images, audio_records, document_records = _failed_turn_media(
+                        context.settings, edits, media, album=in_album, reason=_load_failure(error)
+                    )
                 # Read after the last download. An edit may have moved the
                 # album's only caption to a different photo while it waited.
                 update = _album_primary(album_updates, edits) if album_updates else _edited_update(update, edits)
@@ -1248,8 +1260,61 @@ def _addressed_ids(message, context, username) -> set[int]:
     }
 
 
+def _media_kind(message, settings) -> tuple[str | None, dict | None]:
+    """What a message's attachment loads as, with its metadata-only record: photo, gif, audio, document, or none."""
+    photos = photo_records([message], settings.image_max_side)
+    if photos:
+        return "photo", photos[0]
+    if record := animation_record(message):
+        return "gif", record
+    if record := audio_record(message):
+        return "audio", record
+    if record := document_record(message):
+        return "document", record
+    return None, None
+
+
+def _load_failure(error: Exception) -> str:
+    """Why an attachment could not be loaded, as its marker says: the error is logged under a reference."""
+    return f"unexpected error, reference {log_error_reference(error)}"
+
+
+def _failed_records(kind: str, messages, settings, reason: str) -> list[dict]:
+    """``messages``' records of ``kind``, each marked as failed to load: its marker stands in for the media.
+
+    Each kind's own failure marker renders it (a photo or GIF "could not be
+    loaded", a document "could not be read", audio "transcription
+    unavailable"), one record per message, in order.
+    """
+    records = [record for message in messages if (record := _media_kind(message, settings)[1]) is not None]
+    return [{**record, "status": "failed", "error": reason} for record in records]
+
+
+def _failed_turn_media(settings, edits, messages, *, album, reason):
+    """What ``_load_turn_media`` returns when it raised: every item that loads, marked as failed, in its place."""
+    kinds = {}
+    images = []
+    for original in messages:
+        message = edits.get(getattr(original, "message_id", None), original)
+        kind, record = _media_kind(message, settings)
+        if kind is not None:
+            failed = {**record, "status": "failed", "error": reason}
+            kinds.setdefault(kind, []).append(failed)
+            if kind in ("photo", "gif"):
+                images.append(failed)
+        elif album:
+            # A video keeps its slot in a photo album; nothing of it loads.
+            images.append({"type": "non_image"})
+    return images, kinds.get("audio"), kinds.get("document")
+
+
 async def _load_turn_media(settings, edits, messages, *, album=False):
-    """Load one coherent version of the attachments, respecting album-wide limits."""
+    """Load one coherent version of the attachments, respecting album-wide limits.
+
+    A loader that raises fails only its own kind: those items are recorded as
+    failed to load, their markers in place of their media, and the rest of an
+    album keeps what loaded (``_failed_records``).
+    """
     loaded = {}
     previous = {}
     while True:
@@ -1258,17 +1323,7 @@ async def _load_turn_media(settings, edits, messages, *, album=False):
         member_kinds = []
         for original in messages:
             message = edits.get(getattr(original, "message_id", None), original)
-            photos = photo_records([message], settings.image_max_side)
-            if photos:
-                kind, record = "photo", photos[0]
-            elif record := animation_record(message):
-                kind = "gif"
-            elif record := audio_record(message):
-                kind = "audio"
-            elif record := document_record(message):
-                kind = "document"
-            else:
-                kind = None
+            kind, record = _media_kind(message, settings)
             member_kinds.append(kind)
             if kind is not None:
                 batches.setdefault(kind, []).append(message)
@@ -1283,17 +1338,20 @@ async def _load_turn_media(settings, edits, messages, *, album=False):
         for kind, batch in batches.items():
             if versions[kind] == previous.get(kind):
                 continue
-            if kind == "photo":
-                if kind in loaded and len(messages) > 1:
-                    loaded[kind] = await load_photos(batch, settings, previous=loaded[kind])
+            try:
+                if kind == "photo":
+                    if kind in loaded and len(messages) > 1:
+                        loaded[kind] = await load_photos(batch, settings, previous=loaded[kind])
+                    else:
+                        loaded[kind] = await load_photos(batch, settings)
+                elif kind == "gif":
+                    loaded[kind] = await load_animations(batch, settings, image_mode(settings))
+                elif kind == "audio":
+                    loaded[kind] = await load_audios(batch, settings)
                 else:
-                    loaded[kind] = await load_photos(batch, settings)
-            elif kind == "gif":
-                loaded[kind] = await load_animations(batch, settings, image_mode(settings))
-            elif kind == "audio":
-                loaded[kind] = await load_audios(batch, settings)
-            else:
-                loaded[kind] = await load_documents(batch, settings)
+                    loaded[kind] = await load_documents(batch, settings)
+            except Exception as error:
+                loaded[kind] = _failed_records(kind, batch, settings, _load_failure(error))
         previous = versions
         if not edits:
             break

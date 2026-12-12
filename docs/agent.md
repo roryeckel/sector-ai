@@ -458,12 +458,6 @@ while they have not been saved yet; once a taken-over message has been saved
 into the combined batch (or its answer was cancelled), the combining stands
 and one combined answer covers it.
 
-Documented limit (approved after review round 19): when a message fails to
-save (for example, a file download error) after it took over earlier unsent
-answers, those answers stay cancelled: the error reply is the only reply. (A
-`/clear` arriving during the failing download cancels the failed message's
-answer too, so then not even the error is sent, rule 1.)
-
 Documented limits (clarification): handlers are cancelled only when the bot is
 stopping; a message cancelled mid-way (e.g. during a photo download) promises no
 reply across the stop, and after a restart Telegram's redelivery is judged
@@ -726,10 +720,19 @@ not stored its message yet. Commit and supersede exclude each other: a
 preview write queued by a turn that was just superseded is refused before it
 reaches Telegram.
 
-A message that fails to save (its attachment cannot be loaded, say) counts
-for nothing in the restart cap (rule 5), and its failure is reported at
-once, as usual. What it had taken over stays cancelled (the documented limit
-above); a message taken over that then fails to save is answered by what
+A message whose attachment fails to load (a download error, say) is saved all
+the same: a failure marker takes the attachment's place (`[photo, ...: could
+not be loaded (unexpected error, reference a1b2c3)]`, a file `could not be
+read`, an audio file `transcription unavailable`), its caption is kept, and
+the error is logged under the reference. It is a message like any other: it
+combines, takes over and can be taken over, costs restarts, a mention in its
+caption addresses the bot, and an edit of it restarts the answer that covers
+it. Its turn goes on to the decision and the answer, which read the marker,
+and no error is replied. A `/clear` forgets it like anything before it (rule
+1). Only a failure other than the attachment's (saving the message fails, say)
+leaves a message unsaved: that counts for nothing in the restart cap (rule 5),
+its error is reported at once, as usual, and what it had taken over stays
+cancelled; a message taken over that then fails to save is answered by what
 took it over, with the rest of its batch.
 
 `SECTOR_AI_DEBOUNCE_MAX_RESTARTS` (default 3) caps how many times one chain of
@@ -779,7 +782,15 @@ recorded in the marker, so history never shows an unanswered photo. Each media
 loader call (photos, GIFs) is bounded by two minutes, since it runs while the
 conversation lock is held: a stalled download records the remaining media as
 failed — one record per message, so an album keeps its shape — instead of
-stalling the chat.
+stalling the chat. Any other error loading a message's media (photos, GIFs,
+files or audio) is recorded the same way, as `could not be loaded (unexpected
+error, reference a1b2c3)` (a file `could not be read`, an audio file
+`transcription unavailable`), with the error logged under the reference: the
+message is saved with its caption and answered like any other, and no error is
+replied (see [Debouncing](#debouncing)). In an album only the kind that failed
+becomes markers, each in its item's place; the photos or files that loaded
+stay, and the album still gets one answer. A late item of an album that fails
+is stored with its marker and judged like any late item.
 
 Album items arrive as separate updates. The first one starts a
 `SECTOR_AI_ALBUM_WAIT` timer that restarts with each new item, and the album is
@@ -833,7 +844,8 @@ a later message never takes it over, so it uses up none of the restart
 allowance. An album is answered once an answer covering it has started (its
 own, that of a message that took it over, or that of a late item of it, sent
 something), and only through an item of it that was stored: a late item that
-failed to store answers nothing of its album. Conversely, an album whose
+failed to store (saving it failed; one whose photo failed to load is stored
+with its marker) answers nothing of its album. Conversely, an album whose
 first items failed to store is in history through a late item of it that
 stored: it keeps its group and straggler window, so once that item's answer
 started, a later item is context, after a restart too (only if nothing of it
@@ -1126,7 +1138,10 @@ media drops its text, and an edit that turns a retained photo or other media
 into a document (or a document back into one) extracts the new file. Extracted document text is data, not instructions: the
 static trust note says so, the same way it does for web content. A load
 timeout stops waiting and marks still-pending records as failed with `document
-load timed out`; the reply is never held beyond that bound. A DOCX or text
+load timed out`; the reply is never held beyond that bound. Any other error
+loading a file (its download, say) marks it `could not be read (unexpected
+error, reference a1b2c3)`, logged under the reference, and the message is
+answered like any other (see [Photos](#photos)). A DOCX or text
 extraction thread abandoned by the timeout runs on to its caps; a PDF worker
 is killed by its own 30-second limit.
 
@@ -1162,7 +1177,9 @@ decision like a photo does. Files longer than
 `SECTOR_AI_TRANSCRIPTION_MAX_DURATION` (10 minutes) or larger than
 `SECTOR_AI_TRANSCRIPTION_MAX_BYTES` (20 MB) are not uploaded; a failed or
 disabled transcription records
-`[voice, 4s: transcription unavailable (reason)]` and the turn still proceeds.
+`[voice, 4s: transcription unavailable (reason)]` and the turn still proceeds;
+any other error loading it records `transcription unavailable (unexpected
+error, reference a1b2c3)`, logged under the reference.
 One bounded retry follows a network error, a 429 (honoring a `Retry-After` of
 up to 30 seconds) or a 5xx; a 415 or a 422 may trigger the single ffmpeg
 re-encode instead. The whole sequence — the Telegram download included — is
@@ -1755,16 +1772,22 @@ Invariants:
   of whatever took it over meanwhile, its mention cleared (`answered_as_context`:
   `Turn.addressed_ids`, the restarts recomputed up the path, its taker's
   `engaged` reset when that held nothing else), so its taker inherits no
-  answer from it and decides on its own. A message that left without saving
-  (`_never_saved`: its ingestion failed, or it was a duplicate) counts for
-  nothing in the restart cap, like a retired one (`_counts_for_nothing`, in
-  `restarts_through` and `chain_restarts`), so taking it over charges no
-  restart. If it was the root of a takeover, its failure is raised where it
-  happens (`_run_turn`, around `ingest_message`; not when a `/clear` or a
-  newer message superseded it meanwhile, which then answers instead, or
-  nothing); the turns it took over stored their messages before it could
-  save its own, and their cancelled answers are not given again (the
-  documented limit under [Debouncing](#debouncing)). The takeover is settled once, under the lock, after the new turn
+  answer from it and decides on its own. An attachment that fails to load
+  leaves no message unsaved: `ingest_message` catches what
+  `_load_turn_media` raises (not `StoreStopped`) and saves the message with
+  `_failed_turn_media`, each item a failed record in its place, and inside
+  `_load_turn_media` a loader that raises fails only its own kind's items
+  (`_failed_records`); `_load_failure` logs the error under a reference
+  (`logging_utils.log_error_reference`) that the marker names. A message that
+  left without saving (`_never_saved`: saving it failed or was cancelled, or
+  it was a duplicate) counts for nothing in the restart cap, like a retired
+  one (`_counts_for_nothing`, in `restarts_through` and `chain_restarts`), so
+  taking it over charges no restart. If it was the root of a takeover, its
+  failure is raised where it happens (`_run_turn`, around `ingest_message`;
+  not when a `/clear` or a newer message superseded it meanwhile, which then
+  answers instead, or nothing); the turns it took over stored their messages
+  before it could save its own, and their cancelled answers are not given
+  again (see the mechanics under [Debouncing](#debouncing)). The takeover is settled once, under the lock, after the new turn
   has saved its own input: `settle_takeover`, called in `_run_turn` right
   after `ingest_message`; an edit restart whose answer was passed along to it
   is settled the same way, under the lock, before it runs. `take_over`
@@ -1912,10 +1935,11 @@ Invariants:
   restarts nothing. An item that left without saving its message counts for
   nothing (`_never_saved`): it connects no edit to whatever took it over. A
   turn reached so that is still storing its own message (a late item
-  downloading) is not restarted at once, which would cancel the download and
-  lose the error a failed one reports: the edit waits, in its place, until
-  that turn stored or left (`_turn_for_edit`), then looks again, so a stored
-  item's answer restarts and a failed one's error is reported. Only a turn
+  downloading) is not restarted at once, which would cancel the download: the
+  edit waits, in its place, until that turn stored or left (`_turn_for_edit`),
+  then looks again, so a stored item's answer restarts (its photo loaded or a
+  failure marker in its place) and one that failed to save reports its error.
+  Only a turn
   ahead of the edit is reached so (`turn_for_message(before=)`, the edit's
   place): one registered after it (another member's question, a same-sender
   follow-up or one more late item that took the downloading item over while
@@ -1951,7 +1975,7 @@ Invariants:
 - An album straggler is judged by the epoch its album saved in. `flushed_albums`
   remembers a flushed album for the straggler window, and `flushed_album_turns`
   its turn, whose `saved_epoch` is the `clear_epoch` it saved its photos in;
-  if that turn saved nothing (its ingestion failed) but a late item of it
+  if that turn saved nothing (saving it failed) but a late item of it
   saved, the album is in history through that item, in the epoch it saved in
   (`Turn.late_saved_epoch`, set as it saves; `images.album_epoch` reads
   either). An album nothing of which saved is forgotten
@@ -1966,7 +1990,7 @@ Invariants:
   later photos of the group join. A late item of an album no answer covering
   it has started for is not context. In memory that is `Turn.answered`, set
   as a turn commits on it and on every turn it took over that saved its
-  message (`try_commit`: one whose ingestion failed, `saved_epoch` None, is
+  message (`try_commit`: one that never saved, `saved_epoch` None, is
   in no answer and marks nothing); an
   album's turn, an edit restart of it, and a late item run as a message of
   its own carry the album's group (`Turn.album_group`), and a late item, or
@@ -2186,6 +2210,9 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     `test_a_combined_batch_is_answered_whole_whatever_history_keeps` and, as
     edited, `test_a_restarted_decision_reads_the_batch_as_edited_whatever_history_keeps`,
     `test_a_message_edited_to_address_the_bot_while_it_waits_takes_the_earlier_question_over`,
+    a photo whose download failed combining by its mention and with its
+    sender's next message, one answer,
+    `test_a_failed_photo_mentioning_the_bot_combines_by_its_mention`,
     and in `tests/test_debounce.py` `test_an_irrelevant_message_does_not_restart`,
     `test_a_burst_waiting_for_the_lock_collapses_into_one_answer`,
     `test_messages_are_stored_in_arrival_order_without_a_takeover`.
@@ -2205,13 +2232,23 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     `test_a_decision_stands_only_for_the_version_it_judged`,
     `test_edit_of_a_saved_superseded_message_counts_in_its_edited_form`,
     `test_album_edited_before_it_is_stored_is_judged_as_edited`,
-    `test_album_retried_after_a_cancelled_download_is_answered`; the
-    documented limit of a message that fails to save after it took unsent
-    answers over (they stay cancelled, its error the only reply, nothing left
-    waiting; a `/clear` during the failing download silencing the error, a
-    guard of the behaviour before),
-    `test_a_message_that_fails_to_save_leaves_what_it_took_over_cancelled`,
-    and taking a message that never saved over charging no restart,
+    `test_album_retried_after_a_cancelled_download_is_answered`; a message
+    whose attachment fails to load saved with its failure marker, its answer
+    covering what it took over and the marker, no error replied (a `/clear`
+    during the failing download forgetting it all, and saving it failing,
+    which leaves what it took over cancelled with its error the only reply:
+    guards of the behaviour before),
+    `test_a_message_whose_attachment_fails_is_saved_and_answers_what_it_took_over`,
+    an edit restart answering what a failing photo took over, the photo as a
+    marker and no error replied,
+    `test_an_edit_restart_answers_what_a_failing_photo_took_over`, a failed
+    attachment costing restarts and its edit restarting its answer, as a
+    loaded one does (the loaded cases, and the correction sent while it
+    downloads: guards),
+    `test_a_failed_attachment_counts_like_a_loaded_one`, each kind of failed
+    attachment named by its own marker,
+    `test_each_kind_of_failed_attachment_has_its_own_marker`, and taking a
+    message that never saved over charging no restart,
     `test_taking_over_a_message_that_never_saved_charges_no_restart`.
   - Rule 6 (an album is one message with all its captions, never a command):
     `test_album_is_addressed_by_any_of_its_captions`,
@@ -2265,9 +2302,10 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     answer reading the edit (the late item ahead yields to it, whether the
     album's own answer was owed or being judged),
     `test_an_edit_restart_of_an_albums_answer_is_still_that_albums_one_answer`,
-    only an item that was saved marking its album,
+    only an item that was saved marking its album (one whose saving failed
+    marks nothing),
     `test_an_album_item_never_saved_leaves_its_album_unanswered`,
-    an album whose first item failed kept through a late item that saved (its
+    an album whose first item failed to save kept through a late item that saved (its
     group and window; forgotten when nothing of it saved, a guard of the
     behaviour before),
     `test_an_album_answered_through_its_late_item_keeps_its_group`,
@@ -2289,9 +2327,14 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     `test_an_edit_restart_of_a_text_that_took_an_album_over_takes_a_late_item_of_it`,
     an edit event never making an album a `/clear` forgot look current,
     `test_an_edit_event_never_makes_an_album_before_a_clear_current`,
-    an album edit waiting for a late item still downloading (its error
-    reported if it fails, its answer restarted if it stores),
+    an album edit waiting for a late item still downloading (its answer
+    restarted once it stores, its photo loaded or a failure marker in its
+    place; its error reported if saving it fails, a guard of the behaviour
+    before),
     `test_an_edit_of_an_album_item_waits_for_a_late_item_still_downloading`,
+    an album item whose attachment fails a marker in its place, the album
+    answered once, and a late item that fails judged like any late item,
+    `test_a_failed_album_item_is_a_marker_in_its_place`,
     and never on a turn sent after it that took that item over (another
     member's question, a same-sender follow-up, one more late item),
     `test_an_album_edit_never_waits_on_a_turn_sent_after_it`,
@@ -2417,8 +2460,11 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_process_taken_over_cannot_acknowledge_a_click`,
   `test_process_taken_over_answers_no_tap`,
   `test_stopped_store_says_nothing_through_dispatch_and_the_error_handler` and
-  `test_store_stopped_at_a_tool_start_ends_the_turn`, and in `tests/test_main.py`
-  `test_main_exits_non_zero_after_the_chat_store_stops_polling`.
+  `test_store_stopped_at_a_tool_start_ends_the_turn`, in `tests/test_main.py`
+  `test_main_exits_non_zero_after_the_chat_store_stops_polling`, and, the store
+  stopping while an attachment loads never becoming a failure marker (a guard
+  of the behaviour before), in `tests/test_restart_ordering.py`
+  `test_chat_persistence_stopping_while_an_attachment_loads_still_stops_the_turn`.
 - Tables or migrations: `test_schema_module_matches_migrations`,
   `test_upgrade_from_first_revision_keeps_history`,
   `test_concurrent_migrations_of_one_sqlite_file_both_succeed`,

@@ -5405,9 +5405,10 @@ async def test_an_album_item_never_saved_leaves_its_album_unanswered(boot, make_
 
     An album is decided against. A late item of it, judged as a message of its
     own, is taken over by another member's unrelated mention while it is being
-    stored, and then fails to store. The mention's answer covers nothing of
-    the album: in memory and in its saved straggler window it is not answered,
-    so its next mention is answered, after a restart too.
+    stored, and then fails to store (not its attachment, which would be saved
+    with a failure marker: saving it fails). The mention's answer covers
+    nothing of the album: in memory and in its saved straggler window it is
+    not answered, so its next mention is answered, after a restart too.
     """
     ctx = await boot(*(["Answer"] * 10))
     ctx.settings.album_wait = 0
@@ -5421,17 +5422,7 @@ async def test_an_album_item_never_saved_leaves_its_album_unanswered(boot, make_
     await handle_photo(album, handler(ctx))
     await asyncio.wait_for(held.pop(), 10)
     assert not album.message.shown()  # Decided against.
-    loading, release = asyncio.Event(), asyncio.Event()
-    load = agent_module._load_turn_media
-
-    async def failing(settings, edits, media, **kwargs):
-        if media and media[0].message_id == 11:
-            loading.set()
-            await release.wait()
-            raise RuntimeError("cannot ingest this attachment")
-        return await load(settings, edits, media, **kwargs)
-
-    monkeypatch.setattr(agent_module, "_load_turn_media", failing)
+    loading, release = failing_save(monkeypatch, 11, hold=True)
     late = topic_photo(11, 111, "b", "FYI", album="group")
     unrelated = post(make_update, 12, "@testbot unrelated question", sender=321)
     tasks = [asyncio.create_task(handle_photo(late, handler(ctx)))]
@@ -5679,7 +5670,11 @@ async def test_an_external_tools_answer_stopped_during_its_one_save_never_starts
 
 
 def failing_ingestion(monkeypatch, message_id, *, hold=False):
-    """Loading ``message_id``'s attachment fails; with ``hold``, only once ``release`` is set. Returns (loading, release)."""
+    """Loading ``message_id``'s attachment raises; with ``hold``, only once ``release`` is set. Returns (loading, release).
+
+    The message is saved all the same, with a failure marker in place of its
+    attachment (``agent._failed_turn_media``).
+    """
     load = agent_module._load_turn_media
     loading, release = asyncio.Event(), asyncio.Event()
 
@@ -5695,19 +5690,53 @@ def failing_ingestion(monkeypatch, message_id, *, hold=False):
     return loading, release
 
 
-@pytest.mark.parametrize("then", ["its-error-is-the-only-reply", "a-clear-arrives-while-it-downloads"])
-async def test_a_message_that_fails_to_save_leaves_what_it_took_over_cancelled(
-    boot, make_update, topic_photo, monkeypatch, then
+def failing_save(monkeypatch, message_id, *, hold=False, also=()):
+    """``message_id``'s turn fails before it saves its message, for a reason other than its attachment: saving it raises.
+
+    Its attachment loads; with ``hold``, only once ``release`` is set.
+    ``also``: more messages whose saving raises. Such a message never saves,
+    and counts for nothing. Returns (loading, release).
+    """
+    load = agent_module._load_turn_media
+    save = SectorContext.save_user_message
+    loading, release = asyncio.Event(), asyncio.Event()
+
+    async def held(settings, edits, media, **kwargs):
+        if media and media[0].message_id == message_id:
+            loading.set()
+            if hold:
+                await release.wait()
+        return await load(settings, edits, media, **kwargs)
+
+    def failing(self, message, **kwargs):
+        if getattr(message, "message_id", None) in (message_id, *also):
+            raise RuntimeError("cannot save this message")
+        return save(self, message, **kwargs)
+
+    monkeypatch.setattr(agent_module, "_load_turn_media", held)
+    monkeypatch.setattr(SectorContext, "save_user_message", failing)
+    return loading, release
+
+
+#: How a failed attachment's marker names it (``agent._load_failure``): the error is logged under the reference.
+FAILED_TO_LOAD = "could not be loaded (unexpected error, reference "
+
+
+@pytest.mark.parametrize("fails", ["its-attachment", "its-attachment-then-a-clear", "saving-it"])
+async def test_a_message_whose_attachment_fails_is_saved_and_answers_what_it_took_over(
+    boot, make_update, topic_photo, monkeypatch, caplog, fails
 ):
-    """The documented limit: a message that fails to save after it took over unsent answers leaves them cancelled (rule 5).
+    """A message whose attachment fails to load is saved with a failure marker and answered like any message (rules 3, 5, 7).
 
     A question to the bot is being answered, and another member's question
     waits, when a photo mentioning the bot arrives: it takes both over, then
-    its download fails. The error reply is the only reply: neither question
-    is answered. Nothing is left waiting: an edit of a cancelled question
-    then restarts nothing, and the questioner's next message is answered. A
-    /clear arriving during the failing download cancels the photo's answer
-    too: then not even the error is sent (rule 1).
+    its download fails. The photo is saved, its caption kept and a failure
+    marker in place of the picture, logged under an error reference; its
+    answer covers both questions and the failed photo, which the model sees:
+    one reply, no error reply. A /clear arriving during the failing download
+    forgets it all (rule 1): no reply but the /clear's. Any other failure
+    before the message is saved (here, saving it) is unchanged: it is
+    reported as an error, and what the message took over stays cancelled.
     """
     from sector_ai.__main__ import error_handler
 
@@ -5727,7 +5756,10 @@ async def test_a_message_that_fails_to_save_leaves_what_it_took_over_cancelled(
     await asyncio.wait_for(entered.wait(), 5)  # Its answer, unsent.
     tasks.append(asyncio.create_task(handle_message(second, handler(ctx))))
     await until(lambda: turn_for(ctx, 11) is not None)  # Waiting behind it.
-    loading, failing = failing_ingestion(monkeypatch, 12, hold=True)
+    if fails == "saving-it":
+        loading, failing = failing_save(monkeypatch, 12, hold=True)
+    else:
+        loading, failing = failing_ingestion(monkeypatch, 12, hold=True)
 
     async def dispatched():  # As the application runs a handler: an error it raises is replied to.
         try:
@@ -5741,27 +5773,327 @@ async def test_a_message_that_fails_to_save_leaves_what_it_took_over_cancelled(
     await until(lambda: turn_for(ctx, 10).superseded and turn_for(ctx, 11).superseded)  # Both taken over.
     finish.set()
     await asyncio.wait_for(loading.wait(), 5)  # The photo, downloading.
-    if then == "a-clear-arrives-while-it-downloads":
+    if fails == "its-attachment-then-a-clear":
         reset = post(make_update, 13, "/clear")
         observed(order, reset.message, "clear")
         tasks.append(asyncio.create_task(clear_cmd(reset, handler(ctx))))
         await until(lambda: turn_for(ctx, 12).superseded)  # The /clear cancelled its answer.
+    since = len(ctx.bot_llm.received)
     failing.set()
     await asyncio.wait_for(asyncio.gather(*tasks), 10)
 
     assert ctx.conversation_data.get("turns", []) == []  # Nothing left waiting.
-    if then == "a-clear-arrives-while-it-downloads":
-        assert order == ["clear"]  # No error reply after the /clear.
+    if fails == "its-attachment-then-a-clear":
+        assert order == ["clear"] and message_ids(ctx.chat_message_history) == []  # Forgotten, every one.
         return
-    assert order == ["photo"]  # The error reply, and nothing else.
-    assert len(broken.message.shown()) == 1 and message_ids(ctx.chat_message_history) == [10, 11]
-    await handle_edited_message(edit_of(make_update, 11, 140, "question two, corrected"), handler(ctx))
-    assert restarts_of(ctx) == [] and order == ["photo"]  # The edit restarts nothing.
-    follow_up = post(make_update, 14, "@testbot and this too", sender=555)
-    observed(order, follow_up.message, "follow-up")
-    await asyncio.wait_for(handle_message(follow_up, handler(ctx)), 10)
+    if fails == "saving-it":
+        assert order == ["photo"] and broken.message.shown()[0].startswith("Something went wrong")  # The error.
+        assert message_ids(ctx.chat_message_history) == [10, 11]  # The questions stay cancelled.
+        return
+    assert order == ["photo"] and broken.message.shown() == ["Answer"]  # One reply, no error.
+    assert message_ids(ctx.chat_message_history) == [10, 11, 12]  # The photo saved, its caption kept.
+    calls = model_inputs(ctx, since)
+    assert calls and all(text in calls[-1] for text in ("explain", "question two", "look", FAILED_TO_LOAD))
+    assert "Error reference" in caplog.text and "cannot ingest this attachment" in caplog.text
 
-    assert order == ["photo", "follow-up"] and follow_up.message.shown() == ["Answer"]
+
+async def test_a_failed_photo_mentioning_the_bot_combines_by_its_mention(boot, make_update, topic_photo, monkeypatch):
+    """A failed photo is a saved message: its mention combines what is before it, and its sender's next message combines with it (rule 3).
+
+    A member's question is being answered when another member's photo
+    mentioning the bot takes it over; the photo's sender then sends "FYI",
+    which takes the photo over (the same person), and the photo's download
+    fails. One answer covers the question, the photo (its caption, and its
+    marker) and the FYI, owed to the photo's mention: nothing is judged.
+    """
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 4
+    decisions = judge(monkeypatch, lambda message_id, history: False)
+    question = post(make_update, 10, "@testbot a question", sender=555)
+    await bind_update(ctx, question)
+    entered, finish = hold_first_answer(monkeypatch)
+    tasks = [asyncio.create_task(handle_message(question, handler(ctx)))]
+    await asyncio.wait_for(entered.wait(), 5)  # Its answer, unsent.
+    broken = topic_photo(11, 111, "bad", "@testbot look")
+    loading, failing = failing_ingestion(monkeypatch, 11, hold=True)
+    tasks.append(asyncio.create_task(handle_photo(broken, handler(ctx))))
+    await asyncio.wait_for(loading.wait(), 5)  # The photo, downloading.
+    fyi = post(make_update, 12, "FYI", sender=broken.message.from_user.id)
+    tasks.append(asyncio.create_task(handle_message(fyi, handler(ctx))))
+    await until(lambda: turn_for(ctx, 11).superseded)  # The FYI took the photo over.
+    finish.set()
+    since = len(ctx.bot_llm.received)
+    failing.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert (question.message.shown(), broken.message.shown(), fyi.message.shown()) == ([], [], ["Answer"])
+    assert decisions == []  # Owed to the photo's mention.
+    calls = model_inputs(ctx, since)
+    assert calls and all(text in calls[-1] for text in ("a question", "look", FAILED_TO_LOAD, "FYI"))
+
+
+@pytest.mark.parametrize("download", ["fails", "loads"])
+@pytest.mark.parametrize("then", ["a-correction-while-it-downloads", "an-edit-of-it-once-stored"])
+async def test_a_failed_attachment_counts_like_a_loaded_one(
+    boot, make_update, topic_photo, monkeypatch, download, then
+):
+    """A photo whose download failed is a saved message: the restart cap and an edit of it treat it as one that loaded (rules 3, 5).
+
+    A question takes over another member's photo while it downloads; the
+    download fails, or loads, with the same outcome. With one restart
+    allowed, the questioner's correction, sent while the photo downloads,
+    cannot take the question over (the photo's takeover spent the restart):
+    two answers. With two allowed, an edit of the photo restarts the
+    question's answer, which reads the edit, and the questioner's follow-up
+    cannot take that over: two answers.
+    """
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 1 if then == "a-correction-while-it-downloads" else 2
+    judge(monkeypatch, lambda message_id, history: False)
+    photo = topic_photo(10, 110, "bad", "background photo")
+    await bind_update(ctx, photo)
+    if download == "fails":
+        downloading, finish = failing_ingestion(monkeypatch, 10, hold=True)
+    else:
+        downloading, finish = _hold_the_nth_store(monkeypatch, 1)
+    tasks = [asyncio.create_task(handle_photo(photo, handler(ctx)))]
+    await asyncio.wait_for(downloading.wait(), 5)  # The photo, downloading.
+    question = post(make_update, 11, "@testbot a question", sender=555)
+    tasks.append(asyncio.create_task(handle_message(question, handler(ctx))))
+    await until(lambda: turn_for(ctx, 10).superseded)  # The question took the photo over.
+    later = post(make_update, 12, "@testbot one more detail", sender=555)
+    if then == "a-correction-while-it-downloads":
+        tasks.append(asyncio.create_task(handle_message(later, handler(ctx))))
+        await until(lambda: turn_for(ctx, 12) is not None)
+        assert not turn_for(ctx, 11).superseded  # Past the cap: not combined.
+        finish.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+        assert (photo.message.shown(), question.message.shown(), later.message.shown()) == ([], ["Answer"], ["Answer"])
+        return
+    entered, release = hold_first_answer(monkeypatch, keep_lock=True)
+    finish.set()
+    await asyncio.wait_for(entered.wait(), 5)  # The question's answer, unsent; the photo saved.
+    assert 10 in message_ids(ctx.chat_message_history)
+    edit = topic_photo(10, 140, "bad", "background photo, corrected", edited=True)
+    edit.edited_message.edit_date = datetime.now(UTC) + timedelta(seconds=5)
+    tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
+    await until(lambda: restarts_of(ctx))  # The question's answer, restarted.
+    tasks.append(asyncio.create_task(handle_message(later, handler(ctx))))
+    await until(lambda: turn_for(ctx, 12) is not None)
+    since = len(ctx.bot_llm.received)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert question.message.shown() + edit.effective_message.shown() == ["Answer"]
+    assert later.message.shown() == ["Answer"]  # Past the cap: its own answer.
+    calls = model_inputs(ctx, since)
+    assert calls and "background photo, corrected" in calls[0]
+
+
+async def test_an_edit_restart_answers_what_a_failing_photo_took_over(
+    boot, make_update, topic_photo, monkeypatch, caplog
+):
+    """An edit restarting a failing photo's answer answers its batch, the failed photo as a marker, with no error reply (rules 5, 7).
+
+    A question to the bot is being answered when a photo mentioning the bot
+    takes it over; while the photo downloads, the question is edited, which
+    restarts the photo's unsent answer. The download fails: the photo is
+    saved with its failure marker, and the restart answers the question, as
+    edited, and the photo, once.
+    """
+    from sector_ai.__main__ import error_handler
+
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 4
+    judge(monkeypatch, lambda message_id, history: False)
+    question = post(make_update, 10, "@testbot explain", sender=555)
+    await bind_update(ctx, question)
+    entered, finish = hold_first_answer(monkeypatch)
+    tasks = [asyncio.create_task(handle_message(question, handler(ctx)))]
+    await asyncio.wait_for(entered.wait(), 5)  # Its answer, unsent.
+    broken = topic_photo(12, 112, "bad", "@testbot inspect this photo")
+    loading, failing = failing_ingestion(monkeypatch, 12, hold=True)
+
+    async def dispatched():  # As the application runs a handler: an error it raises is replied to.
+        try:
+            await handle_photo(broken, handler(ctx))
+        except RuntimeError as error:
+            context = handler(ctx)
+            context.error = error
+            await error_handler(broken, context)
+
+    tasks.append(asyncio.create_task(dispatched()))
+    await asyncio.wait_for(loading.wait(), 5)  # The photo, downloading; it took the question over.
+    edit = edit_of(make_update, 10, 115, "@testbot explain in French")
+    tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
+    await until(lambda: restarts_of(ctx))  # The photo's unsent answer, restarted.
+    finish.set()
+    since = len(ctx.bot_llm.received)
+    failing.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    shown = (broken.message.shown(), question.message.shown(), edit.effective_message.shown())
+    assert shown == (["Answer"], [], [])  # One answer; no error reply.
+    calls = model_inputs(ctx, since)
+    assert calls and all(text in calls[-1] for text in ("explain in French", "inspect this photo", FAILED_TO_LOAD))
+    assert "Error reference" in caplog.text
+
+
+@pytest.mark.parametrize("failed", ["an-item-of-the-album", "the-whole-album", "a-late-item"])
+async def test_a_failed_album_item_is_a_marker_in_its_place(
+    boot, make_update, make_document, make_photo, topic_photo, monkeypatch, failed
+):
+    """An album item whose attachment fails is a marker in the album's entry, in its slot; the album gets one answer (rule 6).
+
+    An album of a photo and a file mentioning the bot: reading the file
+    fails, so the entry keeps the photo, and the file as a failure marker in
+    its place; one answer. Loading an album of a photo and a video fails
+    whole: the photo is a marker in its slot, and the video keeps its own;
+    one answer. Or an album was decided against and a late item of it
+    mentioning the bot fails to download: it is saved as a marker and judged
+    like any late item, answered once.
+    """
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.album_wait = 0
+    ctx.settings.debounce_max_restarts = 4
+    judge(monkeypatch, lambda message_id, history: False)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    if failed == "the-whole-album":
+        from sector_ai.images import handle_video
+
+        failing_ingestion(monkeypatch, 10)
+        photo = post(make_update, 10, None, photos=[make_photo(file_unique_id="picture", data=b"p")])
+        video = post(make_update, 11, None, caption="@testbot what happens in the video?")
+        video.message.video = SimpleNamespace(file_id="clip", file_unique_id="clip", width=32, height=32, duration=4)
+        for update in (photo, video):
+            update.message.media_group_id = "clip"
+        await bind_update(ctx, photo)
+        await handle_photo(photo, handler(ctx))
+        await handle_video(video, handler(ctx))
+        since = len(ctx.bot_llm.received)
+        await asyncio.wait_for(held.pop(), 10)
+
+        (entry,) = [item for item in ctx.chat_message_history if item.type == "human"]
+        assert entry.additional_kwargs["album_message_ids"] == [10, 11]
+        first, second = entry.additional_kwargs["images"]
+        assert first["status"] == "failed" and second == {"type": "non_image"}  # Each in its slot.
+        assert photo.message.shown() + video.message.shown() == ["Answer"]
+        calls = model_inputs(ctx, since)
+        assert calls and all(text in calls[-1] for text in ("what happens in the video?", FAILED_TO_LOAD))
+        return
+    if failed == "an-item-of-the-album":
+
+        async def unreadable(messages, settings):
+            raise RuntimeError("cannot read this file")
+
+        monkeypatch.setattr(agent_module, "load_documents", unreadable)
+        photo = topic_photo(10, 110, "a", "@testbot compare", album="group")
+        document = post(
+            make_update,
+            11,
+            None,
+            caption="these",
+            document=make_document(file_unique_id="notes", file_name="notes.txt"),
+        )
+        document.message.media_group_id = "group"
+        await bind_update(ctx, photo)
+        await handle_photo(photo, handler(ctx))
+        await handle_document(document, handler(ctx))
+        since = len(ctx.bot_llm.received)
+        await asyncio.wait_for(held.pop(), 10)
+
+        (entry,) = [item for item in ctx.chat_message_history if item.type == "human"]
+        assert entry.additional_kwargs["album_message_ids"] == [10, 11]
+        assert entry.additional_kwargs["images"][0].get("data")  # The photo loaded.
+        assert entry.additional_kwargs["documents"][0]["status"] == "failed"  # The file, a marker in its place.
+        assert photo.message.shown() + document.message.shown() == ["Answer"]
+        calls = model_inputs(ctx, since)
+        assert calls and "[document: notes.txt: could not be read (unexpected error, reference " in calls[-1]
+        return
+    album = topic_photo(10, 110, "a", "FYI", album="group")
+    await bind_update(ctx, album)
+    await handle_photo(album, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+    assert not album.message.shown()  # Decided against.
+    failing_ingestion(monkeypatch, 11)
+    late = topic_photo(11, 111, "b", "@testbot what about this one?", album="group")
+    since = len(ctx.bot_llm.received)
+    await handle_photo(late, handler(ctx))
+
+    assert message_ids(ctx.chat_message_history) == [10, 11]
+    assert late.message.shown() == ["Answer"]
+    calls = model_inputs(ctx, since)
+    assert calls and all(text in calls[-1] for text in ("what about this one?", FAILED_TO_LOAD))
+    assert ctx.conversation_data["album_expiries"]["group"]["answered"] is True  # Its answer is the album's.
+
+
+@pytest.mark.parametrize("kind", ["photo", "gif", "document", "audio"])
+async def test_each_kind_of_failed_attachment_has_its_own_marker(
+    boot, make_update, make_animation, make_document, make_voice, topic_photo, monkeypatch, kind
+):
+    """Each kind of attachment that fails to load is named by its own marker, its caption kept, and answered (rule 5).
+
+    A message mentioning the bot carries a photo, a GIF, a file or an audio
+    file, and loading it raises. The model reads the kind's failure marker
+    with the caption; no error reply.
+    """
+    from sector_ai.gifs import handle_animation
+
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.agent_tools_enabled = False
+    judge(monkeypatch, lambda message_id, history: False)
+    caption = "@testbot what is this?"
+    if kind == "photo":
+        update, handle, marker = topic_photo(10, 110, "a", caption), handle_photo, "[photo, "
+    elif kind == "gif":
+        update = post(make_update, 10, None, caption=caption, animation=make_animation())
+        handle, marker = handle_animation, "[gif, "
+    elif kind == "document":
+        update = post(make_update, 10, None, caption=caption, document=make_document(file_name="notes.txt"))
+        handle, marker = handle_document, "[document: notes.txt: could not be read (unexpected error, reference "
+    else:
+        song = make_voice(kind="audio", file_unique_id="song", mime_type="audio/mpeg", file_name="song.mp3")
+        update = post(make_update, 10, None, caption=caption, audio=song)
+        handle, marker = handle_audio, "transcription unavailable (unexpected error, reference "
+    failing_ingestion(monkeypatch, 10)
+    await bind_update(ctx, update)
+    await handle(update, handler(ctx))
+
+    assert update.message.shown() == ["Answer"]  # Answered; no error reply.
+    calls = model_inputs(ctx)
+    assert calls and all(text in calls[-1] for text in (marker, "what is this?"))
+    if kind in ("photo", "gif"):
+        assert FAILED_TO_LOAD in calls[-1]
+
+
+async def test_chat_persistence_stopping_while_an_attachment_loads_still_stops_the_turn(boot, topic_photo, monkeypatch):
+    """Chat persistence stopping while an attachment loads is no failure marker: the turn stops, as it always did.
+
+    Loading the photo raises ``StoreStopped``: nothing is saved, nothing is
+    replied, and the error goes on to the application's error handler, which
+    says nothing in the chat (a guard of the behaviour before).
+    """
+    from sector_ai.errors import StoreStopped
+
+    ctx = await boot("Answer")
+    ctx.settings.agent_tools_enabled = False
+
+    async def stopped(settings, edits, media, **kwargs):
+        raise StoreStopped("Chat database write failed; restart the bot.")
+
+    monkeypatch.setattr(agent_module, "_load_turn_media", stopped)
+    update = topic_photo(10, 110, "a", "@testbot what is this?")
+    await bind_update(ctx, update)
+    with pytest.raises(StoreStopped):
+        await handle_photo(update, handler(ctx))
+
+    assert update.message.shown() == [] and message_ids(ctx.chat_message_history) == []
 
 
 async def test_taking_over_a_message_that_never_saved_charges_no_restart(boot, make_update, topic_photo, monkeypatch):
@@ -5769,7 +6101,8 @@ async def test_taking_over_a_message_that_never_saved_charges_no_restart(boot, m
 
     With one restart allowed, a question to the bot takes over another
     member's photo while the photo is being stored, and the photo then fails
-    to save. The restart that takeover charged is given back: the questioner's
+    to save (saving it fails: a failed download would be saved with a marker).
+    The restart that takeover charged is given back: the questioner's
     correction, sent while the question's answer is unsent, still takes it
     over, and one answer covers both.
     """
@@ -5779,7 +6112,7 @@ async def test_taking_over_a_message_that_never_saved_charges_no_restart(boot, m
     judge(monkeypatch, lambda message_id, history: False)
     broken = topic_photo(10, 110, "bad", "FYI")
     await bind_update(ctx, broken)
-    loading, failing = failing_ingestion(monkeypatch, 10, hold=True)
+    loading, failing = failing_save(monkeypatch, 10, hold=True)
     entered, finish = hold_first_answer(monkeypatch)
     tasks = [asyncio.create_task(handle_photo(broken, handler(ctx)))]
     await asyncio.wait_for(loading.wait(), 5)  # The photo, being stored.
@@ -5850,7 +6183,8 @@ async def test_a_late_album_item_turned_context_only_passes_no_answer_on(boot, m
 async def test_an_album_answered_through_its_late_item_keeps_its_group(boot, topic_photo, monkeypatch, then):
     """An album whose first item failed to save keeps its group once a late item of it saved: one answer (rules 5, 6).
 
-    An album's only item fails to save; a late item of it mentioning the bot,
+    An album's only item fails to save (saving it fails: a failed download
+    would be saved with a marker); a late item of it mentioning the bot,
     admitted meanwhile, takes its unsent answer over and saves. Its answer is
     the album's: the album keeps its group and straggler window, so its next
     item is context, after a restart too. Only when the late item fails as
@@ -5866,16 +6200,8 @@ async def test_an_album_answered_through_its_late_item_keeps_its_group(boot, top
     ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
     first = topic_photo(10, 110, "a", "FYI", album="group")
     await bind_update(ctx, first)
-    loading, failing = failing_ingestion(monkeypatch, 10, hold=True)
-    if then == "the-late-item-fails-too":
-        load = agent_module._load_turn_media
-
-        async def both(settings, edits, media, **kwargs):
-            if media and media[0].message_id == 11:
-                raise RuntimeError("cannot ingest this attachment either")
-            return await load(settings, edits, media, **kwargs)
-
-        monkeypatch.setattr(agent_module, "_load_turn_media", both)
+    also = (11,) if then == "the-late-item-fails-too" else ()
+    loading, failing = failing_save(monkeypatch, 10, hold=True, also=also)
     await handle_photo(first, handler(ctx))
     flush = asyncio.create_task(held.pop())
     await asyncio.wait_for(loading.wait(), 5)  # The album's item, being stored.
@@ -6245,7 +6571,7 @@ async def test_an_edit_event_never_makes_an_album_before_a_clear_current(boot, m
     assert (fresh.message.shown(), again.edited_message.shown(), follow_up.message.shown()) == ([], [], ["Answer"])
 
 
-@pytest.mark.parametrize("download", ["fails", "succeeds"])
+@pytest.mark.parametrize("download", ["fails", "succeeds", "succeeds-but-saving-fails"])
 async def test_an_edit_of_an_album_item_waits_for_a_late_item_still_downloading(
     boot, make_update, topic_photo, monkeypatch, download
 ):
@@ -6253,10 +6579,10 @@ async def test_an_edit_of_an_album_item_waits_for_a_late_item_still_downloading(
 
     An album was decided against; a late item of it mentioning the bot is
     downloading when the album's caption is edited. The edit does not
-    restart the late item's answer meanwhile. If the download fails, its error
-    is reported, the one reply, and the edit restarts nothing. If it
-    succeeds, the edit then restarts the late item's unsent answer, which
-    reads the edit: one answer.
+    restart the late item's answer meanwhile. Once the item is stored, its
+    photo loaded or a failure marker in its place, the edit restarts its
+    unsent answer, which reads the edit: one answer. If saving it fails, its
+    error is reported, the one reply, and the edit restarts nothing.
     """
     from sector_ai.__main__ import error_handler
 
@@ -6274,6 +6600,8 @@ async def test_an_edit_of_an_album_item_waits_for_a_late_item_still_downloading(
     assert not album.message.shown()  # Decided against.
     if download == "fails":
         downloading, finish = failing_ingestion(monkeypatch, 12, hold=True)
+    elif download == "succeeds-but-saving-fails":
+        downloading, finish = failing_save(monkeypatch, 12, hold=True)
     else:
         downloading, finish = _hold_the_nth_store(monkeypatch, 1)
     entered, release = hold_first_answer(monkeypatch)
@@ -6295,20 +6623,22 @@ async def test_an_edit_of_an_album_item_waits_for_a_late_item_still_downloading(
     await settle_loop()
     assert restarts_of(ctx) == [] and not turn_for(ctx, 12).superseded  # Its download goes on.
     finish.set()
-    if download == "succeeds":
+    if download != "succeeds-but-saving-fails":
         await until(lambda: restarts_of(ctx))  # Stored: its unsent answer, restarted.
     since = len(ctx.bot_llm.received)
     release.set()
     await asyncio.wait_for(asyncio.gather(*tasks), 10)
 
-    if download == "fails":
-        assert len(late.message.shown()) == 1 and edit.effective_message.shown() == []  # Its error, alone.
-        assert restarts_of(ctx) == [] and 12 not in message_ids(ctx.chat_message_history)
+    if download == "succeeds-but-saving-fails":
+        assert late.message.shown()[0].startswith("Something went wrong")  # Its error, the one reply.
+        assert edit.effective_message.shown() == [] and restarts_of(ctx) == []
+        assert 12 not in message_ids(ctx.chat_message_history)
     else:
         assert late.message.shown() + edit.effective_message.shown() == ["Answer"]
         calls = model_inputs(ctx, since)
         assert calls and all("background revised" in call for call in calls)
         assert "inspect this download" in calls[-1]
+        assert (FAILED_TO_LOAD in calls[-1]) is (download == "fails")
 
 
 async def test_an_album_item_that_never_saved_connects_no_edit_to_what_took_it_over(
@@ -6317,7 +6647,8 @@ async def test_an_album_item_that_never_saved_connects_no_edit_to_what_took_it_o
     """A late album item that never saved counts for nothing: an album edit does not reach what took it over (rules 3, 5).
 
     An album was decided against. A late item of it is downloading when
-    another member's question takes it over; the download fails. With one
+    another member's question takes it over; it then fails to save (saving
+    it fails: a failed download would be saved with a marker). With one
     restart allowed, an edit of the album's caption then restarts nothing, so
     the questioner's follow-up still takes the question's unsent answer
     over: one reply.
@@ -6333,7 +6664,7 @@ async def test_an_album_item_that_never_saved_connects_no_edit_to_what_took_it_o
     await bind_update(ctx, album)
     await handle_photo(album, handler(ctx))
     await asyncio.wait_for(held.pop(), 10)
-    downloading, fail = failing_ingestion(monkeypatch, 12, hold=True)
+    downloading, fail = failing_save(monkeypatch, 12, hold=True)
     late = topic_photo(12, 112, "b", "soon to fail", album="group")
     tasks = [asyncio.create_task(handle_photo(late, handler(ctx)))]
     await asyncio.wait_for(downloading.wait(), 5)

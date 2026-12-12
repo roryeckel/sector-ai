@@ -263,6 +263,16 @@ def user_error_text(error: BaseException, *, log_traceback: bool = True) -> str:
         return "The request timed out."
     if isinstance(error, UserFacingError) and str(error).strip():
         return str(error)
+    reference = log_error_reference(error, log_traceback=log_traceback)
+    return f"{GENERIC_ERROR} (reference {reference})."
+
+
+def log_error_reference(error: BaseException, *, log_traceback: bool = True) -> str:
+    """Log ``error`` in full under a new short reference, and return the reference.
+
+    What the chat sees names only the reference: the error itself can name
+    internal hosts, URLs or file paths.
+    """
     reference = secrets_module.token_hex(3)
     logger.error(
         "Error reference %s: %s: %s",
@@ -271,7 +281,7 @@ def user_error_text(error: BaseException, *, log_traceback: bool = True) -> str:
         error,
         exc_info=error if log_traceback else None,
     )
-    return f"{GENERIC_ERROR} (reference {reference})."
+    return reference
 
 
 class TokenRedactingFormatter(logging.Formatter):

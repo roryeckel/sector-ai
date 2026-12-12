@@ -734,7 +734,7 @@ def window_answered(window) -> bool:
 def album_epoch(album) -> int | None:
     """The clear_epoch a flushed album's items are in history from: its own turn's, else a late item's.
 
-    An album whose own turn saved nothing (its ingestion failed) is in
+    An album whose own turn saved nothing (saving it failed) is in
     history through a late item of it that saved (``Turn.late_saved_epoch``).
     None while nothing of it saved.
     """
@@ -744,8 +744,8 @@ def album_epoch(album) -> int | None:
 def _forget_unsaved_album(context, key, album) -> None:
     """Forget a flushed album none of whose items saved: a later item of its group starts an album of its own.
 
-    Nothing of it is in history (a /clear retired it, or its ingestion failed
-    or was cancelled), so it counts for nothing. Decided once its own turn
+    Nothing of it is in history (a /clear retired it, or saving it failed or
+    was cancelled), so it counts for nothing. Decided once its own turn
     and every late item admitted to it are done: while one may still save,
     the album keeps its group, and one that saves keeps it for good, with its
     straggler window (``remember_ingested_album``), so later items are
