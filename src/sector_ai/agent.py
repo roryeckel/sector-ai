@@ -1062,10 +1062,6 @@ async def _run_turn(
             # before it could store its message: no error reply for it (rule 1).
             logger.info("Superseded turn could not store its message: %s", error)
             return
-        if turn is not None:
-            # A late album item's own mention is a caption of its album: once
-            # the album's answer started, it owes nothing (rule 6).
-            debounce_turns.spend_answered_album_mentions(context, turn, epoch)
         if took_over:
             # Settled once its own input is saved, as edited.
             if debounce_turns.settle_takeover(turn, epoch):

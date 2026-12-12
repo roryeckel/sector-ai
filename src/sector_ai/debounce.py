@@ -693,32 +693,34 @@ def album_answer_started(context, album) -> bool:
     """Whether an answer covering ``album`` (``_album_of``) has started, as ``album_answered_meanwhile`` checks it.
 
     Its own turn's mark while this process knows it, else its straggler
-    window's (``window_answer_started``).
+    window's (``window_answer_started``). Without ``context`` (``_owed``,
+    under the lock, where no answer is between marking a window and
+    committing: ``_commit_saved_first`` runs in the turn holding it), the
+    window's saved mark.
     """
+    from .images import window_answered
+
     if isinstance(album, Turn):
         return album.answered
-    return isinstance(album, dict) and window_answer_started(context, album)
+    if not isinstance(album, dict):
+        return False
+    return window_answer_started(context, album) if context is not None else window_answered(album)
 
 
 def album_mention_spent(context, turn: Turn) -> bool:
     """Whether ``turn`` is a late album item (or an edit restart of one) whose album's answer has started (rule 6).
 
+    The late-item rule (docs/agent.md, Albums): such an item counts only as
+    context, for every purpose, and this is its one check.
     Its own mention or reply is a caption of that album, which that answer
-    covered: it addresses nothing more and owes nothing.
+    covered, so it addresses nothing (``agent.decide``), is no reason to
+    combine (``take_over``: only a same-sender burst still combines it), owes
+    nothing however its message is edited (``_owed``, wherever a takeover is
+    settled), and its caption or attachment makes no batch decidable
+    (``autoreply.should_respond``). Its album's captions are context only too
+    (``engagement.album_addresses_bot``, ``album_decidable``).
     """
     return turn.late_album_item and album_answer_started(context, _album_of(turn))
-
-
-def spend_answered_album_mentions(context, turn: Turn, epoch: int) -> None:
-    """Each late item in ``turn``'s batch whose album's answer started owes nothing for its own mention; under the lock.
-
-    Its saved mention (``Turn.addressed_ids``) is spent, so a takeover is
-    settled (``settle_takeover``) on the batch's other messages, and the album
-    gets one answer.
-    """
-    for item in (turn, *survivors(turn, epoch)):
-        if album_mention_spent(context, item):
-            item.addressed_ids = set()
 
 
 def record_album_items(context, turn: Turn, identifiers) -> None:
@@ -1271,7 +1273,9 @@ async def take_over(update, context, turn: Turn) -> bool:
         return False
     edits = edits_of(turn, turn.message_ids)
     try:
-        addressed = await addressed_to_bot(update, context)
+        # A late item of an answered album addresses nothing: its mention is
+        # no reason to combine (``album_mention_spent``); its sender's burst is.
+        addressed = not album_mention_spent(context, turn) and await addressed_to_bot(update, context)
     except Exception as error:
         logger.warning("Debounce combining check failed: %s", error)
         return False
@@ -1423,9 +1427,11 @@ def _owed(turn: Turn, epoch: int) -> bool:
 
     Its caller asked for an answer; its message, as edited, mentions or
     replies to the bot; or its own decision under the lock judged it on this
-    history, and nothing it judged was retired or edited since.
+    history, and nothing it judged was retired or edited since. Never a late
+    album item whose album's answer started (``album_mention_spent``): it is
+    context only, however an edit of it reads.
     """
-    if turn.saved_epoch is None or _retired(turn, epoch):
+    if turn.saved_epoch is None or _retired(turn, epoch) or album_mention_spent(None, turn):
         return False
     if turn.owns_engagement or turn.addressed_ids - turn.retired_ids:
         return True
