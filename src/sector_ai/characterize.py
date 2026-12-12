@@ -6,10 +6,11 @@ from telegram import Update
 
 from .admin import admin_only
 from .chat_metadata import instruction_messages, strip_internal_envelope
-from .history import scoped_control
+from .history import resetting_control
 from .logging_utils import log_prompt
 from .message_text import message_refused, message_text
 from .sector_context import SectorContext
+from .storage.hooks import persist
 from .telegram_format import MESSAGE_LIMIT, utf16_len
 from .typing_indicator import typing
 from .usage import record_usage
@@ -38,9 +39,11 @@ async def _send_characterization(update: Update, characterization: str) -> None:
 
 
 @admin_only
-@scoped_control
-async def characterize_cmd(update: Update, context: SectorContext) -> None:
+@resetting_control
+async def characterize_cmd(update: Update, context: SectorContext, *, pending_before_clear) -> None:
     """Replace this conversation's system prompt. Admin-only: it rewrites the bot's behaviour."""
+    if not context.accept_update(update):
+        return
     system_template_dict = await context.get_system_template_dict()
     template = PromptTemplate(
         template=context.settings.system_prompts.characterizer, input_variables=["input", *system_template_dict.keys()]
@@ -76,7 +79,12 @@ async def characterize_cmd(update: Update, context: SectorContext) -> None:
                 "The model echoed an internal placeholder; the system prompt was not changed. Try again."
             )
             return
-        await _send_characterization(update, characterization)
-    log_prompt(logger, context.settings, "Generated system", characterization)
-    context.clear_history()
-    context.chat_system_prompt = characterization
+        log_prompt(logger, context.settings, "Generated system", characterization)
+        durable = context.bot_data.get("chat_store") is not None
+        if not durable:
+            await _send_characterization(update, characterization)
+        context.clear_history(pending_before_clear=pending_before_clear)
+        context.chat_system_prompt = characterization
+        if durable:
+            await persist(context)
+            await _send_characterization(update, characterization)

@@ -47,12 +47,18 @@ dependencies = [
     # openai>=2.45.0; 3.57.0 is the version tested here. The SDK ships its own
     # HTTP client (httpx2), which audio.py uses for the transport hook.
     "openai==3.57.0",
-    "httpx2>=2.16.2,<3"
+    "httpx2>=2.16.2,<3",
+    "sqlalchemy[asyncio]==2.0.59",
+    "alembic==1.20.1",
+    "aiosqlite==0.22.1",
+    "asyncpg==0.32.0",
 ]
 
 [project.scripts]
 sector-ai = "sector_ai.__main__:main"
 sector-ai-install-svg-tools = "sector_ai.install_svg_tools:main"
+sector-ai-migrate = "sector_ai.storage.migrate:main"
+sector-ai-erase-chat = "sector_ai.storage.erase:main"
 
 [project.optional-dependencies]
 dev = [
@@ -73,6 +79,9 @@ Changelog = "https://github.com/roryeckel/sector-ai/releases"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"sector_ai.storage.migrations" = ["script.py.mako"]
 
 [tool.ruff]
 line-length = 120

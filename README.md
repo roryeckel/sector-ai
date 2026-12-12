@@ -139,7 +139,7 @@ Photos are ordinary messages in the conversation. They go through the same autor
 - **Describe**: with `SECTOR_AI_DEFAULT_MODEL_VISION=false` and `SECTOR_AI_VISION_MODEL` set, the vision model describes each photo the first time a reply needs it. The description replaces the photo in the user's message, labelled as coming from that model.
 - **Off**: with neither, the conversation records `[photo …: image input is unavailable for this model]` so the model knows a photo was sent.
 
-An album is collected until no new photo has arrived for `SECTOR_AI_ALBUM_WAIT` seconds, capped at 10 seconds after its first photo (or the configured wait, if longer), and answered as one turn. Photos count toward the context window by size (about one token per `SECTOR_AI_IMAGE_PATCH_PX`² pixels), so compaction triggers on time. Media the bot has not answered yet is kept ahead of the ordinary image-history budget, so another member's photo does not evict a pending question while it is still in history. The hard request cap can still reduce it to a still, or detach it when even one frame does not fit. Compaction keeps `SECTOR_AI_IMAGE_HISTORY_LIMIT` earlier photos attached and turns older ones into text markers; the model's earlier replies about them remain. `SECTOR_AI_IMAGE_MAX_ATTACHED` caps attached photos per request, for servers that limit images per prompt. If the hard cap forces a pending GIF down, it keeps one still frame when the cap has room. An explicitly replied-to media message is re-inserted after compaction, subject to the same image and token limits. Tools that call a model themselves, such as `generate_svg`, see the photo marker and the conversation, not the pixels.
+An album is collected until no new photo has arrived for `SECTOR_AI_ALBUM_WAIT` seconds, capped at 10 seconds after its first photo (or the configured wait, if longer), and answered as one turn. An album is judged and stored by its caption-bearing photo; a mention in another photo's caption does not address the bot. Photos count toward the context window by size (about one token per `SECTOR_AI_IMAGE_PATCH_PX`² pixels), so compaction triggers on time. Media the bot has not answered yet is kept ahead of the ordinary image-history budget, so another member's photo does not evict a pending question while it is still in history. The hard request cap can still reduce it to a still, or detach it when even one frame does not fit. Compaction keeps `SECTOR_AI_IMAGE_HISTORY_LIMIT` earlier photos attached and turns older ones into text markers; the model's earlier replies about them remain. `SECTOR_AI_IMAGE_MAX_ATTACHED` caps attached photos per request, for servers that limit images per prompt. If the hard cap forces a pending GIF down, it keeps one still frame when the cap has room. An explicitly replied-to media message is re-inserted after compaction, subject to the same image and token limits. Tools that call a model themselves, such as `generate_svg`, see the photo marker and the conversation, not the pixels.
 
 ### GIFs
 
@@ -203,13 +203,98 @@ One bounded retry follows a network error, a 429 (honoring a `Retry-After` of up
 
 ### Agent and tool-aware history
 
+#### Optional SQL persistence
+
+Leave `SECTOR_AI_DATABASE_URL` empty for in-memory operation. To keep retained chat
+state across restarts, set it in `.env` (or the environment) to `sqlite:///sector-ai.db`
+for a local file, or `postgresql://user:password@host/database` for PostgreSQL.
+Create the PostgreSQL database first. Run **`sector-ai-migrate`** before starting
+the bot and again when upgrading it. The installed command runs the packaged
+Alembic migrations using the same URL. Changing the URL selects a database; it
+does not transfer data. Of libpq-style URL options, only `sslmode` is translated
+for the asyncpg driver.
+
+With Docker Compose, use `sqlite:////var/lib/sector-ai/sector-ai.db`. The compose
+file's one-shot `migrate` service runs `sector-ai-migrate --if-configured` before
+the bot starts, so `docker compose up -d` (or `docker compose pull && docker
+compose up -d` to upgrade) migrates first; with no database URL it does nothing.
+The named volume keeps the SQLite file across container replacements. A
+configured database must be reachable and migrated; the bot does not silently
+switch to memory.
+
+The next turn sees retained messages, media, summaries, and chat/topic settings.
+Edits, reactions, poll results, and still-valid reply buttons can be the first
+update after restart. Existing compaction, `/clear`, media caps, and button
+expiry still apply. The bot does not replay interrupted actions, resume draft
+streams, or recover album items not yet ingested. A tool call that was running
+during a crash is reported to the model as uncertain, never retried. `/usage`
+and live model overrides remain process-local.
+
+Operating notes:
+
+- **One process per bot token.** A newly started process takes over the
+  database, and an older one still running stops at its next write instead of
+  overwriting newer state (its log says another process took over). If two
+  supervised deployments share a database, each restart takes over again, so
+  they keep stopping each other; that log message means one must be removed.
+- **Failures stop the bot.** If a database write fails, the bot stops rather
+  than keep answering with state it could not save, exits with a non-zero
+  status, and reloads the last committed state when it starts again. A policy
+  that restarts on failure brings it back: Compose's `unless-stopped`, Docker's
+  `on-failure`, or systemd's `Restart=on-failure` or `always`.
+- **What the database holds.** Everything the bot retains for a conversation:
+  message text and edit corrections, extracted document text and voice
+  transcripts, generated SVG/HTML/code source on recent entries, sender names,
+  usernames and IDs, chat and topic titles, summaries, polls (including quiz
+  answers), reply-button prompts, and photos that are still attached (base64
+  JPEG). Compaction replaces older messages with a summary, deleting their
+  photos, and among the messages it keeps detaches all but
+  `SECTOR_AI_IMAGE_HISTORY_LIMIT` earlier photos (a kept newest photo message or
+  media still awaiting an answer stays attached). Treat the database and its
+  backups accordingly.
+- **Erasing a chat.** `/clear` removes a topic's history, summary, polls and
+  buttons and returns it to the default system prompt. It keeps settings such as
+  autoreply, and SHA-256 hashes of edited messages' text (enough to confirm a
+  guessed short message); nothing is removed when the bot leaves a chat. To
+  erase everything stored for a chat, run `sector-ai-erase-chat CHAT_ID` with the
+  same database URL (`--bot-id` limits it to one bot). With Docker Compose:
+  `docker compose run --rm --no-deps --entrypoint sector-ai-erase-chat sector-ai
+  -1001234567890`. It removes that chat's own records; other chats' history,
+  such as a group's forward of a channel post or a user's join event in another
+  group, belongs to those chats and stays. A bot running on that database stops
+  at its next write, since its memory still holds the chat, and reloads without
+  it when restarted. Don't run it while a bot is starting for the first time on
+  that database: on PostgreSQL that bot might not be stopped.
+- **Backups.** For SQLite, use `sqlite3 sector-ai.db ".backup backup.db"` (or
+  stop the bot) rather than copying a file that is being written. For PostgreSQL,
+  use `pg_dump`.
+- **Memory and throughput.** Persistence restores state after a restart; it does
+  not unload idle chats, and each loaded topic also keeps an encoded copy used to
+  detect changes, so memory use is higher than without it. Writes and topic
+  loads for one bot run one at a time.
+- **Known limits.** An update that arrives right after a reaction, as the first
+  updates after a restart, can be answered before the reaction is recorded. A
+  command cancelled mid-run, or a button click still waiting behind another
+  answer when the bot stops, is not run again after a restart. A photo that
+  joins an album after `/clear` interrupted it does not start a new turn, even
+  if it mentions the bot. Around a queued `/clear`, a few rare combinations of
+  follow-up messages, album edits that move the caption, and cancelled albums
+  can miss an answer or answer about the wrong caption.
+
+For schema changes in a checkout, update `src/sector_ai/storage/schema.py`,
+generate and review an `alembic revision --autogenerate -m "..."` against a
+migrated development database, and exercise the revision on both backends.
+`tests/test_persistence.py::test_schema_module_matches_migrations` fails if the
+two disagree. See [update ordering and persistence internals](docs/agent.md#update-ordering-and-persistence-internals) before
+changing how handlers, edits, or `/clear` interact with storage.
+
 Ask naturally for a drawing, page, poll, quiz, reaction, sticker, a description of a sticker, a generated file, a spoken reply, or a different set of reply buttons; a tool-capable model can choose the appropriate capability itself. `send_file` delivers generated CSV, TSV, JSON, Markdown or plain-text files as documents: the model provides the complete file content, the filename must use an allowed extension, JSON is validated before sending, and the delivery receipt tells the model the file is already visible so it does not repeat the contents. `send_sticker` re-sends a sticker already seen in the conversation, `generate_sticker` creates a static sticker through the SVG pipeline, `describe_sticker` describes one on demand, and `offer_actions` chooses the reply buttons described below. `send_voice` speaks text through the separate speech endpoint and delivers it as a voice note (or an audio file when conversion is unavailable); the receipt says the audio is delivered, so the model does not repeat the words. There is no outbound PDF: PDFs need a layout engine, and `generate_html` already produces a printable page. `/svg`, `/html`, `/poll`, `/quiz`, `/topic`, and `/speak` explicitly select the generation capabilities or speak directly, `/stoppoll` closes a poll directly, and all of them work even with autoreply disabled or a model that cannot call tools.
 
-Generated content and reaction receipts enter the conversation history: exact poll questions/options (including quiz answer keys), reaction emoji and target, and delivery outcomes. Delivered SVG, HTML, and `/code` artifacts also keep their full source verbatim on the recent history entry. Ordinary prompts use a bounded excerpt; reply directly to a delivered artifact to use its full source when it fits the model's context. History is isolated by chat and forum topic and kept in process memory only. Once the entry is compacted away or cleared, or the bot restarts, its full source is no longer available. Long replies, including continuation chunks, stay in the originating forum topic.
+Generated content and reaction receipts enter the conversation history: exact poll questions/options (including quiz answer keys), reaction emoji and target, and delivery outcomes. Delivered SVG, HTML, and `/code` artifacts also keep their full source verbatim on the recent history entry. Ordinary prompts use a bounded excerpt; reply directly to a delivered artifact to use its full source when it fits the model's context. History is isolated by chat and forum topic. Once the entry is compacted away or cleared, its full source is no longer available. Long replies, including continuation chunks, stay in the originating forum topic.
 
 The model also receives current UTC time, observed chat/topic labels, message timestamps and sender identities, and explicit reply targets with short excerpts. Assistant messages are shown without their own internal `[telegram ...]` envelope, and any leading envelope is stripped before delivery, including during streaming. Joins/leaves, pins, chat-title changes, and forum-topic changes enter history as observed events without triggering replies on their own. The tool-free autoreply decision uses bounded recent history and the existing summary instead of judging only the latest text. It budgets the raw incoming text/caption before optional metadata, so an oversized sender label or reply excerpt cannot hide the actual question.
 
-Message edits update retained text and record a correction without rerunning commands or tools. Final totals for bot-created polls return to the chat/topic where the poll was posted: the first closed snapshot for a poll is kept and later closed updates for the same poll are ignored, and a poll whose close time has passed can no longer be closed with `/stoppoll`. The bot can set one standard reaction on the current or a past message. In chats where it is an administrator, it also records user reaction changes — including removals, custom emoji and paid reactions — as silent context events; anonymous reaction counts are recorded as evolving aggregate totals. Telegram never reports reactions set by bots. Reaction observation can be disabled globally; Telegram still decides delivery per chat. Reaction events are kept only when the target message can be routed to the conversation that saw it; routing uses a bounded route map and retained message history, is process-local, and is dropped for messages with neither. Bot membership and permission changes are shared chat-wide context, never authorization to use additional tools. These events stay silent until a later conversation turn uses them.
+Message edits update retained text and record a correction without rerunning commands or tools. Final totals for bot-created polls return to the chat/topic where the poll was posted: the first closed snapshot for a poll is kept and later closed updates for the same poll are ignored, and a poll whose close time has passed can no longer be closed with `/stoppoll`. The bot can set one standard reaction on the current or a past message. In chats where it is an administrator, it also records user reaction changes — including removals, custom emoji and paid reactions — as silent context events; anonymous reaction counts are recorded as evolving aggregate totals. Telegram never reports reactions set by bots. Reaction observation can be disabled globally; Telegram still decides delivery per chat. Reaction events are kept only when the target message can be routed to the conversation that saw it, using the bounded route map or retained message history. Bot membership and permission changes are shared chat-wide context, never authorization to use additional tools. These events stay silent until a later conversation turn uses them.
 
 Tool calls, iterations, execution time, and output size are bounded. An uncertain side effect stops further tool execution for that turn; Telegram polls and artifacts are not blindly resent. Reactions are retried once on a network failure because re-setting one is idempotent. If a run is interrupted, delivery uncertainty is attached only to the tool call that was executing, and unstarted calls are marked not executed. Set `SECTOR_AI_AGENT_TOOLS_ENABLED=false` to retain plain chat and explicit commands.
 
@@ -223,7 +308,7 @@ This project uses the `python-telegram-bot` library, with various command handle
 
 Agent text replies carry no buttons unless the model asks for them. A tool-capable model calls `offer_actions` before or alongside its reply to stage one to four buttons, each with a label chosen for the conversation and a prompt saying what pressing it should ask for; a button whose action is `delete` removes the reply instead and is always labelled **Delete**. Rows are balanced by default to fit the labels' approximate width, and a button may set `row` (1–4) to choose its line; buttons without a row follow the named rows. A delete button sits on its own last row unless the model groups it. The tool never sends a message itself, and `SECTOR_AI_REPLY_BUTTONS=false` removes the tool and all buttons. Button labels are capped at 30 characters and prompts at 500; prompts are single-line, and URL buttons are not supported.
 
-Callback data is a random token plus an action index, never a chat or prompt. The process-local registry expires entries after `SECTOR_AI_INTERACTION_TTL_SEC` (default one day, capped at two days because Telegram turns older callback messages into inaccessible placeholders) and evicts the oldest at `SECTOR_AI_INTERACTION_MAX` (default 512). A click is answered before any slow work, checked against the stored chat, topic and message, generation-checked against `/clear`, and deduplicated while it runs. Presses are rate-limited per user and chat by `SECTOR_AI_INTERACTION_COOLDOWN_SEC` (default 2 seconds). A follow-up button runs a real agent turn with tools and streaming, doing what that button's prompt asks. The clicked row is removed before the turn runs, so a button cannot start an endless chain. The press is recorded as an observed, untrusted event, while its instruction lives only in that turn's system prompt. **Delete** is limited to the person who asked, removes every part of a split reply, and records the deletion as an observed event. The row is attached only after streaming ends, on the last delivered part; a turn that sends no text attaches nothing.
+Callback data is a random token plus an action index, never a chat or prompt. The registry expires entries after `SECTOR_AI_INTERACTION_TTL_SEC` (default one day, capped at two days because Telegram turns older callback messages into inaccessible placeholders). At `SECTOR_AI_INTERACTION_MAX` (default 512), it evicts spent keyboards before live ones, oldest first in each group. A click is answered before any slow work, checked against the stored chat, topic and message, generation-checked against `/clear`, and deduplicated while it runs. Presses are rate-limited per user and chat by `SECTOR_AI_INTERACTION_COOLDOWN_SEC` (default 2 seconds). A follow-up button runs a real agent turn with tools and streaming, doing what that button's prompt asks. The clicked row is removed before the turn runs, so a button cannot start an endless chain. The press is recorded as an observed, untrusted event, while its instruction lives only in that turn's system prompt. **Delete** is limited to the person who asked, removes every part of a split reply, and records the deletion as an observed event. The row is attached only after streaming ends, on the last delivered part; a turn that sends no text attaches nothing.
 
 Below is a summary of each command:
 

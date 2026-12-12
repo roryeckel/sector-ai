@@ -26,12 +26,15 @@ import asyncio
 import base64
 import logging
 import math
+from contextlib import ExitStack
+from time import time
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from . import gifs
 from .gifs import frame_interval, gif_marker, is_gif, is_trimmed_sample, record_data
 from .message_text import message_text
+from .storage.hooks import bind_update
 
 logger = logging.getLogger(__name__)
 
@@ -109,14 +112,20 @@ def photo_records(messages, max_side: int) -> list[dict]:
     return records
 
 
-async def load_photos(messages, settings) -> list[dict]:
+def _decoded_size(encoded: str) -> int:
+    """Size of our base64-encoded bytes without making another copy."""
+    return len(encoded) // 4 * 3 - encoded.count("=", -2)
+
+
+async def load_photos(messages, settings, *, previous=(), retained=()) -> list[dict]:
     """Download the chosen rendition of every photo, recording failures in place.
 
     The whole call is bounded by ``gifs.MEDIA_LOAD_TIMEOUT``, so a stalled download
     cannot hold the conversation lock indefinitely; unfinished records are
     marked failed, never left looking attached. One record is produced per
     message that has a photo, even when the bound cuts the batch short, so an
-    album keeps its shape.
+    album keeps its shape. ``retained`` contains siblings outside this batch
+    whose attached bytes already count toward the album limit.
     """
     mode = image_mode(settings)
     sizes = []
@@ -126,7 +135,10 @@ async def load_photos(messages, settings) -> list[dict]:
             continue
         sizes.append(size)
     records = [image_record(size) for size in sizes]
-    total = 0
+    # An edit may replace one member during an album download. Budget the
+    # current order from scratch, reusing the unchanged renditions.
+    reusable = {record["id"]: record for record in previous if record.get("id")}
+    total = sum(_decoded_size(data) for sibling in retained for data in record_data(sibling))
     try:
         async with asyncio.timeout(gifs.MEDIA_LOAD_TIMEOUT):
             for record, size in zip(records, sizes, strict=True):
@@ -139,6 +151,19 @@ async def load_photos(messages, settings) -> list[dict]:
                     continue
                 if total + declared > MAX_ALBUM_BYTES:
                     record.update(status="failed", error="album larger than 20 MB")
+                    continue
+                old = reusable.get(record.get("id"), {})
+                encoded = old.get("data")
+                if encoded:
+                    byte_count = _decoded_size(encoded)
+                    if total + byte_count > MAX_ALBUM_BYTES:
+                        record.update(status="failed", error="too large")
+                    else:
+                        record["data"] = encoded
+                        total += byte_count
+                    continue
+                if old.get("error") in {"download failed", "empty download", "media load timed out"}:
+                    record.update(status="failed", error=old["error"])
                     continue
                 try:
                     file = await size.get_file(read_timeout=30, connect_timeout=30)
@@ -176,12 +201,21 @@ def with_images(message, images: list[dict]):
 
 
 def media_markers(images: list[dict]) -> list[str]:
-    """One stable text line per photo or GIF, numbered within its own kind."""
-    photos = [image for image in images if not is_gif(image)]
-    animations = [image for image in images if is_gif(image)]
-    return photo_markers(photos) + [
-        gif_marker(image, number, len(animations)) for number, image in enumerate(animations, 1)
-    ]
+    """Render each member in order, numbering photos and GIFs within their own kind."""
+    photos = [image for image in images if not is_gif(image) and image.get("type") != "non_image"]
+    photo_lines = iter(photo_markers(photos))
+    gif_total = sum(is_gif(image) for image in images)
+    gif_number = 0
+    lines = []
+    for image in images:
+        if is_gif(image):
+            gif_number += 1
+            lines.append(gif_marker(image, gif_number, gif_total))
+        elif image.get("type") == "non_image":
+            lines.append("[album member: non-image media]")
+        else:
+            lines.append(next(photo_lines))
+    return lines
 
 
 def photo_markers(images: list[dict]) -> list[str]:
@@ -657,6 +691,18 @@ ALBUM_MAX_WAIT = 10.0
 ALBUM_STRAGGLER_WINDOW = 60.0
 
 
+def remember_ingested_album(context, message):
+    """Retain only the remaining straggler window, not the pending album or its timer."""
+    group = getattr(message, "media_group_id", None)
+    if not isinstance(group, str) or not context.bot_data.get("chat_store"):
+        return
+    flushed_at = context.bot_data.get("flushed_albums", {}).get((context._chat_id, group))
+    if flushed_at is not None:
+        remaining = flushed_at + ALBUM_STRAGGLER_WINDOW - asyncio.get_running_loop().time()
+        if remaining > 0:
+            context.conversation_data.setdefault("album_expiries", {})[group] = time() + remaining
+
+
 async def handle_photo(update, context) -> None:
     """Route photos into the agent, collecting an album into a single turn."""
     from . import debounce
@@ -668,6 +714,11 @@ async def handle_photo(update, context) -> None:
         await run_agent(update, context, photos=[message], debounce=True)
         return
 
+    # Hydrate before looking up or creating an album: two cold updates can
+    # arrive together while the first is awaiting SQL.
+    await bind_update(context, update)
+    if context.is_processed(update) or context.has_ingested_album_member(getattr(message, "message_id", None)):
+        return
     loop = asyncio.get_running_loop()
     chat = getattr(getattr(update, "effective_chat", None), "id", None)
     key = (chat, group)
@@ -679,6 +730,7 @@ async def handle_photo(update, context) -> None:
             getattr(item.effective_message, "message_id", None) != message.message_id for item in album["updates"]
         ):
             album["updates"].append(update)
+            album["routes"].enter_context(context.pending_message_routes([update], turn=album["turn"]))
         album["last"] = loop.time()
         if album["turn"] is not None and type(getattr(message, "message_id", None)) is int:
             album["turn"].message_ids.add(message.message_id)
@@ -687,21 +739,27 @@ async def handle_photo(update, context) -> None:
     flushed = context.bot_data.setdefault("flushed_albums", {})
     for stale in [item for item, at in flushed.items() if loop.time() - at > ALBUM_STRAGGLER_WINDOW]:
         del flushed[stale]
-    if key in flushed:
+    expiries = context.conversation_data.get("album_expiries", {})
+    now = time()
+    for expired in [name for name, end in expiries.items() if end <= now]:
+        del expiries[expired]
+    if key in flushed or group in expiries:
         # The album was already answered; a late photo is context, not a new
-        # question. It still registers its place, so a turn already waiting
-        # stores first and history keeps arrival order.
+        # question. Register its turn now; re-entering topic admission would
+        # let a queued reaction pass before the message has a pending route.
         logger.info("A photo arrived after its album was answered; storing it as context")
-        await run_agent(update, context, photos=[message], engage=False, debounce=True)
+        await run_agent(update, context, photos=[message], engage=False, debounce=True, topic_bound=True)
         return
 
-    context.bind_update(update)
     # Registered now, not after the wait, so the album keeps its place in
     # arrival order ahead of any text sent right after it.
-    turn = None
-    if context.settings.debounce_max_restarts > 0:
-        turn = debounce.register(update, context, photos=[message])
-    album = {"updates": [update], "first": loop.time(), "last": loop.time(), "turn": turn}
+    # Even without restarts, collect edits until the album is stored.
+    turn = debounce.register(update, context, photos=[message])
+    if turn is None:
+        return
+    routes = ExitStack()
+    routes.enter_context(context.pending_message_routes([update], turn=turn))
+    album = {"updates": [update], "first": loop.time(), "last": loop.time(), "turn": turn, "routes": routes}
     pending[key] = album
 
     async def flush():
@@ -721,19 +779,17 @@ async def handle_photo(update, context) -> None:
             updates = sorted(
                 album["updates"], key=lambda item: _int(getattr(item.effective_message, "message_id", None))
             )
-            primary = next(
-                (item for item in updates if getattr(item.effective_message, "caption", None)),
-                updates[0],
-            )
             started = True
             await run_agent(
-                primary,
+                updates[0],
                 context,
                 photos=[item.effective_message for item in updates],
+                album_updates=updates,
                 debounce=True,
                 turn=turn,
             )
         finally:
+            routes.close()
             if not started:
                 pending.pop(key, None)
                 if turn is not None:

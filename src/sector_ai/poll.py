@@ -3,6 +3,7 @@ from telegram import Update
 from .coding import artifact_command
 from .history import scoped_control
 from .sector_context import SectorContext
+from .storage.hooks import persist
 
 
 async def poll_cmd(update: Update, context: SectorContext) -> None:
@@ -34,7 +35,9 @@ async def stop_poll_cmd(update: Update, context: SectorContext) -> None:
         if message_id is None or message_id < 1:
             await update.effective_message.reply_text("Usage: /stoppoll [message_id]")
             return
+    await persist(context)
     result = await stop_tracked_poll(context, message_id)
+    await persist(context)
     if result.get("status") == "delivered":
         question = result.get("question") or "the poll"
         total = result.get("total_voter_count") or 0

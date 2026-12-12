@@ -10,6 +10,7 @@ from .errors import UserFacingError
 from .images import describe_pending_images
 from .logging_utils import log_prompt, user_error_text
 from .sector_context import SectorContext
+from .storage.hooks import persist
 from .streaming_handler import LazyReply, handle_streaming_response
 from .typing_indicator import typing
 
@@ -52,6 +53,7 @@ async def stream_chat(
                 await context.maybe_compact()
                 await context.ensure_reply_target()
                 await describe_pending_images(context)
+                await persist(context)
                 messages = context.get_templated_messages(system_prompt=system_prompt).format_messages(
                     **await context.get_system_template_dict()
                 )
@@ -79,6 +81,7 @@ async def stream_chat(
 
         if save_ai_message and response:
             context.save_assistant_message(response, response_message.message)
+            await persist(context)
         delivered = bool(response) or bool(getattr(response_message, "delivered", False))
     except NetworkError:
         raise

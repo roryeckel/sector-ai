@@ -658,16 +658,17 @@ def test_marking_media_answered_releases_the_pending_flag(make_context, make_set
     assert context.chat_message_history[0].additional_kwargs["media_pending"] is False
 
 
+@pytest.mark.parametrize("identity", [{"id": "second-small"}, {"file_id": "file-small"}, {}])
 async def test_reply_restores_one_album_member_without_dropping_siblings(
-    make_context, make_settings, make_update, make_photo, monkeypatch
+    make_context, make_update, make_photo, identity
 ):
-    context = make_context(settings=make_settings())
+    context = make_context()
     album = HumanMessage(
         content="testuser: two photos",
         additional_kwargs={
             "images": [
                 {"id": "first", "width": 10, "height": 10, "data": "QUJD"},
-                {"id": "second", "width": 10, "height": 10, "status": "detached"},
+                {**identity, "width": 320, "height": 240, "status": "detached"},
             ],
             "telegram": {"message_id": 10},
             "album_message_ids": [10, 11],
@@ -675,17 +676,37 @@ async def test_reply_restores_one_album_member_without_dropping_siblings(
         },
     )
     context.chat_message_history = [album]
-    restored = [{"id": "second", "width": 10, "height": 10, "data": "REVG"}]
-    loader = AsyncMock(return_value=restored)
-    monkeypatch.setattr("sector_ai.images.load_photos", loader)
-    reply = make_update(text=None, photos=[make_photo()], message_id=11).message
+    small = make_photo(file_unique_id="second-small", width=320, height=240)
+    small.file_id = "file-small"
+    large = make_photo(file_unique_id="second-large", data=b"DEF")
+    reply = make_update(text=None, photos=[small, large], message_id=11).message
 
     assert await context.refresh_replied_media(reply) is True
 
     images = context.chat_message_history[0].additional_kwargs["images"]
-    assert [image["id"] for image in images] == ["first", "second"]
+    assert [image["id"] for image in images] == ["first", "second-large"]
     assert images[1]["data"] == "REVG"
+    assert not small.downloads and large.downloads == ["second-large"]
     assert context.chat_message_history[0].additional_kwargs["album_message_ids"] == [10, 11]
+
+
+async def test_an_older_album_missing_member_slots_does_not_offer_sibling_pixels(make_context, make_update, make_photo):
+    context = make_context()
+    context.chat_message_history = [
+        HumanMessage(
+            content="testuser:",
+            additional_kwargs={
+                "telegram": {"message_id": 25},
+                "album_message_ids": [25, 26],
+                "images": [{"id": "B", "data": encoded(b"B")}],
+            },
+        )
+    ]
+    for identifier in (25, 26):
+        reply = make_update(text=None, photos=[make_photo()], message_id=identifier).message
+        assert not context.media_available(identifier)
+        assert not await context.refresh_replied_media(reply)
+        assert not reply.photo[0].downloads
 
 
 async def test_a_described_reply_target_is_not_replaced_with_raw_pixels(
@@ -743,7 +764,7 @@ async def test_a_described_album_member_is_not_refreshed_for_a_broken_sibling(
     context.chat_message_history = [album]
     loader = AsyncMock(side_effect=AssertionError("the replied-to member is already described"))
     monkeypatch.setattr("sector_ai.images.load_photos", loader)
-    reply = make_update(text=None, photos=[make_photo()], message_id=10).message
+    reply = make_update(text=None, photos=[make_photo(file_unique_id="first")], message_id=10).message
 
     assert await context.refresh_replied_media(reply) is True
     assert loader.await_count == 0
@@ -829,6 +850,48 @@ async def test_a_replied_photo_missing_from_history_is_reinserted(make_context, 
     assert last is current
 
 
+@pytest.mark.parametrize("eviction", ["history_cap", "compaction"])
+async def test_evicted_reply_target_must_match_its_last_edit(
+    eviction, make_context, make_settings, make_update, make_photo
+):
+    context = make_context(
+        "summary",
+        settings=make_settings(
+            compaction_max_messages=2 if eviction == "history_cap" else 0,
+            compaction_keep_messages=1,
+            context_length=8192,
+        ),
+    )
+
+    def photo_update(identifier):
+        photo = make_photo(file_unique_id=identifier, data=identifier.encode())
+        return make_update(text=None, caption="same caption", photos=[photo], message_id=7)
+
+    original = photo_update("old").message
+    context.save_user_message(original)
+    queued_reply = make_update(text="what is this?", message_id=8, reply_to_message=original).message
+    edit = photo_update("new")
+    edit.edited_message = edit.message
+    assert await handle_message_edit(edit, context)
+    context.save_user_message(queued_reply)
+    if eviction == "compaction":
+        assert (await context.compact())["compacted"]
+    retained = list(context.chat_message_history)
+    assert not any(entry.additional_kwargs.get("images") for entry in retained)
+
+    context.conversation_data["reply_target"] = queued_reply.reply_to_message
+    assert not await context.ensure_reply_target()
+    assert not original.photo[0].downloads
+    assert context.chat_message_history == retained
+
+    current = photo_update("new").message
+    context.conversation_data["reply_target"] = current
+    assert await context.ensure_reply_target()
+    restored = context.chat_message_history[-2].additional_kwargs["images"][0]
+    assert restored["id"] == "new" and restored["data"] == encoded(b"new")
+    assert current.photo[0].downloads == ["new"]
+
+
 async def test_a_reply_target_that_cannot_be_downloaded_is_not_inserted(
     make_context, make_settings, make_update, make_photo
 ):
@@ -853,11 +916,12 @@ async def test_a_failed_refresh_leaves_the_stored_entry_alone(make_context, make
         },
     )
     context.chat_message_history = [stored]
-    reply = make_update(text=None, photos=[make_photo(fail=True)], message_id=7).message
+    reply = make_update(text=None, photos=[make_photo(file_unique_id="p", fail=True)], message_id=7).message
     context.conversation_data["reply_target"] = reply
 
     assert await context.ensure_reply_target() is False
     assert context.chat_message_history == [stored]
+    assert reply.photo[0].downloads == ["p"]
 
 
 async def test_compaction_detaches_older_photos(make_context, make_settings, fake_model):

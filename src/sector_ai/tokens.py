@@ -13,6 +13,8 @@ logger = logging.getLogger(__name__)
 @admin_only
 @scoped_control
 async def tokens_cmd(update: Update, context: SectorContext) -> None:
+    if not context.accept_update(update):
+        return
     # An exact count can be a model probe, so show that a reply is coming.
     async with typing(update.message):
         try:

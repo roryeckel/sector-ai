@@ -25,12 +25,12 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     && sector-ai-install-svg-tools \
     && rm -rf build src
 
-RUN useradd --system --uid 10001 --create-home sector
+RUN useradd --system --uid 10001 --create-home sector \
+    && install -d -o sector -g sector /var/lib/sector-ai
 
 USER sector
 
-# Configuration is environment-only, so the image needs no volume and no
-# config file: `docker run -e TELEGRAM_BOT_TOKEN=... -e OLLAMA_URL=... image`.
+# Mount /var/lib/sector-ai for SQLite; other modes need no data volume.
 # For an OpenAI-compatible backend, set SECTOR_AI_LLM_PROVIDER=openai and
 # SECTOR_AI_OPENAI_BASE_URL instead.
 ENTRYPOINT ["sector-ai"]

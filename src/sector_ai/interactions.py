@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest, NetworkError, TelegramError
 
+from .storage.hooks import bind_update, changing, persist
+
 logger = logging.getLogger(__name__)
 
 CALLBACK_PREFIX = "sector:"
@@ -47,6 +49,8 @@ EXPIRED_TEXT = "These buttons expired. Ask again."
 INVALID_TEXT = "These buttons are not valid in this conversation."
 DELETED_TEXT = "Deleted."
 DELETE_FAILED_TEXT = "Could not delete that message."
+DELETE_PARTIAL_TEXT = "Some parts could not be deleted. Press Delete to retry the remaining parts."
+DELETE_UNCONFIRMED_TEXT = "Telegram did not confirm deletion of every part."
 
 _TOKEN = re.compile(r"^[A-Za-z0-9_-]{8,32}$")
 _INDEX = re.compile(r"^[0-3]$")
@@ -78,6 +82,17 @@ class InteractionState:
     reply_text: str | None = None
     generation: int = 0
     used: bool = False
+    # None until Delete is claimed. An ID is removed before sending the
+    # request and put back only if Telegram definitively rejected it.
+    delete_remaining_ids: list[int] | None = None
+    delete_update_ids: list[int] = field(default_factory=list)
+    delete_unconfirmed_ids: list[int] = field(default_factory=list)
+    # New keyboards get their deadline on admission.
+    expires_at: float | None = None
+    creation_order: int = 0
+
+    def expired(self, now: float) -> bool:
+        return self.expires_at is not None and now >= self.expires_at
 
 
 @dataclass(frozen=True)
@@ -332,31 +347,48 @@ class InteractionRegistry:
         self.ttl_sec = ttl_sec
         self.max_entries = max(1, max_entries)
         self._clock = clock
+        self._last_order = 0
         self._states: OrderedDict[str, InteractionState] = OrderedDict()
-        self._in_flight: set[tuple[str, int]] = set()
+        self._in_flight: dict[str, int] = {}
         self._last_click: dict[tuple[object, int], float] = {}
 
     def now(self) -> float:
         """The registry's clock, shared with callers creating a state."""
         return self._clock()
 
-    def _expired(self, state: InteractionState, now: float) -> bool:
-        return now - state.created_at >= self.ttl_sec
-
     def prune(self, *, now: float | None = None) -> None:
-        """Drop every expired state; insertion order makes this a short prefix."""
+        """Drop expired states regardless of the order they were restored."""
         current = self._clock() if now is None else now
-        expired = [token for token, state in self._states.items() if self._expired(state, current)]
+        expired = [token for token, state in self._states.items() if state.expired(current)]
         for token in expired:
             self._states.pop(token, None)
 
     def add(self, state: InteractionState, *, now: float | None = None) -> InteractionState:
-        """Store a state, evicting the oldest entries when the cap is reached."""
+        """Store a state, evicting spent keyboards before live ones, oldest first."""
         current = self._clock() if now is None else now
         self.prune(now=current)
-        while len(self._states) >= self.max_entries:
-            self._states.popitem(last=False)
+        # A shorter policy also applies to restored buttons. A longer policy
+        # must not extend a deadline set by an earlier process.
+        deadline = state.created_at + self.ttl_sec
+        if state.expires_at is None or deadline < state.expires_at:
+            state.expires_at = deadline
+        if state.expired(current):
+            return state
+        # Confirmation of delivery can arrive out of order across topics.
+        # Keep admission order independent of the clock and the SQL row ID.
+        self._last_order = max(self._last_order + 1, state.creation_order)
+        state.creation_order = self._last_order
         self._states[state.token] = state
+        while len(self._states) > self.max_entries:
+            # Include the incoming state: a restored spent keyboard can itself
+            # lose the slot. An in-flight last Delete can still be rejected.
+            spent = (
+                token
+                for token, entry in self._states.items()
+                if token not in self._in_flight and (entry.used or entry.delete_remaining_ids == [])
+            )
+            evicted = next(spent, next(iter(self._states)))
+            del self._states[evicted]
         return state
 
     def get(self, token: str, *, now: float | None = None) -> InteractionState | None:
@@ -364,7 +396,7 @@ class InteractionRegistry:
         if state is None:
             return None
         current = self._clock() if now is None else now
-        if self._expired(state, current):
+        if state.expired(current):
             self._states.pop(token, None)
             return None
         return state
@@ -409,24 +441,34 @@ class InteractionRegistry:
 
     def discard(self, token: str) -> None:
         self._states.pop(token, None)
-        self._in_flight = {key for key in self._in_flight if key[0] != token}
+        self._in_flight.pop(token, None)
 
     def begin(self, token: str, index: int) -> bool:
         """Claim a click; False means it was already used or is running."""
         state = self.get(token)
         if state is not None and state.used:
             return False
-        key = (token, index)
-        if key in self._in_flight:
+        if token in self._in_flight:
             return False
-        self._in_flight.add(key)
+        self._in_flight[token] = index
         return True
 
     def end(self, token: str, index: int) -> None:
-        self._in_flight.discard((token, index))
+        if self._in_flight.get(token) == index:
+            del self._in_flight[token]
 
     def __len__(self) -> int:
         return len(self._states)
+
+    def delivered_states(self):
+        """Only keyboards bound to an actual Telegram delivery can survive restart."""
+        self.prune()
+        return [state for state in self._states.values() if type(state.message_id) is int]
+
+    def clear_topic(self, chat_id, topic_id):
+        for state in list(self._states.values()):
+            if state.chat_id == chat_id and (state.message_thread_id or 0) == topic_id:
+                self.discard(state.token)
 
 
 def interaction_registry(context) -> InteractionRegistry:
@@ -585,43 +627,92 @@ async def _answer(query, text: str | None = None, *, alert: bool = False) -> Non
         logger.debug("Could not answer interaction callback: %s", error)
 
 
-async def _delete_message(query, context, registry, state) -> None:
-    message = _query_message(query)
-    identifiers = list(state.message_ids)
-    if not identifiers:
-        message_id = state.message_id if type(state.message_id) is int else getattr(message, "message_id", None)
-        identifiers = [message_id] if type(message_id) is int else []
+def record_delete_receipt(context, receipt_id):
+    """Move a confirmed Delete into history under its topic lock, or discard it after a clear."""
+    receipt = context.bot_data["delete_receipts"].pop(receipt_id, None)
+    if receipt and receipt["generation"] == context.conversation_data.get("interaction_generation", 0):
+        context.save_message_deleted(receipt["message_ids"])
+
+
+async def _delete_message(update, context, registry, state) -> None:
+    query = update.callback_query
+    update_id = getattr(update, "update_id", None)
+    if type(update_id) is int:
+        if update_id in state.delete_update_ids or context.is_processed(update):
+            await _answer(query)
+            return
+        state.delete_update_ids.append(update_id)
+        del state.delete_update_ids[:-512]
+    keyboard = getattr(_query_message(query), "message_id", None)
+    if state.delete_remaining_ids is None:
+        state.delete_remaining_ids = list(state.message_ids)
+        if not state.delete_remaining_ids and type(keyboard) is int:
+            state.delete_remaining_ids.append(keyboard)
+    remaining = state.delete_remaining_ids
+    receipt_id = new_token()
     deleted_ids = []
-    for message_id in identifiers:
-        try:
-            await context.bot.delete_message(chat_id=state.chat_id, message_id=message_id)
-        except BadRequest as error:
-            logger.info("Interaction message %s could not be deleted: %s", message_id, error)
-        except NetworkError as error:
-            logger.warning("Deleting interaction message %s was uncertain: %s", message_id, error)
-        except TelegramError as error:
-            logger.warning("Interaction message %s deletion failed: %s", message_id, error)
+    already_absent = False
+    receipts = context.bot_data.setdefault("delete_receipts", {})
+    try:
+        for message_id in sorted(remaining, key=lambda identifier: identifier == keyboard):
+            if registry.get(state.token) is not state or (message_id == keyboard and len(remaining) > 1):
+                break
+            remaining.remove(message_id)
+            state.delete_unconfirmed_ids.append(message_id)
+            # A claim lives on the keyboard, independently of any ongoing model turn.
+            await persist(context, buttons_only=True)
+            if registry.get(state.token) is not state:
+                break
+            try:
+                await context.bot.delete_message(chat_id=state.chat_id, message_id=message_id)
+            except BadRequest as error:
+                state.delete_unconfirmed_ids.remove(message_id)
+                if str(error).casefold() == "message to delete not found":
+                    # A user or admin already removed it. It neither blocks the
+                    # keyboard part nor belongs in this click's deletion receipt.
+                    already_absent = True
+                else:
+                    remaining.append(message_id)
+                    logger.info("Interaction message %s could not be deleted: %s", message_id, error)
+            except NetworkError as error:
+                logger.warning("Deleting interaction message %s was uncertain: %s", message_id, error)
+            except TelegramError as error:
+                state.delete_unconfirmed_ids.remove(message_id)
+                remaining.append(message_id)
+                logger.warning("Interaction message %s deletion failed: %s", message_id, error)
+            else:
+                state.delete_unconfirmed_ids.remove(message_id)
+                deleted_ids.append(message_id)
+                if state.generation == context.conversation_data.get("interaction_generation", 0):
+                    receipts[receipt_id] = {
+                        "chat_id": state.chat_id,
+                        "thread_id": state.message_thread_id or 0,
+                        "generation": state.generation,
+                        "message_ids": deleted_ids,
+                    }
+            await persist(context, buttons_only=True)
+        if not remaining and (deleted_ids or already_absent):
+            registry.discard(state.token)
+        elif set(remaining) == set(state.message_ids or [state.message_id]):
+            # Every request definitely failed: the original buttons remain usable.
+            state.delete_remaining_ids = None
+        await persist(context, buttons_only=True)
+        if remaining and registry.get(state.token) is not state:
+            await _answer(query, EXPIRED_TEXT, alert=True)
+        elif remaining and (deleted_ids or already_absent):
+            await _answer(query, DELETE_PARTIAL_TEXT, alert=True)
+        elif state.delete_unconfirmed_ids:
+            await _answer(query, DELETE_UNCONFIRMED_TEXT, alert=True)
+        elif already_absent:
+            await _answer(query, "The reply is gone.")
+        elif deleted_ids:
+            await _answer(query, DELETED_TEXT)
         else:
-            deleted_ids.append(message_id)
-    if deleted_ids:
-        registry.discard(state.token)
-    await _answer(
-        query,
-        DELETED_TEXT if deleted_ids else DELETE_FAILED_TEXT,
-        alert=not deleted_ids,
-    )
-    if deleted_ids:
-        # Record under the same lock every other history event uses, after the
-        # toast, so a tool transaction cannot be split by this message.
-        try:
-            async with context.conversation_lock:
-                current_generation = context.conversation_data.get("interaction_generation")
-                if state.generation != (current_generation if type(current_generation) is int else 0):
-                    logger.info("Not recording a delete from before the conversation was cleared")
-                    return
-                context.save_message_deleted(deleted_ids)
-        except Exception:
-            logger.exception("Recording a deleted interaction reply failed")
+            await _answer(query, DELETE_FAILED_TEXT, alert=True)
+    finally:
+        if receipt_id in receipts:
+            async with changing(context):
+                record_delete_receipt(context, receipt_id)
 
 
 async def _remove_keyboard(query) -> None:
@@ -685,9 +776,12 @@ async def handle_interaction_callback(update, context) -> None:
     query = getattr(update, "callback_query", None)
     if query is None:
         return
+    if not context.settings.reply_buttons:
+        await _answer(query, EXPIRED_TEXT, alert=True)
+        return
     # The topic-specific conversation data (including its /clear generation)
     # only exists after the update is bound.
-    context.bind_update(update)
+    await bind_update(context, update)
     parsed = parse_callback(getattr(query, "data", None))
     if parsed is None:
         await _answer(query, EXPIRED_TEXT, alert=True)
@@ -710,6 +804,9 @@ async def handle_interaction_callback(update, context) -> None:
         await _answer(query, EXPIRED_TEXT, alert=True)
         return
     action = state.actions[index]
+    if state.delete_remaining_ids is not None and action.action != "delete":
+        await _answer(query, EXPIRED_TEXT, alert=True)
+        return
     if action.action not in ALLOWED_ACTIONS:
         await _answer(query, EXPIRED_TEXT, alert=True)
         return
@@ -729,15 +826,12 @@ async def handle_interaction_callback(update, context) -> None:
         if not registry.allow_click(state.chat_id, clicker, context.settings.interaction_cooldown_sec):
             await _answer(query, "Please wait a moment before pressing another button.", alert=True)
             return
-        if action.action != "delete":
-            # One-shot: the row is removed best-effort, and the state is consumed
-            # even if that edit fails.
-            state.used = True
         if action.action == "delete":
-            # Deletion is one quick API call and its toast is the result, so it
-            # is answered with the outcome rather than a placeholder.
-            await _delete_message(query, context, registry, state)
+            await _delete_message(update, context, registry, state)
             return
+        context.observe_update(update)
+        state.used = True
+        await persist(context, buttons_only=True)
         await _answer(query)
         await _remove_keyboard(query)
         try:

@@ -5,12 +5,14 @@ models and summarizers receive an attributed projection, not orphan tool roles.
 """
 
 import json
-from functools import wraps
+from contextlib import nullcontext
+from functools import partial, wraps
 
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
 from .chat_metadata import is_message_edit, render_metadata, render_prompt_message
 from .message_text import message_text
+from .storage.hooks import bind_update, changing, persist
 
 
 def _history_text(message: BaseMessage, render) -> str:
@@ -92,23 +94,30 @@ def record_content_command(function):
 
             await handle_message_edit(update, context)
             return
-        context.bind_update(update)
-        async with context.conversation_lock:
+        await bind_update(context, update)
+        async with changing(context, incoming=update):
             if not context.accept_update(update):
                 return
             context.save_user_message(update.effective_message, include_command=True)
+            await persist(context)
             return await function(update, context, *args, **kwargs)
 
     return wrapped
 
 
-def scoped_control(function):
+def scoped_control(function, *, resets_history=False):
     """Serialize conversation controls without adding them to model history."""
 
     @wraps(function)
     async def wrapped(update, context, *args, **kwargs):
-        context.bind_update(update)
-        async with context.conversation_lock:
-            return await function(update, context, *args, **kwargs)
+        await bind_update(context, update)
+        with context.pending_history_reset() if resets_history else nullcontext() as pending:
+            if resets_history:
+                kwargs["pending_before_clear"] = pending
+            async with changing(context, incoming=update):
+                return await function(update, context, *args, **kwargs)
 
     return wrapped
+
+
+resetting_control = partial(scoped_control, resets_history=True)
