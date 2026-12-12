@@ -65,6 +65,21 @@ def text_value(value, limit=256) -> str | None:
 
 #: Starts what a version with an attachment hashes: a byte no UTF-8 text holds.
 MEDIA_DIGEST_TAG = b"\xff"
+#: Starts every digest ``edit_text_and_digest`` makes: an edit receipt without it was saved before this form.
+DIGEST_FORM = "v2:"
+
+
+def _edit_text(message) -> str | None:
+    return text_value(getattr(message, "text", None), 4096) or text_value(getattr(message, "caption", None), 4096)
+
+
+def _attachment_identity(message) -> list | None:
+    """What identifies a message's attachment in its digest: a photo's renditions, or another attachment's kind and ID."""
+    photos = message_photos(message)
+    if photos:
+        return [[size.file_unique_id for size in photos]]
+    media = animation_record(message) or audio_record(message) or document_record(message) or sticker_record(message)
+    return [media.get("type"), media.get("id")] if media else None
 
 
 def edit_text_and_digest(message) -> tuple[str | None, str]:
@@ -75,20 +90,44 @@ def edit_text_and_digest(message) -> tuple[str | None, str]:
     with an attachment hashes ``MEDIA_DIGEST_TAG`` (``0xFF``) and then JSON of
     its text (a quoted string, or ``null`` without one) and the attachment's
     identity, so it never has the digest of any text; and a version with
-    neither hashes the empty string, which Telegram text never is.
+    neither hashes the empty string, which Telegram text never is. Every
+    digest starts with ``DIGEST_FORM``, so a receipt saved before this form is
+    told apart (``receipt_matches``).
     """
-    text = text_value(getattr(message, "text", None), 4096) or text_value(getattr(message, "caption", None), 4096)
-    content = (text or "").encode()
-    photos = message_photos(message)
-    if photos:
-        content = MEDIA_DIGEST_TAG + json.dumps([text, [size.file_unique_id for size in photos]]).encode()
+    text = _edit_text(message)
+    identity = _attachment_identity(message)
+    if identity is None:
+        content = (text or "").encode()
     else:
-        media = (
-            animation_record(message) or audio_record(message) or document_record(message) or sticker_record(message)
-        )
-        if media:
-            content = MEDIA_DIGEST_TAG + json.dumps([text, media.get("type"), media.get("id")]).encode()
-    return text, sha256(content).hexdigest()
+        content = MEDIA_DIGEST_TAG + json.dumps([text, *identity]).encode()
+    return text, DIGEST_FORM + sha256(content).hexdigest()
+
+
+def receipt_matches(receipt: dict, message) -> bool:
+    """Whether an edit receipt is of this version of ``message``: the same text and attachment.
+
+    A receipt in ``DIGEST_FORM`` is compared with that form only, so no
+    version, text or not, matches a receipt of other content. One saved before
+    it is compared as its release compared it, so receipts saved before the
+    upgrade keep matching. That digest hashed the text, or a placeholder
+    without one; a version with an attachment hashed JSON of that and the
+    attachment's identity, except in the released versions (2.4.0 and before),
+    which hashed only the text. Such a text-only receipt says nothing of the
+    attachment, so for a version with one it counts only at the same edit time,
+    as those releases told a redelivery apart: never for an attachment replaced
+    under the same caption.
+    """
+    saved = receipt.get("digest")
+    if isinstance(saved, str) and saved.startswith(DIGEST_FORM):
+        return saved == edit_text_and_digest(message)[1]
+    content = _edit_text(message) or "[non-text edit]"
+    text_only = sha256(content.encode()).hexdigest()
+    identity = _attachment_identity(message)
+    if identity is None:
+        return saved == text_only
+    if saved == sha256(json.dumps([content, *identity]).encode()).hexdigest():
+        return True
+    return saved == text_only and receipt.get("at") == message_metadata(message).get("edited_at")
 
 
 def _is_preformatted(message) -> bool:

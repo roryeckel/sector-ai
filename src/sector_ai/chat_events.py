@@ -15,6 +15,7 @@ from .chat_metadata import (
     edit_text_and_digest,
     message_excerpt,
     message_metadata,
+    receipt_matches,
     text_value,
     transcript_excerpt,
     utc_now,
@@ -185,7 +186,7 @@ def _edit_status(update, context, version, *, waiting=None):
         at, sequence = version["at"], version["sequence"]
         if at < previous["at"] or (at == previous["at"] and sequence < previous["sequence"]):
             return "ignored"
-        if version["digest"] == previous["digest"]:
+        if receipt_matches(previous, message):
             # The same content, whatever its timestamp, changes nothing: a later
             # snapshot of it only advances the recorded version (rules 3, 5).
             return "advance" if (at, sequence) > (previous["at"], previous["sequence"]) else "ignored"

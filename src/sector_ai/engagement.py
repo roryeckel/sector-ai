@@ -262,7 +262,8 @@ def album_entries(context, message, batch: list) -> list[tuple[str, object]]:
     the album: its other items are part of what is decided about, whatever the
     optional recent history keeps. They are those of the album's own turn
     (``Turn.album_turn``, while this process knows it) and, for an edit
-    restart, the album item whose edit restarted it. ``batch``'s entries, and
+    restart, the album item whose edit restarted it, in its own album (the one
+    whose own turn holds it). ``batch``'s entries, and
     ``message``'s own, are left out.
 
     Returns (label, entry) pairs, kept apart per album: the latest message's
@@ -294,21 +295,22 @@ def album_entries(context, message, batch: list) -> list[tuple[str, object]]:
         return found[2]
 
     if turn.late_album_item:
-        items = album_of(turn, True)
-        if not turn.ingests:
-            items |= turn.message_ids - turn.retired_ids  # The album item whose edit restarted it.
+        album_of(turn, True)
     for item in lineage[1:]:
         if item.late_album_item:
             album_of(item, False)
-    if not turn.late_album_item and not turn.ingests:
-        # The restart of a batch holding a late album item: the item whose edit
-        # restarted it is one of their albums' (reached through it).
-        extra = turn.message_ids - turn.retired_ids - held - own - set().union(*(entry[2] for entry in albums))
-        if extra:
-            if len(albums) == 1:
-                albums[0][2] |= extra
-            else:
-                albums.append([None, False, extra])
+    if not turn.ingests:
+        # An edit restart: the album item whose edit restarted it (reached
+        # through its album) is in the album whose own turn holds it, whichever
+        # that is. Only one no album is known to hold is the latest's own
+        # album's, or the batch's only album's, else one album of their own.
+        fallback = next((entry for entry in albums if entry[1]), None) or (albums[0] if len(albums) == 1 else None)
+        for identifier in turn.message_ids - turn.retired_ids - held - own:
+            home = next((entry for entry in albums if identifier in entry[2]), None) or fallback
+            if home is None:
+                home = fallback = [None, False, set()]
+                albums.append(home)
+            home[2].add(identifier)
     history = [
         item
         for item in context.chat_message_history
