@@ -17,8 +17,12 @@ BATCH_LATEST_PREFIX = "Latest incoming message of the batch (decide about the wh
 #: An album is one message (rule 6): a late item of it is decided about with
 #: the album's other items, as history holds them now.
 ALBUM_PREFIX = "Other items of the same album as the latest (an album is one message; decide about it whole):\n"
+#: Another album, which a message of the batch (not the latest) is a late item of.
+BATCH_ALBUM_PREFIX = (
+    "Other items of an album that a message of this batch belongs to (album {number}; an album is one message):\n"
+)
 #: What a stored media record keeps only to show it: the decision is text only.
-_PIXELS = ("data", "frames")
+_PIXELS = {"data", "frames"}
 
 
 def clip_message(message, budget: int, estimate):
@@ -214,11 +218,22 @@ def stored_images(context, message) -> list[dict] | None:
     images = getattr(item, "additional_kwargs", {}).get("images") if item is not None else None
     if not isinstance(images, list) or not images:
         return None
-    return [
-        {key: value for key, value in record.items() if key not in _PIXELS}
-        for record in images
-        if isinstance(record, dict)
-    ]
+    return [_record_without_pixels(record) for record in images if isinstance(record, dict)]
+
+
+def _record_without_pixels(record: dict) -> dict:
+    return {key: value for key, value in record.items() if key not in _PIXELS}
+
+
+def _without_pixels(message):
+    """``message`` with its pictures' records but not their pixels: the decision is text only, so none is "attached"."""
+    images = getattr(message, "additional_kwargs", {}).get("images")
+    if not isinstance(images, list) or not any(
+        isinstance(record, dict) and _PIXELS & record.keys() for record in images
+    ):
+        return message
+    stripped = [_record_without_pixels(record) if isinstance(record, dict) else record for record in images]
+    return message.model_copy(update={"additional_kwargs": {**message.additional_kwargs, "images": stripped}})
 
 
 def _stored_entry(context, message):
@@ -239,8 +254,8 @@ def _stored_entry(context, message):
     return None
 
 
-def album_entries(context, message, batch: list) -> list:
-    """A late album item's album, as history holds it now: its other items' entries, captions as edited (rule 6).
+def album_entries(context, message, batch: list) -> list[tuple[str, object]]:
+    """Late album items' albums, as history holds them now: their other items' entries, captions as edited (rule 6).
 
     An album is one message, so a decision about a late item of it judged as
     a message of its own (or about a batch holding one) is a decision about
@@ -249,37 +264,74 @@ def album_entries(context, message, batch: list) -> list:
     (``Turn.album_turn``, while this process knows it) and, for an edit
     restart, the album item whose edit restarted it. ``batch``'s entries, and
     ``message``'s own, are left out.
+
+    Returns (label, entry) pairs, kept apart per album: the latest message's
+    own album first, when the latest is a late item of it, as the same album
+    as the latest (``ALBUM_PREFIX``); then each other album a message of the
+    batch is a late item of, numbered (``BATCH_ALBUM_PREFIX``).
     """
-    from .debounce import judged_ids, survivors
+    from .debounce import _album_of, judged_ids, survivors
 
     turn = getattr(context, "_turn", None)
     if turn is None or turn.command:
         return []
     epoch = context.conversation_data.get("clear_epoch", 0)
     lineage = [turn, *survivors(turn, epoch)]
-    late = [item for item in lineage if item.late_album_item]
-    if not late:
+    if not any(item.late_album_item for item in lineage):
         return []
-    identifiers = set()
-    for item in late:
+    own = set(judged_ids(message))
+    held = set().union(*(item.message_ids for item in lineage[1:]))
+    albums = []  # [album, whether it is the latest message's own, its items]
+
+    def album_of(item, latest: bool) -> set:
+        identity = _album_of(item)
+        found = next((entry for entry in albums if identity is not None and entry[0] is identity), None)
+        if found is None:
+            found = [identity, latest, set()]
+            albums.append(found)
         if item.album_turn is not None:
-            identifiers |= item.album_turn.message_ids - item.album_turn.retired_ids
-    if not turn.ingests:
-        identifiers |= turn.message_ids - turn.retired_ids
+            found[2] |= item.album_turn.message_ids - item.album_turn.retired_ids
+        return found[2]
+
+    if turn.late_album_item:
+        items = album_of(turn, True)
+        if not turn.ingests:
+            items |= turn.message_ids - turn.retired_ids  # The album item whose edit restarted it.
     for item in lineage[1:]:
-        identifiers -= item.message_ids
-    identifiers -= set(judged_ids(message))
-    if not identifiers:
-        return []
-    return [
+        if item.late_album_item:
+            album_of(item, False)
+    if not turn.late_album_item and not turn.ingests:
+        # The restart of a batch holding a late album item: the item whose edit
+        # restarted it is one of their albums' (reached through it).
+        extra = turn.message_ids - turn.retired_ids - held - own - set().union(*(entry[2] for entry in albums))
+        if extra:
+            if len(albums) == 1:
+                albums[0][2] |= extra
+            else:
+                albums.append([None, False, extra])
+    history = [
         item
         for item in context.chat_message_history
         if item.type == "human"
         and (item.additional_kwargs.get("telegram") or {}).get("kind") != "chat_event"
-        and _holds(item, identifiers)
-        and not _holds(item, set(judged_ids(message)))
+        and not _holds(item, own)
         and all(item is not entry for entry in batch)
     ]
+    labelled, number = [], 0
+    for _, latest, items in sorted(albums, key=lambda entry: not entry[1]):
+        items = items - held - own
+        entries = [
+            item
+            for item in history
+            if items and _holds(item, items) and all(item is not entry for _, entry in labelled)
+        ]
+        if not entries:
+            continue
+        if not latest:
+            number += 1
+        label = ALBUM_PREFIX if latest else BATCH_ALBUM_PREFIX.format(number=number)
+        labelled.extend((label, entry) for entry in entries)
+    return labelled
 
 
 def batch_entries(context, message) -> list:
@@ -355,14 +407,15 @@ async def engagement_messages(update, context, instructions: str):
     prefix = BATCH_LATEST_PREFIX if batch else LATEST_PREFIX
     latest = latest_message(latest, incoming, max(48, remaining // 2), estimate, prefix)
     remaining -= estimate([latest])
-    # The batch's earlier messages, and a late album item's album, are part of
-    # what is decided about: kept whole where they fit, before any optional
-    # history, never left out.
+    # The batch's earlier messages, and its late album items' albums, are part
+    # of what is decided about: kept whole where they fit, before any optional
+    # history, never left out. Every entry is shown without its pixels (none go
+    # with the decision), as is everything else in it.
     earlier = []
-    parts = [*((entry, ALBUM_PREFIX) for entry in albums), *((entry, BATCH_PREFIX) for entry in batch)]
+    parts = [*((entry, label) for label, entry in albums), *((entry, BATCH_PREFIX) for entry in batch)]
     share = max(48, (remaining * 2 // 3) // len(parts)) if parts else 0
     for entry, label in parts:
-        rendered = render_prompt_message(entry)
+        rendered = render_prompt_message(_without_pixels(entry))
         item = rendered.model_copy(update={"content": label + message_text(rendered)})
         item = clip_message(item, share, estimate)
         earlier.append(item)
@@ -375,7 +428,11 @@ async def engagement_messages(update, context, instructions: str):
         item = clip_message(item, min(remaining // 3, 256), estimate)
         summary.append(item)
         remaining -= estimate([item])
-    history = [item for item in context.chat_message_history if all(item is not entry for entry in (*batch, *albums))]
+    history = [
+        item
+        for item in context.chat_message_history
+        if all(item is not entry for entry in (*batch, *(entry for _, entry in albums)))
+    ]
     # The graph has already ingested the incoming message. Do not include it a
     # second time, but also support standalone should_respond calls.
     current = context.make_user_message(message, album=album, images=images, audios=audios, documents=documents)
@@ -407,7 +464,7 @@ async def engagement_messages(update, context, instructions: str):
     for item in reversed(candidates):
         if remaining < 32:
             break
-        item = clip_message(render_prompt_message(item), min(remaining, 320), estimate)
+        item = clip_message(render_prompt_message(_without_pixels(item)), min(remaining, 320), estimate)
         recent.append(item)
         remaining -= estimate([item])
     result = [*messages, *summary, *reversed(recent), *tail, *earlier, latest]

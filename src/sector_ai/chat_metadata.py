@@ -63,25 +63,32 @@ def text_value(value, limit=256) -> str | None:
     return value[:limit] if isinstance(value, str) and value else None
 
 
+#: Starts what a version with an attachment hashes: a byte no UTF-8 text holds.
+MEDIA_DIGEST_TAG = b"\xff"
+
+
 def edit_text_and_digest(message) -> tuple[str | None, str]:
     """Fingerprint text and attachment identity in the format stored in edit receipts.
 
-    No text is ``null`` beside an attachment, and the empty string without one
-    (Telegram text is never empty), so no text, however worded, has the
-    digest of a version without any.
+    Three forms that no two versions of different content can share. Plain
+    text hashes its UTF-8 bytes, which never hold the byte ``0xFF``; a version
+    with an attachment hashes ``MEDIA_DIGEST_TAG`` (``0xFF``) and then JSON of
+    its text (a quoted string, or ``null`` without one) and the attachment's
+    identity, so it never has the digest of any text; and a version with
+    neither hashes the empty string, which Telegram text never is.
     """
     text = text_value(getattr(message, "text", None), 4096) or text_value(getattr(message, "caption", None), 4096)
-    content = text or ""
+    content = (text or "").encode()
     photos = message_photos(message)
     if photos:
-        content = json.dumps([text, [size.file_unique_id for size in photos]])
+        content = MEDIA_DIGEST_TAG + json.dumps([text, [size.file_unique_id for size in photos]]).encode()
     else:
         media = (
             animation_record(message) or audio_record(message) or document_record(message) or sticker_record(message)
         )
         if media:
-            content = json.dumps([text, media.get("type"), media.get("id")])
-    return text, sha256(content.encode()).hexdigest()
+            content = MEDIA_DIGEST_TAG + json.dumps([text, media.get("type"), media.get("id")]).encode()
+    return text, sha256(content).hexdigest()
 
 
 def _is_preformatted(message) -> bool:

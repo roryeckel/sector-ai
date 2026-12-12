@@ -1328,10 +1328,16 @@ async def _load_turn_media(settings, edits, messages, *, album=False):
     marker in place of its media, and goes on with the next item. A loader
     that raises anyway fails only its own kind: those items are recorded so,
     and the rest of an album keeps what loaded (``_failed_records``). A
-    stopped store stops the turn, as anywhere.
+    stopped store stops the turn, as anywhere. When an edit that arrived
+    meanwhile changed a kind already loaded, only its changed items load
+    again: every other item keeps the record it loaded, so nothing is
+    downloaded, extracted or transcribed twice for it (photos reuse theirs
+    through ``load_photos(previous=)``, budgeted again as one batch).
     """
     loaded = {}
     previous = {}
+    #: Each kind's last pass, by message ID: the version it loaded, and its record.
+    kept = {}
     while True:
         batches = {}
         versions = {}
@@ -1350,25 +1356,46 @@ async def _load_turn_media(settings, edits, messages, *, album=False):
             break
         for removed in previous.keys() - versions.keys():
             del loaded[removed]
+            kept.pop(removed, None)
         for kind, batch in batches.items():
             if versions[kind] == previous.get(kind):
                 continue
+            last = kept.get(kind, {}) if kind != "photo" else {}
+            reused = [
+                type(identifier := getattr(message, "message_id", None)) is int
+                and identifier in last
+                and last[identifier][0] == version
+                for message, version in zip(batch, versions[kind], strict=True)
+            ]
+            fresh = [message for message, reuse in zip(batch, reused, strict=True) if not reuse]
             try:
                 if kind == "photo":
                     if kind in loaded and len(messages) > 1:
-                        loaded[kind] = await load_photos(batch, settings, previous=loaded[kind])
+                        records = await load_photos(batch, settings, previous=loaded[kind])
                     else:
-                        loaded[kind] = await load_photos(batch, settings)
+                        records = await load_photos(batch, settings)
+                elif not fresh:
+                    records = []
                 elif kind == "gif":
-                    loaded[kind] = await load_animations(batch, settings, image_mode(settings))
+                    records = await load_animations(fresh, settings, image_mode(settings))
                 elif kind == "audio":
-                    loaded[kind] = await load_audios(batch, settings)
+                    records = await load_audios(fresh, settings)
                 else:
-                    loaded[kind] = await load_documents(batch, settings)
+                    records = await load_documents(fresh, settings)
             except StoreStopped:
                 raise
             except Exception as error:
-                loaded[kind] = _failed_records(batch, settings, _load_failure(error))
+                records = _failed_records(fresh, settings, _load_failure(error))
+            records = iter(records)
+            loaded[kind] = [
+                last[message.message_id][1] if reuse else next(records)
+                for message, reuse in zip(batch, reused, strict=True)
+            ]
+            kept[kind] = {
+                message.message_id: (version, record)
+                for message, version, record in zip(batch, versions[kind], loaded[kind], strict=True)
+                if type(getattr(message, "message_id", None)) is int
+            }
         previous = versions
         if not edits:
             break
