@@ -53,7 +53,9 @@ from types import SimpleNamespace
 
 import pypdfium2 as pdfium
 
+from .errors import StoreStopped
 from .gifs import message_animation
+from .logging_utils import unexpected_error_reason
 
 logger = logging.getLogger(__name__)
 
@@ -1376,7 +1378,13 @@ async def load_documents(messages, settings) -> list[dict]:
     try:
         async with asyncio.timeout(DOCUMENT_LOAD_TIMEOUT):
             for record, message in targets:
-                await _load_one(record, message, settings)
+                try:
+                    await _load_one(record, message, settings)
+                except StoreStopped:
+                    raise
+                except Exception as error:
+                    # Only this file failed: the others keep what they loaded.
+                    record.update(status="failed", error=unexpected_error_reason(error))
     except TimeoutError:
         logger.warning("Document loading hit its %.0fs overall bound", DOCUMENT_LOAD_TIMEOUT)
     for record in records:

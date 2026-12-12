@@ -40,7 +40,7 @@ from .interactions import (
     reset_reply_delivery,
     take_attach_to_delivered,
 )
-from .logging_utils import log_error_reference, log_prompt, user_error_text
+from .logging_utils import log_prompt, unexpected_error_reason, user_error_text
 from .mcp_tools import MCPRegistry
 from .prompts import agent_system_prompt
 from .stickers import sticker_record
@@ -1289,11 +1289,11 @@ def _media_kind(message, settings) -> tuple[str | None, dict | None]:
 
 def _load_failure(error: Exception) -> str:
     """Why an attachment could not be loaded, as its marker says: the error is logged under a reference."""
-    return f"unexpected error, reference {log_error_reference(error)}"
+    return unexpected_error_reason(error)
 
 
-def _failed_records(kind: str, messages, settings, reason: str) -> list[dict]:
-    """``messages``' records of ``kind``, each marked as failed to load: its marker stands in for the media.
+def _failed_records(messages, settings, reason: str) -> list[dict]:
+    """``messages``' records, each of its own kind and marked as failed to load: its marker stands in for the media.
 
     Each kind's own failure marker renders it (a photo or GIF "could not be
     loaded", a document "could not be read", audio "transcription
@@ -1324,9 +1324,11 @@ def _failed_turn_media(settings, edits, messages, *, album, reason):
 async def _load_turn_media(settings, edits, messages, *, album=False):
     """Load one coherent version of the attachments, respecting album-wide limits.
 
-    A loader that raises fails only its own kind: those items are recorded as
-    failed to load, their markers in place of their media, and the rest of an
-    album keeps what loaded (``_failed_records``).
+    Each loader records an item whose loading raises as failed to load, its
+    marker in place of its media, and goes on with the next item. A loader
+    that raises anyway fails only its own kind: those items are recorded so,
+    and the rest of an album keeps what loaded (``_failed_records``). A
+    stopped store stops the turn, as anywhere.
     """
     loaded = {}
     previous = {}
@@ -1363,8 +1365,10 @@ async def _load_turn_media(settings, edits, messages, *, album=False):
                     loaded[kind] = await load_audios(batch, settings)
                 else:
                     loaded[kind] = await load_documents(batch, settings)
+            except StoreStopped:
+                raise
             except Exception as error:
-                loaded[kind] = _failed_records(kind, batch, settings, _load_failure(error))
+                loaded[kind] = _failed_records(batch, settings, _load_failure(error))
         previous = versions
         if not edits:
             break

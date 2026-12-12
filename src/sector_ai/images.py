@@ -33,7 +33,9 @@ from time import time
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from . import gifs
+from .errors import StoreStopped
 from .gifs import frame_interval, gif_marker, is_gif, is_trimmed_sample, record_data
+from .logging_utils import unexpected_error_reason
 from .message_text import message_text
 from .storage.hooks import bind_update
 
@@ -143,44 +145,50 @@ async def load_photos(messages, settings, *, previous=(), retained=()) -> list[d
     try:
         async with asyncio.timeout(gifs.MEDIA_LOAD_TIMEOUT):
             for record, size in zip(records, sizes, strict=True):
-                if mode == "off":
-                    record["status"] = "unavailable"
-                    continue
-                declared = _int(getattr(size, "file_size", None))
-                if declared > MAX_PHOTO_BYTES:
-                    record.update(status="failed", error="larger than 10 MB")
-                    continue
-                if total + declared > MAX_ALBUM_BYTES:
-                    record.update(status="failed", error="album larger than 20 MB")
-                    continue
-                old = reusable.get(record.get("id"), {})
-                encoded = old.get("data")
-                if encoded:
-                    byte_count = _decoded_size(encoded)
-                    if total + byte_count > MAX_ALBUM_BYTES:
-                        record.update(status="failed", error="too large")
-                    else:
-                        record["data"] = encoded
-                        total += byte_count
-                    continue
-                if old.get("error") in {"download failed", "empty download", "media load timed out"}:
-                    record.update(status="failed", error=old["error"])
-                    continue
                 try:
-                    file = await size.get_file(read_timeout=30, connect_timeout=30)
-                    data = bytes(await file.download_as_bytearray())
+                    if mode == "off":
+                        record["status"] = "unavailable"
+                        continue
+                    declared = _int(getattr(size, "file_size", None))
+                    if declared > MAX_PHOTO_BYTES:
+                        record.update(status="failed", error="larger than 10 MB")
+                        continue
+                    if total + declared > MAX_ALBUM_BYTES:
+                        record.update(status="failed", error="album larger than 20 MB")
+                        continue
+                    old = reusable.get(record.get("id"), {})
+                    encoded = old.get("data")
+                    if encoded:
+                        byte_count = _decoded_size(encoded)
+                        if total + byte_count > MAX_ALBUM_BYTES:
+                            record.update(status="failed", error="too large")
+                        else:
+                            record["data"] = encoded
+                            total += byte_count
+                        continue
+                    if old.get("error") in {"download failed", "empty download", "media load timed out"}:
+                        record.update(status="failed", error=old["error"])
+                        continue
+                    try:
+                        file = await size.get_file(read_timeout=30, connect_timeout=30)
+                        data = bytes(await file.download_as_bytearray())
+                    except Exception as error:
+                        logger.warning("Could not download a photo: %s", error)
+                        record.update(status="failed", error="download failed")
+                        continue
+                    if not data:
+                        record.update(status="failed", error="empty download")
+                        continue
+                    if len(data) > MAX_PHOTO_BYTES or total + len(data) > MAX_ALBUM_BYTES:
+                        record.update(status="failed", error="too large")
+                        continue
+                    total += len(data)
+                    record["data"] = base64.b64encode(data).decode("ascii")
+                except StoreStopped:
+                    raise
                 except Exception as error:
-                    logger.warning("Could not download a photo: %s", error)
-                    record.update(status="failed", error="download failed")
-                    continue
-                if not data:
-                    record.update(status="failed", error="empty download")
-                    continue
-                if len(data) > MAX_PHOTO_BYTES or total + len(data) > MAX_ALBUM_BYTES:
-                    record.update(status="failed", error="too large")
-                    continue
-                total += len(data)
-                record["data"] = base64.b64encode(data).decode("ascii")
+                    # Only this item failed: the others keep what they loaded.
+                    record.update(status="failed", error=unexpected_error_reason(error))
     except TimeoutError:
         logger.warning("Photo loading hit its %.0fs overall bound", gifs.MEDIA_LOAD_TIMEOUT)
     for record in records:

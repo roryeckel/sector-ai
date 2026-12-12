@@ -29,7 +29,9 @@ from pathlib import Path
 import httpx2
 import openai
 
+from .errors import StoreStopped
 from .gifs import find_ffmpeg
+from .logging_utils import unexpected_error_reason
 
 logger = logging.getLogger(__name__)
 
@@ -375,7 +377,13 @@ async def load_audios(messages, settings) -> list[dict]:
         if record is None:
             continue
         records.append(record)
-        await _transcribe_record(record, message, settings)
+        try:
+            await _transcribe_record(record, message, settings)
+        except StoreStopped:
+            raise
+        except Exception as error:
+            # Only this file failed: the others keep their transcripts.
+            record.update(status="failed", error=unexpected_error_reason(error))
         if record.get("status") == "transcribed":
             logger.info(
                 "Transcribed %s (%s, %s) via %s: %s",

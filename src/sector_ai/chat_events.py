@@ -40,6 +40,7 @@ from .debounce import (
     wait_for_earlier,
 )
 from .documents import document_record, load_documents, message_document_records
+from .errors import StoreStopped
 from .gifs import animation_record, load_animations
 from .history import conversation_event, in_place
 from .images import album_group, image_mode, load_photos, message_photos, photo_records
@@ -201,6 +202,23 @@ def _edit_status(update, context, version, *, waiting=None):
     return "changed"
 
 
+async def _loaded(load, messages, settings, *args, **kwargs) -> list[dict]:
+    """``load`` (a media loader) on an edit's new attachment; if it raises, a failure marker in its place.
+
+    As at ingestion (``agent._failed_records``): the edit is applied with its
+    caption, the error logged under the reference its marker names, and an
+    answer it restarts goes on. A stopped store stops the edit, as anywhere.
+    """
+    try:
+        return await load(messages, settings, *args, **kwargs)
+    except StoreStopped:
+        raise
+    except Exception as error:
+        from .agent import _failed_records, _load_failure
+
+        return _failed_records(messages, settings, _load_failure(error))
+
+
 async def _edited_images(message, settings, images, album_ids):
     """Replace just the edited image, preserving sibling slots and their byte budget."""
     if album_ids and len(images) != len(album_ids):
@@ -226,9 +244,9 @@ async def _edited_images(message, settings, images, album_ids):
         return images  # Caption-only edits must not reattach evicted pixels.
     elif photos:
         siblings = images[:position] + images[position + 1 :]
-        updated = await load_photos([message], settings, retained=siblings)
+        updated = await _loaded(load_photos, [message], settings, retained=siblings)
     else:
-        updated = await load_animations([message], settings, image_mode(settings))
+        updated = await _loaded(load_animations, [message], settings, image_mode(settings))
     return [*images[:position], *updated, *images[position + 1 :]]
 
 
@@ -245,7 +263,7 @@ async def _edited_records(message, settings, stored, fresh, load, album_ids=()):
             # were kept): a file this edit brought in is kept beside what is there.
             if fresh is None or any(record.get("id") == fresh.get("id") for record in stored):
                 return stored
-            return [*stored, *await load([message], settings)]
+            return [*stored, *await _loaded(load, [message], settings)]
         position = album_ids.index(message.message_id)
         kept = await _edited_records(message, settings, stored[position : position + 1], fresh, load)
         if not kept:
@@ -258,7 +276,7 @@ async def _edited_records(message, settings, stored, fresh, load, album_ids=()):
         if old_id == fresh.get("id") or (not old_id and fresh["type"] in {"voice", "audio"}):
             # Older audio records may carry a transcript without a file identity.
             return stored
-    return await load([message], settings)
+    return await _loaded(load, [message], settings)
 
 
 _ALBUM_LISTS = ("images", "documents", "audio")
@@ -316,15 +334,15 @@ async def _edited_album_item(message, settings, entry, album_ids, slots):
     updated = [*slots[:position], new, *slots[position + 1 :]]
     if new == "images":
         if photo_records([message], settings.image_max_side):
-            fresh = await load_photos([message], settings, retained=lists["images"])
+            fresh = await _loaded(load_photos, [message], settings, retained=lists["images"])
         elif animation_record(message):
-            fresh = await load_animations([message], settings, image_mode(settings))
+            fresh = await _loaded(load_animations, [message], settings, image_mode(settings))
         else:
             fresh = [{"type": "non_image"}]
     elif new == "documents":
-        fresh = await load_documents([message], settings) or [document_record(message)]
+        fresh = await _loaded(load_documents, [message], settings) or [document_record(message)]
     else:
-        fresh = await load_audios([message], settings) or [audio_record(message)]
+        fresh = await _loaded(load_audios, [message], settings) or [audio_record(message)]
     index = updated[:position].count(new)
     lists[new][index:index] = fresh[:1]
     return lists, updated

@@ -284,6 +284,11 @@ def log_error_reference(error: BaseException, *, log_traceback: bool = True) -> 
     return reference
 
 
+def unexpected_error_reason(error: BaseException) -> str:
+    """Why an attachment could not be loaded, as its failure marker says: the error is logged under a reference."""
+    return f"unexpected error, reference {log_error_reference(error)}"
+
+
 class TokenRedactingFormatter(logging.Formatter):
     """A formatter that scrubs credentials after formatting the whole record.
 

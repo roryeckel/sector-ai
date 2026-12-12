@@ -2850,6 +2850,37 @@ async def test_an_unchanged_edit_costs_no_restart_whatever_its_edit_time(boot, m
     assert ctx.conversation_data["message_edits"][10]["sequence"] == 114  # The snapshot's version, recorded.
 
 
+async def test_no_caption_is_never_the_same_content_as_any_caption(boot, make_update, topic_photo, monkeypatch):
+    """A version without text never has the digest of one with text, however it is worded (rule 5).
+
+    A photo's caption is edited to "[non-text edit]" (once the receipts'
+    placeholder for no text), then removed, two seconds later: removing it is
+    a change, not an unchanged snapshot, so history drops the caption. Without
+    an attachment, no text is never the digest of any text either.
+    """
+    from sector_ai.chat_metadata import edit_text_and_digest
+
+    ctx = await boot()
+    ctx.settings.agent_tools_enabled = False
+    judge(monkeypatch, lambda message_id, history: False)
+    picture = topic_photo(10, 110, "a", "initial caption")
+    await bind_update(ctx, picture)
+    await handle_photo(picture, handler(ctx))
+    worded = topic_photo(10, 111, "a", "[non-text edit]", edited=True)
+    removed = topic_photo(10, 112, "a", None, edited=True)
+    worded.edited_message.edit_date = datetime.now(UTC) + timedelta(seconds=5)
+    removed.edited_message.edit_date = worded.edited_message.edit_date + timedelta(seconds=2)
+    await handle_edited_message(worded, handler(ctx))
+    await handle_edited_message(removed, handler(ctx))
+
+    (entry,) = [item for item in ctx.chat_message_history if item.name != "telegram_event"]
+    assert "[non-text edit]" not in entry.content  # Removed: a change.
+    assert edit_text_and_digest(worded.edited_message)[1] != edit_text_and_digest(removed.edited_message)[1]
+    worded_text = make_update(text="[non-text edit]", message_id=11, thread_id=7).message
+    no_text = make_update(text=None, message_id=11, thread_id=7).message
+    assert edit_text_and_digest(worded_text)[1] != edit_text_and_digest(no_text)[1]
+
+
 async def test_a_stale_edit_never_cancels_the_answer_of_what_took_its_message_over(boot, make_update, monkeypatch):
     """An edit that the snapshot before it may make stale waits for it, wherever the edited message's answer went (rules 5, 7).
 
@@ -6170,28 +6201,220 @@ async def test_each_kind_of_failed_attachment_has_its_own_marker(
         assert FAILED_TO_LOAD in calls[-1]
 
 
-async def test_chat_persistence_stopping_while_an_attachment_loads_still_stops_the_turn(boot, topic_photo, monkeypatch):
+@pytest.mark.parametrize(
+    "failed", ["a-photo-download", "a-photo-loader", "a-gif-loader", "a-file-loader", "an-audio-loader"]
+)
+async def test_the_relevance_decision_sees_a_failed_attachment_as_failed(
+    boot, make_update, make_animation, make_document, make_voice, topic_photo, monkeypatch, failed
+):
+    """The relevance decision reads a failed attachment by its failure marker, as stored, as the answer does (rules 5, 7).
+
+    A message not addressed to the bot carries an attachment that failed to
+    load: a photo whose download failed, or whose loader raised, or a GIF's.
+    The decision prompt, with no recent history, describes it by the record
+    ingestion saved: could not be loaded, and why. A file's or an audio
+    file's failure was always read from what was stored (guards of the
+    behaviour before).
+    """
+    from sector_ai.gifs import handle_animation
+
+    ctx = await boot('{"result":false}')
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.autoreply_history_messages = 0
+    caption = "can anyone identify this"
+
+    async def broken(*args, **kwargs):
+        raise OSError("cannot load this")
+
+    if failed.startswith("a-photo"):
+        update, handle, marker = topic_photo(10, 110, "a", caption), handle_photo, "could not be loaded ("
+        if failed == "a-photo-download":
+            monkeypatch.setattr(update.message.photo[0], "get_file", broken)
+            marker += "download failed)"
+        else:
+            monkeypatch.setattr(agent_module, "load_photos", broken)
+            marker += "unexpected error, reference "
+    elif failed == "a-gif-loader":
+        update, handle = post(make_update, 10, None, caption=caption, animation=make_animation()), handle_animation
+        monkeypatch.setattr(agent_module, "load_animations", broken)
+        marker = "could not be loaded (unexpected error, reference "
+    elif failed == "a-file-loader":
+        file = make_document(file_name="notes.txt")
+        update, handle = post(make_update, 10, None, caption=caption, document=file), handle_document
+        monkeypatch.setattr(agent_module, "load_documents", broken)
+        marker = "[document: notes.txt: could not be read (unexpected error, reference "
+    else:
+        song = make_voice(kind="audio", file_unique_id="song", mime_type="audio/mpeg", file_name="song.mp3")
+        update, handle = post(make_update, 10, None, caption=caption, audio=song), handle_audio
+        monkeypatch.setattr(agent_module, "load_audios", broken)
+        marker = "transcription unavailable (unexpected error, reference "
+    await bind_update(ctx, update)
+    await handle(update, handler(ctx))
+
+    decisions = [call for call in model_inputs(ctx) if "Latest incoming message" in call]
+    assert decisions and marker in decisions[-1] and caption in decisions[-1]
+    assert update.message.shown() == []  # Decided against.
+
+
+@pytest.mark.parametrize("kind", ["photo", "file", "store-stopped"])
+async def test_an_edit_whose_new_attachment_fails_to_load_still_restarts_the_answer(
+    boot, make_update, make_document, topic_photo, monkeypatch, kind
+):
+    """An edit whose new attachment fails to load is applied with a failure marker, and the answer it restarted goes on (rules 5, 7).
+
+    A message mentioning the bot is being answered when an edit replaces its
+    photo (or its file), and loading the new one raises. The edit is applied
+    as a first save is: its caption kept, a failure marker in place of the
+    attachment, the error logged under the marker's reference. The answer it
+    restarted reads both: one answer, no error replied. A stopped store stops
+    the edit as before (a guard): it is raised, and nothing is answered.
+    """
+    import sector_ai.chat_events as chat_events_module
+    from sector_ai.errors import StoreStopped
+
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 3
+    judge(monkeypatch, lambda message_id, history: False)
+    if kind == "file":
+        old = make_document(file_name="old.txt", file_unique_id="old")
+        question, handle = post(make_update, 10, None, caption="@testbot read this", document=old), handle_document
+        edit = post(make_update, 10, None, caption="@testbot read this one instead")
+        edit.message.document = make_document(file_name="new.txt", file_unique_id="new")
+        edit.update_id = 140
+        edit.edited_message, edit.message = edit.message, None
+        edit.edited_message.edit_date = datetime.now(UTC) + timedelta(seconds=5)
+        loader, marker = "load_documents", "[document: new.txt: could not be read (unexpected error, reference "
+    else:
+        question, handle = topic_photo(10, 110, "a", "@testbot what is this?"), handle_photo
+        edit = topic_photo(10, 140, "b", "@testbot what is this one instead?", edited=True)
+        edit.edited_message.edit_date = datetime.now(UTC) + timedelta(seconds=5)
+        loader, marker = "load_photos", FAILED_TO_LOAD
+    await bind_update(ctx, question)
+    entered, release = hold_first_answer(monkeypatch, keep_lock=True)
+    tasks = [asyncio.create_task(handle(question, handler(ctx)))]
+    await asyncio.wait_for(entered.wait(), 5)  # Its answer, unsent.
+    error = StoreStopped("Chat database write failed") if kind == "store-stopped" else RuntimeError("cannot load it")
+
+    async def failing(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(chat_events_module, loader, failing)
+    tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
+    await until(lambda: restarts_of(ctx))  # Its answer, restarted by the edit.
+    since = len(ctx.bot_llm.received)
+    release.set()
+    results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 10)
+
+    shown = question.message.shown() + edit.effective_message.shown()
+    if kind == "store-stopped":
+        assert results[-1] is error and shown == []
+        return
+    assert results == [None, None] and shown == ["Answer"]  # One answer, no error reply.
+    calls = model_inputs(ctx, since)
+    assert calls and all(text in calls[-1] for text in ("instead", marker))
+
+
+@pytest.mark.parametrize("raised_by", ["a-loader", "one-item-of-a-loader", "the-media-load"])
+async def test_chat_persistence_stopping_while_an_attachment_loads_still_stops_the_turn(
+    boot, make_update, make_document, topic_photo, monkeypatch, raised_by
+):
     """Chat persistence stopping while an attachment loads is no failure marker: the turn stops, as it always did.
 
-    Loading the photo raises ``StoreStopped``: nothing is saved, nothing is
-    replied, and the error goes on to the application's error handler, which
-    says nothing in the chat (a guard of the behaviour before).
+    ``StoreStopped`` is raised by the photo loader, by loading one file inside
+    the file loader, or around the loaders (a guard of the behaviour before):
+    nothing is saved, nothing is replied, and the error goes on to the
+    application's error handler, which says nothing in the chat.
     """
+    import sector_ai.documents as documents_module
     from sector_ai.errors import StoreStopped
 
     ctx = await boot("Answer")
     ctx.settings.agent_tools_enabled = False
 
-    async def stopped(settings, edits, media, **kwargs):
+    async def stopped(*args, **kwargs):
         raise StoreStopped("Chat database write failed; restart the bot.")
 
-    monkeypatch.setattr(agent_module, "_load_turn_media", stopped)
-    update = topic_photo(10, 110, "a", "@testbot what is this?")
+    if raised_by == "one-item-of-a-loader":
+        monkeypatch.setattr(documents_module, "_load_one", stopped)
+        file = make_document(file_name="notes.txt")
+        update, handle = post(make_update, 10, None, caption="@testbot what is this?", document=file), handle_document
+    else:
+        monkeypatch.setattr(agent_module, "load_photos" if raised_by == "a-loader" else "_load_turn_media", stopped)
+        update, handle = topic_photo(10, 110, "a", "@testbot what is this?"), handle_photo
     await bind_update(ctx, update)
     with pytest.raises(StoreStopped):
-        await handle_photo(update, handler(ctx))
+        await handle(update, handler(ctx))
 
     assert update.message.shown() == [] and message_ids(ctx.chat_message_history) == []
+
+
+@pytest.mark.parametrize("kind", ["document", "audio", "gif"])
+async def test_an_album_item_whose_loading_raises_is_the_only_one_marked_failed(
+    boot, make_update, make_document, make_voice, monkeypatch, kind
+):
+    """Loading one item of an album raises: only that item is a failure marker, the others keep what they loaded (rules 5, 6).
+
+    An album of two files (two audio files, or two GIFs sent as files)
+    mentions the bot, and loading the second item raises. The first keeps
+    what it loaded, loaded once; the second is a failure marker in its place,
+    its error logged under the reference the marker names. One answer.
+    """
+    import sector_ai.audio as audio_module
+    import sector_ai.documents as documents_module
+    import sector_ai.gifs as gifs_module
+
+    ctx = await boot(*(["Answer"] * 4))
+    ctx.settings.album_wait = 0
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.gif_max_frames = 0  # Each GIF kept as a still: the step that raises for the second.
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    module, name, records = {
+        "document": (documents_module, "_load_one", "documents"),
+        "audio": (audio_module, "_transcribe_record", "audio"),
+        "gif": (gifs_module, "_still", "images"),
+    }[kind]
+    load, loaded = getattr(module, name), []
+
+    async def second_raises(first, second, third):
+        # (record, message, settings), or a GIF's (animation, record, reason).
+        identifier = int(first.file_unique_id) if kind == "gif" else second.message_id
+        if identifier == 11:
+            raise OSError("this item cannot be loaded")
+        loaded.append(identifier)
+        return await load(first, second, third)
+
+    monkeypatch.setattr(module, name, second_raises)
+    items = []
+    for identifier, caption in ((10, "@testbot compare these"), (11, "the second")):
+        if kind == "audio":
+            song = make_voice(kind="audio", file_unique_id=str(identifier), mime_type="audio/mpeg", file_name="a.mp3")
+            update = post(make_update, identifier, None, caption=caption, audio=song)
+        else:
+            gif = kind == "gif"
+            file = make_document(
+                file_name=f"{identifier}.{'gif' if gif else 'txt'}",
+                file_unique_id=str(identifier),
+                data=b"first file text",
+                **({"mime_type": "image/gif"} if gif else {}),
+            )
+            update = post(make_update, identifier, None, caption=caption, document=file)
+        update.message.media_group_id = "files"
+        items.append(update)
+    await bind_update(ctx, items[0])
+    for update in items:
+        await (handle_audio if kind == "audio" else handle_document)(update, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+
+    (entry,) = [item for item in ctx.chat_message_history if item.type == "human"]
+    first, second = entry.additional_kwargs[records]
+    assert loaded == [10]  # The first item, loaded once.
+    assert "unexpected error" not in str(first.get("error")) and second["status"] == "failed"
+    assert second["error"].startswith("unexpected error, reference ")
+    if kind == "document":
+        assert (first["status"], first["text"]) == ("extracted", "first file text")
+    assert [update.message.shown() for update in items] == [["Answer"], []]
 
 
 async def test_taking_over_a_message_that_never_saved_charges_no_restart(boot, make_update, topic_photo, monkeypatch):
@@ -7032,6 +7255,86 @@ async def test_an_album_edit_reaching_a_restart_registered_after_it_restarts_not
     assert calls and all(text in calls[-1] for text in ("first correction", "second correction"))
 
 
+async def test_an_album_edit_waits_for_another_late_item_to_store_once_a_later_edit_took_the_first(
+    boot, make_update, topic_photo, monkeypatch
+):
+    """An album edit reaching a late item still to be stored waits for it, though a restart sent after the edit holds the edited item (rule 5).
+
+    An album was decided against; two late items of it, from two members,
+    wait to be stored, and the album's caption is edited: the edit waits for
+    the first late item. A second edit of the caption, sent after the first,
+    restarts the first late item's answer as it is stored, before the first
+    edit looks again; that restart holds the edited caption, but is after the
+    first edit's place. The first edit then reaches the other late item
+    through the album: it was reached through the album only (what holds the
+    caption is after the edit), so the edit waits for it to be stored before
+    restarting it, never restarting it mid-download.
+    """
+    import sector_ai.chat_events as chat_events_module
+
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.album_wait = 0
+    ctx.settings.debounce_max_restarts = 3
+    ctx.settings.agent_tools_enabled = False
+    judge(monkeypatch, lambda message_id, history: False)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    album = topic_photo(10, 110, "a", "background", album="group")
+    await bind_update(ctx, album)
+    await handle_photo(album, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+    assert not album.message.shown()  # Decided against.
+    first = album_edit(topic_photo, 10, 115, "a", "background, first correction")
+    second = album_edit(topic_photo, 10, 116, "a", "background, second correction")
+    loaded, store, looks = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    load, save = agent_module._load_turn_media, SectorContext.save_user_message
+    find, restart = chat_events_module._turn_for_edit, chat_events_module.restart_of
+    restarted = []
+
+    async def stored_once_released(settings, edits, media, **kwargs):
+        loaded_media = await load(settings, edits, media, **kwargs)
+        if media and media[0].message_id == 12:
+            loaded.set()
+            await store.wait()  # From here until it is stored, nothing awaits.
+        return loaded_media
+
+    def saving(self, message, **kwargs):
+        if getattr(message, "message_id", None) == 12:
+            looks.set()  # The second edit looks for its answer before the first looks again.
+        return save(self, message, **kwargs)
+
+    async def looking(context, update, version, place):
+        if update is second:
+            await looks.wait()
+        return await find(context, update, version, place)
+
+    def counted(update, context, turn, **kwargs):
+        restarted.append((update, sorted(turn.message_ids), turn.stored))
+        return restart(update, context, turn, **kwargs)
+
+    monkeypatch.setattr(agent_module, "_load_turn_media", stored_once_released)
+    monkeypatch.setattr(SectorContext, "save_user_message", saving)
+    monkeypatch.setattr(chat_events_module, "_turn_for_edit", looking)
+    monkeypatch.setattr(chat_events_module, "restart_of", counted)
+    one = topic_photo(12, 112, "b", "@testbot inspect this download", album="group")
+    other = topic_photo(13, 113, "c", "another angle", album="group")
+    other.message.from_user.id = 556  # Another member: it takes nothing over.
+    tasks = [asyncio.create_task(handle_photo(one, handler(ctx)))]
+    await asyncio.wait_for(loaded.wait(), 5)  # The first late item, downloaded, not stored yet.
+    tasks.append(asyncio.create_task(handle_photo(other, handler(ctx))))
+    await until(lambda: turn_for(ctx, 13) is not None)  # The other, waiting to be stored after it.
+    tasks.append(asyncio.create_task(handle_edited_message(first, handler(ctx))))
+    await until(lambda: waiting_edit(ctx, first))  # For the first late item to be stored.
+    tasks.append(asyncio.create_task(handle_edited_message(second, handler(ctx))))
+    await until(lambda: any(turn.filed_update is second for turn in ctx.conversation_data["turns"]))
+    store.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    # Each restarted once stored: the first late item by the second edit, the
+    # other by the first edit, once it had stored its own message.
+    assert restarted == [(second, [12], True), (first, [13], True)]
+
+
 @pytest.mark.parametrize("dropped_by", ["the-history-cap", "compaction"])
 async def test_an_edit_of_an_album_caption_history_dropped_restarts_a_late_items_answer(
     boot, topic_photo, monkeypatch, dropped_by
@@ -7191,6 +7494,73 @@ async def test_a_mention_edited_into_an_albums_caption_addresses_the_bot_for_its
     assert shown == ["Answer"] and judged == [10]  # Owed to the mention: not judged.
     calls = model_inputs(ctx, since)
     assert calls and all(text in calls[-1] for text in ("@testbot compare these two views", "second view"))
+
+
+@pytest.mark.parametrize("decision", ["its-own", "again-after-an-album-caption-edit"])
+async def test_a_late_album_items_decision_reads_its_album_whatever_recent_history_holds(
+    boot, topic_photo, monkeypatch, decision
+):
+    """A relevance decision on a late album item reads its album's captions as history holds them, with no recent history (rule 6).
+
+    With recent history left out of the decision prompt, an album is decided
+    against, and a late item of it is judged as a message of its own: its
+    decision reads the album's caption too, marked as the same album. Found
+    worth answering, its answer is unsent when the album's caption is edited:
+    the bot decides again, and that decision reads the corrected caption,
+    which is what makes it answer.
+    """
+    from langchain_core.messages import AIMessage
+
+    from sector_ai.engagement import ALBUM_PREFIX
+
+    ctx = await boot()
+    prompts = []
+
+    def responses():
+        while True:
+            prompt = str([message.content for message in ctx.bot_llm.received[-1]])
+            if "Latest incoming message" not in prompt:
+                yield AIMessage(content="Answer")
+                continue
+            prompts.append(prompt)
+            if len(prompts) == 1:  # The album.
+                verdict = False
+            elif decision == "its-own":
+                verdict = "original caption" in prompt
+            else:
+                verdict = len(prompts) == 2 or "CORRECTED VIEW" in prompt
+            yield AIMessage(content='{"result":true}' if verdict else '{"result":false}')
+
+    ctx.bot_llm.messages = responses()
+    ctx.settings.album_wait = 0
+    ctx.settings.autoreply_history_messages = 0
+    ctx.settings.debounce_max_restarts = 4
+    ctx.settings.agent_tools_enabled = False
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    album = topic_photo(10, 110, "a", "original caption", album="group")
+    await bind_update(ctx, album)
+    await handle_photo(album, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+    assert not album.message.shown()  # Decided against.
+    late = topic_photo(12, 112, "b", "second view", album="group")
+    if decision == "its-own":
+        await handle_photo(late, handler(ctx))
+
+        assert ALBUM_PREFIX.strip() in prompts[1] and "original caption" in prompts[1]
+        assert late.message.shown() == ["Answer"]
+        return
+    entered, release = hold_first_answer(monkeypatch, keep_lock=True)
+    tasks = [asyncio.create_task(handle_photo(late, handler(ctx)))]
+    await asyncio.wait_for(entered.wait(), 5)  # Found worth answering: its answer, unsent.
+    edit = album_edit(topic_photo, 10, 115, "a", "CORRECTED VIEW")
+    tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
+    await until(lambda: restarts_of(ctx))  # Its answer, restarted.
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert len(prompts) == 3 and "CORRECTED VIEW" in prompts[2]  # Decided again, on the album as edited.
+    assert late.message.shown() + edit.effective_message.shown() == ["Answer"]
 
 
 @pytest.mark.parametrize("judged", ["worth-answering-then-not", "worth-answering-again", "not-worth-answering"])

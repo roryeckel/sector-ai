@@ -64,18 +64,23 @@ def text_value(value, limit=256) -> str | None:
 
 
 def edit_text_and_digest(message) -> tuple[str | None, str]:
-    """Fingerprint text and attachment identity in the format stored in edit receipts."""
+    """Fingerprint text and attachment identity in the format stored in edit receipts.
+
+    No text is ``null`` beside an attachment, and the empty string without one
+    (Telegram text is never empty), so no text, however worded, has the
+    digest of a version without any.
+    """
     text = text_value(getattr(message, "text", None), 4096) or text_value(getattr(message, "caption", None), 4096)
-    content = text or "[non-text edit]"
+    content = text or ""
     photos = message_photos(message)
     if photos:
-        content = json.dumps([content, [size.file_unique_id for size in photos]])
+        content = json.dumps([text, [size.file_unique_id for size in photos]])
     else:
         media = (
             animation_record(message) or audio_record(message) or document_record(message) or sticker_record(message)
         )
         if media:
-            content = json.dumps([content, media.get("type"), media.get("id")])
+            content = json.dumps([text, media.get("type"), media.get("id")])
     return text, sha256(content.encode()).hexdigest()
 
 
