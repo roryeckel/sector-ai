@@ -1306,14 +1306,17 @@ def _media_version(kind, message, record, settings) -> dict:
 
 
 def _effective_inputs(kind, message, settings, version, loaded: dict) -> dict:
-    """``version``'s inputs, a size its message does not state being the one ``loaded`` had.
+    """``version``'s inputs, its size the one ``loaded`` measured, if it did.
 
-    ``loaded`` is the record an earlier load of the same item left: its
-    ``size`` is the one it measured (or was declared then), so a size stated
-    later that the load already measured changes no limit's outcome.
+    ``loaded`` is the record a load of the same item left. Only a load that
+    downloaded the bytes measured them (``measured_size``); every version of
+    the item holds those bytes, so that size decides each limit's outcome,
+    whatever a version declares. An item never measured is judged by the
+    size its version declares, or none. The kept key and the new one are
+    both taken so.
     """
     inputs = _LOAD_INPUTS.get(kind)
-    return inputs(message, settings, measured=loaded.get("size")) if inputs else version["inputs"]
+    return inputs(message, settings, measured=loaded.get("measured_size")) if inputs else version["inputs"]
 
 
 def _reused(kept: tuple, version: dict) -> dict:
@@ -1321,13 +1324,16 @@ def _reused(kept: tuple, version: dict) -> dict:
 
     The inputs are the same, but metadata the loader does not take (a
     refreshed ``file_id``, a MIME type now stated) is the current version's.
-    What the load set is the load's: every field it added or changed, and its
-    ``size``, what it measured (or the size declared when it loaded), even
-    where the current version states none or the same.
+    What the load set is the load's: every field it added or changed, and a
+    ``size`` it measured (``measured_size``), even where the current version
+    states none or the same. A size it only had declared is metadata.
     """
     _, record, metadata = kept
+    measured = "measured_size" in record
     added = {
-        key: value for key, value in record.items() if key == "size" or key not in metadata or metadata[key] != value
+        key: value
+        for key, value in record.items()
+        if (key == "size" and measured) or key not in metadata or metadata[key] != value
     }
     return {**version["record"], **added}
 

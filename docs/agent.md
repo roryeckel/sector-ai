@@ -1843,18 +1843,24 @@ Invariants:
   limit's outcome; `documents.document_inputs`: file, `_classify`'s format,
   the size limit's outcome; `gifs.animation_inputs`: file, size, duration,
   thumbnail identity and size, the size limit's outcome). Each limit's
-  outcome is of the item's effective size: the declared one, else the one
-  its earlier load measured (`_effective_inputs`: the kept record's `size`,
-  which the GIF and file loaders record when they download, before their
-  size check; an audio record keeps none, so its declared size alone
-  counts). Each item whose inputs are the ones loaded before, by message ID,
+  outcome is of the item's effective size (`_effective_inputs`, taken the
+  same way for the kept key and the new version's). A size is measured only
+  if the loader downloaded the bytes: the GIF and file loaders then record
+  `measured_size`, before their size check, and only then; a declared
+  `size` is never taken for it. An item an earlier load measured is judged
+  by that size, whatever any version declares (the same file holds the same
+  bytes); one never measured, by the size its current version declares, or
+  none. An audio record keeps no measured size, so its declared size alone
+  counts. Each item whose inputs are the ones loaded before, by message ID,
   keeps that record (`kept`), so neither a refreshed `file_id`, an absent
-  field against its default, nor a size stated as the load measured it loads
-  it again. The kept record is the current metadata with what its load set
-  over it (`_reused`): every field the load added or changed, and its `size`
-  (what it measured, or the size declared when it loaded), whatever the
-  current version states; every other field is the current version's (the
-  new `file_id`, a MIME type now stated). Only a record whose loading ended for the item itself is kept
+  field against its default, nor a size stated or withdrawn after the load
+  measured it loads it again; a declared size withdrawn before anything was
+  measured does. The kept record is the current metadata with what its load
+  set over it (`_reused`): every field the load added or changed, and a
+  `size` it measured, whatever the current version states; every other
+  field, a size only declared included, is the current version's (the new
+  `file_id`, a MIME type now stated). `measured_size` is carried with the
+  record; no marker or prompt shows it. Only a record whose loading ended for the item itself is kept
   (`_attempted`): never one its batch's time bound cut short or never reached
   (`document load timed out`, `media load timed out`), nor one of a loader
   that raised, which load again; a kind left with such an item loads again
@@ -2453,7 +2459,13 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     loading nothing again, the GIF's preview kept,
     `test_an_edit_that_states_the_size_its_load_measured_loads_nothing_again`,
     a kept record keeping the size its load measured when the edit states
-    none, `test_a_reused_record_keeps_the_size_its_load_measured`,
+    none, `test_a_reused_record_keeps_the_size_its_load_measured`, a GIF's
+    or a file's measured size deciding its limits whatever an edit then
+    declares (the size measured, or none, after an understated one), nothing
+    loaded again,
+    `test_the_size_its_load_measured_decides_whatever_an_edit_declares`, a
+    file declared too large and never downloaded read once an edit withdraws
+    the size, `test_an_edit_that_withdraws_a_size_never_measured_reads_the_file`,
     and taking a message that never saved over charging no restart,
     `test_taking_over_a_message_that_never_saved_charges_no_restart`.
   - Rule 6 (an album is one message with all its captions, never a command):

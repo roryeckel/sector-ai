@@ -12,7 +12,10 @@ A document record holds:
 * ``id``, ``file_id`` - Telegram identifiers, kept like photos'.
 * ``file_name`` - sanitized when the record is built, and re-sanitized when
   a record is rendered, so a persisted or hand-built record cannot regress.
-* ``mime_type``, ``size`` - as Telegram reported them.
+* ``mime_type`` - as Telegram reported it.
+* ``size`` - as Telegram reported it, until the file is downloaded: then the
+  bytes downloaded, which ``measured_size`` also holds. Only a downloaded
+  file has ``measured_size``, so a ``size`` without it is a declaration.
 * ``format`` - ``pdf``, ``docx`` or ``text``; absent when unsupported.
 * ``status`` - ``pending`` (metadata only), ``extracted``, ``failed`` or
   ``unsupported``; ``error`` explains a failure in a few words.
@@ -333,13 +336,14 @@ def document_inputs(message, settings, measured=None) -> dict | None:
     Two versions with the same inputs are read alike: the same file,
     classified as the same format (``_classify``: its name's extension, else
     its MIME type, so another name or MIME type classified alike is the same
-    read), on the same side of the size limit. Its size is the declared one,
-    else ``measured``, the one an earlier load measured.
+    read), on the same side of the size limit. Its size is ``measured``, the
+    one an earlier load downloaded (the same bytes, whatever a version
+    declares), else the declared one.
     """
     record = document_record(message)
     if record is None:
         return None
-    declared = record.get("size") or measured or 0
+    declared = measured or record.get("size") or 0
     return {
         "id": record.get("id"),
         "format": record.get("format"),
@@ -1339,9 +1343,9 @@ async def _load_one(record: dict, message, settings) -> None:
     if not data:
         record.update(status="failed", error="empty download")
         return
-    # What it measured, also when it is too large: its size when an edit later
-    # states none (``document_inputs``).
-    record["size"] = len(data)
+    # Downloaded, so measured, also when it is too large: its size for every
+    # version since (``document_inputs``).
+    record["size"] = record["measured_size"] = len(data)
     if len(data) > limit:
         record.update(status="failed", error="too large")
         return

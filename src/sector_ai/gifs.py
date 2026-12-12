@@ -16,8 +16,9 @@ A GIF record lives in the same ``additional_kwargs["images"]`` list as photos::
 ``sampled_frames`` and ``sample_interval`` let the text marker say that the
 model received evenly spaced samples, not the animation's full frame count.
 ``still`` marks a thumbnail-only fallback and ``status``/``error`` report a
-failure. Frames are JPEG, so every existing image block and token estimate
-applies unchanged.
+failure. ``measured_size`` is the animation's size in bytes once it was
+downloaded (absent otherwise); no marker shows it. Frames are JPEG, so every
+existing image block and token estimate applies unchanged.
 """
 
 import asyncio
@@ -113,15 +114,16 @@ def animation_inputs(message, settings, measured=None) -> dict | None:
     Two versions with the same inputs are sampled alike: the same animation,
     size and duration (absent ones are left out of the record, as ``0`` is),
     the same preview (its thumbnail is the frame shown when sampling is off or
-    fails), on the same side of the size limit. Its size is the declared one,
-    else ``measured``, the one an earlier load measured.
+    fails), on the same side of the size limit. Its size is ``measured``, the
+    one an earlier load downloaded (the same bytes, whatever a version
+    declares), else the declared one.
     """
     record = animation_record(message)
     if record is None:
         return None
     animation = message_animation(message)
     thumbnail = getattr(animation, "thumbnail", None)
-    declared = _positive_int(getattr(animation, "file_size", None)) or _positive_int(measured)
+    declared = _positive_int(measured) or _positive_int(getattr(animation, "file_size", None))
     return {
         **{key: record.get(key) for key in ("id", "width", "height", "duration")},
         "thumbnail": None
@@ -272,8 +274,8 @@ async def load_animations(messages, settings, mode: str) -> list[dict]:
                     if not data:
                         await _still(animation, record, "empty download")
                         continue
-                    # What it measured: its size when an edit later states none (``animation_inputs``).
-                    record["size"] = len(data)
+                    # Downloaded, so measured: its size for every version since (``animation_inputs``).
+                    record["measured_size"] = len(data)
                     if len(data) > limit:
                         await _still(animation, record, "too large")
                         continue

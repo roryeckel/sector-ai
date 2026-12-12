@@ -7176,6 +7176,123 @@ async def test_a_reused_record_keeps_the_size_its_load_measured(boot, make_updat
     assert media.downloads == ["a"]
 
 
+@pytest.mark.parametrize("edit", ["states-it", "omits-it"])
+@pytest.mark.parametrize("kind", ["gif", "document"])
+async def test_the_size_its_load_measured_decides_whatever_an_edit_declares(
+    boot, make_update, make_animation, make_document, monkeypatch, kind, edit
+):
+    """Once its bytes were downloaded, an item's size is theirs: no version's declaration changes its limits (rule 6).
+
+    A GIF (a file) declared under the limit is downloaded and measured over
+    it, so it is shown as its preview (marked too large). Meanwhile an edit
+    of its caption states the size measured, or states none (Telegram
+    refreshing its handle, so the item loads again). The item is loaded no
+    further: the file is downloaded once, and the GIF keeps its preview (its
+    thumbnail downloaded once, though downloading it again would fail), the
+    file its marker; each takes the new handle.
+    """
+    import base64
+
+    import sector_ai.gifs as gifs_module
+
+    ctx = await boot()
+    ctx.settings.default_model_vision = True
+    ctx.settings.gif_max_bytes = ctx.settings.document_max_bytes = 5
+    ctx.settings.gif_max_frames = 2
+    monkeypatch.setattr(gifs_module, "find_ffmpeg", lambda settings: "ffmpeg")  # Never run: too large to sample.
+    make = make_animation if kind == "gif" else make_document
+    preview = {"thumbnail_data": b"preview"} if kind == "gif" else {}
+    original, media = album_file(make_update, make, kind, 10, "same", "old", file_size=4, data=b"0123456789", **preview)
+    edited, again = album_file(
+        make_update,
+        make,
+        kind,
+        10,
+        "same",
+        "corrected",
+        edit=120,
+        handle="refreshed",
+        data=b"0123456789",
+        file_size=10 if edit == "states-it" else None,
+        fail=True,
+        **({**preview, "thumbnail_fail": True} if kind == "gif" else {}),
+    )
+    edits = {}
+    source = media.thumbnail if kind == "gif" else media  # The edit arrives while it loads.
+    get_file = source.get_file
+
+    async def edited_meanwhile(**kwargs):
+        edits[10] = edited.edited_message
+        return await get_file(**kwargs)
+
+    source.get_file = edited_meanwhile
+    images, _, records = await agent_module._load_turn_media(ctx.settings, edits, [original.message], album=True)
+
+    assert media.downloads + again.downloads == ["same"]  # Once.
+    if kind == "gif":
+        assert len(media.thumbnail.downloads) + len(again.thumbnail.downloads) == 1
+        assert (images[0]["frames"], images[0]["still_reason"], images[0]["file_id"]) == (
+            [base64.b64encode(b"preview").decode()],
+            "too large",
+            "refreshed",
+        )
+    else:
+        assert (records[0]["status"], records[0]["error"], records[0]["size"], records[0]["file_id"]) == (
+            "failed",
+            "too large",
+            10,
+            "refreshed",
+        )
+
+
+async def test_an_edit_that_withdraws_a_size_never_measured_reads_the_file(boot, make_update, make_document):
+    """A declared size is only a declaration until the file is downloaded: an edit that withdraws it reads the file (rule 6).
+
+    An album of two files mentions the bot. The first declares a size over
+    the limit, so it is not downloaded; while the second loads, an edit of
+    the first's caption declares no size. The album loads again: the first
+    is downloaded and read, and the album gets one answer.
+    """
+    ctx = await boot("Answer")
+    ctx.settings.document_max_bytes = 1024
+    ctx.settings.album_wait = 0
+    ctx.settings.agent_tools_enabled = False
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+
+    def memo(message_id, name, caption, size, data, edit=None):
+        return album_file(
+            make_update, make_document, "document", message_id, name, caption, file_size=size, data=data, edit=edit
+        )
+
+    first, original = memo(10, "memo", "@testbot read this", 2048, b"readable memo")
+    second, loading = memo(11, "other", "and this", 4, b"more")
+    withdrawn, corrected = memo(10, "memo", "@testbot read my corrected memo", None, b"readable memo", edit=120)
+    entered, resume = asyncio.Event(), asyncio.Event()
+    get_file = loading.get_file
+
+    async def second_waits(**kwargs):
+        entered.set()
+        await resume.wait()
+        return await get_file(**kwargs)
+
+    loading.get_file = second_waits
+    await bind_update(ctx, first)
+    await handle_document(first, handler(ctx))
+    await handle_document(second, handler(ctx))
+    task = asyncio.create_task(held.pop())
+    await asyncio.wait_for(entered.wait(), 5)  # The first, declared too large; the second, loading.
+    await handle_edited_message(withdrawn, handler(ctx))
+    resume.set()
+    await asyncio.wait_for(task, 10)
+
+    (entry,) = [item for item in ctx.chat_message_history if item.type == "human"]
+    record = entry.additional_kwargs["documents"][0]
+    assert (record["status"], record.get("text")) == ("extracted", "readable memo")
+    assert (original.downloads, corrected.downloads) == ([], ["memo"])
+    assert first.message.shown() + second.message.shown() + withdrawn.effective_message.shown() == ["Answer"]
+
+
 async def test_taking_over_a_message_that_never_saved_charges_no_restart(boot, make_update, topic_photo, monkeypatch):
     """A message that never saved counts for nothing: taking it over charges no restart (rules 3, 5).
 

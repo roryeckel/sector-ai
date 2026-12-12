@@ -363,8 +363,9 @@ def audio_inputs(message, settings, measured=None) -> dict | None:
     kind, uploaded under the same name and MIME type (``_upload_name``, so an
     absent MIME type is the default it falls back to), on the same side of
     each limit. Nothing else, a refreshed ``file_id`` say, changes the result.
-    Its size is the declared one, else ``measured`` (an audio record keeps no
-    measured size, so in practice the declared one).
+    Its size is ``measured``, the one an earlier load downloaded, else the
+    declared one (an audio record keeps no measured size, so in practice the
+    declared one).
     """
     record = audio_record(message)
     if record is None:
@@ -372,9 +373,7 @@ def audio_inputs(message, settings, measured=None) -> dict | None:
     media, _ = message_voice(message)
     limit_duration = float(getattr(settings, "transcription_max_duration", 0) or 0)
     limit_bytes = int(getattr(settings, "transcription_max_bytes", 0) or 0)
-    declared = getattr(media, "file_size", None)
-    if type(declared) is not int:
-        declared = measured
+    declared = measured if type(measured) is int else getattr(media, "file_size", None)
     return {
         "type": record["type"],
         "id": record.get("id"),
