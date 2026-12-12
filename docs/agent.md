@@ -908,11 +908,15 @@ that came to be (written so, edited in before the late item arrived or
 after) and whoever's message took it over, under the autoreply mode in force
 when it is decided, as any mention; but only until an answer covering the
 album has started: that answer covered the album's mention, which then
-addresses nothing more, and a batch holding a late item of it (its sender's
-next text, say) is decided as usual, the album's captions context only. Only
-an item of the album that was saved is one of its captions: an edit of an
-item whose saving failed addresses nothing. A late item with nothing of its
-own to judge (a video without a caption) is judged with its album's captions. A
+addresses nothing more, nor does the late item's own mention or reply (a
+caption of the album too), and a batch holding a late item of it (its
+sender's next text, say) is decided as usual on its other messages, the
+album's captions context only, never making it decidable. Only an item of
+the album that was saved is one of its captions: an edit of an item whose
+saving failed addresses nothing, and a late item whose saving failed brings
+nothing of its album into a batch that took it over. A late item with nothing of its
+own to judge (a video without a caption) is judged with its album's
+captions, while no answer covering the album has started. A
 late item judged so that waits its turn (behind another, or a settings
 control) checks again where it would answer, under the lock: if another
 answer covered the album meanwhile, it is context, and owes nothing to a
@@ -1965,7 +1969,10 @@ Invariants:
   that message updates on each turn holding it, `_apply_bound_edit`). A late
   album item's decision (or one on a batch holding one) also presents its
   whole album, every other item of it as history holds it now, captions as
-  edited, budgeted the same way (`engagement.album_entries`). Its items are
+  edited, budgeted the same way (`engagement.album_entries`). Only a late
+  item that saved its message brings its album in (`saved_epoch`; one whose
+  saving failed is in no input, rule 5): into the prompt, the album's
+  addressing and the batch's eligibility alike. Its items are
   every item of the album that saved, its own and each late item's
   (`debounce.album_items`: recorded by `debounce.record_album_items` as each
   saves, on the album's own turn, `Turn.album_item_ids`, while this process
@@ -1981,7 +1988,9 @@ Invariants:
   beside its content (`edited_text`; the content's `new_excerpt` stops at 600
   characters, maybe mid-word), and the decision shows it so
   (`_whole_correction`; an older event without it is read only by a whole
-  `new_content`). They
+  `new_content`). `edited_text` is the user's text as given, whatever it
+  reads; only the marker of an event whose edit left no text
+  (`NO_EDITED_TEXT`, no `edited_text`) is no caption (`_correction_text`). They
   are kept apart per album (`debounce._album_of`, by identity): the latest
   message's own album, when the latest is a late item of it, is marked as the
   same album as the latest (`ALBUM_PREFIX`); each other album, which an
@@ -1996,7 +2005,9 @@ Invariants:
   `autoreply.should_respond` asks the model if any message of the batch has
   something to judge (an album if any item has, `_decidable`), or a late
   album item's album has, as history holds it (`engagement.album_decidable`:
-  a captionless late video is judged with its album's captions; the decision's
+  a captionless late video is judged with its album's captions; never an
+  album whose answer has started, whose captions are context only, so a
+  batch holding a late item of it is decidable only on its other messages; the decision's
   latest message is built from every item, with the files, transcripts and
   picture records of the album's entry, found by any of its items,
   `engagement.stored_records`, `stored_images` without pixels, and `_holds`,
@@ -2082,7 +2093,13 @@ Invariants:
   `album_answered_meanwhile` reads it) addresses nothing: that answer covered
   its mention, and a batch holding a late item of it, which that check does
   not make context, is decided as usual, its captions in the prompt as
-  context only (`ANSWERED_ALBUM_PREFIX`). An applied edit of an album item also counts as an edit of
+  context only (`ANSWERED_ALBUM_PREFIX`). Neither does such a late item's own
+  mention or reply, a caption of the album too (`debounce.album_mention_spent`):
+  under the lock, before a takeover is settled, it owes nothing
+  (`spend_answered_album_mentions` clears its `addressed_ids`, on the turn and
+  each surviving turn of its batch), and `agent.decide` does not count it
+  (`addressed_to_bot` is skipped for it), so the batch is decided on its other
+  messages and the album gets one answer. An applied edit of an album item also counts as an edit of
   each late item of that album that an unanswered turn saved as a message of
   its own (`late_album_items`, by the album's group, counted under the late
   item's ID), so a decision that judged the late item, which judged its
@@ -2653,6 +2670,15 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     its items in that batch's decision labelled context only, never as the
     same album as the latest (an album decided against keeping that label: a
     guard), `test_a_decision_shows_an_answered_albums_items_as_context_only`,
+    nor a late item's own mention then (the album's external note written
+    once), `test_a_late_items_own_mention_owes_nothing_once_its_album_was_answered`,
+    nor its captions making a batch holding a late item of it decidable (the
+    real `should_respond`),
+    `test_an_answered_album_makes_no_batch_holding_a_late_item_of_it_decidable`,
+    a late item whose saving failed bringing no album into the batch that
+    took it over, `test_a_late_item_that_never_saved_brings_no_album_into_its_batch`,
+    a correction reading exactly as the no-text marker still a caption,
+    `test_a_corrected_caption_reading_as_the_no_text_marker_is_a_caption`,
     never through an item whose saving failed,
     `test_an_edit_of_an_album_item_that_never_saved_is_no_caption_of_its_album`,
     never through an excerpt that ends mid-word (the decision reading the

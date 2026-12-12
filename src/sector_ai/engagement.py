@@ -351,7 +351,13 @@ def _album_groups(context, message, batch: list) -> list[tuple[str, list, object
         return []
     epoch = context.conversation_data.get("clear_epoch", 0)
     lineage = [turn, *survivors(turn, epoch)]
-    if not any(item.late_album_item for item in lineage):
+
+    def late(item) -> bool:
+        # Only a late item that saved its message is in the batch's input and
+        # brings its album in; one whose saving failed counts for nothing (rule 5).
+        return item.late_album_item and item.saved_epoch is not None
+
+    if not any(late(item) for item in lineage):
         return []
     own = set(judged_ids(message))
     held = set().union(*(item.message_ids for item in lineage[1:]))
@@ -366,10 +372,10 @@ def _album_groups(context, message, batch: list) -> list[tuple[str, list, object
         found[2] |= album_items(identity)
         return found[2]
 
-    if turn.late_album_item:
+    if late(turn):
         album_of(turn, True)
     for item in lineage[1:]:
-        if item.late_album_item:
+        if late(item):
             album_of(item, False)
     if not turn.ingests:
         # An edit restart: the album item whose edit restarted it (reached
@@ -405,15 +411,18 @@ def _album_groups(context, message, batch: list) -> list[tuple[str, list, object
 def _correction_text(entry, event: dict) -> str | None:
     """A correction's edited text, whole: never its excerpt, which may end mid-word (a mention it never made).
 
-    The event keeps the whole text beside its content (``edited_text``); an
-    older one without it has it whole only as ``new_content`` (written when
-    history no longer held the message), else not at all.
+    The event keeps the whole text beside its content (``edited_text``),
+    as the user wrote it, whatever it reads (even the marker below); an older
+    one without it has it whole only as ``new_content`` (written when history
+    no longer held the message), else not at all. Only the marker in an event
+    whose edit left no text (``NO_EDITED_TEXT``, no ``edited_text``) is none.
     """
     from .chat_events import NO_EDITED_TEXT
 
     text = entry.additional_kwargs.get("edited_text")
-    if not isinstance(text, str):
-        text = event.get("new_content")
+    if isinstance(text, str):
+        return text or None
+    text = event.get("new_content")
     return text if isinstance(text, str) and text and text != NO_EDITED_TEXT else None
 
 
@@ -478,8 +487,16 @@ def album_decidable(context, message) -> bool:
     Text (a caption, as edited), a photo or a GIF, a sticker or a voice note,
     as ``autoreply._decidable`` asks of a message: a captionless late item (a
     video) is judged with its album's captions, not ruled out without them.
+    Never an album whose answer has started (``debounce.album_answer_started``),
+    as for ``album_addresses_bot``: its captions are context only, and a batch
+    holding a late item of it is decidable only on its other messages.
     """
-    for _, entry in album_entries(context, message, []):
+    from .debounce import album_answer_started
+
+    groups = _album_groups(context, message, [])
+    for entry in (
+        entry for _, entries, album in groups if not album_answer_started(context, album) for entry in entries
+    ):
         kwargs = entry.additional_kwargs
         pictures = [record for record in kwargs.get("images") or () if isinstance(record, dict)]
         if any(text.strip() for text in _album_texts(entry)) or kwargs.get("audio") or kwargs.get("stickers"):

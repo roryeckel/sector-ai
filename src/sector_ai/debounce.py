@@ -700,6 +700,27 @@ def album_answer_started(context, album) -> bool:
     return isinstance(album, dict) and window_answer_started(context, album)
 
 
+def album_mention_spent(context, turn: Turn) -> bool:
+    """Whether ``turn`` is a late album item (or an edit restart of one) whose album's answer has started (rule 6).
+
+    Its own mention or reply is a caption of that album, which that answer
+    covered: it addresses nothing more and owes nothing.
+    """
+    return turn.late_album_item and album_answer_started(context, _album_of(turn))
+
+
+def spend_answered_album_mentions(context, turn: Turn, epoch: int) -> None:
+    """Each late item in ``turn``'s batch whose album's answer started owes nothing for its own mention; under the lock.
+
+    Its saved mention (``Turn.addressed_ids``) is spent, so a takeover is
+    settled (``settle_takeover``) on the batch's other messages, and the album
+    gets one answer.
+    """
+    for item in (turn, *survivors(turn, epoch)):
+        if album_mention_spent(context, item):
+            item.addressed_ids = set()
+
+
 def record_album_items(context, turn: Turn, identifiers) -> None:
     """``identifiers``, items of ``turn``'s album that it saved, join what is known of the album (rule 6).
 

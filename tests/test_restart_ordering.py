@@ -8679,6 +8679,193 @@ async def test_a_decision_shows_an_answered_albums_items_as_context_only(
     assert late.message.shown() == []
 
 
+async def wait_behind_an_albums_answer(ctx, make_update, topic_photo, monkeypatch, caption, *others):
+    """An album (message 10, group ``group``) being answered, a settings control queued behind it, then ``others`` in order, each waiting for the control.
+
+    ``others``: (message, handler) pairs, each from the album's sender.
+    Returns the album and the tasks to gather once ``release`` is set.
+    """
+    ctx.settings.admin_user_ids = [99]
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    album = topic_photo(10, 110, "a", caption, album="group")
+    await bind_update(ctx, album)
+    entered, release = hold_first_answer(monkeypatch)
+    await handle_photo(album, handler(ctx))
+    tasks = [asyncio.create_task(held.pop())]
+    await asyncio.wait_for(entered.wait(), 5)  # The album's answer, preparing: nothing sent.
+    control = post(make_update, 11, "/system Be brief")
+    tasks.append(asyncio.create_task(system_prompt_cmd(control, handler(ctx))))
+    await until(lambda: any(turn.changes_settings for turn in ctx.conversation_data["turns"]))
+    for update, handle in others:
+        tasks.append(asyncio.create_task(handle(update, handler(ctx))))
+        message_id = update.effective_message.message_id
+        await until(lambda: (turn := turn_for(ctx, message_id)) is not None and turn.deferred)
+    return album, release, tasks
+
+
+async def test_a_late_items_own_mention_owes_nothing_once_its_album_was_answered(
+    boot, make_update, topic_photo, monkeypatch
+):
+    """A late item's own mention is a caption of its album: once the album's answer started, it owes nothing (rule 6).
+
+    An album is decided for, and its answer writes a note with an external
+    tool, while its sender's unrelated text and a late photo of the album
+    mentioning the bot wait behind a settings control. The late photo then
+    takes the text over: its mention, which the album's answer covered,
+    forces nothing, and the batch is decided by the model, against. The note
+    is written once.
+    """
+    from unittest.mock import AsyncMock
+
+    from langchain_core.messages import AIMessage
+
+    from sector_ai.tools import AgentTool
+    from tests.test_agent import ToolModel, tool_call
+
+    writes = []
+
+    async def write(arguments):
+        writes.append(arguments["text"])
+        return {"status": "success", "result": "saved"}
+
+    tool = AgentTool("mcp_notes__write", "Write a note", {"type": "object"}, write, 30)
+    model = ToolModel(
+        responses=[
+            tool_call("mcp_notes__write", identifier="first", text="buy eggs"),
+            AIMessage("Saved."),
+            tool_call("mcp_notes__write", identifier="second", text="buy eggs"),
+            AIMessage("Saved."),
+        ]
+    )
+    model.received = []
+    monkeypatch.setattr(SectorContext, "_probe_token_count", AsyncMock(return_value=500))
+    monkeypatch.setattr(SectorContext, "maybe_compact", AsyncMock())
+    ctx = await boot(model=model)
+    album_settings(ctx)
+    ctx.settings.agent_tools_enabled = True
+    ctx.settings.mcp_config = "configured"
+    ctx.bot_data["mcp_registry"] = SimpleNamespace(tools_for_chat=AsyncMock(return_value=[tool]))
+    decisions = judge(monkeypatch, lambda message_id, history: message_id == 10)  # Only the album, for.
+    text = post(make_update, 12, "lunch at noon")
+    late = topic_photo(13, 113, "b", "@testbot another view of the same note", album="group")
+    album, release, tasks = await wait_behind_an_albums_answer(
+        ctx,
+        make_update,
+        topic_photo,
+        monkeypatch,
+        "save a note: buy eggs",
+        (text, handle_message),
+        (late, handle_photo),
+    )
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 15)
+
+    assert album.message.shown() == ["Saved."] and writes == ["buy eggs"]  # Written once.
+    assert text.message.shown() + late.message.shown() == []
+    assert [message_id for message_id, _ in decisions] == [10, 13]  # The batch, decided by the model.
+
+
+async def test_an_answered_album_makes_no_batch_holding_a_late_item_of_it_decidable(
+    boot, make_update, make_document, topic_photo, monkeypatch
+):
+    """An answered album's captions make nothing decidable: a batch holding a late item of it is judged on its other messages (rule 6).
+
+    An album mentioning the bot is answered while its sender's captionless
+    document and a captionless late video of the album wait behind a settings
+    control. The late video then takes the document over: neither has
+    anything to judge, and the album, answered, is context only, so the
+    model is never asked (``autoreply.should_respond``, not stubbed), and
+    nothing more is sent.
+    """
+    from sector_ai.images import handle_video
+
+    ctx = await boot()
+    album_settings(ctx)
+    answer_if_decision_reads(ctx, "look at this")  # Were it asked, it would answer.
+    document = post(make_update, 12, None, document=make_document())
+    video = post(make_update, 13, None)
+    video.message.media_group_id = "group"
+    video.message.video = SimpleNamespace(file_unique_id="v", file_id="v", width=64, height=64, duration=5)
+    album, release, tasks = await wait_behind_an_albums_answer(
+        ctx,
+        make_update,
+        topic_photo,
+        monkeypatch,
+        "@testbot look at this",
+        (document, handle_document),
+        (video, handle_video),
+    )
+    assert turn_for(ctx, 13).late_album_item
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 15)
+
+    assert album.message.shown() == ["Answer"]
+    assert decision_prompts(ctx) == []  # The album was addressed; the batch, never decidable.
+    assert document.message.shown() + video.message.shown() == []
+
+
+async def test_a_late_item_that_never_saved_brings_no_album_into_its_batch(boot, make_update, topic_photo, monkeypatch):
+    """Only a late item that saved brings its album in: one whose saving failed passes no mention on (rules 5, 6).
+
+    An album is decided against, and its caption then edited to mention the
+    bot. A late item of it fails to save, and its sender's text took it over
+    meanwhile: the text's batch holds nothing of the album, so it is decided
+    by the model, against.
+    """
+    ctx = await boot(*(["Answer"] * 10))
+    album_settings(ctx)
+    decisions = judge(monkeypatch, lambda message_id, history: False)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    await declined_album(ctx, topic_photo, held, 10, "original", "group")
+    await handle_edited_message(album_edit(topic_photo, 10, 111, "f10", "@testbot a question"), handler(ctx))
+    loading, release = failing_save(monkeypatch, 12, hold=True)
+    late = topic_photo(12, 112, "b", "another view", album="group")
+    tasks = [asyncio.create_task(handle_photo(late, handler(ctx)))]
+    await asyncio.wait_for(loading.wait(), 5)  # The late item, loading: its saving will fail.
+    text = post(make_update, 13, "lunch at noon", sender=late.message.from_user.id)
+    tasks.append(asyncio.create_task(handle_message(text, handler(ctx))))
+    await until(lambda: turn_for(ctx, 12).superseded)  # The text took it over.
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert 12 not in message_ids(ctx.chat_message_history)  # Never saved.
+    assert text.message.shown() == []
+    assert [message_id for message_id, _ in decisions] == [10, 13]  # The text, decided by the model.
+
+
+async def test_a_corrected_caption_reading_as_the_no_text_marker_is_a_caption(boot, make_update, topic_photo):
+    """A correction's text is the user's, whatever it reads: one that reads as the no-text marker is a caption (rule 6).
+
+    An album is decided against, and its caption corrected to read exactly
+    "[non-text message edited]"; the history cap then drops its entry. A
+    captionless late video of it is decided with that caption, not ruled
+    out as having none to judge, and answered.
+    """
+    from sector_ai.chat_events import NO_EDITED_TEXT
+    from sector_ai.images import handle_video
+
+    ctx = await boot()
+    album_settings(ctx)
+    ctx.settings.compaction_max_messages = 2
+    decide_against(ctx)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    await declined_album(ctx, topic_photo, held, 10, "original", "group")
+    await handle_edited_message(album_edit(topic_photo, 10, 111, "f10", NO_EDITED_TEXT), handler(ctx))
+    late = post(make_update, 12, None)
+    late.message.video = SimpleNamespace(file_unique_id="clip", file_id="clip", width=32, height=32, duration=4)
+    late.message.media_group_id = "group"
+    answer_if_decision_reads(ctx, NO_EDITED_TEXT)
+    decided = len(decision_prompts(ctx))
+    await handle_video(late, handler(ctx))
+
+    assert 10 not in message_ids(ctx.chat_message_history)  # The album's entry, dropped by the cap.
+    assert len(decision_prompts(ctx)) - decided == 1  # Decided, with the album's caption.
+    assert late.message.shown() == ["Answer"]
+
+
 async def test_an_edit_of_an_album_item_that_never_saved_is_no_caption_of_its_album(boot, topic_photo, monkeypatch):
     """An album's captions are its saved items': an edit of an item whose saving failed addresses nothing (rule 6).
 

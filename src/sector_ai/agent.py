@@ -580,7 +580,10 @@ async def _run_turn(
                 return True
             # An explicitly addressed bot should not run an LLM just to decide
             # whether it was addressed. Respect autoreply=off for mentions.
-            if await debounce_turns.addressed_to_bot(update, context):
+            spent = turn is not None and debounce_turns.album_mention_spent(context, turn)
+            if not spent and await debounce_turns.addressed_to_bot(update, context):
+                # Not a late album item's own mention once its album's answer
+                # started: that answer covered it (rule 6).
                 return True
             if turn is not None and await album_addresses_bot(update, context):
                 # A late album item judged as a message of its own, or a batch
@@ -1059,6 +1062,10 @@ async def _run_turn(
             # before it could store its message: no error reply for it (rule 1).
             logger.info("Superseded turn could not store its message: %s", error)
             return
+        if turn is not None:
+            # A late album item's own mention is a caption of its album: once
+            # the album's answer started, it owes nothing (rule 6).
+            debounce_turns.spend_answered_album_mentions(context, turn, epoch)
         if took_over:
             # Settled once its own input is saved, as edited.
             if debounce_turns.settle_takeover(turn, epoch):
