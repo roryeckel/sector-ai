@@ -747,7 +747,11 @@ turns can restart, so a busy chat cannot postpone an answer forever. A turn a
 reset retired, or a message that never saved, counts for nothing in the
 chain (taking it over charges no restart), and a context-only turn (a late
 item of an answered album) is never in one: no takeover gathers it, and one
-that turns context only under the lock leaves the batch that took it over. `0` disables debouncing; every
+that turns context only under the lock leaves the batch that took it over.
+Past the cap nothing is combined further, even an answer ahead of an edit
+restart that covers the same album: that answer goes out in its own place,
+and the restart answers too, so the album can get two answers (by design,
+rule 3; see [Photos](#photos)). `0` disables debouncing; every
 turn is still tracked, so a `/clear` can cancel it. Slash commands are never
 superseded.
 
@@ -871,11 +875,21 @@ judged on its own. An edit of any item of the album (its caption, or a late
 item's) sent before any reply restarts the album's unsent answer in the
 edit's place, wherever that answer is held: by the album's own turn, by a
 message that took the album over, or by a late item of it answering as a
-message of its own once the album was decided against. The album being one
+message of its own once the album was decided against. It does so even once
+the history cap or compaction has dropped the edited item's entry from
+history: the item is still one the conversation took in after the last
+reset, and the edit's correction, which carries the new caption, reaches
+the restarted answer. The answer then reads what history still holds: the
+late item and the correction, but none of the album's other captions. A late
+item's answer does not keep its album's entry in history the way the
+history cap and compaction keep a pending batch (an album's own answer does:
+its turn holds every item), edited or not. The album being one
 message (rule 6), a late item answering as a message of its own counts such
 an edit as its own: a mention of the bot the edit puts in the album's
 caption addresses the bot for it, so the restarted answer answers without
-asking the model (rule 7), and a relevance decision it had (found worth
+asking the model (rule 7; a mention counts only while autoreply is on, as for
+any message, and the late item's own mention is judged under the setting in
+force when the restarted answer decides), and a relevance decision it had (found worth
 answering) judged the album, so after the edit the bot decides again, on the
 album as edited. A late item already
 waiting ahead of such a restart yields to it, which answers both, as
@@ -887,7 +901,11 @@ leaves the answer it would restart. A restart holding nothing but the
 album's items then finds the album answered and is context; one that also
 holds other messages (a text that took the album over) gets its own
 decision on them (rule 3), and its answer may cover the album, as edited.
-Only an answer that holds
+So past the cap an album can be answered twice: by the late item, in its own
+place, from the album as it was before the edit, and by the restart of the
+text that took the album over, covering the album again, as edited. That is
+the cap working as designed (rule 3): a chain at the cap combines nothing
+more, and the text is owed its own answer. Only an answer that holds
 the album itself counts: an album a `/clear` put before its line is not the
 album sent after it, though Telegram gives both the same group. The album's
 straggler window, kept across a restart, records whether it was answered,
@@ -1922,7 +1940,12 @@ Invariants:
   there whether that caption, as edited, addresses the bot. The decision of a
   late album item (`agent.decide`, `Turn.late_album_item`) counts those beside
   its own caption: any caption of its album in its batch addresses the bot
-  for it (rule 6). An applied edit of an album item also counts as an edit of
+  for it (rule 6). Its own message is judged by `addressed_to_bot`, under the
+  autoreply mode in force then, never by what was recorded when it was
+  stored, so a mention recorded while autoreply was on no longer counts once
+  `/autoreply` turned it off, as for any message; an album caption's entry was
+  recorded by the edit that restarted it, in the same place, so under that
+  same mode. An applied edit of an album item also counts as an edit of
   each late item of that album that an unanswered turn saved as a message of
   its own (`late_album_items`, by the album's group, counted under the late
   item's ID), so a decision that judged the late item, which judged its
@@ -1949,11 +1972,15 @@ Invariants:
   batch holds an item of that album, whatever item it holds (a late item of
   an album decided against, answering as a message of its own, holds only
   its own message): the album is the edited message's group
-  (`chat_events._album_in_conversation`), and only while history holds the
-  edited message's own saved entry (`_in_history`: an edit event that refers
-  to it, recorded when it was edited after a `/clear` forgot it, does not
-  count) and no reset queued after it will retire it. History keeps only what
-  came after the last reset that cleared, so the group then names the album
+  (`chat_events._album_in_conversation`), and only while the conversation
+  holds the edited message, and no reset queued after it will retire it: its
+  own saved entry in history (`_in_history`: an edit event that refers to it,
+  recorded when it was edited after a `/clear` forgot it, does not count),
+  or, once the history cap or compaction has dropped that entry, its ID among
+  the conversation's ingested messages (`ingested_messages`: every saved
+  message, each album item included, kept beside history, the last 512, and
+  dropped by a reset that clears). Both keep only what came after the last
+  reset that cleared, so the group then names the album
   sent after that line, never one before it with the same group, whose edit
   restarts nothing. An item that left without saving its message counts for
   nothing (`_never_saved`): it connects no edit to whatever took it over. A
@@ -1972,8 +1999,16 @@ Invariants:
   waiting on it would be a deadlock, and restarting it would spend a restart
   on an answer that reads the edit anyway: it reads the edit, applied in its
   place, when it answers. The
-  watermark wait that follows never reaches such a turn: watermarks are only
-  put on stored turns, and nothing after the edit's place stores before it. The
+  watermark wait that follows never reaches such a turn either: it looks on
+  the turn reached and on what that turn took over
+  (`pending_watermarks_through`), all ahead of the edit's place. Watermarks
+  are only put on stored turns whose batch holds the snapshot's message (or
+  an item of its album), and no
+  message's turn after the edit's place stores before it: each waits for
+  that place. A place can store first: a later edit's place announced to an
+  earlier restart (`_behind`) waits only for what is ahead of that restart,
+  so it may hold the lock before this edit's place does. But a place holds no
+  message (`register_place`), so it never carries a watermark. The
   replacement covers that turn's messages, copies its sender and what it saved
   and decided (`saved_epoch`, `addressed_ids`, the decision fields,
   `edit_counts`) and answers its `filed_update`, as edited (`agent.with_edit`: an edit of that
@@ -2099,7 +2134,10 @@ Invariants:
   (`album_answered_meanwhile`) and is context; one whose batch also holds
   other messages (the restart of a text that took the album over) is not
   silenced by that check: it is settled, or decided on its own, as any batch
-  is (rule 3), and its answer may cover the album, as edited. So no answer
+  is (rule 3), and its answer may cover the album, as edited. Past the cap
+  the album is then answered twice, by design: the turn that did not yield,
+  from the album before the edit, and that restart, covering it as edited;
+  folding them would take the chain past the cap. So no answer
   ever moves past what was sent after it (a `/help`, say) through a chain
   longer than the cap. An album still collecting has its
   own takeover (`Turn.retake`, `_collecting_retake`, from its registration
@@ -2357,6 +2395,9 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     guard), `test_an_edit_of_any_album_item_restarts_the_answer_a_late_item_of_it_holds`,
     a late item yielding to the restart of a text that took its album over,
     `test_an_edit_restart_of_a_text_that_took_an_album_over_takes_a_late_item_of_it`,
+    and past the cap not yielding, so the album is answered twice, by the
+    late item and by that restart, as designed (a guard of the behaviour
+    before), `test_past_the_restart_cap_an_album_a_text_took_over_is_answered_twice`,
     an edit event never making an album a `/clear` forgot look current,
     `test_an_edit_event_never_makes_an_album_before_a_clear_current`,
     an album edit waiting for a late item still downloading (its answer
@@ -2378,6 +2419,15 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     a mention edited into an album's caption addressing the bot for a late
     item of it whose answer the edit restarts (an edit adding none: a guard),
     `test_a_mention_edited_into_an_albums_caption_addresses_the_bot_for_its_late_item`,
+    and counting only as a mention of any message does: not while autoreply
+    is off, nor the late item's own mention, recorded while autoreply was on,
+    once `/autoreply` turned it off before the restarted answer decides
+    (autoreply off throughout: a guard),
+    `test_a_late_album_items_restarted_answer_respects_autoreply_off`,
+    an album edit restarting a late item's answer once the history cap or
+    compaction dropped the edited item's entry, its correction reaching the
+    answer,
+    `test_an_edit_of_an_album_caption_history_dropped_restarts_a_late_items_answer`,
     an album caption edit making a decision on a late item of it stale, so
     the bot decides again on the album as edited (a late item found not worth
     answering: a guard),

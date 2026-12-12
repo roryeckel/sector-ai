@@ -6622,6 +6622,63 @@ async def test_an_edit_restart_of_a_text_that_took_an_album_over_takes_a_late_it
     assert "another angle" in calls[-1]  # The answer covers the late item too.
 
 
+async def test_past_the_restart_cap_an_album_a_text_took_over_is_answered_twice(
+    boot, make_update, topic_photo, monkeypatch
+):
+    """Past the restart cap a late item never yields to a text's edit restart holding its album: the album gets two answers (rule 3).
+
+    With two restarts allowed, an album mentioning the bot is being answered
+    when its sender's text takes it over; that answer is unsent. A settings
+    control is queued, then three late items of the album mentioning the bot
+    (once the control applied, each takes the one before it over: two
+    restarts). The album's caption is edited, keeping its mention, which
+    restarts the text's answer behind the late items. Yielding to that
+    restart would take the late items' chain past the cap, so the last late
+    item answers in its own place, from the album before the edit, and the
+    text's restart answers too, covering the album again, as edited. The cap
+    working as designed (a guard of the behaviour before).
+    """
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.album_wait = 0
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 2
+    ctx.settings.admin_user_ids = [99]
+    judge(monkeypatch, lambda message_id, history: False)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    album = topic_photo(10, 110, "a", "@testbot old description", album="group")
+    await bind_update(ctx, album)
+    entered, release = hold_answers(monkeypatch, 2)
+    await handle_photo(album, handler(ctx))
+    tasks = [asyncio.create_task(held.pop())]
+    await asyncio.wait_for(entered[0].wait(), 5)  # The album's answer, unsent.
+    text = post(make_update, 11, "also explain", sender=album.message.from_user.id)
+    tasks.append(asyncio.create_task(handle_message(text, handler(ctx))))
+    await until(lambda: turn_for(ctx, 10).superseded)  # Its sender's text took it over.
+    release[0].set()
+    await asyncio.wait_for(entered[1].wait(), 5)  # The text's answer, for both, unsent.
+    control = post(make_update, 12, "/system Be brief")
+    tasks.append(asyncio.create_task(system_prompt_cmd(control, handler(ctx))))
+    await until(lambda: any(turn.changes_settings for turn in ctx.conversation_data["turns"]))
+    lates = [topic_photo(id_, 100 + id_, f"f{id_}", f"@testbot angle {id_}", album="group") for id_ in (13, 14, 15)]
+    for late in lates:
+        tasks.append(asyncio.create_task(handle_photo(late, handler(ctx))))
+        await until(lambda: (turn := turn_for(ctx, late.message.message_id)) is not None and turn.deferred)
+    edit = album_edit(topic_photo, 10, 116, "a", "@testbot corrected description")
+    tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
+    await until(lambda: restarts_of(ctx))  # The text's answer, restarted.
+    since = len(ctx.bot_llm.received)
+    release[1].set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    late_answers = [late.message.shown() for late in lates]
+    assert late_answers == [[], [], ["Answer"]]  # The last late item, in its own place.
+    assert album.message.shown() + text.message.shown() + edit.effective_message.shown() == ["Answer"]
+    calls = model_inputs(ctx, since)
+    assert any("angle 15" in call and "corrected description" not in call for call in calls)  # Before the edit.
+    assert all(text in calls[-1] for text in ("corrected description", "also explain"))  # The text's restart.
+
+
 def album_edit(topic_photo, message_id, update_id, file_id, caption):
     """An edit of an item of album "group", made just now."""
     edit = topic_photo(message_id, update_id, file_id, caption, album="group", edited=True)
@@ -6973,6 +7030,117 @@ async def test_an_album_edit_reaching_a_restart_registered_after_it_restarts_not
     assert shown == ["Answer"]
     calls = model_inputs(ctx, since)
     assert calls and all(text in calls[-1] for text in ("first correction", "second correction"))
+
+
+@pytest.mark.parametrize("dropped_by", ["the-history-cap", "compaction"])
+async def test_an_edit_of_an_album_caption_history_dropped_restarts_a_late_items_answer(
+    boot, topic_photo, monkeypatch, dropped_by
+):
+    """An album edit reaches a late item's unsent answer though history no longer holds the edited item (rules 5, 6).
+
+    An album is decided against; a late item of it mentioning the bot is
+    being answered when the album's entry is dropped from history, by the
+    history cap or by compaction (it is no message the answer holds). The
+    album's caption is then edited: the item is still one the conversation
+    ingested after the last reset, so the edit restarts the late item's
+    unsent answer, which reads the edit (its correction carries the new
+    caption): one answer.
+    """
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.album_wait = 0
+    ctx.settings.debounce_max_restarts = 3
+    ctx.settings.agent_tools_enabled = False
+    if dropped_by == "the-history-cap":
+        ctx.settings.compaction_max_messages = 1
+    else:
+        ctx.settings.compaction_keep_messages = 1
+    judge(monkeypatch, lambda message_id, history: False)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    album = topic_photo(10, 110, "a", "old description", album="group")
+    await bind_update(ctx, album)
+    await handle_photo(album, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+    assert not album.message.shown()  # Decided against.
+    entered, release = hold_first_answer(monkeypatch, keep_lock=True)
+    late = topic_photo(12, 112, "b", "@testbot explain this", album="group")
+    tasks = [asyncio.create_task(handle_photo(late, handler(ctx)))]
+    await asyncio.wait_for(entered.wait(), 5)  # Its answer, unsent.
+    if dropped_by == "compaction":
+        assert (await ctx.compact())["compacted"]
+    assert message_ids(ctx.chat_message_history) == [12]  # The album's entry, dropped.
+    edit = album_edit(topic_photo, 10, 115, "a", "corrected description")
+    tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
+    await until(lambda: any(turn.filed_update is edit for turn in ctx.conversation_data["turns"]))  # Its place.
+    await settle_loop()  # It looked for the answer to restart.
+    restarted = restarts_of(ctx)
+    since = len(ctx.bot_llm.received)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert restarted  # The late item's answer, restarted.
+    assert late.message.shown() + edit.effective_message.shown() == ["Answer"]
+    calls = model_inputs(ctx, since)
+    assert calls and all(text in calls[-1] for text in ("corrected description", "explain this"))
+
+
+@pytest.mark.parametrize("autoreply", ["off-throughout", "turned-off-before-the-restart-decides"])
+async def test_a_late_album_items_restarted_answer_respects_autoreply_off(
+    boot, make_update, topic_photo, monkeypatch, autoreply
+):
+    """A late album item's restarted answer counts a mention only as an ordinary message does: not while autoreply is off (rules 6, 7).
+
+    An album is decided against, and a late item of it is downloading when
+    the album's caption is edited, which restarts the late item's answer
+    once it is stored. With autoreply off throughout, the edit adds a
+    mention: it does not count, and the model is not asked (a guard). Or the
+    late item mentions the bot itself, stored while autoreply was on, and
+    /autoreply turns it off before the restarted answer decides: decided now,
+    that mention no longer counts either. Neither is answered.
+    """
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.album_wait = 0
+    ctx.settings.debounce_max_restarts = 4
+    asked = []
+
+    async def decision(*args, **kwargs):
+        asked.append(kwargs.get("update"))
+        return False
+
+    monkeypatch.setattr(autoreply_module, "make_decision", decision)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    album = topic_photo(10, 110, "a", "original caption", album="group")
+    await bind_update(ctx, album)
+    if autoreply == "off-throughout":
+        ctx.chat_autoreply_mode = False
+    await handle_photo(album, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+    assert not album.message.shown()  # Decided against.
+    downloading, finish = _hold_the_nth_store(monkeypatch, 1)
+    if autoreply == "off-throughout":
+        late = topic_photo(12, 112, "b", "second view", album="group")
+        revised = album_edit(topic_photo, 10, 116, "a", "@testbot compare these two views")
+    else:
+        late = topic_photo(12, 112, "b", "@testbot second view", album="group")
+        revised = album_edit(topic_photo, 10, 116, "a", "compare these two views")
+    tasks = [asyncio.create_task(handle_photo(late, handler(ctx)))]
+    await asyncio.wait_for(downloading.wait(), 5)  # The late item, downloading.
+    if autoreply != "off-throughout":
+        switch = post(make_update, 14, "/autoreply")
+        tasks.append(asyncio.create_task(autoreply_cmd(switch, handler(ctx))))
+        await until(lambda: queued(ctx, switch))
+    tasks.append(asyncio.create_task(handle_edited_message(revised, handler(ctx))))
+    await until(lambda: waiting_edit(ctx, revised))  # For the late item to be stored.
+    finish.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert not ctx.chat_autoreply_mode
+    assert album.message.shown() + late.message.shown() + revised.effective_message.shown() == []
+    assert len(asked) == (0 if autoreply == "off-throughout" else 1)  # Only the album's, while autoreply was on.
+    if autoreply != "off-throughout":
+        assert switch.message.shown() == ["Autoreply mode is now disabled."]
 
 
 @pytest.mark.parametrize("edit", ["adds-a-mention", "adds-no-mention"])

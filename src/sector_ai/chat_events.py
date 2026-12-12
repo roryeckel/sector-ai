@@ -350,15 +350,24 @@ def _in_history(context, message_id: int) -> bool:
 def _album_in_conversation(context, message) -> str | None:
     """The album (group) an edited message is an item of, while the conversation holds it.
 
-    None for a message no album holds, or one before a reset: history keeps
-    only what came after the last reset that cleared, and one before a reset
-    still queued is before its line. So the group names the album sent after
-    that line (``debounce.turn_for_message``), never an earlier one Telegram
-    gave the same group.
+    None for a message no album holds, or one before a reset: the
+    conversation's ingested messages (``ingested_messages``, every album item
+    included) are only those after the last reset that cleared, and one before
+    a reset still queued is before its line. So the group names the album sent
+    after that line (``debounce.turn_for_message``), never an earlier one
+    Telegram gave the same group. An item stays in the conversation once the
+    history cap or compaction has dropped its entry.
     """
     group = album_group(message)
     message_id = getattr(message, "message_id", None)
-    if group is None or not _in_history(context, message_id) or before_a_queued_clear(context, message_id):
+    if (
+        group is None
+        or (
+            not _in_history(context, message_id)
+            and message_id not in context.conversation_data.get("ingested_messages", ())
+        )
+        or before_a_queued_clear(context, message_id)
+    ):
         return None
     return group
 

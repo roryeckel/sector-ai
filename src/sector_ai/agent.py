@@ -577,11 +577,18 @@ async def _run_turn(
             # whether it was addressed. Respect autoreply=off for mentions.
             if await debounce_turns.addressed_to_bot(update, context):
                 return True
-            if turn is not None and turn.late_album_item and turn.addressed_ids - turn.retired_ids:
+            if (
+                turn is not None
+                and turn.late_album_item
+                and (turn.addressed_ids - turn.retired_ids - debounce_turns.judged_ids(update.effective_message))
+            ):
                 # A late album item, judged as a message of its own: a caption
                 # of its album in its batch that addresses the bot, as edited
-                # (the edit of it that restarted this answer), addresses the
-                # bot for it too: an album is one message (rule 6).
+                # (the edit of it that restarted this answer, which recorded
+                # it under the autoreply mode in force here), addresses the
+                # bot for it too: an album is one message (rule 6). Its own
+                # message is checked just above, under that mode: what it
+                # recorded when stored, under another, no longer counts.
                 return True
             judged = True
             return bool(await should_respond(update, context))
