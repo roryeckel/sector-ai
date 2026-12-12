@@ -32,6 +32,7 @@ from .debounce import (
     mark_stored,
     pending_watermarks_through,
     register_place,
+    replies_to_bot,
     restart_of,
     retry_released,
     saved_turns_for_message,
@@ -843,13 +844,23 @@ async def _apply_edit(update, context, version) -> bool:
                 # The album's reply may be another item's; an edit cannot change
                 # what any item replies to, so the album keeps it.
                 replacement.additional_kwargs["telegram"] = {**telegram, "reply_to": original["reply_to"]}
+            if item.additional_kwargs.get("replies_to_bot"):
+                replacement.additional_kwargs["replies_to_bot"] = True
         context.chat_message_history[index] = replacement
         break
     event["original_in_recent_history"] = found
     context.accept_update(update)
     event["new_excerpt" if found else "new_content"] = (text or NO_EDITED_TEXT)[: 600 if found else 4096]
     context.record_edit_version(message_id, version)
-    context.chat_message_history.append(observed_event(event, metadata))
+    # Beside the event, for an album item's correction read as its caption
+    # once history dropped its entry (``engagement._album_texts``): its whole
+    # text (the excerpt may end mid-word), and whether it replies to the bot
+    # directly (``replies_to_bot``; the envelope's ``reply_to`` may be an
+    # external reply's origin).
+    extra = {"edited_text": text} if text else {}
+    if replies_to_bot(message, context.bot.id):
+        extra["replies_to_bot"] = True
+    context.chat_message_history.append(observed_event(event, metadata, extra or None))
     context._enforce_history_cap()
     context._enforce_image_cap()
     return True

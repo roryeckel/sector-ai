@@ -402,7 +402,9 @@ bot for the late item too, and a late item with nothing of its own to judge
 (a video without a caption) is decided about with its album's captions. Only the latest message's own album is marked
 as the same album as the latest; another album, which an earlier message of
 the batch is an item of (its sender's text took that item over, say), is
-marked as an album of the batch, each kept apart. This decision neither
+marked as an album of the batch, each kept apart. An album whose answer has
+already started is marked as context only, not part of the decision (that
+answer covered it), whichever album it is, still kept apart. This decision neither
 generates a new summary nor writes its boolean into conversation history.
 
 The entire decision prompt is conservatively bounded by
@@ -899,12 +901,18 @@ it, or on a batch holding it, reads every other item of the album that
 history holds, the album's own and earlier late items, captions as edited,
 after a restart too (the album's items are saved with its straggler window);
 an item whose entry the history cap or compaction dropped is read as its
-latest correction, while history holds that. It is addressed if any caption
-of its album, as history holds it, mentions or replies to the bot, however
+latest correction, while history holds that, read whole. It is addressed if
+any caption of its album, as history holds it, mentions or replies directly
+to the bot (a reply quoting the bot from another chat is not one), however
 that came to be (written so, edited in before the late item arrived or
 after) and whoever's message took it over, under the autoreply mode in force
-when it is decided, as any mention; and a late item with nothing of its own
-to judge (a video without a caption) is judged with its album's captions. A
+when it is decided, as any mention; but only until an answer covering the
+album has started: that answer covered the album's mention, which then
+addresses nothing more, and a batch holding a late item of it (its sender's
+next text, say) is decided as usual, the album's captions context only. Only
+an item of the album that was saved is one of its captions: an edit of an
+item whose saving failed addresses nothing. A late item with nothing of its
+own to judge (a video without a caption) is judged with its album's captions. A
 late item judged so that waits its turn (behind another, or a settings
 control) checks again where it would answer, under the lock: if another
 answer covered the album meanwhile, it is context, and owes nothing to a
@@ -1962,18 +1970,27 @@ Invariants:
   (`debounce.album_items`: recorded by `debounce.record_album_items` as each
   saves, on the album's own turn, `Turn.album_item_ids`, while this process
   knows it, and with its persisted straggler window, read from the window a
-  late item was admitted with after a restart), and an edit restart's own
+  late item was admitted with after a restart; only what it recorded, never
+  a turn's registered ID whose saving failed), and an edit restart's own
   message, the album item whose edit restarted it, in the album holding it;
   only one no album is known to hold is the latest's own album's, or the
   batch's only album's, else an album of its own. Each item is its entry in
   history, and for one whose entry history dropped (the cap, compaction), the
   edit event of its latest correction while history still holds that
-  (`_album_item_history`). They
+  (`_album_item_history`), read whole: the event keeps its edited text whole
+  beside its content (`edited_text`; the content's `new_excerpt` stops at 600
+  characters, maybe mid-word), and the decision shows it so
+  (`_whole_correction`; an older event without it is read only by a whole
+  `new_content`). They
   are kept apart per album (`debounce._album_of`, by identity): the latest
   message's own album, when the latest is a late item of it, is marked as the
   same album as the latest (`ALBUM_PREFIX`); each other album, which an
   earlier message of the batch is a late item of, is numbered under a label
-  of its own (`BATCH_ALBUM_PREFIX`). Every entry in the decision (the batch's,
+  of its own (`BATCH_ALBUM_PREFIX`). An album whose answer has started
+  (`debounce.album_answer_started`), the latest's own or another, is numbered
+  among them under a context-only label instead (`ANSWERED_ALBUM_PREFIX`:
+  "Items of an album already answered (album N; context only, not part of
+  this decision)"), never one asking for a decision about it. Every entry in the decision (the batch's,
   an album's, recent history's) is rendered without its pixels
   (`_without_pixels`), so no marker says "attached". And
   `autoreply.should_respond` asks the model if any message of the batch has
@@ -2054,9 +2071,18 @@ Invariants:
   arrived or after, whoever's message took the late item over; rule 6). Both
   are judged under the autoreply mode in force then, as any message is
   (`addressed_to_bot`, `text_mentions_bot`: a mention only while autoreply is
-  on, a reply to the bot always), never by what was recorded when stored, so
+  on, a direct reply to the bot always: `debounce.replies_to_bot`, through
+  `reply_to_message` only, recorded on the entry when it is built and on an
+  edit event, `replies_to_bot`, since the envelope's `reply_to` also names an
+  external reply's origin), never by what was recorded when stored, so
   a mention recorded while autoreply was on no longer counts once
-  `/autoreply` turned it off. An applied edit of an album item also counts as an edit of
+  `/autoreply` turned it off. An album whose answer has started
+  (`debounce.album_answer_started`: its own turn's `answered`, or
+  `window_answer_started` for one known only by its window, as
+  `album_answered_meanwhile` reads it) addresses nothing: that answer covered
+  its mention, and a batch holding a late item of it, which that check does
+  not make context, is decided as usual, its captions in the prompt as
+  context only (`ANSWERED_ALBUM_PREFIX`). An applied edit of an album item also counts as an edit of
   each late item of that album that an unanswered turn saved as a message of
   its own (`late_album_items`, by the album's group, counted under the late
   item's ID), so a decision that judged the late item, which judged its
@@ -2290,7 +2316,10 @@ attachment identity, `chat_metadata.edit_text_and_digest`, in three forms no
 two versions of different content share: plain text hashes its UTF-8 bytes; a
 version with an attachment hashes the byte `0xFF`, which UTF-8 never holds,
 then JSON of its text, a quoted string or `null`, and the attachment's
-identity; one with neither hashes the empty string, which Telegram text never
+identity (`_attachment_identity`: a photo's renditions, another
+attachment's kind and ID, a video's or video note's too, though nothing
+loads them, so one replaced under the same caption is another version);
+one with neither hashes the empty string, which Telegram text never
 is. So no text, however worded, has the digest of a version with an
 attachment or of one without text. Each starts with `DIGEST_FORM` (`v2:`), so
 a receipt saved before this form is told apart), compared with the waiting
@@ -2301,7 +2330,7 @@ saved before the upgrade, and two forms of it are recognised: 2.4.0's (every
 release's), the SHA-256 of the text, or of `[non-text edit]` without one;
 and a3e0645's, for a version with an attachment the SHA-256 of JSON of that
 and the attachment's identity (a photo's renditions, another attachment's
-kind and ID). It is compared as 2.4.0 compared receipts: it matches only at
+kind and ID, never a video's: a3e0645 had none, `released=True`). It is compared as 2.4.0 compared receipts: it matches only at
 the same `at`, its digest either form of the version. No other form is
 recognised: the ones between a3e0645 and `v2:` (JSON with `null` for no
 text, then `0xFF` and JSON), which no release saved, never match. Neither form tells every two versions apart, a text reading as
@@ -2618,6 +2647,19 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     a mention edited into the album while its late item is stored carrying
     to its sender's text that took the late item over,
     `test_an_album_mention_carries_to_the_follow_up_that_took_its_late_item_over`,
+    and never once the album's answer started: a later batch holding a late
+    item of it decided by the model,
+    `test_an_answered_albums_mention_never_addresses_the_bot_for_a_later_batch`,
+    its items in that batch's decision labelled context only, never as the
+    same album as the latest (an album decided against keeping that label: a
+    guard), `test_a_decision_shows_an_answered_albums_items_as_context_only`,
+    never through an item whose saving failed,
+    `test_an_edit_of_an_album_item_that_never_saved_is_no_caption_of_its_album`,
+    never through an excerpt that ends mid-word (the decision reading the
+    correction whole),
+    `test_a_correction_read_as_an_album_caption_is_its_whole_text`, and never
+    through an external reply quoting the bot (a direct reply recorded as one),
+    `test_an_external_reply_is_no_reply_to_the_bot_for_an_albums_late_item`,
     and counting only as a mention of any message does: not while autoreply
     is off, nor the late item's own mention, recorded while autoreply was on,
     once `/autoreply` turned it off before the restarted answer decides
@@ -2771,6 +2813,9 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   unchanged snapshot of a stored message with no receipt yet costing none
   either, compared with the version stored,
   `test_a_first_unchanged_snapshot_of_a_stored_message_costs_no_restart`, a
+  first edit replacing a video under the same caption a change (a 2.4.0
+  receipt still matching a video's version),
+  `test_a_first_edit_replacing_a_video_under_the_same_caption_is_a_change`, a
   stale edit waiting for the snapshot on the turn a newer message took over,
   `test_a_stale_edit_never_cancels_the_answer_of_what_took_its_message_over`,
   and a version without text never the digest of any text,

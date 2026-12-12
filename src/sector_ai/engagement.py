@@ -22,6 +22,12 @@ ALBUM_PREFIX = "Other items of the same album as the latest (an album is one mes
 BATCH_ALBUM_PREFIX = (
     "Other items of an album that a message of this batch belongs to (album {number}; an album is one message):\n"
 )
+#: An album whose answer has started (``debounce.album_answer_started``): that
+#: answer covered it, so it is shown, apart, as context only, never as a part
+#: of the decision to answer again.
+ANSWERED_ALBUM_PREFIX = (
+    "Items of an album already answered (album {number}; context only, not part of this decision):\n"
+)
 #: What a stored media record keeps only to show it: the decision is text only.
 _PIXELS = {"data", "frames"}
 
@@ -328,9 +334,17 @@ def album_entries(context, message, batch: list) -> list[tuple[str, object]]:
     Returns (label, entry) pairs, kept apart per album: the latest message's
     own album first, when the latest is a late item of it, as the same album
     as the latest (``ALBUM_PREFIX``); then each other album a message of the
-    batch is a late item of, numbered (``BATCH_ALBUM_PREFIX``).
+    batch is a late item of, numbered (``BATCH_ALBUM_PREFIX``). An album whose
+    answer has started, the latest's own or another, is numbered among them
+    as context only (``ANSWERED_ALBUM_PREFIX``): that answer covered it, and
+    the decision is not asked to answer it again.
     """
-    from .debounce import _album_of, album_items, judged_ids, survivors
+    return [(label, entry) for label, entries, _ in _album_groups(context, message, batch) for entry in entries]
+
+
+def _album_groups(context, message, batch: list) -> list[tuple[str, list, object]]:
+    """``album_entries`` per album: each album's label, its entries, and the album (``debounce._album_of``)."""
+    from .debounce import _album_of, album_answer_started, album_items, judged_ids, survivors
 
     turn = getattr(context, "_turn", None)
     if turn is None or turn.command:
@@ -370,30 +384,61 @@ def album_entries(context, message, batch: list) -> list[tuple[str, object]]:
                 albums.append(home)
             home[2].add(identifier)
     history = list(context.chat_message_history)
-    labelled, number = [], 0
-    for _, latest, items in sorted(albums, key=lambda entry: not entry[1]):
+    groups, taken, number = [], [*batch], 0
+    for album, latest, items in sorted(albums, key=lambda entry: not entry[1]):
         items = items - held - own
-        entries = _album_item_history(history, items, own, [*batch, *(entry for _, entry in labelled)]) if items else []
+        entries = _album_item_history(history, items, own, taken) if items else []
         if not entries:
             continue
-        if not latest:
+        answered = album_answer_started(context, album)
+        if answered or not latest:
             number += 1
-        label = ALBUM_PREFIX if latest else BATCH_ALBUM_PREFIX.format(number=number)
-        labelled.extend((label, entry) for entry in entries)
-    return labelled
+        if answered:
+            label = ANSWERED_ALBUM_PREFIX.format(number=number)
+        else:
+            label = ALBUM_PREFIX if latest else BATCH_ALBUM_PREFIX.format(number=number)
+        groups.append((label, entries, album))
+        taken.extend(entries)
+    return groups
+
+
+def _correction_text(entry, event: dict) -> str | None:
+    """A correction's edited text, whole: never its excerpt, which may end mid-word (a mention it never made).
+
+    The event keeps the whole text beside its content (``edited_text``); an
+    older one without it has it whole only as ``new_content`` (written when
+    history no longer held the message), else not at all.
+    """
+    from .chat_events import NO_EDITED_TEXT
+
+    text = entry.additional_kwargs.get("edited_text")
+    if not isinstance(text, str):
+        text = event.get("new_content")
+    return text if isinstance(text, str) and text and text != NO_EDITED_TEXT else None
 
 
 def _album_texts(entry) -> list[str]:
-    """What an album entry says: each caption of an album's entry, an item's own text, or a correction's new text."""
-    from .chat_events import NO_EDITED_TEXT
+    """What an album entry says: each caption of an album's entry, an item's own text, or a correction's edited text."""
     from .sector_context import SectorContext
 
     event = _edit_event(entry)
     if event is not None:
-        text = event.get("new_content") or event.get("new_excerpt")
-        return [text] if isinstance(text, str) and text != NO_EDITED_TEXT else []
+        text = _correction_text(entry, event)
+        return [text] if text is not None else []
     captions = SectorContext.album_captions_of(entry)
     return captions if captions is not None else [SectorContext.entry_text(entry)]
+
+
+def _whole_correction(entry):
+    """An album item's correction as its caption reads now: its whole edited text in place of an excerpt (rule 6)."""
+    from .chat_events import EVENT_PREFIX
+
+    event = _edit_event(entry)
+    text = _correction_text(entry, event) if event is not None else None
+    if text is None or "new_excerpt" not in event:
+        return entry
+    whole = {key: value for key, value in event.items() if key != "new_excerpt"} | {"new_content": text}
+    return entry.model_copy(update={"content": EVENT_PREFIX + json.dumps(whole, ensure_ascii=False)})
 
 
 async def album_addresses_bot(update, context) -> bool:
@@ -405,20 +450,25 @@ async def album_addresses_bot(update, context) -> bool:
     arrived or after, and whoever's message took it over (``album_entries``).
     Judged as an ordinary mention is (``debounce.mentions_bot``): under the
     autoreply mode in force now, a mention counting only while autoreply is
-    on, a reply to the bot always.
+    on, a direct reply to the bot always (``replies_to_bot``, recorded when the
+    entry was built: never an external reply's origin). An album whose answer
+    has started (``debounce.album_answer_started``) addresses nothing: that
+    answer covered its mention, and its captions are context only, so a batch
+    holding a late item of it is decided as usual.
     """
-    from .debounce import text_mentions_bot
+    from .debounce import album_answer_started, text_mentions_bot
 
-    entries = album_entries(context, update.effective_message, [])
-    if not entries:
+    groups = [group for group in _album_groups(context, update.effective_message, []) if group[1]]
+    groups = [(entries, album) for _, entries, album in groups if not album_answer_started(context, album)]
+    if not groups:
         return False
     username = await context.get_username() if context.chat_autoreply_mode else None
-    for _, entry in entries:
-        reply = (entry.additional_kwargs.get("telegram") or {}).get("reply_to") or {}
-        if (reply.get("sender") or {}).get("id") == context.bot.id:
-            return True
-        if any(text_mentions_bot(text, context, username) for text in _album_texts(entry)):
-            return True
+    for entries, _ in groups:
+        for entry in entries:
+            if entry.additional_kwargs.get("replies_to_bot"):
+                return True
+            if any(text_mentions_bot(text, context, username) for text in _album_texts(entry)):
+                return True
     return False
 
 
@@ -520,7 +570,7 @@ async def engagement_messages(update, context, instructions: str):
     parts = [*((entry, label) for label, entry in albums), *((entry, BATCH_PREFIX) for entry in batch)]
     share = max(48, (remaining * 2 // 3) // len(parts)) if parts else 0
     for entry, label in parts:
-        rendered = render_prompt_message(_without_pixels(entry))
+        rendered = render_prompt_message(_without_pixels(_whole_correction(entry)))
         item = rendered.model_copy(update={"content": label + message_text(rendered)})
         item = clip_message(item, share, estimate)
         earlier.append(item)

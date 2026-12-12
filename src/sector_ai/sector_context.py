@@ -54,6 +54,7 @@ from .debounce import (
     Turn,
     cancel_answers_before_clear,
     pending_input_ids,
+    replies_to_bot,
     retire_lineage,
     unsupersede,
 )
@@ -1175,6 +1176,12 @@ class SectorContext(CallbackContext):
             additional_kwargs["documents"] = document_records
         if sticker_records:
             additional_kwargs["stickers"] = sticker_records
+        if any(replies_to_bot(item, getattr(self.bot, "id", None)) for item in album or [message]):
+            # A direct reply to the bot (any item's, as ``debounce.mentions_bot``
+            # counts it), told apart from an external reply, whose origin the
+            # envelope's ``reply_to`` also names: an album addresses the bot
+            # for its late items by it (``engagement.album_addresses_bot``).
+            additional_kwargs["replies_to_bot"] = True
         return HumanMessage(
             name=name,
             content=f"{label}: {text}" if text.strip() else f"{label}:",

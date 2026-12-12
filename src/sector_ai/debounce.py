@@ -678,13 +678,26 @@ def album_items(album) -> set[int]:
 
     Its own turn's record while this process knows it, else the IDs persisted
     with the straggler window it is known by (after a restart; an older window
-    holds none).
+    holds none). Only what ``record_album_items`` recorded: never an item
+    registered but never saved (its saving failed), whose edit is no caption
+    of the album.
     """
     if isinstance(album, Turn):
-        return album.album_item_ids | (album.message_ids - album.retired_ids)
+        return set(album.album_item_ids)
     if isinstance(album, dict):
         return {identifier for identifier in album.get("message_ids") or () if type(identifier) is int}
     return set()
+
+
+def album_answer_started(context, album) -> bool:
+    """Whether an answer covering ``album`` (``_album_of``) has started, as ``album_answered_meanwhile`` checks it.
+
+    Its own turn's mark while this process knows it, else its straggler
+    window's (``window_answer_started``).
+    """
+    if isinstance(album, Turn):
+        return album.answered
+    return isinstance(album, dict) and window_answer_started(context, album)
 
 
 def record_album_items(context, turn: Turn, identifiers) -> None:
@@ -937,10 +950,15 @@ def mentions_bot(message, context, username: str | None) -> bool:
     """
     if isinstance(message, AlbumMessage):
         return any(mentions_bot(member, context, username) for member in message.album_messages)
-    reply = getattr(message, "reply_to_message", None)
-    if reply and getattr(getattr(reply, "from_user", None), "id", None) == context.bot.id:
+    if replies_to_bot(message, context.bot.id):
         return True
     return text_mentions_bot(message.text or getattr(message, "caption", None) or "", context, username)
+
+
+def replies_to_bot(message, bot_id) -> bool:
+    """Whether ``message`` is a direct reply to the bot (``reply_to_message``): an external reply's origin is not."""
+    reply = getattr(message, "reply_to_message", None)
+    return bool(reply) and getattr(getattr(reply, "from_user", None), "id", None) == bot_id
 
 
 def text_mentions_bot(text, context, username: str | None) -> bool:

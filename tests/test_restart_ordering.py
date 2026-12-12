@@ -2884,6 +2884,58 @@ async def test_a_first_unchanged_snapshot_of_a_stored_message_costs_no_restart(b
     assert ctx.conversation_data["message_edits"][10]["sequence"] == 111  # The snapshot's version, recorded.
 
 
+async def test_a_first_edit_replacing_a_video_under_the_same_caption_is_a_change(boot, make_update, monkeypatch):
+    """A video is part of its message's version: replaced under the same caption, it is a change, first edit or not (rule 5).
+
+    An album of one video is decided for and being answered when an edit
+    replaces the video, keeping the caption, with no receipt of it yet.
+    Compared with the version stored, it is a change: the answer restarts,
+    and the bot decides again (against, here). A receipt saved before the
+    upgrade (2.4.0's: the caption alone) still matches a video's version.
+    """
+    from hashlib import sha256
+
+    from sector_ai.chat_metadata import message_metadata, receipt_matches
+    from sector_ai.images import handle_video
+
+    ctx = await boot(*(["Answer"] * 8))
+    ctx.settings.album_wait = 0
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 3
+    decisions = judge(monkeypatch, lambda message_id, history: len(decisions) == 1)  # For, then against.
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+
+    def clip(identifier, update_id):
+        update = post(make_update, 10, None, caption="compare the clips")
+        update.update_id = update_id
+        update.message.media_group_id = "group"
+        update.message.video = SimpleNamespace(
+            file_unique_id=identifier, file_id=identifier, width=64, height=64, duration=5
+        )
+        return update
+
+    original, replaced = clip("original", 110), clip("replacement", 111)
+    replaced.edited_message, replaced.message = replaced.message, None
+    replaced.edited_message.edit_date = datetime.now(UTC) + timedelta(seconds=2)
+    await bind_update(ctx, original)
+    entered, release = hold_first_answer(monkeypatch, keep_lock=True)
+    await handle_video(original, handler(ctx))
+    tasks = [asyncio.create_task(held.pop())]
+    await asyncio.wait_for(entered.wait(), 5)  # Decided for, being answered: nothing sent yet.
+    tasks.append(asyncio.create_task(handle_edited_message(replaced, handler(ctx))))
+    await until(lambda: any(turn.filed_update is replaced for turn in ctx.conversation_data["turns"]))
+    await settle_loop()
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert len(decisions) == 2  # Restarted: decided again, on the replaced video.
+    assert original.message.shown() + replaced.effective_message.shown() == []
+    version = replaced.edited_message
+    released = {"digest": sha256(b"compare the clips").hexdigest(), "at": message_metadata(version)["edited_at"]}
+    assert receipt_matches(released, version)  # 2.4.0's form, the caption alone: still matched.
+
+
 async def test_no_caption_is_never_the_same_content_as_any_caption(boot, make_update, topic_photo, monkeypatch):
     """A version without text never has the digest of one with text, however it is worded (rule 5).
 
@@ -8528,6 +8580,207 @@ async def test_an_album_mention_carries_to_the_follow_up_that_took_its_late_item
     shown = [text for update in (album, late, revised, follow_up) for text in update.effective_message.shown()]
     assert shown == ["Answer"]
     assert [message_id for message_id, _ in decisions] == [10]  # The text's batch, owed to the album's mention.
+
+
+async def test_an_answered_albums_mention_never_addresses_the_bot_for_a_later_batch(
+    boot, make_update, topic_photo, monkeypatch
+):
+    """An album whose answer started has spent its mention: a later batch holding a late item of it is decided as usual (rules 6, 7).
+
+    An album mentioning the bot is being answered when a settings control is
+    queued behind it. Its sender sends a text, then a late item of the album:
+    both wait for the control. The album's answer goes out, and the late item
+    takes the text over. Its batch holds more than the album, so it is no
+    context: it is decided by the model, which declines. The album's mention,
+    answered once, answers nothing again.
+    """
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.album_wait = 0
+    ctx.settings.debounce_max_restarts = 4
+    ctx.settings.admin_user_ids = [99]
+    decisions = judge(monkeypatch, lambda message_id, history: False)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    album = topic_photo(10, 110, "a", "@testbot look at this", album="group")
+    await bind_update(ctx, album)
+    entered, release = hold_first_answer(monkeypatch)
+    await handle_photo(album, handler(ctx))
+    tasks = [asyncio.create_task(held.pop())]
+    await asyncio.wait_for(entered.wait(), 5)  # The album's answer, preparing: nothing sent.
+    control = post(make_update, 11, "/system Be brief")
+    tasks.append(asyncio.create_task(system_prompt_cmd(control, handler(ctx))))
+    await until(lambda: any(turn.changes_settings for turn in ctx.conversation_data["turns"]))
+    follow_up = post(make_update, 12, "also, unrelated: lunch at noon")
+    tasks.append(asyncio.create_task(handle_message(follow_up, handler(ctx))))
+    await until(lambda: (turn := turn_for(ctx, 12)) is not None and turn.deferred)
+    late = topic_photo(13, 113, "b", "another view", album="group")
+    tasks.append(asyncio.create_task(handle_photo(late, handler(ctx))))
+    await until(lambda: (turn := turn_for(ctx, 13)) is not None and turn.deferred)
+    assert turn_for(ctx, 13).late_album_item  # Admitted while the album was unanswered.
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 15)
+
+    assert album.message.shown() == ["Answer"]  # The album's mention, answered.
+    assert follow_up.message.shown() + late.message.shown() == []
+    assert [message_id for message_id, _ in decisions] == [13]  # The later batch, decided by the model.
+
+
+@pytest.mark.parametrize("album", ["answered", "decided-against"])
+async def test_a_decision_shows_an_answered_albums_items_as_context_only(
+    boot, make_update, topic_photo, monkeypatch, album
+):
+    """In a decision, an album whose answer started is context only, never part of what is decided (rule 6).
+
+    An album mentioning the bot is answered while its sender's text and a late
+    item of it wait behind a settings control; the late item then takes the
+    text over and is decided by the model. The prompt shows the album's
+    caption under a context-only label, never as the same album as the
+    latest. A late item of an album decided against still reads it as the
+    same album as the latest (a guard).
+    """
+    from sector_ai.engagement import ALBUM_PREFIX
+
+    ctx = await boot()
+    decide_against(ctx)
+    album_settings(ctx)
+    ctx.settings.admin_user_ids = [99]
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    late = topic_photo(13, 113, "b", "another view", album="group")
+    if album == "decided-against":
+        await declined_album(ctx, topic_photo, held, 10, "original-caption", "group")
+        await handle_photo(late, handler(ctx))
+    else:
+        first = topic_photo(10, 110, "a", "@testbot original-caption", album="group")
+        await bind_update(ctx, first)
+        entered, release = hold_first_answer(monkeypatch)
+        await handle_photo(first, handler(ctx))
+        tasks = [asyncio.create_task(held.pop())]
+        await asyncio.wait_for(entered.wait(), 5)  # The album's answer, preparing: nothing sent.
+        control = post(make_update, 11, "/system Be brief")
+        tasks.append(asyncio.create_task(system_prompt_cmd(control, handler(ctx))))
+        await until(lambda: any(turn.changes_settings for turn in ctx.conversation_data["turns"]))
+        follow_up = post(make_update, 12, "also, unrelated: lunch at noon")
+        tasks.append(asyncio.create_task(handle_message(follow_up, handler(ctx))))
+        await until(lambda: (turn := turn_for(ctx, 12)) is not None and turn.deferred)
+        tasks.append(asyncio.create_task(handle_photo(late, handler(ctx))))
+        await until(lambda: (turn := turn_for(ctx, 13)) is not None and turn.deferred)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), 15)
+        assert first.message.shown() == ["Answer"]  # The album's answer, started and sent.
+
+    (caption,) = [content for content in decision_prompts(ctx)[-1] if "original-caption" in content]
+    if album == "answered":
+        assert caption.startswith("Items of an album already answered (album 1; context only, not part of this")
+        assert not caption.startswith(ALBUM_PREFIX)
+    else:
+        assert caption.startswith(ALBUM_PREFIX)
+    assert late.message.shown() == []
+
+
+async def test_an_edit_of_an_album_item_that_never_saved_is_no_caption_of_its_album(boot, topic_photo, monkeypatch):
+    """An album's captions are its saved items': an edit of an item whose saving failed addresses nothing (rule 6).
+
+    An album's first item fails to save; a late item of it, which took it
+    over, saves and is decided against. The never-saved item is then edited
+    to mention the bot. A later late item of the album is decided by the
+    model, against: no caption of the album history holds mentions the bot.
+    """
+    ctx = await boot(*(["Answer"] * 8))
+    ctx.settings.album_wait = 0
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 4
+    decisions = judge(monkeypatch, lambda message_id, history: False)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    first = topic_photo(10, 110, "a", "first caption", album="group")
+    await bind_update(ctx, first)
+    loading, failing = failing_save(monkeypatch, 10, hold=True)
+    await handle_photo(first, handler(ctx))
+    flush = asyncio.create_task(held.pop())
+    await asyncio.wait_for(loading.wait(), 5)
+    late = topic_photo(11, 111, "b", "another caption", album="group")
+    handling = asyncio.create_task(handle_photo(late, handler(ctx)))
+    await until(lambda: turn_for(ctx, 10).superseded)  # The late item took the album over.
+    failing.set()
+    await asyncio.wait_for(asyncio.gather(flush, handling), 10)
+    assert message_ids(ctx.chat_message_history) == [11] and not late.message.shown()  # Only the late item saved.
+    await handle_edited_message(album_edit(topic_photo, 10, 114, "a", "@testbot not saved"), handler(ctx))
+    final = topic_photo(12, 115, "c", "ordinary caption", album="group")
+    await handle_photo(final, handler(ctx))
+
+    assert final.message.shown() == []
+    assert [message_id for message_id, _ in decisions][-1] == 12  # Decided by the model, not addressed.
+
+
+async def test_a_correction_read_as_an_album_caption_is_its_whole_text(boot, topic_photo):
+    """A correction stands for its album item's caption only whole: never its excerpt, which may end mid-word (rule 6).
+
+    An album is decided against, and its caption corrected to 591 characters
+    then "@testbotanyone": the correction's excerpt ends at "@testbot". The
+    history cap then drops the album's entry. A late item's decision reads
+    the correction whole, as the same album: it mentions no one, so the
+    model decides, against.
+    """
+    from sector_ai.engagement import ALBUM_PREFIX
+
+    ctx = await boot()
+    decide_against(ctx)
+    album_settings(ctx)
+    ctx.settings.compaction_max_messages = 2
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    await declined_album(ctx, topic_photo, held, 10, "first caption", "group")
+    caption = "x" * 591 + " @testbotanyone"
+    assert caption[:600].endswith("@testbot")
+    await handle_edited_message(album_edit(topic_photo, 10, 111, "f10", caption), handler(ctx))
+    late = topic_photo(12, 112, "b", "late caption", album="group")
+    decided = len(decision_prompts(ctx))
+    await handle_photo(late, handler(ctx))
+
+    assert 10 not in message_ids(ctx.chat_message_history)  # The album's entry, dropped by the cap.
+    (prompt,) = decision_prompts(ctx)[decided:]  # The late item's decision.
+    (correction,) = [content for content in prompt if "@testbotanyone" in content]
+    assert correction.startswith(ALBUM_PREFIX)
+    assert late.message.shown() == []
+
+
+async def test_an_external_reply_is_no_reply_to_the_bot_for_an_albums_late_item(
+    boot, make_update, topic_photo, monkeypatch
+):
+    """Only a direct reply to the bot addresses it for an album's late item: an external reply's origin does not (rules 6, 7).
+
+    An album quotes a message of the bot from another chat (an external
+    reply, its origin the bot). It is decided by the model, against, and so
+    is a late item of it, never answered without asking. A direct reply to
+    the bot is recorded as one on the entry built for it.
+    """
+    ctx = await boot(*(["Answer"] * 6))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.album_wait = 0
+    decisions = judge(monkeypatch, lambda message_id, history: False)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    bot = SimpleNamespace(id=ctx.bot.id, is_bot=True, username="testbot")
+    album = topic_photo(10, 110, "a", "what do you think of this", album="group")
+    album.message.external_reply = SimpleNamespace(
+        message_id=77,
+        chat=SimpleNamespace(id=-1002, type="supergroup", title="Elsewhere"),
+        origin=SimpleNamespace(type="user", date=None, sender_user=bot),
+    )
+    await bind_update(ctx, album)
+    await handle_photo(album, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+    late = topic_photo(12, 112, "b", "second view", album="group")
+    await handle_photo(late, handler(ctx))
+
+    assert album.message.shown() + late.message.shown() == []
+    assert [message_id for message_id, _ in decisions] == [10, 12]  # Both decided by the model.
+    answer = make_update(text="an earlier answer", message_id=5, thread_id=7).message
+    answer.from_user = bot
+    direct = post(make_update, 14, "and this one?", reply_to_message=answer)
+    assert ctx.make_user_message(direct.message).additional_kwargs.get("replies_to_bot")
 
 
 def decision_prompts(ctx) -> list[list[str]]:
