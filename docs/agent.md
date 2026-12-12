@@ -889,7 +889,8 @@ with its marker) answers nothing of its album. Conversely, an album whose
 first items failed to store is in history through a late item of it that
 stored: it keeps its group and straggler window, so once that item's answer
 started, a later item is context, after a restart too (only if nothing of it
-stored does a later photo start an album of its own). One answer per album. Until then a late item is not context:
+stored does a later photo start an album of its own). One answer per album
+(for its rare limit, see Limits and failures). Until then a late item is not context:
 until the album's turn reads its items, under the lock, it joins them (one
 message with every caption, so a mention it carries, maybe the album's only
 one, is answered with the album); after that, while the album is stored,
@@ -1984,7 +1985,9 @@ Invariants:
   before the optional recent history and taken out of it; each member is its
   stored entry while retained history keeps it, else rebuilt from the
   message its turn saved, `Turn.filed_update`, which every applied edit of
-  that message updates on each turn holding it, `_apply_bound_edit`). A late
+  that message updates on each turn holding it, `_apply_bound_edit`; never a
+  message its turn never saved, its saving failed: it is in no input, rule 5,
+  so the decision is never asked about it, under any label). A late
   album item's decision (or one on a batch holding one) also presents its
   whole album, every other item of it as history holds it now, captions as
   edited, budgeted the same way (`engagement.album_entries`). Only a late
@@ -2760,7 +2763,10 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     `test_a_mention_edited_into_an_answered_albums_own_caption_is_owed_nothing_by_any_holder`,
     and that caption, held by a restart in the batch, labelled context only
     as its album's items,
-    `test_an_answered_albums_own_caption_in_a_batch_is_labelled_context_only`;
+    `test_an_answered_albums_own_caption_in_a_batch_is_labelled_context_only`,
+    and a late item whose saving failed never shown to the decision on the
+    batch that took it over, under any label (the note written once),
+    `test_a_batch_member_that_never_saved_is_never_asked_about`;
     a late item whose saving failed bringing no album into the batch that
     took it over, `test_a_late_item_that_never_saved_brings_no_album_into_its_batch`,
     a correction reading exactly as the no-text marker still a caption,
@@ -3007,6 +3013,11 @@ The bot serializes work within a conversation and deduplicates the most recent
 512 identifiable updates. Repeated identical tool calls in one run reuse their
 recorded result. This is not an exactly-once delivery guarantee: Telegram and
 external servers can accept an operation before a network timeout.
+
+One answer per album is enforced on every combining path we know of, but when
+an edit, the restart cap or a failed download coincides with an album being
+answered, an album can still get a second answer in rare cases. That answer's
+model sees the album's earlier reply in history.
 
 Polls and artifacts are sent once per execution. An uncertain delivery,
 execution timeout, or MCP transport failure blocks additional tools that turn.

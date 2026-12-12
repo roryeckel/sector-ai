@@ -9447,6 +9447,72 @@ async def test_an_answered_albums_own_caption_in_a_batch_is_labelled_context_onl
     assert follow.message.shown() == []
 
 
+async def test_a_batch_member_that_never_saved_is_never_asked_about(boot, make_update, topic_photo, monkeypatch):
+    """A message whose saving failed is in no input: the decision on a batch holding it never shows it (rules 5, 6).
+
+    An album asking, with a mention, to save a note is answered, writing it
+    with an external tool, while a late photo of the album, captioned with
+    the same request, and its sender's follow-up wait behind a settings
+    control. The photo fails to save; the follow-up takes it over. The
+    decision on the follow-up never shows the photo, under any label: a model
+    answering what it is asked about decides against, and the note is
+    written once.
+    """
+    from langchain_core.messages import AIMessage
+
+    from sector_ai.engagement import BATCH_PREFIX
+    from sector_ai.tools import AgentTool
+    from tests.test_agent import ToolModel, tool_call
+
+    phrase = "same note: buy eggs"
+    writes = []
+
+    async def write(arguments):
+        writes.append(arguments["text"])
+        return {"status": "success", "result": "saved"}
+
+    class Model(ToolModel):
+        """Decides for only if the request is among what it is asked to decide about."""
+
+        def _generate(self, messages, *args, **kwargs):
+            texts = [message.content for message in messages if isinstance(message.content, str)]
+            if any("Latest incoming message" in text for text in texts):
+                asked = any(text.startswith(BATCH_PREFIX) and phrase in text for text in texts)
+                self.responses.insert(0, AIMessage('{"result":true}' if asked else '{"result":false}'))
+            return super()._generate(messages, *args, **kwargs)
+
+    tool = AgentTool("mcp_notes__write", "Write a note", {"type": "object"}, write, 30)
+    responses = []
+    for identifier in ("first", "second"):
+        responses += [tool_call(tool.name, identifier=identifier, text="buy eggs"), AIMessage("Answer")]
+    monkeypatch.setattr(SectorContext, "_probe_token_count", AsyncMock(return_value=500))
+    ctx = await boot(model=Model(responses=responses))
+    album_settings(ctx)
+    ctx.settings.agent_tools_enabled = True
+    ctx.settings.mcp_config = "configured"
+    ctx.bot_data["mcp_registry"] = SimpleNamespace(tools_for_chat=AsyncMock(return_value=[tool]))
+    failing_save(monkeypatch, 13)
+    late = topic_photo(13, 113, "b", phrase, album="group")
+    follow = post(make_update, 14, "lunch at noon")
+    album, release, tasks = await wait_behind_an_albums_answer(
+        ctx,
+        make_update,
+        topic_photo,
+        monkeypatch,
+        "@testbot save note: buy eggs",
+        (late, handle_photo),
+        (follow, handle_message),
+    )
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 15)
+
+    assert album.message.shown() == ["Answer"] and writes == ["buy eggs"]  # Written once.
+    assert 13 not in message_ids(ctx.chat_message_history)  # Never saved.
+    (prompt,) = decision_prompts(ctx)  # The follow-up's.
+    assert [part for part in prompt if phrase in part] == []  # Never shown.
+    assert follow.message.shown() + late.message.shown() == []
+
+
 async def test_an_edit_of_an_album_item_that_never_saved_is_no_caption_of_its_album(boot, topic_photo, monkeypatch):
     """An album's captions are its saved items': an edit of an item whose saving failed addresses nothing (rule 6).
 

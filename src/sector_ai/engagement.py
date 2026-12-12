@@ -515,7 +515,8 @@ def batch_entries(context, message) -> list:
     retained history still holds. Each is its stored entry while history
     keeps it (with its transcript or extracted text), else rebuilt from the
     message the turn saved, as edited (``Turn.filed_update``). ``message``'s
-    own items are left out.
+    own items are left out, as is a message its turn never saved (its saving
+    failed): it is in no input (rule 5), so the decision is never asked about it.
     """
     from .debounce import AlbumMessage, batch_members, judged_ids
 
@@ -528,7 +529,7 @@ def batch_entries(context, message) -> list:
     entries = []
     for member in batch_members(context):
         identifiers = (member.message_ids - member.retired_ids) - own
-        if not identifiers:
+        if not identifiers or (member.ingests and member.saved_epoch is None):
             continue
         stored = next(
             (
