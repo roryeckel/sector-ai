@@ -33,6 +33,7 @@ from sector_ai.interactions import (
     DELETE_PARTIAL_TEXT,
     EXPIRED_TEXT,
     InteractionAction,
+    _run_follow_up,
     encode_callback,
     handle_interaction_callback,
     interaction_registry,
@@ -1219,15 +1220,17 @@ async def test_poll_and_button_can_be_first_update_and_clear_is_scoped(
     assert event_payload(second.chat_message_history[-1])["options"] == ["B"]
     await handle_poll_result(poll_update(), second)
 
-    third = await boot()
-    follow_up = AsyncMock()
+    third = await boot("More detail.")
+    # The follow-up spends its button when it records the press.
+    follow_up = AsyncMock(side_effect=_run_follow_up)
     monkeypatch.setattr("sector_ai.interactions._run_follow_up", follow_up)
     query = callback_update(callback_message(recording_message, thread_id=7), encode_callback(state.token, 0))
     await handle_interaction_callback(query, third)
     follow_up.assert_awaited_once()
     assert find_open_poll(third) is None
     await handle_poll_result(poll_update(update_id=602), third)
-    assert [event_payload(msg)["event"] for msg in third.chat_message_history] == ["poll_vote", "poll_closed"]
+    events = [event_payload(msg)["event"] for msg in third.chat_message_history if msg.name == "telegram_event"]
+    assert events == ["poll_vote", "poll_closed", "button_pressed"]
 
     fourth = await boot()
     await handle_interaction_callback(query, fourth)
@@ -1594,7 +1597,7 @@ async def test_button_eviction_uses_creation_order_across_topics(boot, restart_c
 async def test_reduced_capacity_restores_live_button_over_newer_spent_one(
     boot, recording_message, monkeypatch, spent_action
 ):
-    first = await boot()
+    first = await boot("More detail.")
     await bind_update(first, text_update(thread=7))
     registry = interaction_registry(first)
     delete = (InteractionAction("Delete", "delete"),)
@@ -1602,7 +1605,8 @@ async def test_reduced_capacity_restores_live_button_over_newer_spent_one(
     actions = delete if spent_action == "unconfirmed-delete" else None
     spent = registry.add(state_for(thread_id=7, actions=actions, created_at=registry.now()))
     await persist(first)
-    follow_up = AsyncMock()
+    # The follow-up spends its button when it records the press.
+    follow_up = AsyncMock(side_effect=run_agent)
     monkeypatch.setattr("sector_ai.agent.run_agent", follow_up)
     first.bot.delete_message.side_effect = NetworkError("timeout")
     click = callback_update(callback_message(recording_message, thread_id=7), encode_callback(spent.token, 0))

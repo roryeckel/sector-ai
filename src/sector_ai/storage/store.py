@@ -4,7 +4,7 @@ import asyncio
 import logging
 import time
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from uuid import uuid4
 
@@ -13,6 +13,7 @@ from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from ..chat_events import flush_deferred_poll_events
+from ..errors import StoreStopped
 from ..history import history_groups
 from ..interactions import (
     INTERACTION_REGISTRY_KEY,
@@ -165,16 +166,23 @@ class ChatStore:
 
     def check(self):
         if self.failed:
-            raise RuntimeError("Chat persistence stopped after a database error; restart the bot.")
+            raise StoreStopped("Chat persistence stopped after a database error; restart the bot.")
 
-    async def load(self, context, topic):
-        """Hydrate before binding update metadata or registering a debounced turn."""
+    async def load(self, context, topic, *, admitted=False):
+        """Hydrate before binding update metadata or registering a debounced turn.
+
+        ``admitted``: the caller already holds this chat's admission (``hooks.chat_admission``).
+        """
         chat = context._chat_id
         key = chat, topic
         # A reaction names only the chat and message. Its root-topic load must
         # not overtake a cold message handler before that handler can register
-        # the message's pending route. Only hydration uses this per-chat gate.
-        async with self.chat_admission[chat]:
+        # the message's pending route, and a later handler must not load its
+        # topic between the reaction's root and routed loads, which share one
+        # admission. Only hydration and that route lookup use this per-chat gate.
+        if admitted and not self.chat_admission[chat].locked():
+            raise RuntimeError("admitted=True requires holding the chat's admission")
+        async with nullcontext() if admitted else self.chat_admission[chat]:
             self.check()
             if key in self.topics:
                 return
@@ -307,8 +315,8 @@ class ChatStore:
             if isinstance(error, asyncio.CancelledError):
                 raise
             if isinstance(error, OwnershipLost):
-                raise RuntimeError("Chat database write refused: another process now owns it.") from None
-            raise RuntimeError("Chat database write failed; restart the bot.") from None
+                raise StoreStopped("Chat database write refused: another process now owns it.") from None
+            raise StoreStopped("Chat database write failed; restart the bot.") from None
 
     async def _claim_owner(self, conn):
         await conn.execute(_claim(conn.dialect.name, self.bot_id, self.owner))

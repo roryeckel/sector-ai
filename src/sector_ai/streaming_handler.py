@@ -10,6 +10,7 @@ from telegram.error import BadRequest, Forbidden, InvalidToken, NetworkError, Re
 
 from .chat_metadata import strip_internal_envelope, strip_leaked_tool_calls
 from .debounce import commit_or_stop
+from .errors import StoreStopped
 from .generation import closing_stream
 from .interactions import (
     PENDING_ACTIONS_KEY,
@@ -646,6 +647,9 @@ async def handle_streaming_response(
         settle()
         logger.error("%s delivery failed: %s", log_prefix, e)
         return "\n".join(delivered_parts)
+    except StoreStopped:
+        # Saving the buttons of a delivered reply: no error notice (see error_handler).
+        raise
     except Exception as e:
         reply.failed = True
         logger.debug(

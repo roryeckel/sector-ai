@@ -91,8 +91,13 @@ async def usage_cmd(update: Update, context: SectorContext) -> None:
 @admin_only
 @scoped_control
 async def compact_cmd(update: Update, context: SectorContext) -> None:
-    if not context.accept_update(update):
+    if context.is_processed(update):
         return
+    # Labels and route now, as for any accepted update. The key is marked only
+    # with the compaction: a run that changes nothing (cancelled, failed or
+    # with nothing to compact) leaves none for a later save to commit, so a
+    # redelivery after a restart runs it again.
+    context.observe_update(update)
     # The count and the summary are both model/HTTP calls; show that a reply is coming.
     async with typing(update.message):
         before = await context.count_context_tokens()
@@ -105,7 +110,8 @@ async def compact_cmd(update: Update, context: SectorContext) -> None:
         if not result["compacted"]:
             await update.message.reply_text("Not enough history to compact yet.")
             return
-
+        # compact() changed the history after its last await; the key commits with it.
+        context.mark_processed(update)
         await persist(context)
         after = await context.count_context_tokens()
         await update.message.reply_text(

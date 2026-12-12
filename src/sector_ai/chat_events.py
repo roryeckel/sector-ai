@@ -35,7 +35,7 @@ from .poll_tracking import (
 )
 from .sector_context import SectorContext
 from .stickers import message_sticker_records, sticker_record
-from .storage.hooks import bind_update, changing, load_topic
+from .storage.hooks import bind_update, changing, chat_admission, load_topic
 
 logger = logging.getLogger(__name__)
 
@@ -102,10 +102,9 @@ async def handle_chat_event(update, context):
         event = {"event": "topic_closed"}
     elif getattr(message, "forum_topic_reopened", None):
         event = {"event": "topic_reopened"}
+    # accept_update records a new title like any other label, unless a newer update already did.
     if event is None or not context.accept_update(update):
         return
-    if event["event"] == "chat_title_changed":
-        context.chat_data.setdefault("chat_metadata", {})["title"] = event["title"]
     if event["event"].startswith("topic_"):
         topic = context.conversation_data.setdefault("topic_metadata", {})
         if event.get("name"):
@@ -951,39 +950,53 @@ async def handle_message_reaction(update, context):
     if type(message_id) is not int:
         return
     target = SectorContext(context.application, chat_id=chat_id)
-    await load_topic(target, 0)
-    # Chat labels are recorded by accept_update below: a redelivered reaction
-    # must not copy its older chat title over a later rename.
-    route = target.message_route(message_id)
-    pending = target.chat_data.get("pending_message_routes", {}).get(message_id)
-    if route is None and pending is not None:
-        await pending.ready.wait()
-        target.bind_topic(pending.topic)
-        if target.conversation_data.get("clear_epoch", 0) != pending.accepted_epoch:
-            return
-        route = target.message_route(message_id)
     store = target.bot_data.get("chat_store")
-    if route is None and store is not None:
-        route = await store.route(chat_id, message_id)
-    if route is not None and store is not None:
-        await load_topic(target, route)
-        # Recheck against loaded state: /clear could have run during the SQL lookup.
+    # The root load, route lookup and routed load hold one place in the chat's
+    # load order, so a handler for the routed topic that arrived after this
+    # reaction cannot load that topic and queue on its lock first. Nothing
+    # here waits on a conversation lock.
+    async with chat_admission(target):
+        await load_topic(target, 0, admitted=True)
+        # Chat labels are recorded by accept_update below: a redelivered reaction
+        # must not copy its older chat title over a later rename.
         route = target.message_route(message_id)
+        pending = target.chat_data.get("pending_message_routes", {}).get(message_id)
+        if route is None and pending is None and store is not None:
+            route = await store.route(chat_id, message_id)
+        if route is not None and store is not None:
+            await load_topic(target, route, admitted=True)
+            # Recheck against loaded state: /clear could have run during the SQL lookup.
+            route = target.message_route(message_id)
+    awaited = None
+    if route is None and pending is not None:
+        # Its handler registered the message, and its loaded topic, before this
+        # reaction arrived. Queue on that topic's lock now, in arrival order,
+        # and record only once the message was accepted there.
+        awaited, route = pending, pending.topic
     if route is None:
         # Guessing would put a forum reaction in the root conversation.
         logger.debug("Ignoring reaction for message %s with no retained route", message_id)
         return
     target.bind_topic(route)
-    # The route lookup and topic binding above are synchronous, so the epoch
-    # must be read from the routed conversation before the only await.
+    # Nothing awaits between the routed load and queueing on the lock below:
+    # the epoch is read from the routed conversation as loaded, and a handler
+    # woken by the released admission queues behind this reaction.
     epoch = target.conversation_data.get("clear_epoch", 0)
     sequence = getattr(update, "update_id", None)
     sequence = sequence if type(sequence) is int else -1
-    async with changing(target):
-        # /clear takes this lock and bumps the epoch. A reaction that looked
-        # routable before the wait must not repopulate a conversation cleared
-        # in the meantime. Ordinary trimming or route eviction does not bump it.
-        if target.conversation_data.get("clear_epoch", 0) != epoch:
+
+    def record():
+        current = target.conversation_data.get("clear_epoch", 0)
+        if awaited is not None:
+            if awaited.discarded or awaited.accepted_epoch != current:
+                # Its message was retired by /clear, given up by its handler,
+                # or accepted before a /clear that has run since.
+                logger.debug("Ignoring reaction for message %s that was not kept", message_id)
+                return
+        elif current != epoch:
+            # /clear takes this lock and bumps the epoch. A reaction that looked
+            # routable before the wait must not repopulate a conversation cleared
+            # in the meantime. Ordinary trimming or route eviction does not bump it.
             logger.debug("Ignoring reaction for message %s cleared before it was recorded", message_id)
             return
         if not target.accept_update(update):
@@ -997,6 +1010,15 @@ async def handle_message_reaction(update, context):
         elif not _record_reaction_counts(target, counts, message_id, at, source, sequence):
             return
         target._enforce_history_cap()
+
+    while True:
+        async with changing(target):
+            if awaited is None or awaited.ready.is_set():
+                record()
+                return
+        # Its handler has not reached this lock yet (an album still collecting,
+        # or an engagement decision made outside the lock): let it in first.
+        await awaited.ready.wait()
 
 
 def membership_state(member):

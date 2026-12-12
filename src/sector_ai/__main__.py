@@ -59,6 +59,7 @@ from .coding import code_cmd, html_cmd, svg_cmd
 from .decision import decide_cmd
 from .documents import handle_document
 from .emoji import emoji_cmd
+from .errors import StoreStopped
 from .gifs import find_ffmpeg, handle_animation
 from .images import handle_photo, image_mode
 from .interactions import handle_interaction_callback
@@ -157,6 +158,11 @@ def _authored(message) -> bool:
 
 # Error handler
 async def error_handler(update: Update, context: SectorContext) -> None:
+    if isinstance(context.error, StoreStopped):
+        # The store logged why. This process is stopping and another one may
+        # own the chat, so it says nothing more in Telegram about this update.
+        logger.error("Dropped an update after chat persistence stopped: %s", context.error)
+        return
     logger.exception("An error occurred", exc_info=context.error)
     # Details stay in the log: an exception can name internal hosts, URLs or
     # paths. The chat sees a deliberate refusal's text, or a reference.

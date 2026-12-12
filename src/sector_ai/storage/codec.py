@@ -9,7 +9,7 @@ from ..artifacts import ARTIFACT_SOURCE, ArtifactSource
 from ..chat_metadata import CODE_ARTIFACT_KIND
 from ..tools import ARTIFACT_SOURCE_KEYS
 
-CHAT_FIELDS = ("chat_metadata", "bot_membership", "chat_event_sequence", "svg_size")
+CHAT_FIELDS = ("chat_metadata", "chat_labels_seen", "bot_membership", "chat_event_sequence", "svg_size")
 TOPIC_FIELDS = (
     "system_prompt",
     "autoreply_mode",

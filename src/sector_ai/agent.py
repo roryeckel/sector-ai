@@ -27,7 +27,7 @@ from .capabilities import builtin_tools
 from .chat_events import accept_queued_edits, flush_deferred_poll_events
 from .chat_metadata import is_message_edit, message_metadata, utc_now
 from .documents import document_record, load_documents
-from .errors import UserFacingError
+from .errors import StoreStopped, UserFacingError
 from .generation import closing_stream
 from .gifs import animation_record, load_animations, message_animation
 from .images import describe_pending_images, image_mode, load_photos, photo_records, remember_ingested_album
@@ -359,8 +359,11 @@ async def _run_turn(
                 reply_text = interaction.reply_text
                 if interaction.token:
                     state = interaction_registry(context).get(interaction.token)
-                    if state is not None and state.reply_text:
-                        reply_text = state.reply_text
+                    if state is not None:
+                        # Spent with the press it records: both commit in the persist below.
+                        state.used = True
+                        if state.reply_text:
+                            reply_text = state.reply_text
                 context.save_interaction_event(
                     action=interaction.action,
                     label=interaction.label,
@@ -773,6 +776,9 @@ async def _run_turn(
                         finally:
                             if context.conversation_data.get("active_tool_call_id") == call["id"]:
                                 context.conversation_data.pop("active_tool_call_id", None)
+                    except StoreStopped:
+                        # Never continue the turn after a failed write.
+                        raise
                     except SchemaError as error:
                         result = {"status": "error", "error": f"Invalid tool arguments: {error.message}"}
                     except TimeoutError:
@@ -951,6 +957,9 @@ async def _run_turn(
             if isinstance(graph_result, dict) and graph_result.get("delivered"):
                 delivered_any = True
         except Exception as error:
+            if isinstance(error, StoreStopped):
+                # No apology: this process is stopping (see error_handler).
+                raise
             # A timed-out/cancelled batch must still have a result per call.
             if turn is not None and turn.superseded and not turn.committed:
                 # It failed while being replaced; the newer turn answers instead.
