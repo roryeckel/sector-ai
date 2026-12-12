@@ -1855,7 +1855,8 @@ Invariants:
   keeps that record (`kept`), so neither a refreshed `file_id`, an absent
   field against its default, nor a size stated or withdrawn after the load
   measured it loads it again; a declared size withdrawn before anything was
-  measured does. The kept record is the current metadata with what its load
+  measured does when that changes a limit's outcome (a file declared over its
+  limit is then tried). The kept record is the current metadata with what its load
   set over it (`_reused`): every field the load added or changed, and a
   `size` it measured, whatever the current version states; every other
   field, a size only declared included, is the current version's (the new
@@ -1865,8 +1866,9 @@ Invariants:
   (`document load timed out`, `media load timed out`), nor one of a loader
   that raised, which load again; a kind left with such an item loads again
   with any kind that does, its versions unchanged. So a file, a GIF or an
-  audio file is downloaded, extracted, sampled or transcribed at most once
-  per turn; photos reuse theirs through `load_photos(previous=)` on every
+  audio file whose inputs do not change is downloaded, extracted, sampled or
+  transcribed at most once per turn (a GIF's new thumbnail is a change, and
+  loads it again); photos reuse theirs through `load_photos(previous=)` on every
   pass after the first, a lone photo's included, budgeted again as one batch,
   which never reuses a `media load timed out` record (a failed download is
   not tried twice).
