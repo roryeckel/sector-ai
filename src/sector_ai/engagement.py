@@ -551,30 +551,30 @@ def batch_entries(context, message) -> list:
 def _batch_labels(context, message, batch: list) -> list[str]:
     """The label of each of ``batch`` (``batch_entries``): part of what is decided about (``BATCH_PREFIX``), but for the late-item rule.
 
-    A late item of an album whose answer has started (``debounce.spent_ids``)
-    is context only, never asked about: it is labelled as its album's items
-    are (``ANSWERED_ALBUM_PREFIX``, under that album's number in
-    ``album_entries``, else a number of its own).
+    Any item of an album whose answer has started (``debounce.answered_albums``:
+    its own items or a late item, whichever turn of the batch holds it) is
+    context only, never asked about: it is labelled as that album's items are
+    (``ANSWERED_ALBUM_PREFIX``, under its number in ``album_entries``, else a
+    number of its own).
     """
-    from .debounce import _album_of, batch_members, spent_ids
+    from .debounce import answered_albums, batch_members
 
-    spent = [
-        (member, ids) for member in batch_members(context) if (ids := spent_ids(context, [member]) - member.retired_ids)
-    ]
-    if not spent:
+    turn = getattr(context, "_turn", None)
+    albums = answered_albums(context, [turn, *batch_members(context)]) if turn is not None and batch else []
+    if not albums:
         return [BATCH_PREFIX] * len(batch)
     groups = _album_groups(context, message, batch)
     numbered = sum(label != ALBUM_PREFIX for label, _, _ in groups)
-    labelled = []  # (a spent item's own message IDs, its label)
-    for member, identifiers in spent:
-        album = _album_of(member)
-        label = next((label for label, _, known in groups if known is album), None)
+    labels = []
+    for entry in batch:
+        album = next((album for album, identifiers in albums if _holds(entry, identifiers)), None)
+        label = BATCH_PREFIX if album is None else next((label for label, _, known in groups if known is album), None)
         if label is None:
             numbered += 1
             label = ANSWERED_ALBUM_PREFIX.format(number=numbered)
             groups.append((label, [], album))
-        labelled.append((identifiers, label))
-    return [next((label for ids, label in labelled if _holds(entry, ids)), BATCH_PREFIX) for entry in batch]
+        labels.append(label)
+    return labels
 
 
 async def engagement_messages(update, context, instructions: str):

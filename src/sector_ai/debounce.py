@@ -96,11 +96,16 @@ class Turn:
     #: caption-bearing item), every item it judged (and every message of what
     #: it took over: the combined input), and how many edits they had then.
     #: Once one of them is edited or retired by a reset it no longer counts.
-    #: Engagement passed along is not a decision.
+    #: Engagement passed along is not a decision. ``decided_spent``: those of
+    #: them that were items of an answered album then (``spent_ids``), shown as
+    #: context only; once another is (its album answered since), it no longer
+    #: counts either. An edit restart does not take it over: the edit that
+    #: made it already makes the decision it copies stale (``decided_edits``).
     decided_epoch: int | None = None
     decided_on: int | None = None
     decided_ids: frozenset = frozenset()
     decided_edits: int = 0
+    decided_spent: frozenset = frozenset()
     #: Its takeover was put off: a settings control after something it would
     #: take over, and before it, had not applied yet
     #: (``across_pending_settings``). It is tried once that control applied
@@ -342,13 +347,17 @@ def record_decision(turn: "Turn", message, epoch: int) -> None:
     """A relevance decision, under the lock, judged ``message`` (as edited now) on the history of ``epoch``.
 
     A turn that took others over judged their messages too (the combined
-    input, all in that history): an edit of any of them makes it stale.
+    input, all in that history): an edit of any of them makes it stale. So
+    does an album's answer starting since for any of them: it judged that
+    album's items as ones to decide about, not as context (``decided_spent``,
+    read as ``settle_takeover`` reads it: under the lock, without the context).
     """
     turn.decided_epoch = epoch
     turn.decided_on = getattr(message, "message_id", None)
     batch = {identifier for item in survivors(turn, epoch) for identifier in item.message_ids - item.retired_ids}
     turn.decided_ids = judged_ids(message) | frozenset(batch)
     turn.decided_edits = batch_edits(turn, turn.decided_ids)
+    turn.decided_spent = frozenset(spent_ids(None, (turn, *survivors(turn, epoch))) & turn.decided_ids)
 
 
 def pending_settings_before(context, turn: "Turn") -> bool:
@@ -710,8 +719,9 @@ def album_answer_started(context, album) -> bool:
 def album_mention_spent(context, turn: Turn) -> bool:
     """Whether ``turn`` is a late album item (or an edit restart of one) whose album's answer has started (rule 6).
 
-    The late-item rule (docs/agent.md, Albums): such an item counts only as
-    context, for every purpose, and this is its one check.
+    The late-item rule (docs/agent.md, Albums): every item of such an album
+    counts only as context, for every purpose; this is its check for a late
+    item, as ``spent_ids`` is for every item.
     Its own mention or reply is a caption of that album, which that answer
     covered, so it addresses nothing (``agent.decide``), is no reason to
     combine (``take_over``: only a same-sender burst still combines it), is
@@ -720,25 +730,40 @@ def album_mention_spent(context, turn: Turn) -> bool:
     attachment makes no batch decidable (``autoreply.should_respond``), and a
     decision is never asked about it (``engagement.engagement_messages``).
     Only its own signals are void: a decision under the lock on its batch
-    still counts, as any. Its album's captions are context only too
-    (``engagement.album_addresses_bot``, ``album_decidable``).
+    still counts, as any, if it was made once the album's answer had started.
+    Its album's captions are context only too (``engagement.album_addresses_bot``,
+    ``album_decidable``).
     """
     return turn.late_album_item and album_answer_started(context, _album_of(turn))
 
 
-def spent_ids(context, items) -> set[int]:
-    """The messages of the late items among ``items`` that the late-item rule holds as context (``album_mention_spent``).
+def answered_albums(context, items) -> list[tuple[object, set[int]]]:
+    """Each album whose answer has started that ``items`` hold an item of, with every saved item of it (rule 6).
 
-    Each one's own message (its ingesting turn's), never what an edit
-    restart of one also answers: a restart for an edit of its batch's text
-    answers that text too, whose mention is the text's own.
+    An album is reached through an item of it among ``items``: its own turn,
+    an edit restart of it, or a late item (``_album_of``). Its items are what
+    it recorded (``album_items``: its own and its late items, each once it
+    saved, ``record_album_items``), never a turn's other messages: an edit
+    restart of a late item for an edit of its batch's text answers that text
+    too, whose mention is the text's own.
     """
-    return {
-        identifier
-        for item in items
-        if item.ingests and album_mention_spent(context, item)
-        for identifier in item.message_ids
-    }
+    found: list[tuple[object, set[int]]] = []
+    for item in items:
+        album = _album_of(item)
+        if album is None or any(album is known for known, _ in found) or not album_answer_started(context, album):
+            continue
+        found.append((album, album_items(album)))
+    return found
+
+
+def spent_ids(context, items) -> set[int]:
+    """The late-item rule's set: the saved items of every album whose answer has started that ``items`` hold (``answered_albums``).
+
+    Whichever turn holds one (its own, a text's that took it over, or that
+    text's edit restart), its mention or reply is owed nothing (``_owed``),
+    and a decision is never asked about it (``engagement._batch_labels``).
+    """
+    return set().union(*(identifiers for _, identifiers in answered_albums(context, items)))
 
 
 def record_album_items(context, turn: Turn, identifiers) -> None:
@@ -1445,10 +1470,11 @@ def _owed(turn: Turn, epoch: int, spent: set[int]) -> bool:
 
     Its caller asked for an answer; its message, as edited, mentions or
     replies to the bot; or its own decision under the lock judged it on this
-    history, and nothing it judged was retired or edited since. A mention or
-    reply in ``spent`` (``spent_ids``: a late item's of an album whose answer
-    started) is owed nothing, however an edit of it reads and whichever turn
-    holds it; a decision on a batch holding it still counts.
+    history, and nothing it judged was retired, edited, or made an item of an
+    answered album since. A mention or reply in ``spent`` (``spent_ids``: an
+    item of an album whose answer started) is owed nothing, however an edit
+    of it reads and whichever turn holds it; a decision on a batch holding it,
+    made once it was so, still counts.
     """
     if turn.saved_epoch is None or _retired(turn, epoch):
         return False
@@ -1456,12 +1482,15 @@ def _owed(turn: Turn, epoch: int, spent: set[int]) -> bool:
         return True
     # A decision that saw anything a reset then retired (any item of an album:
     # caption, reply or photo) is stale (rules 1 and 4), as is one on a
-    # version of its message since edited (rule 5).
+    # version of its message since edited (rule 5), or one that judged an
+    # album's item as part of its batch before that album was answered by
+    # another answer (rule 6: the album gets one answer).
     return (
         turn.decided_epoch == epoch
         and turn.decided_on is not None
         and not turn.decided_ids & turn.retired_ids
         and batch_edits(turn, turn.decided_ids) == turn.decided_edits
+        and (turn.decided_ids & spent) <= turn.decided_spent
     )
 
 
@@ -1473,9 +1502,10 @@ def settle_takeover(turn: Turn, epoch: int) -> bool:
     retired, is still owed an answer, judged now, on what was saved as
     edited. Without a /clear or an edit that is every takeover; otherwise
     combining stops at the /clear (rules 2 and 4) and a withdrawn reason
-    leaves nothing owed (rule 5). Else it decides for itself. A late item of
-    an answered album in it owes nothing for its own mention (``spent_ids``;
-    under the lock, without the context: ``album_answer_started``).
+    leaves nothing owed (rule 5). Else it decides for itself. An item of an
+    answered album in it owes nothing for its own mention, nor counts for a
+    decision made before that album's answer started (``spent_ids``; under the
+    lock, without the context: ``album_answer_started``).
     """
     batch = (turn, *survivors(turn, epoch))
     spent = spent_ids(None, batch)
