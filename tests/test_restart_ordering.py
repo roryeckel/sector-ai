@@ -9070,6 +9070,258 @@ async def test_an_edit_restart_owes_nothing_for_a_late_items_spent_mention(
     assert [shown for edit in edits for shown in edit.effective_message.shown()] == []
 
 
+async def test_a_late_item_of_an_answered_album_in_a_batch_is_labelled_context_only(
+    boot, make_update, topic_photo, monkeypatch
+):
+    """A late item of an answered album in a batch is context only: the decision is never asked about it (rule 6).
+
+    An album asking, with a mention, to save a note is answered, writing it
+    with an external tool, while its sender's text, a late photo of the album
+    captioned with the same request, and the sender's follow-up wait behind a
+    settings control. The follow-up then leads the batch: the photo is shown
+    as its album's items are, context only, never as part of what is decided
+    about; only the text is. A model answering what it is asked about decides
+    against, and the note is written once.
+    """
+    from langchain_core.messages import AIMessage
+
+    from sector_ai.engagement import ANSWERED_ALBUM_PREFIX, BATCH_PREFIX
+    from sector_ai.tools import AgentTool
+    from tests.test_agent import ToolModel, tool_call
+
+    writes = []
+
+    async def write(arguments):
+        writes.append(arguments["text"])
+        return {"status": "success", "result": "saved"}
+
+    class Model(ToolModel):
+        """Decides for only if the request is among what it is asked to decide about."""
+
+        def _generate(self, messages, *args, **kwargs):
+            texts = [message.content for message in messages if isinstance(message.content, str)]
+            if any("Latest incoming message" in text for text in texts):
+                asked = any(text.startswith(BATCH_PREFIX) and "save the note" in text for text in texts)
+                self.responses.insert(0, AIMessage('{"result":true}' if asked else '{"result":false}'))
+            return super()._generate(messages, *args, **kwargs)
+
+    tool = AgentTool("mcp_notes__write", "Write a note", {"type": "object"}, write, 30)
+    model = Model(
+        responses=[
+            tool_call(tool.name, identifier="first", text="buy eggs"),
+            AIMessage("Saved."),
+            tool_call(tool.name, identifier="second", text="buy eggs"),
+            AIMessage("Saved."),
+        ]
+    )
+    model.received = []
+    monkeypatch.setattr(SectorContext, "_probe_token_count", AsyncMock(return_value=500))
+    ctx = await boot(model=model)
+    album_settings(ctx)
+    ctx.settings.agent_tools_enabled = True
+    ctx.settings.mcp_config = "configured"
+    ctx.bot_data["mcp_registry"] = SimpleNamespace(tools_for_chat=AsyncMock(return_value=[tool]))
+    text = post(make_update, 12, "lunch tomorrow")
+    late = topic_photo(13, 113, "b", "save the note, another view", album="group")
+    follow = post(make_update, 14, "noon")
+    album, release, tasks = await wait_behind_an_albums_answer(
+        ctx,
+        make_update,
+        topic_photo,
+        monkeypatch,
+        "@testbot save the note: buy eggs",
+        (text, handle_message),
+        (late, handle_photo),
+        (follow, handle_message),
+    )
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 15)
+
+    assert album.message.shown() == ["Saved."] and writes == ["buy eggs"]  # Written once.
+    assert follow.message.shown() + text.message.shown() + late.message.shown() == []
+    prompt = decision_prompts(ctx)[-1]
+    (item,) = [content.splitlines()[0] for content in prompt if "another view" in content]
+    (caption,) = [content.splitlines()[0] for content in prompt if "save the note: buy eggs" in content]
+    assert item == caption == ANSWERED_ALBUM_PREFIX.format(number=1).rstrip("\n")  # As its album's items.
+    (asked,) = [content for content in prompt if "lunch tomorrow" in content]
+    assert asked.startswith(BATCH_PREFIX)  # The text is still decided about.
+
+
+async def late_item_batch_decided_for(ctx, make_update, topic_photo, monkeypatch, leader):
+    """A batch holding a late item of an answered album, decided for by the model, its answer held unsent.
+
+    An album mentioning the bot is answered while its sender's question, a
+    late photo of the album (no mention) and, with ``leader`` 14, the
+    sender's follow-up wait behind a settings control. The batch, led by
+    ``leader`` (13: the late photo), is decided for, once; every later
+    decision is against. Returns the decisions, the tasks, the batch's
+    answer's release, and the batch's messages.
+    """
+    ctx.settings.admin_user_ids = [99]
+    approved = []
+
+    def verdict(message_id, history):
+        if message_id != leader or approved:
+            return False
+        approved.append(message_id)
+        return True
+
+    decisions = judge(monkeypatch, verdict)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    entered, release = hold_answers(monkeypatch, 2)
+    album = topic_photo(10, 110, "a", "@testbot look at this", album="group")
+    await bind_update(ctx, album)
+    await handle_photo(album, handler(ctx))
+    tasks = [asyncio.create_task(held.pop())]
+    await asyncio.wait_for(entered[0].wait(), 5)  # The album's answer, preparing.
+    control = post(make_update, 11, "/system Be brief")
+    tasks.append(asyncio.create_task(system_prompt_cmd(control, handler(ctx))))
+    await until(lambda: any(turn.changes_settings for turn in ctx.conversation_data["turns"]))
+    batch = [
+        (post(make_update, 12, "Could someone explain the bus timetable?"), handle_message),
+        (topic_photo(13, 113, "b", "extra album view", album="group"), handle_photo),
+    ]
+    if leader == 14:
+        batch.append((post(make_update, 14, "for Monday"), handle_message))
+    for update, handle in batch:
+        tasks.append(asyncio.create_task(handle(update, handler(ctx))))
+        message_id = update.effective_message.message_id
+        await until(lambda: (turn := turn_for(ctx, message_id)) is not None and turn.deferred)
+    release[0].set()  # The album's answer is sent.
+    await asyncio.wait_for(entered[1].wait(), 10)  # The batch's answer, preparing: nothing sent.
+    assert album.message.shown() == ["Answer"] and approved == [leader]
+    assert [message_id for message_id, _ in decisions] == [leader]
+    assert turn_for(ctx, leader).decided_ids >= {12, 13}
+    return decisions, tasks, release[1], [update for update, _ in batch]
+
+
+async def test_a_decision_on_a_batch_led_by_a_late_item_of_an_answered_album_still_counts(
+    boot, make_update, topic_photo, monkeypatch
+):
+    """The late-item rule voids a late item's own mention, never a decision on its batch (rules 3, 6).
+
+    A late photo of an answered album leads a batch holding its sender's
+    question, which the model decides to answer. The sender's follow-up then
+    takes the batch over, unedited: that decision still counts, so the batch
+    is answered without deciding again.
+    """
+    ctx = await boot(*(["Answer"] * 12))
+    album_settings(ctx)
+    decisions, tasks, release, batch = await late_item_batch_decided_for(ctx, make_update, topic_photo, monkeypatch, 13)
+    follow = post(make_update, 14, "for Monday")
+    tasks.append(asyncio.create_task(handle_message(follow, handler(ctx))))
+    await until(lambda: turn_for(ctx, 13).superseded)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 15)
+
+    assert [message_id for message_id, _ in decisions] == [13]  # Not decided again.
+    assert follow.message.shown() == ["Answer"]
+    assert [shown for update in batch for shown in update.message.shown()] == []
+
+
+async def test_a_mention_edited_into_a_late_item_of_an_answered_album_is_owed_nothing_by_any_holder(
+    boot, make_update, topic_photo, monkeypatch
+):
+    """A late item of an answered album owes nothing for its own mention, whichever turn holds it (rule 6).
+
+    A text leads a batch holding its sender's question and a late photo of an
+    answered album, decided for by the model, its answer unsent. The photo's
+    caption is then edited to mention the bot, which restarts the batch (the
+    restart, led by the text, holds the photo), and the question is edited to
+    need no reply. The restart owes nothing for the photo's mention: its
+    decision being stale, it decides again, against, and nothing is sent.
+    """
+    ctx = await boot(*(["Answer"] * 12))
+    album_settings(ctx)
+    decisions, tasks, release, batch = await late_item_batch_decided_for(ctx, make_update, topic_photo, monkeypatch, 14)
+    edit = album_edit(topic_photo, 13, 118, "b", "@testbot extra album view")
+    tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
+    await until(lambda: any(not turn.ingests for turn in ctx.conversation_data["turns"]))
+    restart = next(turn for turn in ctx.conversation_data["turns"] if not turn.ingests)
+    withdrawn = edit_of(make_update, 12, 119, "I found the timetable; no reply needed.")
+    tasks.append(asyncio.create_task(handle_edited_message(withdrawn, handler(ctx))))
+    await until(lambda: any(withdrawn in turn.edit_updates for turn in ctx.conversation_data["turns"]))
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 15)
+
+    assert 13 in restart.addressed_ids and not restart.late_album_item  # The photo's mention, held by the text's.
+    assert [message_id for message_id, _ in decisions] == [14, 14]  # Decided again, against.
+    assert [shown for update in (*batch, edit, withdrawn) for shown in update.effective_message.shown()] == []
+
+
+async def test_a_texts_own_mention_is_owed_in_a_batch_led_by_a_late_item_of_an_answered_album(
+    boot, make_update, topic_photo, monkeypatch
+):
+    """The late-item rule voids a late item's own mention only: a text of its batch keeps its own (rules 5, 6).
+
+    A late photo of an answered album leads a batch holding its sender's
+    question, decided for by the model, its answer unsent. The question is
+    then edited to mention the bot, which restarts the batch (the restart, a
+    late item's, holds the question too). The question's mention is its own:
+    owed, the batch is answered without deciding again.
+    """
+    ctx = await boot(*(["Answer"] * 12))
+    album_settings(ctx)
+    decisions, tasks, release, batch = await late_item_batch_decided_for(ctx, make_update, topic_photo, monkeypatch, 13)
+    edit = edit_of(make_update, 12, 119, "@testbot Could someone explain the bus timetable?")
+    tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
+    await until(lambda: any(not turn.ingests for turn in ctx.conversation_data["turns"]))
+    restart = next(turn for turn in ctx.conversation_data["turns"] if not turn.ingests)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 15)
+
+    assert restart.late_album_item and restart.message_ids == {12, 13}
+    assert [message_id for message_id, _ in decisions] == [13]  # Owed: not decided again.
+    assert [shown for update in (*batch, edit) for shown in update.effective_message.shown()] == ["Answer"]
+
+
+async def test_a_window_known_late_items_spent_mention_owes_its_senders_burst_nothing(
+    boot, make_update, topic_photo, monkeypatch
+):
+    """The late-item rule holds for an album known only by its window, after a restart (rule 6).
+
+    After a restart a declined album is known only by its straggler window.
+    A first late item mentioning the bot is answered (the album's answer);
+    while it prepares, a settings control is queued, then the sender's
+    unrelated text and a second late item mentioning the bot wait behind it.
+    Retried after the album's answer committed, the second item takes the
+    text over (a burst). Settlement, reading the window's saved mark, owes
+    nothing for its spent mention: the model decides the batch, against, and
+    nothing more is sent.
+    """
+    ctx, _ = await _declined_album_after_a_restart(boot, topic_photo, monkeypatch, ["Answer"] * 6)
+    ctx.settings.admin_user_ids = [99]
+    ctx.settings.autoreply_history_messages = 0
+    decisions = judge(monkeypatch, lambda message_id, history: False)
+    entered, release = hold_first_answer(monkeypatch)
+    first = topic_photo(11, 111, "b", "@testbot first question", album="group")
+    await bind_update(ctx, first)
+    assert ctx.conversation_data["album_expiries"]["group"]["answered"] is False
+    tasks = [asyncio.create_task(handle_photo(first, handler(ctx)))]
+    await asyncio.wait_for(entered.wait(), 5)  # The first late item's answer, preparing: nothing sent.
+    control = post(make_update, 12, "/system Be brief")
+    tasks.append(asyncio.create_task(system_prompt_cmd(control, handler(ctx))))
+    await until(lambda: any(turn.changes_settings for turn in ctx.conversation_data["turns"]))
+    text = post(make_update, 13, "ok then")
+    late = topic_photo(14, 114, "c", "@testbot another view", album="group")
+    for update, handle in ((text, handle_message), (late, handle_photo)):
+        tasks.append(asyncio.create_task(handle(update, handler(ctx))))
+        message_id = update.effective_message.message_id
+        await until(lambda: (turn := turn_for(ctx, message_id)) is not None and turn.deferred)
+    item = turn_for(ctx, 14)
+    assert item.late_album_item and item.album_turn is None and item.album_window is not None
+    assert item.sender_id == turn_for(ctx, 13).sender_id
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 15)
+
+    assert first.message.shown() == ["Answer"]
+    assert ctx.conversation_data["album_expiries"]["group"]["answered"] is True
+    assert [turn.message_ids for turn in item.replaced] == [{13}]  # Its sender's text: a burst.
+    assert [message_id for message_id, _ in decisions] == [14]  # Decided by the model, not owed.
+    assert text.message.shown() + late.message.shown() == []
+
+
 async def test_an_edit_of_an_album_item_that_never_saved_is_no_caption_of_its_album(boot, topic_photo, monkeypatch):
     """An album's captions are its saved items': an edit of an item whose saving failed addresses nothing (rule 6).
 

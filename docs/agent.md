@@ -912,9 +912,15 @@ once its album's answer has started, a late item (or an edit restart of
 one) counts only as context, for every purpose. Its own mention or reply,
 a caption of the album too, addresses nothing; it is no reason to combine
 (it takes nothing over that only a mention would; its sender's burst still
-combines with it, as any); it owes nothing, however an edit of it reads;
-and its caption or attachment makes no batch decidable. The album's own
-captions likewise address nothing and make nothing decidable. A batch holding
+combines with it, as any); it is owed nothing, however an edit of it reads
+and whichever turn holds it (a text that took it over, or that text's edit
+restart); its caption or attachment makes no batch decidable; and a decision
+is never asked about it: it is shown as its album's items are, context only.
+The album's own captions likewise address nothing and make nothing
+decidable. The rule voids only the late item's own signals, never a
+decision the bot made under the lock on a batch holding it, nor a mention of
+another message of that batch: a batch it leads, decided for, is still
+answered once its sender's next message takes it over unedited. A batch holding
 such a late item (its sender's next text, say) is decided as usual on its
 other messages, the album's captions shown as context only. Only an item of
 the album that was saved is one of its captions: an edit of an item whose
@@ -2004,7 +2010,13 @@ Invariants:
   (`debounce.album_answer_started`), the latest's own or another, is numbered
   among them under a context-only label instead (`ANSWERED_ALBUM_PREFIX`:
   "Items of an album already answered (album N; context only, not part of
-  this decision)"), never one asking for a decision about it. Every entry in the decision (the batch's,
+  this decision)"), never one asking for a decision about it. So is an
+  earlier message of the batch held to the late-item rule (Albums): a late
+  item of such an album is shown under its album's label and number, else a
+  number of its own, never as part of the batch to decide about
+  (`_batch_labels`, `debounce.spent_ids`); the batch's other messages keep
+  theirs (`BATCH_PREFIX`). The latest message keeps its own label, whatever
+  it is. Every entry in the decision (the batch's,
   an album's, recent history's) is rendered without its pixels
   (`_without_pixels`), so no marker says "attached". And
   `autoreply.should_respond` asks the model if any message of the batch has
@@ -2105,24 +2117,27 @@ Invariants:
   consulted wherever the item could count: `agent.decide` skips
   `addressed_to_bot` for it; `take_over` reads no mention in it, on its first
   try or one retried (`take_over_put_off`, `take_over_again`), so only its
-  sender's messages combine with it (`_combines`); `_owed` owes nothing for
-  it wherever a takeover is settled (`settle_takeover`: the first pass, an
-  edit restart, one that an answer ahead of it folded into,
-  `fold_into_album_restart`), whatever its `addressed_ids` read, which keep
-  its saved mention as recorded, an edit's included; and
-  `autoreply.should_respond` reads nothing in it to decide. There, under the
-  lock, without the context, it reads the album's own turn's `answered` or
-  its window's saved mark (`window_answered`): only the turn holding the lock
-  marks a window and takes the mark back before it lets go. An applied edit of an album item also counts as an edit of
+  sender's messages combine with it (`_combines`); wherever a takeover is
+  settled (`settle_takeover`: the first pass, an edit restart, one that an
+  answer ahead of it folded into, `fold_into_album_restart`), its own message
+  is in `spent_ids` (its ingesting turn's ID, never what an edit restart of
+  it also answers), which no turn's `addressed_ids` count for in `_owed`,
+  whichever holds it, while those keep its saved mention as recorded, an
+  edit's included; `autoreply.should_respond` reads nothing in it to decide;
+  and the decision prompt labels it context only (`engagement._batch_labels`).
+  Settlement runs under the lock, without the context: it reads the album's
+  own turn's `answered` or its window's saved mark (`window_answered`), and
+  only the turn holding the lock marks a window and takes the mark back
+  before it lets go. An applied edit of an album item also counts as an edit of
   each late item of that album that an unanswered turn saved as a message of
   its own (`late_album_items`, by the album's group, counted under the late
   item's ID), so a decision that judged the late item, which judged its
   album, is stale. Settlement answers without a decision
   only if the turn or a turn in its surviving lineage is owed an answer
-  (`_owed`): that turn saved its input, is not retired and is no late album
-  item held to the late-item rule (Albums), and either its caller
+  (`_owed`): that turn saved its input and is not retired, and either its caller
   asked for an answer (`owns_engagement`, set only by `force`; an edit restart
-  copies it), or a saved message of it that no reset retired is addressed to
+  copies it), or a saved message of it that no reset retired, and no late
+  item held to the late-item rule (Albums; `spent_ids`), is addressed to
   the bot, or its own decision under the lock judged it on this epoch's
   history and none of its `decided_ids` was retired or edited since. A
   settings control sent after such a decision cannot apply before the
@@ -2697,9 +2712,22 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     `test_a_late_items_own_caption_makes_no_batch_decidable_once_its_album_was_answered`,
     its mention, retried after the album's answer, taking no other member's
     question over, `test_a_late_items_spent_mention_takes_no_other_members_message_over`,
-    and an edit of it, still mentioning the bot, owing an edit restart nothing
+    an edit of it, still mentioning the bot, owing an edit restart nothing
     (also with the text's mention withdrawn): decided again,
-    `test_an_edit_restart_owes_nothing_for_a_late_items_spent_mention`;
+    `test_an_edit_restart_owes_nothing_for_a_late_items_spent_mention`,
+    nor a mention edited into it, held by a text-led batch's restart,
+    `test_a_mention_edited_into_a_late_item_of_an_answered_album_is_owed_nothing_by_any_holder`,
+    and after a restart, its album known only by its window (a guard),
+    `test_a_window_known_late_items_spent_mention_owes_its_senders_burst_nothing`;
+    in a batch, it is labelled as its album's items, context only, never as
+    part of the batch to decide about (the note written once),
+    `test_a_late_item_of_an_answered_album_in_a_batch_is_labelled_context_only`;
+    the rule voiding only its own signals: a decision on a batch it leads still
+    counts once its sender's follow-up takes it over,
+    `test_a_decision_on_a_batch_led_by_a_late_item_of_an_answered_album_still_counts`,
+    and its batch's text keeps its own mention, edited in, even in a restart
+    of the late item's (a guard),
+    `test_a_texts_own_mention_is_owed_in_a_batch_led_by_a_late_item_of_an_answered_album`;
     a late item whose saving failed bringing no album into the batch that
     took it over, `test_a_late_item_that_never_saved_brings_no_album_into_its_batch`,
     a correction reading exactly as the no-text marker still a caption,

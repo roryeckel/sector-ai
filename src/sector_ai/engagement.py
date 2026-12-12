@@ -548,6 +548,35 @@ def batch_entries(context, message) -> list:
     return entries
 
 
+def _batch_labels(context, message, batch: list) -> list[str]:
+    """The label of each of ``batch`` (``batch_entries``): part of what is decided about (``BATCH_PREFIX``), but for the late-item rule.
+
+    A late item of an album whose answer has started (``debounce.spent_ids``)
+    is context only, never asked about: it is labelled as its album's items
+    are (``ANSWERED_ALBUM_PREFIX``, under that album's number in
+    ``album_entries``, else a number of its own).
+    """
+    from .debounce import _album_of, batch_members, spent_ids
+
+    spent = [
+        (member, ids) for member in batch_members(context) if (ids := spent_ids(context, [member]) - member.retired_ids)
+    ]
+    if not spent:
+        return [BATCH_PREFIX] * len(batch)
+    groups = _album_groups(context, message, batch)
+    numbered = sum(label != ALBUM_PREFIX for label, _, _ in groups)
+    labelled = []  # (a spent item's own message IDs, its label)
+    for member, identifiers in spent:
+        album = _album_of(member)
+        label = next((label for label, _, known in groups if known is album), None)
+        if label is None:
+            numbered += 1
+            label = ANSWERED_ALBUM_PREFIX.format(number=numbered)
+            groups.append((label, [], album))
+        labelled.append((identifiers, label))
+    return [next((label for ids, label in labelled if _holds(entry, ids)), BATCH_PREFIX) for entry in batch]
+
+
 async def engagement_messages(update, context, instructions: str):
     estimate = context._estimate_token_count
     budget = min(context.settings.autoreply_context_tokens, int(await context.get_context_budget() * 0.75))
@@ -584,7 +613,8 @@ async def engagement_messages(update, context, instructions: str):
     # history, never left out. Every entry is shown without its pixels (none go
     # with the decision), as is everything else in it.
     earlier = []
-    parts = [*((entry, label) for label, entry in albums), *((entry, BATCH_PREFIX) for entry in batch)]
+    labels = _batch_labels(context, update.effective_message, batch)
+    parts = [*((entry, label) for label, entry in albums), *zip(batch, labels, strict=True)]
     share = max(48, (remaining * 2 // 3) // len(parts)) if parts else 0
     for entry, label in parts:
         rendered = render_prompt_message(_without_pixels(_whole_correction(entry)))

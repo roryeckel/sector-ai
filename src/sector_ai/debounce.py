@@ -714,13 +714,31 @@ def album_mention_spent(context, turn: Turn) -> bool:
     context, for every purpose, and this is its one check.
     Its own mention or reply is a caption of that album, which that answer
     covered, so it addresses nothing (``agent.decide``), is no reason to
-    combine (``take_over``: only a same-sender burst still combines it), owes
-    nothing however its message is edited (``_owed``, wherever a takeover is
-    settled), and its caption or attachment makes no batch decidable
-    (``autoreply.should_respond``). Its album's captions are context only too
+    combine (``take_over``: only a same-sender burst still combines it), is
+    owed nothing however its message is edited, whichever turn holds it
+    (``spent_ids``, wherever a takeover is settled), its caption or
+    attachment makes no batch decidable (``autoreply.should_respond``), and a
+    decision is never asked about it (``engagement.engagement_messages``).
+    Only its own signals are void: a decision under the lock on its batch
+    still counts, as any. Its album's captions are context only too
     (``engagement.album_addresses_bot``, ``album_decidable``).
     """
     return turn.late_album_item and album_answer_started(context, _album_of(turn))
+
+
+def spent_ids(context, items) -> set[int]:
+    """The messages of the late items among ``items`` that the late-item rule holds as context (``album_mention_spent``).
+
+    Each one's own message (its ingesting turn's), never what an edit
+    restart of one also answers: a restart for an edit of its batch's text
+    answers that text too, whose mention is the text's own.
+    """
+    return {
+        identifier
+        for item in items
+        if item.ingests and album_mention_spent(context, item)
+        for identifier in item.message_ids
+    }
 
 
 def record_album_items(context, turn: Turn, identifiers) -> None:
@@ -1422,18 +1440,19 @@ def _lineage(turn: Turn):
         yield from _lineage(item)
 
 
-def _owed(turn: Turn, epoch: int) -> bool:
+def _owed(turn: Turn, epoch: int, spent: set[int]) -> bool:
     """Whether this turn is owed an answer on the conversation as it is now, judged on what it saved.
 
     Its caller asked for an answer; its message, as edited, mentions or
     replies to the bot; or its own decision under the lock judged it on this
-    history, and nothing it judged was retired or edited since. Never a late
-    album item whose album's answer started (``album_mention_spent``): it is
-    context only, however an edit of it reads.
+    history, and nothing it judged was retired or edited since. A mention or
+    reply in ``spent`` (``spent_ids``: a late item's of an album whose answer
+    started) is owed nothing, however an edit of it reads and whichever turn
+    holds it; a decision on a batch holding it still counts.
     """
-    if turn.saved_epoch is None or _retired(turn, epoch) or album_mention_spent(None, turn):
+    if turn.saved_epoch is None or _retired(turn, epoch):
         return False
-    if turn.owns_engagement or turn.addressed_ids - turn.retired_ids:
+    if turn.owns_engagement or turn.addressed_ids - turn.retired_ids - spent:
         return True
     # A decision that saw anything a reset then retired (any item of an album:
     # caption, reply or photo) is stale (rules 1 and 4), as is one on a
@@ -1454,9 +1473,13 @@ def settle_takeover(turn: Turn, epoch: int) -> bool:
     retired, is still owed an answer, judged now, on what was saved as
     edited. Without a /clear or an edit that is every takeover; otherwise
     combining stops at the /clear (rules 2 and 4) and a withdrawn reason
-    leaves nothing owed (rule 5). Else it decides for itself.
+    leaves nothing owed (rule 5). Else it decides for itself. A late item of
+    an answered album in it owes nothing for its own mention (``spent_ids``;
+    under the lock, without the context: ``album_answer_started``).
     """
-    return any(_owed(item, epoch) for item in (turn, *survivors(turn, epoch)))
+    batch = (turn, *survivors(turn, epoch))
+    spent = spent_ids(None, batch)
+    return any(_owed(item, epoch, spent) for item in batch)
 
 
 async def wait_for_earlier(context, turn: Turn, *, ahead=None) -> None:
