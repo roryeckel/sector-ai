@@ -174,6 +174,8 @@ async def load_photos(messages, settings, *, previous=(), retained=()) -> list[d
                     try:
                         file = await size.get_file(read_timeout=30, connect_timeout=30)
                         data = bytes(await file.download_as_bytearray())
+                    except StoreStopped:
+                        raise  # A stopped store stops the turn, as anywhere; not a failed download.
                     except Exception as error:
                         logger.warning("Could not download a photo: %s", error)
                         record.update(status="failed", error="download failed")

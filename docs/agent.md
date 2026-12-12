@@ -392,12 +392,19 @@ described as ingestion stored them, so an attachment that failed to load
 shows its failure marker there too. The decision is text only: no picture in
 it, the latest message's, an earlier message's of its batch, an album's or
 recent history's, carries its pixels, so none is marked as attached. A late
-item of an album, judged as a message of its own, is decided about with the
-album's other items, as history holds them now, whatever the recent-history
-count: an album is one message. Only the latest message's own album is marked
+item of an album, judged as a message of its own, is decided about with every
+other item of the album, as history holds them now, whatever the
+recent-history count: the album's own items and earlier late items, captions
+as edited, after a bot restart too; an item whose entry history dropped
+appears as its latest correction, while history holds that. An album is one
+message: any caption of it that mentions or replies to the bot addresses the
+bot for the late item too, and a late item with nothing of its own to judge
+(a video without a caption) is decided about with its album's captions. Only the latest message's own album is marked
 as the same album as the latest; another album, which an earlier message of
 the batch is an item of (its sender's text took that item over, say), is
-marked as an album of the batch, each kept apart. This decision neither
+marked as an album of the batch, each kept apart. An album whose answer has
+already started is marked as context only, not part of the decision (that
+answer covered it), whichever album it is, still kept apart. This decision neither
 generates a new summary nor writes its boolean into conversation history.
 
 The entire decision prompt is conservatively bounded by
@@ -882,13 +889,51 @@ with its marker) answers nothing of its album. Conversely, an album whose
 first items failed to store is in history through a late item of it that
 stored: it keeps its group and straggler window, so once that item's answer
 started, a later item is context, after a restart too (only if nothing of it
-stored does a later photo start an album of its own). One answer per album. Until then a late item is not context:
+stored does a later photo start an album of its own). One answer per album
+(for its rare limit, see Limits and failures). Until then a late item is not context:
 until the album's turn reads its items, under the lock, it joins them (one
 message with every caption, so a mention it carries, maybe the album's only
 one, is answered with the album); after that, while the album is stored,
 decided or even decided against, the late item is judged as any message (a
 mention in it takes the album's unsent answer over, or is answered on its
-own, once), and that answer is the album's, so a later item is context. A
+own, once), and that answer is the album's, so a later item is context.
+Judged as a message, it is still one with its album (rule 6): the decision on
+it, or on a batch holding it, reads every other item of the album that
+history holds, the album's own and earlier late items, captions as edited,
+after a restart too (the album's items are saved with its straggler window);
+an item whose entry the history cap or compaction dropped is read as its
+latest correction, while history holds that, read whole. It is addressed if
+any caption of its album, as history holds it, mentions or replies directly
+to the bot (a reply quoting the bot from another chat is not one), however
+that came to be (written so, edited in before the late item arrived or
+after) and whoever's message took it over, under the autoreply mode in force
+when it is decided, as any mention; but only until an answer covering the
+album has started, which covered the album's mention. **The late-item rule:**
+once an album's answer has started, every item of the album that saved, its
+own items and each late item (or an edit restart of one), counts only as
+context, for every purpose. Its mention or reply, a caption of the album,
+addresses nothing; a late item's is no reason to combine (it takes nothing
+over that only a mention would; its sender's burst still combines with it,
+as any); it is owed nothing, however an edit of it reads and whichever turn
+holds it (its own, a text that took it over, or that text's edit restart,
+for an edit of the album's own caption too); its caption or attachment makes
+no batch decidable; and a decision is never asked about it: it is shown as
+its album's items are, context only. The rule voids only the items' own
+signals, never a decision the bot made under the lock on a batch holding one
+once its album's answer had started (shown as context only, so not part of
+what was decided), nor a mention of another message of that batch: a batch
+such a late item leads, decided for, is still answered once its sender's
+next message takes it over unedited. A decision made before, which judged
+an item of the album as part of what to answer, no longer counts once
+another answer covered the album, as if that item were edited: the album
+gets one answer. A batch holding
+such a late item (its sender's next text, say) is decided as usual on its
+other messages, the album's captions shown as context only. Only an item of
+the album that was saved is one of its captions: an edit of an item whose
+saving failed addresses nothing, and a late item whose saving failed brings
+nothing of its album into a batch that took it over. A late item with nothing of its
+own to judge (a video without a caption) is judged with its album's
+captions, while no answer covering the album has started. A
 late item judged so that waits its turn (behind another, or a settings
 control) checks again where it would answer, under the lock: if another
 answer covered the album meanwhile, it is context, and owes nothing to a
@@ -901,16 +946,17 @@ message of its own once the album was decided against. It does so even once
 the history cap or compaction has dropped the edited item's entry from
 history: the item is still one the conversation took in after the last
 reset, and the edit's correction, which carries the new caption, reaches
-the restarted answer. The answer then reads what history still holds: the
-late item and the correction, but none of the album's other captions. A late
+the restarted answer and its decision. The answer then reads what history
+still holds: the late item and the correction, but none of the album's other
+captions. A late
 item's answer does not keep its album's entry in history the way the
 history cap and compaction keep a pending batch (an album's own answer does:
 its turn holds every item), edited or not. The album being one
 message (rule 6), a late item answering as a message of its own counts such
 an edit as its own: a mention of the bot the edit puts in the album's
-caption addresses the bot for it, so the restarted answer answers without
-asking the model (rule 7; a mention counts only while autoreply is on, as for
-any message, and the late item's own mention is judged under the setting in
+caption addresses the bot for it, as any caption of its album does, so the
+restarted answer answers without asking the model (rule 7; a mention counts
+only while autoreply is on, as for any message, judged under the setting in
 force when the restarted answer decides), and a relevance decision it had (found worth
 answering) judged the album, so after the edit the bot decides again, on the
 album as edited. A late item already
@@ -925,7 +971,9 @@ holds other messages (a text that took the album over) gets its own
 decision on them (rule 3), and its answer may cover the album, as edited.
 So past the cap an album can be answered twice: by the late item, in its own
 place, from the album as it was before the edit, and by the restart of the
-text that took the album over, covering the album again, as edited. That is
+text that took the album over, if decided for, covering the album again, as
+edited (the album's own mention, its answer started, is owed nothing: the
+late-item rule). That is
 the cap working as designed (rule 3): a chain at the cap combines nothing
 more, and the text is owed its own answer. Only an answer that holds
 the album itself counts: an album a `/clear` put before its line is not the
@@ -1834,7 +1882,10 @@ Invariants:
   (`_failed_records`), and each loader (`load_photos`, `load_animations`,
   `load_documents`, `load_audios`) records an item whose loading raises as
   failed and goes on with the next, so the others keep what they loaded;
-  `StoreStopped` passes through all of these, stopping the turn as anywhere.
+  `StoreStopped` passes through all of these, and through each loader's own
+  download catch (a photo's, a GIF's or its preview's, a file's, an audio
+  file's, and the transcription's), stopping the turn as anywhere: it is
+  never a failed download.
   When an edit queued meanwhile changed a kind already loaded,
   `_load_turn_media` loads that kind again, but only its changed items: an
   item's version (`_media_version`) is its metadata-only record and what its
@@ -1934,24 +1985,59 @@ Invariants:
   before the optional recent history and taken out of it; each member is its
   stored entry while retained history keeps it, else rebuilt from the
   message its turn saved, `Turn.filed_update`, which every applied edit of
-  that message updates on each turn holding it, `_apply_bound_edit`). A late
+  that message updates on each turn holding it, `_apply_bound_edit`; never a
+  message its turn never saved, its saving failed: it is in no input, rule 5,
+  so the decision is never asked about it, under any label). A late
   album item's decision (or one on a batch holding one) also presents its
-  album's other items, as history holds their entries now, captions as
-  edited, budgeted the same way (`engagement.album_entries`: the items of the
-  album's own turn, `Turn.album_turn`, while this process knows it, and an
-  edit restart's own message, the album item whose edit restarted it, in the
-  album whose own turn holds it; only one no album is known to hold is the
-  latest's own album's, or the batch's only album's, else an album of its
-  own). They
+  whole album, every other item of it as history holds it now, captions as
+  edited, budgeted the same way (`engagement.album_entries`). Only a late
+  item that saved its message brings its album in (`saved_epoch`; one whose
+  saving failed is in no input, rule 5): into the prompt, the album's
+  addressing and the batch's eligibility alike. Its items are
+  every item of the album that saved, its own and each late item's
+  (`debounce.album_items`: recorded by `debounce.record_album_items` as each
+  saves, on the album's own turn, `Turn.album_item_ids`, while this process
+  knows it, and with its persisted straggler window, read from the window a
+  late item was admitted with after a restart; only what it recorded, never
+  a turn's registered ID whose saving failed), and an edit restart's own
+  message, the album item whose edit restarted it, in the album holding it;
+  only one no album is known to hold is the latest's own album's, or the
+  batch's only album's, else an album of its own. Each item is its entry in
+  history, and for one whose entry history dropped (the cap, compaction), the
+  edit event of its latest correction while history still holds that
+  (`_album_item_history`), read whole: the event keeps its edited text whole
+  beside its content (`edited_text`; the content's `new_excerpt` stops at 600
+  characters, maybe mid-word), and the decision shows it so
+  (`_whole_correction`; an older event without it is read only by a whole
+  `new_content`). `edited_text` is the user's text as given, whatever it
+  reads; only the marker of an event whose edit left no text
+  (`NO_EDITED_TEXT`, no `edited_text`) is no caption (`_correction_text`). They
   are kept apart per album (`debounce._album_of`, by identity): the latest
   message's own album, when the latest is a late item of it, is marked as the
   same album as the latest (`ALBUM_PREFIX`); each other album, which an
   earlier message of the batch is a late item of, is numbered under a label
-  of its own (`BATCH_ALBUM_PREFIX`). Every entry in the decision (the batch's,
+  of its own (`BATCH_ALBUM_PREFIX`). An album whose answer has started
+  (`debounce.album_answer_started`), the latest's own or another, is numbered
+  among them under a context-only label instead (`ANSWERED_ALBUM_PREFIX`:
+  "Items of an album already answered (album N; context only, not part of
+  this decision)"), never one asking for a decision about it. So is an
+  earlier entry of the batch held to the late-item rule (Albums): one holding
+  any item of such an album (a late item of it, or its own caption that an
+  edit restart in the batch holds) is shown under that album's label and
+  number, else a number of its own, never as part of the batch to decide
+  about (`_batch_labels`, `debounce.answered_albums`); the batch's other
+  messages keep theirs (`BATCH_PREFIX`). The latest message keeps its own
+  label, whatever it is. Every entry in the decision (the batch's,
   an album's, recent history's) is rendered without its pixels
   (`_without_pixels`), so no marker says "attached". And
   `autoreply.should_respond` asks the model if any message of the batch has
-  something to judge (an album if any item has, `_decidable`; the decision's
+  something to judge (an album if any item has, `_decidable`), or a late
+  album item's album has, as history holds it (`engagement.album_decidable`:
+  a captionless late video is judged with its album's captions; never an
+  album whose answer has started, nor, by the late-item rule (Albums), a late
+  item of it, the turn's own message or a member of its batch
+  (`debounce.album_mention_spent`), so a batch holding one is decidable only
+  on its other messages; the decision's
   latest message is built from every item, with the files, transcripts and
   picture records of the album's entry, found by any of its items,
   `engagement.stored_records`, `stored_images` without pixels, and `_holds`,
@@ -2017,17 +2103,47 @@ Invariants:
   the saved messages, as edited, that mention or reply to the bot, every album
   item included (`_addressed_ids`); an edit applied after storage updates them
   on each turn that saved the message, an edit restart included: it holds
-  the edited message (`restart_of` registers it with the edit's update), so
-  an edit that reaches a late album item's answer through its album records
-  there whether that caption, as edited, addresses the bot. The decision of a
-  late album item (`agent.decide`, `Turn.late_album_item`) counts those beside
-  its own caption: any caption of its album in its batch addresses the bot
-  for it (rule 6). Its own message is judged by `addressed_to_bot`, under the
-  autoreply mode in force then, never by what was recorded when it was
-  stored, so a mention recorded while autoreply was on no longer counts once
-  `/autoreply` turned it off, as for any message; an album caption's entry was
-  recorded by the edit that restarted it, in the same place, so under that
-  same mode. An applied edit of an album item also counts as an edit of
+  the edited message (`restart_of` registers it with the edit's update). The
+  decision of a late album item, or of a batch holding one (`agent.decide`),
+  is addressed by its album as well as by its own message: any caption of
+  the album, as history holds it now, that mentions or replies to the bot
+  (`engagement.album_addresses_bot`, on the entries `album_entries` gives:
+  whichever item carries it, written so or edited since, before the late item
+  arrived or after, whoever's message took the late item over; rule 6). Both
+  are judged under the autoreply mode in force then, as any message is
+  (`addressed_to_bot`, `text_mentions_bot`: a mention only while autoreply is
+  on, a direct reply to the bot always: `debounce.replies_to_bot`, through
+  `reply_to_message` only, recorded on the entry when it is built and on an
+  edit event, `replies_to_bot`, since the envelope's `reply_to` also names an
+  external reply's origin), never by what was recorded when stored, so
+  a mention recorded while autoreply was on no longer counts once
+  `/autoreply` turned it off. An album whose answer has started
+  (`debounce.album_answer_started`: its own turn's `answered`, or
+  `window_answer_started` for one known only by its window, as
+  `album_answered_meanwhile` reads it) addresses nothing: that answer covered
+  its mention, and a batch holding a late item of it, which that check does
+  not make context, is decided as usual, its captions in the prompt as
+  context only (`ANSWERED_ALBUM_PREFIX`). A late item of it is held to the
+  late-item rule (Albums) by one check, `debounce.album_mention_spent`,
+  consulted wherever the item could count: `agent.decide` skips
+  `addressed_to_bot` for it; `take_over` reads no mention in it, on its first
+  try or one retried (`take_over_put_off`, `take_over_again`), so only its
+  sender's messages combine with it (`_combines`); wherever a takeover is
+  settled (`settle_takeover`: the first pass, an edit restart, one that an
+  answer ahead of it folded into, `fold_into_album_restart`), every saved
+  item of its album is in `spent_ids` (`answered_albums`: each album the
+  batch reaches through an item of it, its own turn, an edit restart of it
+  or a late item, whose answer has started, with what it recorded,
+  `album_items`, never a turn's other messages, so a text an edit restart of
+  the late item also answers keeps its mention), which no turn's
+  `addressed_ids` count for in `_owed`, whichever holds it, while those keep
+  the saved mention as recorded, an edit's included; `autoreply.should_respond`
+  reads nothing in the late item to decide; and the decision prompt labels
+  every item of the album context only (`engagement._batch_labels`).
+  Settlement runs under the lock, without the context: it reads the album's
+  own turn's `answered` or its window's saved mark (`window_answered`), and
+  only the turn holding the lock marks a window and takes the mark back
+  before it lets go. An applied edit of an album item also counts as an edit of
   each late item of that album that an unanswered turn saved as a message of
   its own (`late_album_items`, by the album's group, counted under the late
   item's ID), so a decision that judged the late item, which judged its
@@ -2035,9 +2151,16 @@ Invariants:
   only if the turn or a turn in its surviving lineage is owed an answer
   (`_owed`): that turn saved its input and is not retired, and either its caller
   asked for an answer (`owns_engagement`, set only by `force`; an edit restart
-  copies it), or a saved message of it that no reset retired is addressed to
+  copies it), or a saved message of it that no reset retired, and no item
+  held to the late-item rule (Albums; `spent_ids`), is addressed to
   the bot, or its own decision under the lock judged it on this epoch's
-  history and none of its `decided_ids` was retired or edited since. A
+  history and none of its `decided_ids` was retired or edited since, nor
+  made an item of an answered album since: the decision records which of
+  them were so already (`decided_spent`, read under the lock as settlement
+  reads it), shown as context only, and one more (another answer having
+  covered its album) makes it stale, as an edit does. An edit restart does
+  not take `decided_spent` over: the edit that made it already makes the
+  decision it copies stale. A
   settings control sent after such a decision cannot apply before the
   settlement that relies on it: a takeover never crosses a pending one, and a
   control queued after the taker comes after it. Otherwise the turn
@@ -2170,8 +2293,12 @@ Invariants:
   [Debouncing](#debouncing).
   The persisted straggler window (`album_expiries[group]`, written as the
   album or a late item of it is stored, `remember_ingested_album`) is
-  `{"until": ..., "answered": ...}`, updated in place so a late item's kept
-  window stays the saved one; an older entry, a bare number, counts as
+  `{"until": ..., "answered": ..., "message_ids": [...]}`, updated in place so
+  a late item's kept window stays the saved one; `message_ids` lists the
+  album's items that saved, its own and its late items'
+  (`debounce.record_album_items`), so a late item after a restart is judged
+  with its album, and a `/clear` drops it with the window. An older entry,
+  without `message_ids`, knows no items; one that is a bare number counts as
   answered, as it always did (`window_end`, `window_answered`). While the
   album's turn has not read its items (`Turn.album_members`, the list its
   flush passed it, cleared by `_run_turn` as it reads them under the lock,
@@ -2216,9 +2343,11 @@ Invariants:
   (`album_answered_meanwhile`) and is context; one whose batch also holds
   other messages (the restart of a text that took the album over) is not
   silenced by that check: it is settled, or decided on its own, as any batch
-  is (rule 3), and its answer may cover the album, as edited. Past the cap
-  the album is then answered twice, by design: the turn that did not yield,
-  from the album before the edit, and that restart, covering it as edited;
+  is (rule 3; the album's items owe it nothing once the album's answer
+  started, the late-item rule), and its answer may cover the album, as
+  edited. Past the cap the album is then answered twice, by design, if that
+  restart is decided for: the turn that did not yield, from the album before
+  the edit, and that restart, covering it as edited;
   folding them would take the chain past the cap. So no answer
   ever moves past what was sent after it (a `/help`, say) through a chain
   longer than the cap. An album still collecting has its
@@ -2257,7 +2386,10 @@ attachment identity, `chat_metadata.edit_text_and_digest`, in three forms no
 two versions of different content share: plain text hashes its UTF-8 bytes; a
 version with an attachment hashes the byte `0xFF`, which UTF-8 never holds,
 then JSON of its text, a quoted string or `null`, and the attachment's
-identity; one with neither hashes the empty string, which Telegram text never
+identity (`_attachment_identity`: a photo's renditions, another
+attachment's kind and ID, a video's or video note's too, though nothing
+loads them, so one replaced under the same caption is another version);
+one with neither hashes the empty string, which Telegram text never
 is. So no text, however worded, has the digest of a version with an
 attachment or of one without text. Each starts with `DIGEST_FORM` (`v2:`), so
 a receipt saved before this form is told apart), compared with the waiting
@@ -2268,7 +2400,7 @@ saved before the upgrade, and two forms of it are recognised: 2.4.0's (every
 release's), the SHA-256 of the text, or of `[non-text edit]` without one;
 and a3e0645's, for a version with an attachment the SHA-256 of JSON of that
 and the attachment's identity (a photo's renditions, another attachment's
-kind and ID). It is compared as 2.4.0 compared receipts: it matches only at
+kind and ID, never a video's: a3e0645 had none, `released=True`). It is compared as 2.4.0 compared receipts: it matches only at
 the same `at`, its digest either form of the version. No other form is
 recognised: the ones between a3e0645 and `v2:` (JSON with `null` for no
 text, then `0xFF` and JSON), which no release saved, never match. Neither form tells every two versions apart, a text reading as
@@ -2279,7 +2411,12 @@ versions edited in the same second, as 2.4.0 did: an attachment replaced
 it records, and a reply quoting the replaced one restores that. That is a
 limit of receipts saved before the upgrade. Its cost: an unchanged
 snapshot of it stamped with a later edit time is a change once (its receipt
-is then in this form), as in 2.4.0. `_edit_status` returns `ignored` for a processed update, an update older by
+is then in this form), as in 2.4.0. A stored message with no receipt yet
+is compared with the version an unanswered turn saved (`_stored_version`,
+from `Turn.filed_update`; no edit of it was recorded since, so that is the
+version history holds), taken to come before every edit of it: its first
+snapshot repeating that version is `advance`, as any later one is, and
+spends no restart. `_edit_status` returns `ignored` for a processed update, an update older by
 `(at, sequence)`, one with the same digest and no newer `(at, sequence)`, or a
 textless edit of something never stored; `advance` for the same digest with a
 newer `(at, sequence)`, whatever its `at` against a `v2:` receipt (Telegram may stamp a repeated snapshot
@@ -2546,8 +2683,10 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     a late item yielding to the restart of a text that took its album over,
     `test_an_edit_restart_of_a_text_that_took_an_album_over_takes_a_late_item_of_it`,
     and past the cap not yielding, so the album is answered twice, by the
-    late item and by that restart, as designed (a guard of the behaviour
-    before), `test_past_the_restart_cap_an_album_a_text_took_over_is_answered_twice`,
+    late item and by that restart, decided for, as designed (a guard of the
+    behaviour before; decided against, the album keeps one answer, its own
+    caption's mention owed nothing),
+    `test_past_the_restart_cap_an_album_a_text_took_over_is_answered_twice`,
     an edit event never making an album a `/clear` forgot look current,
     `test_an_edit_event_never_makes_an_album_before_a_clear_current`,
     an album edit waiting for a late item still downloading (its answer
@@ -2574,6 +2713,71 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     a mention edited into an album's caption addressing the bot for a late
     item of it whose answer the edit restarts (an edit adding none: a guard),
     `test_a_mention_edited_into_an_albums_caption_addresses_the_bot_for_its_late_item`,
+    a mention edited into a declined album's caption, before a late item
+    arrived, addressing the bot for it (autoreply turned off first: a guard),
+    `test_a_mention_edited_into_a_declined_albums_caption_addresses_the_bot_for_a_later_late_item`,
+    a mention edited into the album while its late item is stored carrying
+    to its sender's text that took the late item over,
+    `test_an_album_mention_carries_to_the_follow_up_that_took_its_late_item_over`,
+    and never once the album's answer started: a later batch holding a late
+    item of it decided by the model,
+    `test_an_answered_albums_mention_never_addresses_the_bot_for_a_later_batch`,
+    its items in that batch's decision labelled context only, never as the
+    same album as the latest (an album decided against keeping that label: a
+    guard), `test_a_decision_shows_an_answered_albums_items_as_context_only`,
+    nor a late item's own mention then (the album's external note written
+    once), `test_a_late_items_own_mention_owes_nothing_once_its_album_was_answered`,
+    nor its captions making a batch holding a late item of it decidable (the
+    real `should_respond`),
+    `test_an_answered_album_makes_no_batch_holding_a_late_item_of_it_decidable`;
+    the late-item rule walked for one late item through all four paths
+    (takeover, settlement, addressing, eligibility),
+    `test_a_late_item_of_an_answered_album_is_context_only_for_every_purpose`,
+    its own caption making no batch decidable (the note written once),
+    `test_a_late_items_own_caption_makes_no_batch_decidable_once_its_album_was_answered`,
+    its mention, retried after the album's answer, taking no other member's
+    question over, `test_a_late_items_spent_mention_takes_no_other_members_message_over`,
+    an edit of it, still mentioning the bot, owing an edit restart nothing
+    (also with the text's mention withdrawn): decided again,
+    `test_an_edit_restart_owes_nothing_for_a_late_items_spent_mention`,
+    nor a mention edited into it, held by a text-led batch's restart,
+    `test_a_mention_edited_into_a_late_item_of_an_answered_album_is_owed_nothing_by_any_holder`,
+    and after a restart, its album known only by its window (a guard),
+    `test_a_window_known_late_items_spent_mention_owes_its_senders_burst_nothing`;
+    in a batch, it is labelled as its album's items, context only, never as
+    part of the batch to decide about (the note written once),
+    `test_a_late_item_of_an_answered_album_in_a_batch_is_labelled_context_only`;
+    the rule voiding only its own signals: a decision on a batch it leads still
+    counts once its sender's follow-up takes it over,
+    `test_a_decision_on_a_batch_led_by_a_late_item_of_an_answered_album_still_counts`,
+    and its batch's text keeps its own mention, edited in, even in a restart
+    of the late item's (a guard),
+    `test_a_texts_own_mention_is_owed_in_a_batch_led_by_a_late_item_of_an_answered_album`,
+    while a decision made before another answer covered the album, which
+    judged the late item as part of what to answer, is stale (the album
+    answered once),
+    `test_a_decision_made_before_its_album_was_answered_no_longer_counts`;
+    the rule covering every item of an answered album, its own caption too:
+    a mention edited into it owed nothing by the restart holding it, in a
+    batch led by a late item or by a text,
+    `test_a_mention_edited_into_an_answered_albums_own_caption_is_owed_nothing_by_any_holder`,
+    and that caption, held by a restart in the batch, labelled context only
+    as its album's items,
+    `test_an_answered_albums_own_caption_in_a_batch_is_labelled_context_only`,
+    and a late item whose saving failed never shown to the decision on the
+    batch that took it over, under any label (the note written once),
+    `test_a_batch_member_that_never_saved_is_never_asked_about`;
+    a late item whose saving failed bringing no album into the batch that
+    took it over, `test_a_late_item_that_never_saved_brings_no_album_into_its_batch`,
+    a correction reading exactly as the no-text marker still a caption,
+    `test_a_corrected_caption_reading_as_the_no_text_marker_is_a_caption`,
+    never through an item whose saving failed,
+    `test_an_edit_of_an_album_item_that_never_saved_is_no_caption_of_its_album`,
+    never through an excerpt that ends mid-word (the decision reading the
+    correction whole),
+    `test_a_correction_read_as_an_album_caption_is_its_whole_text`, and never
+    through an external reply quoting the bot (a direct reply recorded as one),
+    `test_an_external_reply_is_no_reply_to_the_bot_for_an_albums_late_item`,
     and counting only as a mention of any message does: not while autoreply
     is off, nor the late item's own mention, recorded while autoreply was on,
     once `/autoreply` turned it off before the restarted answer decides
@@ -2598,6 +2802,14 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     the album item whose edit restarted a decision labelled with its own
     album, never as the latest's,
     `test_the_album_item_whose_edit_restarted_a_decision_keeps_its_own_albums_label`,
+    a late item's decision reading every item of its album history holds,
+    marked as the same album: an earlier late item's caption, the album's
+    caption after a bot restart (its items saved with its straggler window),
+    and the album's caption for a captionless late video, no longer ruled out,
+    `test_a_late_album_items_decision_reads_every_item_of_its_album`, a
+    redecision reading the correction of an album item whose entry the
+    history cap dropped,
+    `test_a_late_album_items_redecision_reads_a_correction_whose_item_left_history`,
     no picture in a decision marked attached, whether an album's, a batch's
     or recent history's (the last two could be before #48 too),
     `test_no_picture_in_a_decision_is_marked_attached`, and in
@@ -2715,7 +2927,13 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_passive_unchanged_edit_blocks_intervening_snapshot_after_restart_and_clear`,
   `test_an_edit_never_waits_for_a_snapshot_sent_after_it`, an unchanged edit
   costing no restart whatever its edit time (the same moment: a guard),
-  `test_an_unchanged_edit_costs_no_restart_whatever_its_edit_time`, and a
+  `test_an_unchanged_edit_costs_no_restart_whatever_its_edit_time`, a first
+  unchanged snapshot of a stored message with no receipt yet costing none
+  either, compared with the version stored,
+  `test_a_first_unchanged_snapshot_of_a_stored_message_costs_no_restart`, a
+  first edit replacing a video under the same caption a change (a 2.4.0
+  receipt still matching a video's version),
+  `test_a_first_edit_replacing_a_video_under_the_same_caption_is_a_change`, a
   stale edit waiting for the snapshot on the turn a newer message took over,
   `test_a_stale_edit_never_cancels_the_answer_of_what_took_its_message_over`,
   and a version without text never the digest of any text,
@@ -2755,7 +2973,10 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   a loader, one item inside a loader, or the media load around the loaders
   raises it (that last case a guard of the behaviour before), in
   `tests/test_restart_ordering.py`
-  `test_chat_persistence_stopping_while_an_attachment_loads_still_stops_the_turn`.
+  `test_chat_persistence_stopping_while_an_attachment_loads_still_stops_the_turn`,
+  and whether a photo's, an audio file's, a file's or a GIF preview's
+  download itself raises it,
+  `test_chat_persistence_stopping_inside_a_download_still_stops_the_turn`.
 - Tables or migrations: `test_schema_module_matches_migrations`,
   `test_upgrade_from_first_revision_keeps_history`,
   `test_concurrent_migrations_of_one_sqlite_file_both_succeed`,
@@ -2792,6 +3013,11 @@ The bot serializes work within a conversation and deduplicates the most recent
 512 identifiable updates. Repeated identical tool calls in one run reuse their
 recorded result. This is not an exactly-once delivery guarantee: Telegram and
 external servers can accept an operation before a network timeout.
+
+One answer per album is enforced on every combining path we know of, but when
+an edit, the restart cap or a failed download coincides with an album being
+answered, an album can still get a second answer in rare cases. That answer's
+model sees the album's earlier reply in history.
 
 Polls and artifacts are sent once per execution. An uncertain delivery,
 execution timeout, or MCP transport failure blocks additional tools that turn.
