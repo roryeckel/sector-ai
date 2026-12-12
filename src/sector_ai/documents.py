@@ -327,18 +327,19 @@ def document_record(message) -> dict | None:
     return record
 
 
-def document_inputs(message, settings) -> dict | None:
+def document_inputs(message, settings, measured=None) -> dict | None:
     """What ``load_documents`` takes from a message's document, each as it takes effect.
 
     Two versions with the same inputs are read alike: the same file,
     classified as the same format (``_classify``: its name's extension, else
     its MIME type, so another name or MIME type classified alike is the same
-    read), on the same side of the size limit.
+    read), on the same side of the size limit. Its size is the declared one,
+    else ``measured``, the one an earlier load measured.
     """
     record = document_record(message)
     if record is None:
         return None
-    declared = record.get("size") or 0
+    declared = record.get("size") or measured or 0
     return {
         "id": record.get("id"),
         "format": record.get("format"),
@@ -1338,10 +1339,12 @@ async def _load_one(record: dict, message, settings) -> None:
     if not data:
         record.update(status="failed", error="empty download")
         return
+    # What it measured, also when it is too large: its size when an edit later
+    # states none (``document_inputs``).
+    record["size"] = len(data)
     if len(data) > limit:
         record.update(status="failed", error="too large")
         return
-    record["size"] = len(data)
     fmt = record.get("format")
     try:
         if fmt == "pdf":

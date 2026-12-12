@@ -1842,12 +1842,19 @@ Invariants:
   file, upload name and MIME type after `_upload_name`'s defaults, each
   limit's outcome; `documents.document_inputs`: file, `_classify`'s format,
   the size limit's outcome; `gifs.animation_inputs`: file, size, duration,
-  thumbnail identity and size, the size limit's outcome). Each item whose
-  inputs are the ones loaded before, by message ID, keeps that record
-  (`kept`), so neither a refreshed `file_id` nor an absent field against its
-  default loads it again. The kept record keeps what its load added, over
-  the current metadata (`_reused`: the new `file_id`, a MIME type now
-  stated). Only a record whose loading ended for the item itself is kept
+  thumbnail identity and size, the size limit's outcome). Each limit's
+  outcome is of the item's effective size: the declared one, else the one
+  its earlier load measured (`_effective_inputs`: the kept record's `size`,
+  which the GIF and file loaders record when they download, before their
+  size check; an audio record keeps none, so its declared size alone
+  counts). Each item whose inputs are the ones loaded before, by message ID,
+  keeps that record (`kept`), so neither a refreshed `file_id`, an absent
+  field against its default, nor a size stated as the load measured it loads
+  it again. The kept record is the current metadata with what its load set
+  over it (`_reused`): every field the load added or changed, and its `size`
+  (what it measured, or the size declared when it loaded), whatever the
+  current version states; every other field is the current version's (the
+  new `file_id`, a MIME type now stated). Only a record whose loading ended for the item itself is kept
   (`_attempted`): never one its batch's time bound cut short or never reached
   (`document load timed out`, `media load timed out`), nor one of a loader
   that raised, which load again; a kind left with such an item loads again
@@ -2441,7 +2448,12 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     item changed, `test_a_kind_left_unfinished_loads_again_when_another_kind_does`,
     a lone photo whose handle an edit refreshes downloaded once, its record
     taking the new handle,
-    `test_a_lone_photo_whose_handle_is_refreshed_downloads_once`,
+    `test_a_lone_photo_whose_handle_is_refreshed_downloads_once`, an edit
+    that states the size a GIF's or a file's load measured over the limit
+    loading nothing again, the GIF's preview kept,
+    `test_an_edit_that_states_the_size_its_load_measured_loads_nothing_again`,
+    a kept record keeping the size its load measured when the edit states
+    none, `test_a_reused_record_keeps_the_size_its_load_measured`,
     and taking a message that never saved over charging no restart,
     `test_taking_over_a_message_that_never_saved_charges_no_restart`.
   - Rule 6 (an album is one message with all its captions, never a command):

@@ -7093,6 +7093,89 @@ async def test_a_lone_photo_whose_handle_is_refreshed_downloads_once(boot, topic
     assert original.photo[0].downloads + refreshed.photo[0].downloads == ["a"]
 
 
+@pytest.mark.parametrize("kind", ["gif", "document"])
+async def test_an_edit_that_states_the_size_its_load_measured_loads_nothing_again(
+    boot, make_update, make_animation, make_document, monkeypatch, kind
+):
+    """An item's size is the one its load measured until a version states one: stating that size changes nothing (rule 6).
+
+    A GIF (a file) sent without a size is downloaded and measured over the
+    limit, so it is shown as its preview (marked too large). Meanwhile an edit
+    of its caption states that size. The item is loaded no further: the file
+    is downloaded once, and the GIF keeps its preview (its thumbnail
+    downloaded once, though downloading it again would fail).
+    """
+    import base64
+
+    import sector_ai.gifs as gifs_module
+
+    ctx = await boot()
+    ctx.settings.default_model_vision = True
+    ctx.settings.gif_max_bytes = ctx.settings.document_max_bytes = 5
+    ctx.settings.gif_max_frames = 2
+    monkeypatch.setattr(gifs_module, "find_ffmpeg", lambda settings: "ffmpeg")  # Never run: too large to sample.
+    make = make_animation if kind == "gif" else make_document
+    preview = {"thumbnail_data": b"preview"} if kind == "gif" else {}
+    original, media = album_file(
+        make_update, make, kind, 10, "same", "old", file_size=None, data=b"0123456789", **preview
+    )
+    stated, again = album_file(
+        make_update,
+        make,
+        kind,
+        10,
+        "same",
+        "corrected",
+        edit=120,
+        file_size=10,
+        data=b"0123456789",
+        **({**preview, "thumbnail_fail": True} if kind == "gif" else {}),
+    )
+    edits = {}
+    source = media.thumbnail if kind == "gif" else media  # The edit arrives while it loads.
+    get_file = source.get_file
+
+    async def edited_meanwhile(**kwargs):
+        edits[10] = stated.edited_message
+        return await get_file(**kwargs)
+
+    source.get_file = edited_meanwhile
+    images, _, records = await agent_module._load_turn_media(ctx.settings, edits, [original.message], album=True)
+
+    assert media.downloads + again.downloads == ["same"]  # Once.
+    if kind == "gif":
+        assert len(media.thumbnail.downloads) + len(again.thumbnail.downloads) == 1
+        assert images[0]["frames"] == [base64.b64encode(b"preview").decode()]  # Its preview, kept.
+    else:
+        assert (records[0]["status"], records[0]["error"], records[0]["size"]) == ("failed", "too large", 10)
+
+
+async def test_a_reused_record_keeps_the_size_its_load_measured(boot, make_update, make_document):
+    """A kept record keeps the size its load measured, whatever the edit states: none, here (rule 6).
+
+    A file declared and measured at four bytes is being read when an edit of
+    its caption arrives, stating no size. The file is not read again, and
+    its record keeps its text and the size it was read at.
+    """
+    ctx = await boot()
+    first, media = album_file(make_update, make_document, "document", 10, "a", "first", file_size=4, data=b"data")
+    unstated, _ = album_file(
+        make_update, make_document, "document", 10, "a", "corrected", edit=120, file_size=None, data=b"data"
+    )
+    edits = {}
+    get_file = media.get_file
+
+    async def edited_while_reading(**kwargs):
+        edits[10] = unstated.edited_message
+        return await get_file(**kwargs)
+
+    media.get_file = edited_while_reading
+    _, _, records = await agent_module._load_turn_media(ctx.settings, edits, [first.message], album=True)
+
+    assert (records[0]["text"], records[0].get("size")) == ("data", 4)
+    assert media.downloads == ["a"]
+
+
 async def test_taking_over_a_message_that_never_saved_charges_no_restart(boot, make_update, topic_photo, monkeypatch):
     """A message that never saved counts for nothing: taking it over charges no restart (rules 3, 5).
 

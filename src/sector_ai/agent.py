@@ -1305,14 +1305,30 @@ def _media_version(kind, message, record, settings) -> dict:
     return {"record": record, "inputs": inputs(message, settings) if inputs else record}
 
 
+def _effective_inputs(kind, message, settings, version, loaded: dict) -> dict:
+    """``version``'s inputs, a size its message does not state being the one ``loaded`` had.
+
+    ``loaded`` is the record an earlier load of the same item left: its
+    ``size`` is the one it measured (or was declared then), so a size stated
+    later that the load already measured changes no limit's outcome.
+    """
+    inputs = _LOAD_INPUTS.get(kind)
+    return inputs(message, settings, measured=loaded.get("size")) if inputs else version["inputs"]
+
+
 def _reused(kept: tuple, version: dict) -> dict:
-    """A kept record for an item's current version: what its load added, over the current metadata.
+    """A kept record for an item's current version: what its load set, over the current metadata.
 
     The inputs are the same, but metadata the loader does not take (a
     refreshed ``file_id``, a MIME type now stated) is the current version's.
+    What the load set is the load's: every field it added or changed, and its
+    ``size``, what it measured (or the size declared when it loaded), even
+    where the current version states none or the same.
     """
     _, record, metadata = kept
-    added = {key: value for key, value in record.items() if key not in metadata or metadata[key] != value}
+    added = {
+        key: value for key, value in record.items() if key == "size" or key not in metadata or metadata[key] != value
+    }
     return {**version["record"], **added}
 
 
@@ -1410,7 +1426,7 @@ async def _load_turn_media(settings, edits, messages, *, album=False):
             reused = [
                 type(identifier := getattr(message, "message_id", None)) is int
                 and identifier in last
-                and last[identifier][0] == version["inputs"]
+                and last[identifier][0] == _effective_inputs(kind, message, settings, version, last[identifier][1])
                 for message, version in zip(batch, versions[kind], strict=True)
             ]
             fresh = [message for message, reuse in zip(batch, reused, strict=True) if not reuse]
@@ -1440,7 +1456,11 @@ async def _load_turn_media(settings, edits, messages, *, album=False):
                 for message, version, reuse in zip(batch, versions[kind], reused, strict=True)
             ]
             kept[kind] = {
-                message.message_id: (version["inputs"], record, version["record"])
+                message.message_id: (
+                    _effective_inputs(kind, message, settings, version, record),
+                    record,
+                    version["record"],
+                )
                 for message, version, record, reuse in zip(batch, versions[kind], loaded[kind], reused, strict=True)
                 if type(getattr(message, "message_id", None)) is int
                 and (reuse or (not whole_kind_failed and _attempted(record)))
