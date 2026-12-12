@@ -39,9 +39,9 @@ from .chat_metadata import (
     actor_metadata,
     context_message,
     context_messages,
-    edit_text_and_digest,
     is_message_edit,
     message_metadata,
+    receipt_matches,
     render_prompt_message,
     strip_internal_envelope,
     text_value,
@@ -2809,8 +2809,7 @@ class SectorContext(CallbackContext):
         receipt = self.conversation_data.get("message_edits", {}).get(identifier)
         if receipt:
             # The target can be evicted while a reply quoting its old version waits.
-            _, quoted_digest = edit_text_and_digest(reply)
-            if quoted_digest != receipt["digest"]:
+            if not receipt_matches(receipt, reply):
                 return False
         event = self.make_user_message(reply, include_command=True)
         if event is None:

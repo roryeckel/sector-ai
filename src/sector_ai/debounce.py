@@ -160,7 +160,7 @@ class Turn:
     #: Telegram keeps a group's ID across a /clear, so an album before the
     #: line and one after can share it.
     album_turn: "Turn | None" = field(default=None, repr=False)
-    #: An album's own turn that saved nothing (its ingestion failed): the
+    #: An album's own turn that saved nothing (saving it failed): the
     #: clear_epoch in which a late item of it saved its message instead
     #: (``agent._run_turn``). The album is in history through that item: it
     #: keeps its group, and later items are judged by it (``images.album_epoch``).
@@ -433,8 +433,8 @@ def try_commit(context) -> bool:
         # Everything it answers is being answered: a late album item of any
         # of them is context from now on (``images.handle_album_item``). Only
         # what it actually answers: a turn a /clear retired is before the
-        # line, and one that never saved its message (its ingestion failed,
-        # or was cancelled) is not in what it answers.
+        # line, and one that never saved its message (saving it failed, or
+        # was cancelled) is not in what it answers.
         epoch = context.conversation_data.get("clear_epoch", 0)
         for item in (turn, *_lineage(turn)):
             if item.saved_epoch is None:
@@ -1235,7 +1235,7 @@ def restarts_through(items: list[Turn], epoch: int) -> int:
 
     Counted only through input no reset has retired (rule 2), and that was
     saved (rule 5): a turn a reset retired, or one that left without saving
-    its message (its ingestion failed), passes on no restart allowance of its
+    its message (saving it failed), passes on no restart allowance of its
     own, only that of what it took over and the reset kept. A reset still
     queued retires nothing yet: it may not clear (rule 3).
     """
@@ -1258,10 +1258,12 @@ def chain_restarts(turn: Turn, epoch: int) -> int:
 
 
 def _never_saved(turn: Turn) -> bool:
-    """Whether a message's turn left without saving its message: its ingestion failed, or it was a duplicate.
+    """Whether a message's turn left without saving its message: saving it failed or was cancelled, or it was a duplicate.
 
     Such a message counts for nothing (rule 5): it charges no restart, and
-    no answer covers it. One still waiting to save it counts.
+    no answer covers it. One still waiting to save it counts. An attachment
+    that fails to load leaves no message unsaved: the message is saved with a
+    failure marker in its place (``agent._failed_turn_media``).
     """
     return turn.ingests and not turn.command and turn.stored and turn.saved_epoch is None
 
@@ -1430,11 +1432,17 @@ def turn_for_message(context, message_id: int, *, album: str | None = None, befo
     after the last reset, so the group names that album. An item that left
     without saving its message counts for nothing (``_never_saved``): it
     connects no edit to the batch that took it over. ``before``: the edit's
-    place in line; a turn registered after it is never reached through the
-    album (it waits behind the edit, and reads the edit applied in its place).
+    place in line; a turn registered after it (one that took over the edited
+    message's unsent answer while the edit waited, say) is never reached,
+    through its batch or the album: it waits behind the edit, and reads the
+    edit applied in its place. The edit's own restart, in its place, is.
     """
     epoch = context.conversation_data.get("clear_epoch", 0)
-    turns = [turn for turn in context.conversation_data.get(TURNS, []) if turn.live]
+    turns = [
+        turn
+        for turn in context.conversation_data.get(TURNS, [])
+        if turn.live and (before is None or turn.sequence <= before)
+    ]
     for turn in turns:
         if message_id in turn.message_ids:
             return turn
@@ -1444,8 +1452,6 @@ def turn_for_message(context, message_id: int, *, album: str | None = None, befo
             return turn
     if album is not None:
         for turn in turns:
-            if before is not None and turn.sequence > before:
-                continue
             if any(
                 item.album_group == album and not _retired(item, epoch) and not _never_saved(item)
                 for item in (turn, *survivors(turn, epoch))
@@ -1490,6 +1496,38 @@ def saved_turns_for_message(context, message_id: int, *, owing: bool = True) -> 
                 and all(item is not other for other in found)
             ):
                 found.append(item)
+    return found
+
+
+def late_album_items(context, album: str) -> list[Turn]:
+    """Turns of late items of album ``album`` judged as messages of their own, that saved them and may still be owed an answer.
+
+    Registered turns and every turn in their lineage, as ``saved_turns_for_message``.
+    """
+    found = []
+    for turn in context.conversation_data.get(TURNS, []):
+        for item in (turn, *_lineage(turn)):
+            if (
+                item.late_album_item
+                and item.ingests
+                and item.album_group == album
+                and item.saved_epoch is not None
+                and item.engaged is not False
+                and all(item is not other for other in found)
+            ):
+                found.append(item)
+    return found
+
+
+def pending_watermarks_through(turn: Turn) -> dict:
+    """The unchanged snapshots waiting to record their version on ``turn``'s batch: on it, or on a turn it took over.
+
+    A snapshot waits on the turn it found (``chat_events._apply_bound_edit``),
+    which a newer message may have taken over since.
+    """
+    found = {}
+    for item in (turn, *_lineage(turn)):
+        found.update(item.pending_watermarks)
     return found
 
 
