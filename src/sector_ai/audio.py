@@ -387,6 +387,8 @@ async def _download(media) -> bytes | None:
     try:
         file = await media.get_file(read_timeout=30, connect_timeout=30)
         return bytes(await file.download_as_bytearray())
+    except StoreStopped:
+        raise  # A stopped store stops the turn, as anywhere; not a failed download.
     except Exception as error:
         logger.warning("Could not download an audio file: %s", error)
         return None
@@ -498,6 +500,8 @@ async def _transcribe_record(record: dict, message, settings) -> None:
     except TimeoutError:
         record.update(status="failed", error="timed out")
         return
+    except StoreStopped:
+        raise
     except Exception as error:
         # A malformed URL or any other unexpected failure must not drop the
         # message; the detail could name the endpoint, so only the kind is kept.

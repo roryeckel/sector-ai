@@ -73,13 +73,29 @@ def _edit_text(message) -> str | None:
     return text_value(getattr(message, "text", None), 4096) or text_value(getattr(message, "caption", None), 4096)
 
 
-def _attachment_identity(message) -> list | None:
-    """What identifies a message's attachment in its digest: a photo's renditions, or another attachment's kind and ID."""
+#: Attachments no media record describes, which a version still holds: compared by kind and ``file_unique_id``.
+_UNRECORDED_ATTACHMENTS = ("video", "video_note")
+
+
+def _attachment_identity(message, *, released: bool = False) -> list | None:
+    """What identifies a message's attachment in its digest: a photo's renditions, or another attachment's kind and ID.
+
+    A video (or video note) counts too, though nothing loads it: one replaced
+    under the same caption is another version. ``released``: only the kinds
+    a3e0645's form knew, which had no video (``receipt_matches``).
+    """
     photos = message_photos(message)
     if photos:
         return [[size.file_unique_id for size in photos]]
     media = animation_record(message) or audio_record(message) or document_record(message) or sticker_record(message)
-    return [media.get("type"), media.get("id")] if media else None
+    if media:
+        return [media.get("type"), media.get("id")]
+    if not released:
+        for kind in _UNRECORDED_ATTACHMENTS:
+            identifier = getattr(getattr(message, kind, None), "file_unique_id", None)
+            if isinstance(identifier, str) and identifier:
+                return [kind, identifier]
+    return None
 
 
 def edit_text_and_digest(message) -> tuple[str | None, str]:
@@ -125,7 +141,7 @@ def receipt_matches(receipt: dict, message) -> bool:
         return False
     content = _edit_text(message) or "[non-text edit]"
     forms = [content]
-    identity = _attachment_identity(message)
+    identity = _attachment_identity(message, released=True)
     if identity is not None:
         forms.append(json.dumps([content, *identity]))
     return saved in {sha256(form.encode()).hexdigest() for form in forms}
