@@ -7,6 +7,7 @@ from telegram.error import NetworkError
 from .agent import run_agent
 from .artifacts import reply_artifact
 from .errors import StoreStopped, UserFacingError
+from .history import usage_reply
 from .images import describe_pending_images
 from .logging_utils import log_prompt, user_error_text
 from .sector_context import SectorContext
@@ -96,7 +97,9 @@ async def stream_chat(
 
 async def chat_cmd(update: Update, context: SectorContext) -> None:
     if len((update.effective_message.text or "").split(maxsplit=1)) <= 1:
-        return await update.message.reply_text("Please enter your message to me.")
+        # Its usage reply keeps its place in line, as an answer would (rule 1).
+        await usage_reply(update, context, "Please enter your message to me.")
+        return
 
     await run_agent(update, context, force=True)
 

@@ -1156,13 +1156,24 @@ async def test_editing_a_later_album_photo_matches_the_album(make_context, make_
     edited.message.edit_date = edited.message.date
     assert await handle_message_edit(edited, context) is True
 
+    # An album is one message with all its captions: the entry keeps every one.
     entry = context.chat_message_history[0]
-    assert entry.content == "testuser: album caption"
+    assert entry.content == "testuser: album caption\ncaption on photo two"
     assert entry.additional_kwargs["images"] == images
     event = context.chat_message_history[-1].content
     assert '"original_in_recent_history": true' in event
     assert '"album_message_id": 10' in event
     assert "caption on photo two" in event
+
+    first_edited = make_update(
+        text=None, caption="new album caption", photos=[make_photo(file_unique_id="a")], message_id=10
+    )
+    first_edited.edited_message = first_edited.message
+    first_edited.message.edit_date = first_edited.message.date
+    assert await handle_message_edit(first_edited, context) is True
+    entry = context.chat_message_history[0]
+    assert entry.content == "testuser: new album caption\ncaption on photo two"
+    assert entry.additional_kwargs["album_message_ids"] == [10, 11]
 
 
 async def test_a_replaced_photo_is_reloaded(make_context, make_update, make_photo):

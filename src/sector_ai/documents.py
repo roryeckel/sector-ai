@@ -1506,7 +1506,13 @@ def document_summary(record: dict) -> str:
 async def handle_document(update, context) -> None:
     """Route a document into the agent; GIF documents keep the animation path."""
     from .agent import run_agent
+    from .images import album_group, handle_album_item
 
+    if album_group(update.effective_message):
+        # Files sent together are one message with every caption (rule 6), a
+        # GIF sent as a file among them included.
+        await handle_album_item(update, context)
+        return
     if message_animation(update.effective_message) is not None:
         from .gifs import handle_animation
 

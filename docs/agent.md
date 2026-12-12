@@ -269,9 +269,10 @@ dispatch. Live-location updates, which Telegram sends as a stream of edits, are
 not edits of anything said and are ignored, as is any textless edit of a message
 that was never stored. A caption edit keeps the photos already stored with the
 message; a photo the edit replaced is downloaded again and the event says so. An
-edit of any item of an album matches the album's entry; editing an item other
-than the one holding the caption leaves the entry as is and the event carries
-the item's new text. If the original is retained, its current text/caption is replaced and
+edit of any item of an album matches the album's entry, which holds every
+item's caption: the edit replaces that item's caption there, and the event
+carries the item's new text. The entry keeps the album's reply, whichever item
+made it: an edit cannot change what a message replies to. If the original is retained, its current text/caption is replaced and
 a correction event records its ID, edit time and bounded before/after excerpts.
 If the original has been compacted or was never seen, the event records the
 available updated content without pretending the original is known. Stale edits
@@ -403,53 +404,349 @@ bypass this model decision as before.
 
 ### Debouncing
 
+A newer message can *combine* with an unanswered turn: it supersedes the turn,
+and one reply covers both (a debounce takeover, described below). Around
+`/clear` and albums, combining follows these rules:
+
+1. `/clear` is a line in time. Everything sent before it is forgotten,
+   including messages still waiting for a reply. Everything sent after it, even
+   while the `/clear` waits its turn, is new conversation.
+   - Clarification: when a `/clear` arrives, an answer to messages sent before
+     it that has not sent anything to Telegram yet is cancelled. An answer that
+     has already started sending finishes.
+2. Combining never crosses the line. If a `/clear` falls between two messages,
+   the earlier one is dropped and the later one is handled on its own, keeping
+   nothing from it: not its photo, not the bot's obligation to answer it (and
+   not its restart allowance).
+3. Without a `/clear`, nothing changes. Combining works exactly as it does
+   today.
+   - Exception (clarification): rule 5's edit handling applies everywhere, see
+     below.
+   - Exception (approved after review round 8): combining happens only on
+     clear signals. A newer message combines with an unanswered one only if it
+     mentions or replies to the bot, or comes from the same person as that
+     unanswered message, whether or not the bot has decided to answer it yet
+     (instant checks, no model; a same-person burst while the bot is busy
+     always gets one combined answer). The model's "is this worth answering?"
+     decision runs only under the conversation lock, on the latest text and
+     settings. A message from someone else that doesn't address the bot no
+     longer combines just because the model found it relevant; it gets its own
+     decision after the earlier answer.
+4. Decisions use the conversation the bot replies from. If a `/clear` happened
+   after the bot decided whether to reply, it decides again.
+5. Edits and cancellations. A message edited before the bot replies counts only
+   in its edited form. A message that was cancelled or never saved counts for
+   nothing.
+   - Clarification: editing ANY message in a batch being combined (not only the
+     newest) before the reply restarts the answer with the edit, with or
+     without a `/clear`.
+   - Clarification: an answer that was only passed along (inherited) is not a
+     decision; a withdrawn mention leaves nothing owed.
+6. An album is one message with all its captions. Every caption is saved in
+   history, and a mention of the bot in any caption addresses the bot (the
+   model sees all captions). Captions are never parsed as commands.
+7. Post-clear messages to the bot always get answered. A message after the
+   `/clear` that mentions or replies to the bot always gets a reply, combined
+   with later messages where possible.
+   - Clarification: unless it waited more than two minutes, like any message
+     (the existing staleness cutoff applies to everything).
+
+Documented limit (approved after review round 10, widened after round 13):
+when an edit removes the mention that made a message combine with another
+person's messages, those messages are released to their own decisions only
+while they have not been saved yet; once a taken-over message has been saved
+into the combined batch (or its answer was cancelled), the combining stands
+and one combined answer covers it.
+
+Documented limit (approved after review round 19): when a message fails to
+save (for example, a file download error) after it took over earlier unsent
+answers, those answers stay cancelled: the error reply is the only reply. (A
+`/clear` arriving during the failing download cancels the failed message's
+answer too, so then not even the error is sent, rule 1.)
+
+Documented limits (clarification): handlers are cancelled only when the bot is
+stopping; a message cancelled mid-way (e.g. during a photo download) promises no
+reply across the stop, and after a restart Telegram's redelivery is judged
+again. One instance: an album's answer saves the album as answered just before
+its first message goes out; if the process dies between that save and the
+message, nothing was sent, yet after the restart the album counts as answered,
+and a late item of it is context.
+
+The mechanics:
+
 Every update is handled concurrently, so a command, event or poll vote waiting
 on one conversation's lock never stalls other chats. Each turn still holds the
 conversation lock, as do commands, controls and events. A turn is *committed* from
-the moment it starts its first Telegram write (reply text, reaction, poll,
-image, page) or its first tool execution. The flag is set before the request
-goes out. Until then the turn has had no visible effect, so a newer message can
-take it over:
+the moment it starts its first Telegram write (reply text, an error or
+notice, reaction, poll, image, page, file, sticker, voice, a poll closed), or
+starts a tool that may change something outside the chat. Each tool says
+which it is: an external tool (an MCP tool, or any tool not known to be
+otherwise) commits the turn as it starts, so nothing outside is ever done
+twice or left unrecorded. Its call is recorded first, in the same save that
+records the album its answer covers as answered (see Albums under
+[Photos](#photos)); the last check for a `/clear` or a newer message, the
+commit and the tool's start then happen in one step, with nothing awaited
+between, so one that arrived during that save stops it before it runs. A built-in tool whose only effect is a Telegram
+write commits it right before that write, after its own checks (a poll it
+refuses sends nothing and commits nothing); a lookup (the SVG font list, a
+sticker's description, staging buttons) never does. The flag is set before
+the request goes out. Until then the turn has had no visible effect, so a
+newer message, or a `/clear` (rule 1), can still cancel it, a built-in tool
+still generating (a poll, a picture) included; the tool requests and results
+it recorded, which had no effect either, are dropped. An answer already
+sending finishes, an error reply included:
+
 
 - A message arriving while an older turn is uncommitted (running, or waiting
-  for the lock) is checked for relevance. It is relevant if it replies to or
-  @mentions the bot, comes from the same sender as an older turn that has
-  already decided to answer, or the normal engagement decision says to respond.
-  That decision reads history plus the new message, without writing to history.
-- If it is relevant and the older turns are still uncommitted, they are
+  for the lock) combines with it only for a clear signal, checked at once and
+  without the model (rule 3's exception). If it replies to or @mentions the
+  bot (an album, on any item; a mention only while autoreply is on, as for any
+  message), it combines with every unanswered message before it. If it comes
+  from the same sender as unanswered messages before it, decided yet or not,
+  it combines with those: one person's burst while the bot is busy always
+  gets one answer. An album is checked as each of its items arrives, and as
+  an edit reaches one, while it still collects, not only once it is complete
+  (see Albums under [Photos](#photos)). The sender is the chat a message was sent on behalf of (a
+  channel, an anonymous admin's group) when there is one, else the user:
+  posts on behalf of two channels are two senders. Nothing else combines: a message from someone else that
+  does not address the bot waits (also between a person's burst), and gets
+  its own engagement decision once the answer before it is done, under the
+  lock, on its latest text and the settings then in force. The model is never
+  asked "is this worth answering?" outside the lock.
+- If it combines and the older turns are still uncommitted, they are
   cancelled. Their messages stay in history; a tool request whose tools never
-  started is dropped. The new message's turn answers without deciding again,
-  with every message in context, replying to the newest one.
-- An edit of the message an uncommitted running turn is answering cancels that
-  turn, applies the edit, and starts a new turn on the edited text. It reuses
-  the original engagement decision if one was made. Only an edit that changes
-  the message does this: a redelivered, stale or unchanged edit is ignored.
+  started is dropped. The new message's turn replies to the newest message,
+  with every message in context. It answers without deciding if something in
+  the batch is owed an answer (a mention, a reply to the bot, or a message
+  the bot had already decided to answer: see the settlement below);
+  otherwise, as for a burst of plain messages, the combined input is decided
+  once, under the lock, with every message of it stored, and that decision
+  counts only while none of them is edited (rule 5). The decision is given
+  the whole batch as the message it decides about (each earlier message
+  marked as part of it, before any optional history), and a batch can be
+  decided if any message of it can (a captionless document after a question
+  about it is decided with the question), as an album can if any item can (a
+  photo after a captionless video). The answer reads the whole batch too: a
+  batch's messages stay in history, as stored (extracted file text and
+  transcripts included), until its answer is done, however small the history
+  cap (`SECTOR_AI_COMPACTION_MAX_MESSAGES`) and whatever compaction folds
+  away; a message whose entry is gone anyway is read as last edited.
+- A message waiting for the lock that is edited to mention or reply to the
+  bot is checked again at once, on the edited text: if the answer before it
+  has sent nothing yet, it takes that over (and anything waiting between), for
+  one combined answer. So is one already taken over (by its sender's next
+  message, say): the batch it is part of now holds a mention, which takes over
+  every unanswered message before it, as any mention does, while the batch's
+  answer has not started (a message sent after the mention is not before it,
+  and is not combined by it). One edited so that it no longer mentions or
+  replies to the bot, while it is not stored yet, undoes what only the
+  mention combined: each other person's message it took over that has not
+  been saved yet (still waiting for the lock, or being saved) gets its own
+  decision again, in its place, and the restart that combining charged is
+  taken back; the same person's messages stay combined. This holds whatever
+  took the edited message over since (its sender's next message, or another
+  person's mention): a message stays combined only while something that
+  still combines covers it, a mention after it (as edited now) or the same
+  sender's message. Withdrawn mentions release every level: when the mention
+  that took the edited message over is edited away too, the edited message is
+  released, and with it what only its own mention had combined. A message
+  released this way combines at once with a later message of its sender
+  that still waits (a burst always gets one answer). Within the documented
+  limit above, a taken-over message already saved into the combined batch
+  (or whose answer the takeover cancelled, which only happens once it was
+  saved) stays combined: one combined answer covers it, decided once on the
+  batch, or owed without a decision if something in it still mentions the
+  bot; and once the combined turn stored its message, an edit restarts the
+  combined answer, as any edit of a batch does. An edit made while the
+  combining check runs is used by it: the check started on the old text gives
+  way to the one the edit starts.
+- An edit of any message of the batch an uncommitted running turn is answering
+  (its own message, or one it took over that no reset retired) cancels that
+  turn, applies the edit, and starts a new turn on the conversation as edited,
+  replying to the same message (rule 5). The new turn answers without deciding
+  only while something in the batch is still owed an answer as edited (see the
+  settlement below): it keeps a relevance decision only if the message that
+  decision judged was not the one edited. Otherwise it decides again. The new
+  turn keeps the sender of the turn it restarts, whoever edited which message,
+  so that sender's follow-up can take it over. An edit sent while a reset is
+  queued waits for it (the reset barrier, below), so it never restarts a
+  batch that reset forgets. Only an
+  edit that changes the message does this: a redelivered, stale or unchanged
+  edit is ignored, and so is any edit once the chain has used up
+  `SECTOR_AI_DEBOUNCE_MAX_RESTARTS` (it then only corrects history).
 - An edit that arrives before its turn has stored the message (while the turn
   waits for the lock or for an album) is kept on the turn. The turn stores,
   decides on and answers the edited text, with no separate edit event.
 - Otherwise, including any message after the bot has replied or acted, the new
   message waits and runs as its own turn, with its own engagement decision.
+- A takeover is settled under the lock once the new turn has saved its own
+  message; an edit restart is settled the same way. The turn answers without
+  deciding only if it, or a message it took over that no reset retired, is
+  still owed an answer, judged on what was saved, as edited (rule 5): it
+  mentions or replies to the bot, its own relevance decision (made under the
+  lock) judged it on the current conversation and it has not been edited
+  since (rule 4), or its caller asked for an answer (a button press, `/ask`).
+  An answer passed along to a turn, by a takeover, a same-sender follow-up or
+  an edit restart, is not a decision of its own. Otherwise the turn makes its
+  own decision. Without a reset or an edit, every takeover is still owed what
+  made it combine (rule 3).
+- A `/clear` cancels, at its arrival, every answer in its topic that has sent
+  nothing yet (rule 1), with or without combining enabled: their messages are
+  still stored, and the `/clear` then forgets them. An answer already sending
+  finishes first. The same goes for a content-producing command's answer
+  (`/chat`, `/code`, ...) and a button press's, and for a message, photo,
+  edit, content command or button press still waiting at the reset barrier
+  (below) for an earlier reset: it is forgotten as it passes. An album still
+  collecting its photos is not cancelled, but it never stores or answers a
+  photo sent before a queued `/clear`, whether it flushes before the `/clear`
+  runs or after; photos of the same album sent after the reset form a new
+  album, in their own place in arrival order. If something before the reset
+  had taken it over, it is released by the `/clear`. Nothing of a photo it
+  drops reaches a decision or answer after the `/clear`: not its caption, the
+  message it replies to, or the photo itself. Whether the album addresses the
+  bot, and its relevance decision, are judged without it. So a message after a `/clear` never takes over one before
+  it, and inherits nothing from it, not even restarts (rule 2). A redelivered
+  `/clear` cancels nothing. Nor does `/characterize`, which clears history only
+  if it succeeds: what was sent before it is handled first, in its place,
+  answered as if no reset were coming, and forgotten if it then clears. A
+  message after it waits for it, like any input after a reset: if it cleared,
+  the message keeps nothing from before it, restarts included; if it failed,
+  nothing changed (rule 3).
+- Strict arrival order, resets included. Every update, a reset too, takes its
+  place in line as it arrives (its arrival number, from one counter per chat)
+  and is handled in that place: after everything sent before it, before
+  everything sent after it. A reset does what it does at its arrival (the
+  cancelling above), then waits for every earlier place to finish: controls,
+  chat events, poll updates, reactions, Delete events, edits, answers already
+  sending, and, before a `/characterize`, every earlier answer. Only then does
+  it run. So nothing sent before a reset runs after it, and nothing sent after
+  it runs before it: a `/system` sent before a `/clear` applies, and the
+  `/clear` then resets it; a `/stoppoll` sent before a `/clear` still finds
+  its poll; a Delete pressed before a `/clear` deletes every part, and its
+  event is then forgotten. The wait is usually milliseconds: longer only
+  behind an answer already sending, an album still collecting before a
+  `/characterize`, or `/characterize`'s model call.
+- The reset barrier. Once a reset has arrived in a topic, a message, album
+  photo, edit or button press sent after it in that topic waits, before the
+  bot registers anything for it, until every reset sent before it has
+  finished: cleared, failed or cancelled. Then they go on in the order they
+  were sent, exactly as if sent just after the reset. So nothing sent after a
+  reset takes over, joins, edits or restarts anything while that reset is
+  queued (rules 1 and 2). If several resets are queued, input sent between two
+  of them waits only for the earlier ones; a second `/clear` forgets it as it
+  arrives. Commands, controls, chat events, reactions, poll updates and Delete
+  events wait there only behind updates already waiting, then for any reset
+  before them in their place in line, so a `/system` sent after a question
+  applies only once the question has been handled, under the prompt in force
+  when it was sent.
+- Arrival order, every time. Every update takes its place in line on arrival,
+  before any wait of its own (a reaction for its message, a button press for
+  its acknowledgement, a Delete for its deletions, an edit for an earlier
+  snapshot of its message), and keeps it: everything sent after it is
+  stored, recorded or applied after it. A control or an edit waits for every
+  message sent before it to be stored first, as a message does, with or
+  without a reset, so a `/system` never applies to an answer to an earlier
+  question, and an edit's correction is never recorded ahead of an earlier
+  message. An edit of a message not yet stored becomes part of it instead.
+- What a reset forgets. Rule 1's "everything sent before it" is everything
+  that adds to the conversation history: messages; content-producing commands
+  (`/chat`, `/summarize`, `/topic`, `/poll`, `/quiz`, `/svg`, `/html`,
+  `/code`, `/emoji`, `/decide`, `/speak`, any command whose text or result is
+  saved as conversation); chat events and chat-wide events (the bot's
+  membership); poll votes and results; button presses and their follow-ups;
+  reactions; Delete events. Each is recorded in its place, before the reset,
+  and forgotten with the conversation; an answer the reset cancelled is never
+  sent, a command's usage reply included (a bare `/chat`, or `/svg`, `/html`,
+  `/poll`, `/quiz` without a prompt: it waits in its place like the answer it
+  stands for, `history.usage_reply`, and takes its update's receipt, saved
+  before it is sent, so a redelivery, after a restart too, is not answered
+  again, nor is one a reset forgot). What they did besides stays done: the deletion a Delete made, a topic
+  renamed, closed or reopened, a new chat title (each chat label in its own
+  order, as any). Commands that only change settings or report (`/autoreply`,
+  `/system`, `/usage`, `/tokens`, `/compact`, `/stoppoll`, `/start`, `/help`)
+  run in their place too, before the reset, and what they set stays, unless
+  the reset itself resets it (a `/clear` sets the default system prompt); a
+  `/help` sent after a queued `/clear` is answered after it.
+- Rule 1 holds in one place. Whatever writes to a conversation (a message, an
+  answer, an observed or chat-wide event, a reaction, a poll or Delete event,
+  a command's text or answer) writes for the update it came from, and the
+  conversation admits it only if that update arrived after the conversation's
+  last reset that cleared. So no path, present or future, can record
+  something sent before a `/clear` after it. A chat-wide event is judged in
+  each topic by when it was sent against that topic's last clear, not by when
+  it was recorded, durably: a membership change sent before a topic's
+  `/clear` never appears there, even when recorded after it; one sent after a
+  topic's queued `/clear` appears there, even when recorded before that
+  `/clear` ran; and both stay so after a restart.
+- Every relevance decision is made under the lock, once the message is
+  stored: on the conversation as it is then (after every reset and settings
+  control sent before it), and on the message's latest text. So no decision
+  can go stale while it waits: what a decision reads can only change through
+  an edit of what it judged, which a restart answers (rule 5), or a reset
+  after it, which retires it (rule 4). Combining reads nothing that can
+  change while it awaits: whether the message addresses the bot (with the
+  autoreply mode in force), and who sent the unanswered messages before it.
+  It never crosses a reset line (rule 2): a message sent after a reset waits
+  at the reset barrier until it finished, and by then everything before it
+  is cancelled (`/clear`) or answered (`/characterize`), so nothing before
+  the line is left to combine with, from the same person or not.
+- A takeover is judged under the settings in force at the newer message's
+  place in line. While a settings control (`/autoreply`, `/system`) sent
+  before the message has not applied yet, wherever it is (between the
+  messages, or before them all), the message takes nothing over: the takeover
+  is put off. The message waits in its place; an answer owed before the
+  control is given as it would be without the message. As soon as the
+  control applied, the message is checked again under the new settings (a
+  mention counts only if autoreply is on then), taking over what is then
+  still unanswered: with autoreply turned off, a mention combines with
+  nothing; turned on, it combines with the messages before it. A redelivered
+  control applies nothing, so nothing waits for it, nor for a second delivery
+  of one still queued.
+- Bot-wide settings (`/temperature`, the model picker) are not ordered within
+  a topic: they apply at once, without the topic's lock, so a message already
+  waiting (at the barrier or behind another answer) is answered with them.
+- The staleness cutoff applies to everything a user did not ask for
+  explicitly (rule 7): a turn whose newest message was sent more than two
+  minutes before the turn engages is not answered, whether it would decide or
+  an answer was owed to it, by a mention after a `/clear` or by a takeover.
+  Commands and button presses are exempt. An album is measured from its newest
+  photo, like the one message it is judged as; an edit restart from the edit;
+  a combined batch from its freshest message, so a delayed message that
+  combined with a fresh one never makes the fresh one go unanswered.
+  A message already past the cutoff takes nothing over: it will not be
+  answered, so the message before it answers for itself (a delayed delivery
+  never silences a fresh question).
 
 A turn only supersedes turns that arrived before it. Every turn waits until all
 earlier turns have stored their messages before it takes the lock, whether or
-not it took them over, so history keeps arrival order and a message still being
-checked is never lost or answered after its replacement. A redelivered update
+not it took them over, so history keeps arrival order and a message still
+waiting is never lost or answered after its replacement. A redelivered update
 never takes over the turn it duplicates, even one that was superseded and has
 not stored its message yet. Commit and supersede exclude each other: a
 preview write queued by a turn that was just superseded is refused before it
 reaches Telegram.
 
-`SECTOR_AI_DEBOUNCE_MAX_RESTARTS` (default 3) caps how many times one chain of
-turns can restart, so a busy chat cannot postpone an answer forever. `0`
-disables debouncing. Slash commands are never superseded.
+A message that fails to save (its attachment cannot be loaded, say) counts
+for nothing in the restart cap (rule 5), and its failure is reported at
+once, as usual. What it had taken over stays cancelled (the documented limit
+above); a message taken over that then fails to save is answered by what
+took it over, with the rest of its batch.
 
-The supersede decision runs before the new message is ingested, so a brand-new
-voice note is judged on its marker alone — `[voice, 4s: transcription
-unavailable (not transcribed yet)]`, exactly as a photo is judged before it is
-downloaded. That is the one place the words are not available: the note is
-still transcribed and answered in its own turn, and the post-ingest engagement
-decision does see the transcript; only the decision to merge it into an earlier
-unanswered turn is blind to them.
+`SECTOR_AI_DEBOUNCE_MAX_RESTARTS` (default 3) caps how many times one chain of
+turns can restart, so a busy chat cannot postpone an answer forever. A turn a
+reset retired, or a message that never saved, counts for nothing in the
+chain (taking it over charges no restart), and a context-only turn (a late
+item of an answered album) is never in one: no takeover gathers it, and one
+that turns context only under the lock leaves the batch that took it over. `0` disables debouncing; every
+turn is still tracked, so a `/clear` can cancel it. Slash commands are never
+superseded.
+
+The combining check runs before the new message is ingested, and reads only
+what is known at once: its text or caption (for a mention), what it replies
+to, and its sender. A brand-new voice note or photo combines only by replying
+to the bot or with its sender's unanswered messages; its content (a
+transcript, the pixels) is judged by the engagement decision under the lock,
+which sees it.
 
 ## Photos
 
@@ -486,18 +783,110 @@ stalling the chat.
 
 Album items arrive as separate updates. The first one starts a
 `SECTOR_AI_ALBUM_WAIT` timer that restarts with each new item, and the album is
-answered as one message holding every photo, with the caption-bearing item as
-the reply target. Engagement judges the caption-bearing item, the only caption
-the album's history entry keeps; a mention in another item's caption does not
-address the bot. An edit of any item restarts an album answer that has not been
-sent yet; the restarted answer is still judged by, and replies to, the
-caption-bearing item, in its latest edited form. The wait is capped at 10 seconds after the first photo, or at
+answered as one message holding every photo and every caption (rule 6 under
+[Debouncing](#debouncing)), with the first caption-bearing item as the reply
+target. Albums of documents or audio files are collected the same way: one
+message with every file and every caption, one answer (each file loaded as
+such, a GIF sent as a file included; such an album has no picture slots,
+while a video in a photo album keeps its slot). A video, which the bot does
+not otherwise handle, joins its album like any item, so a caption or mention
+it carries counts; one arriving after its album, stored on its own, keeps
+its slot too, so even a captionless one is in history. A file or audio file
+arriving after its album has its own record and no picture slot, so an edit
+of its caption alone replaces nothing. An edit that replaces one item's file replaces that
+item's record only; every other item keeps its own. The entry records which
+list holds each item's record (`album_media`: a picture, a file or audio),
+so this holds in an album of files holding a GIF sent as a file (loaded as a
+picture) too, and an edit that changes what an item is (a file replaced by a
+GIF) moves its record to the other list, at its place. Only an entry stored
+before items' places were kept keeps a replacement file beside the others. The album's history entry keeps all captions, in message order, one per
+line; engagement and the model see them all. An entry stored before every
+caption was kept (it holds only the caption-bearing item's caption) is
+upgraded by the first edit of any of its items: that caption stays, the
+other items start empty, and the edited caption is saved in full. A caption is never a command: one
+starting with "/" is kept whole and judged like any other text, for an album or
+a single photo. A mention of the bot in any item's
+caption, or any item's reply to the bot, addresses the album; a reply on another
+item also brings the replied-to media into the answer, as it does for one
+message (if items reply to different messages, the first caption-bearing
+item's reply counts, else the first reply among the other items). An
+edit of any item restarts an album answer that has not been sent yet; the
+restarted answer is judged on all captions as edited, and replies to the first
+caption-bearing item, which an edit can change. The wait is capped at 10 seconds after the first photo, or at
 the configured wait if that is longer (up to its 30-second maximum): while the
-album waits, later turns in the chat queue behind it. The album claims its place
+album waits, later turns in the chat queue behind it. While the album still
+collects, it combines as any message does, as each item arrives: an item
+whose caption mentions or replies to the bot takes over the unanswered
+messages before the album, and the album takes over its sender's own earlier
+unanswered messages (a burst); an edit of an item that adds a mention takes
+over at once, and one that withdraws it releases another person's message
+not saved yet; once the sender's next message took the album over, a mention
+a later item brings still combines what is before it into that batch (the
+staleness cutoff, the restart cap, a pending settings control and resets
+apply as usual): an earlier answer not sent yet is not sent while the album
+waits for its other items. The album claims its place
 in arrival order when its first photo arrives, so a text sent right after it is
 stored after the album and answers both. A photo that arrives after its album
 was answered is stored as context without starting another turn, in arrival
-order like any other message, and a mention in its caption is not answered. A
+order like any other message, and a mention in its caption is not answered;
+a later message never takes it over, so it uses up none of the restart
+allowance. An album is answered once an answer covering it has started (its
+own, that of a message that took it over, or that of a late item of it, sent
+something), and only through an item of it that was stored: a late item that
+failed to store answers nothing of its album. Conversely, an album whose
+first items failed to store is in history through a late item of it that
+stored: it keeps its group and straggler window, so once that item's answer
+started, a later item is context, after a restart too (only if nothing of it
+stored does a later photo start an album of its own). One answer per album. Until then a late item is not context:
+until the album's turn reads its items, under the lock, it joins them (one
+message with every caption, so a mention it carries, maybe the album's only
+one, is answered with the album); after that, while the album is stored,
+decided or even decided against, the late item is judged as any message (a
+mention in it takes the album's unsent answer over, or is answered on its
+own, once), and that answer is the album's, so a later item is context. A
+late item judged so that waits its turn (behind another, or a settings
+control) checks again where it would answer, under the lock: if another
+answer covered the album meanwhile, it is context, and owes nothing to a
+message that took it over meanwhile (its sender's "FYI", say), which is then
+judged on its own. An edit of any item of the album (its caption, or a late
+item's) sent before any reply restarts the album's unsent answer in the
+edit's place, wherever that answer is held: by the album's own turn, by a
+message that took the album over, or by a late item of it answering as a
+message of its own once the album was decided against. A late item already
+waiting ahead of such a restart yields to it, which answers both, as
+edited: one answer, and it reads the edit (rule 5). So too after a restart,
+the album known only by its saved window. Only within the restart cap: if
+yielding would take the late item's chain past `SECTOR_AI_DEBOUNCE_MAX_RESTARTS`,
+the late item answers in its own place instead, as any edit beyond the cap
+leaves the answer it would restart. A restart holding nothing but the
+album's items then finds the album answered and is context; one that also
+holds other messages (a text that took the album over) gets its own
+decision on them (rule 3), and its answer may cover the album, as edited.
+Only an answer that holds
+the album itself counts: an album a `/clear` put before its line is not the
+album sent after it, though Telegram gives both the same group. The album's
+straggler window, kept across a restart, records whether it was answered,
+saved before the answer's first message goes out (or, for an answer that
+runs an MCP tool, before the tool starts): after a restart a late mention of
+an album decided against is judged too, and a late item of an answered album
+stays context. An answer counts only once it has started: while it is still
+saving that window, a late item arriving is judged as usual, and an answer
+stopped before it started (a `/clear`, a newer message, the bot stopping)
+saves the album back as unanswered. A late item keeps the window it arrived
+in: once admitted, it decides by it even if that window expires before its
+turn comes. A
+`/clear` puts an album answered before it before the line (rule 1), whether
+the `/clear` has run or is still queued (it always clears): a photo of it that
+arrives afterwards is new conversation and starts an album of its own, which
+its other late photos join and which combines with messages sent after the
+`/clear` like any album. An album sent after a queued `/clear` is after its
+line, and a redelivered `/clear` clears nothing: their late photos stay
+context. A late photo while some other reset is queued (`/characterize`, which
+may not clear) is settled once that reset has run: it is new conversation only
+if the reset put its album before the line. So is a photo of an album that
+saved nothing, because it was cancelled (a cancelled download, say) or a
+`/clear` retired all of it. An album still collecting when a `/clear` arrives
+keeps collecting; its photos sent before the `/clear` are dropped. A
 redelivered album item is stored once.
 
 Image tokens are estimated as `ceil(w/p) * ceil(h/p) + 4` with
@@ -984,17 +1373,18 @@ announced in `turn.edit_updates`. `ChatStore.chat_admission[chat]` is taken by
 `ChatStore.load`, warm or cold, and keeps one chat's loads in arrival order, so
 a reaction's root-topic load cannot overtake a cold handler before it registers
 its pending route. A reaction holds it (`hooks.chat_admission`, loads with
-`admitted=True`) across its root load, route lookup and routed load, then queues
-on the routed topic's lock without awaiting, so a handler for that topic that
-arrived after the reaction cannot load and answer first. A reaction to a message
-still pending (registered, not yet accepted) queues the same way on that
-message's topic, which its handler already loaded, and records under the lock
-only if the message was accepted since the last `/clear`. If that handler has not
-reached the lock yet (an album still collecting, or a decision made outside the
-lock), the reaction releases it, waits for the message and queues again; a later
-handler that waits for earlier turns (`wait_for_earlier`) wakes after it, but one
-that does not (with debouncing off) may go first, ahead of that message too.
-Nothing waits on a conversation lock while holding the admission. The bot-wide `ChatStore.lock` wraps every cold load and every
+`admitted=True`) across its root load, route lookup and routed load, then takes
+its place in line (its reset-barrier ticket and a place among the topic's
+turns) without awaiting, so a handler for that topic that arrived after the
+reaction cannot load and answer first. A reaction to a message still pending
+(registered, not yet accepted), or still waiting at a reset barrier, takes its
+place the same way in that message's topic, which its handler already loaded;
+it records once the message was accepted, only if no `/clear` has run since.
+If that handler has not reached the lock yet (an album still collecting, or a
+message waiting behind an earlier answer), the reaction waits for the message in its
+place: every later turn and place waits for it (`wait_for_earlier`), with
+debouncing off too. Nothing waits on a conversation lock while holding the
+admission. The bot-wide `ChatStore.lock` wraps every cold load and every
 save, so none overlap in any chat (only `ChatStore.route`, the cold fallback for
 an evicted reaction route, reads outside it). That deliberately trades throughput
 for consistent shared diff baselines (`binding_rows`, chat bodies): one slow write
@@ -1035,15 +1425,53 @@ Process-local structures, lost on restart:
   → `PendingMessage(update, topic, turn)` from registration until its handler
   exits. `ready` is set when the input is accepted and its route recorded (with
   `accepted_epoch`), when `/clear` marks it `discarded`, or on exit. A reaction
-  queues on `topic`'s lock and records only if, under it, `ready` is set, the
-  entry is not `discarded` and `accepted_epoch` is the current `clear_epoch`; with
-  `ready` still unset it waits for it outside the lock and queues again.
+  takes its place in line in `topic`, waits there for `ready`, and records
+  under the lock only if `accepted_epoch` is the current `clear_epoch`.
 - `turns`: `Turn`s in arrival order. Until `stored`, `edits` holds each message's
   newest changed version, `edit_versions` its newest receipt (with text) and
   `edit_updates` the edit updates to accept with it; on an edit replacement,
   `edit_updates` holds announced corrections not yet committed.
 - `waiting_edits`: edits waiting outside the lock. `pending_history_resets`: each
   queued `/clear` or `/characterize` with the message IDs pending at its arrival.
+- `arrival_counter` (chat-wide): the chat's arrival numbers, one per update and
+  reset as its handler binds it (`SectorContext.next_arrival`), comparable
+  across the chat's topics. An update's number is its reset-barrier ticket,
+  the sequence of the turn or place it registers (`debounce.arrival_number`;
+  an edit restart shares its edit's), and the number of whatever its handler's
+  task writes (`arrival.ARRIVAL`, a context variable that the tasks it starts
+  inherit; a turn sets it from `Turn.ticket` as it runs, so an album flush or
+  edit restart writes with its own update's number whoever runs it).
+- `reset_barrier`: the topic's `ResetBarrier`. Each queued reset's ticket
+  (`resets`); the updates waiting at it, in ticket order (`waiting`: a
+  `BarrierWaiter` each, with an edit's receipt, whether it only queues on the
+  lock, whether it would be answered (`answers`), whether a `/clear` forgot it
+  (`forgotten`), whether its handler waits yet (`ready`), and its `go` and
+  `passed` events); and `cleared`, the arrival number of the latest reset that
+  cleared. Each update's ticket is on its handler's context (`reset_ticket`),
+  and is copied to its `PendingMessage` and `Turn`.
+  `messages_at_reset_barrier` (chat-wide): message ID → topic, for a new
+  message waiting at a barrier, so a reaction to it finds its topic and takes
+  its place behind it.
+- Places in line: `Turn`s with `command` set and no message
+  (`debounce.register_place`), held from the barrier to the lock by a
+  control, a content command's or button press's answer, a chat event, a poll
+  update, a reaction, a Delete event or an edit, and by a reset from its
+  arrival to its lock. An edit restart shares its edit's place's sequence,
+  right after it in `turns`.
+- `message_history` is an `arrival.HistoryList`: `cleared`, the arrival number
+  of the topic's last clear when it was created (`clear_history` drops it, so
+  the next one starts from the new number). `topic_clears` (chat-wide): topic
+  → arrival number of its last clear in this run. `arrival_run` (in
+  `bot_data`): this process's run token; arrival numbers compare only within
+  a run.
+
+Persisted on each chat-wide event (`shared_chat_events`, chat body, outside
+the rendered `telegram` metadata): the arrival number and run of the update
+that produced it (`chat_arrival`, `arrival_run`), and the topics it is
+settled for: `hidden_in_topics`, those whose `/clear` it arrived before but
+which had already run when it was recorded; `shown_in_topics`, those whose
+`/clear` it arrived after but was recorded before, while that `/clear` was
+queued (their `shared_events_after` cutoff is past it).
 
 Persisted: in the topic body, `clear_epoch` (bumped by every `clear_history`),
 `processed_updates` (`("update", id)`, or `("message", id)` without an update ID;
@@ -1057,8 +1485,9 @@ marker; a chat body stored with one marker for all fields seeds each field's).
 
 Invariants:
 
-- Register before any await. Between `bind_update` and its first wait, a handler
-  makes itself visible: `run_agent` and the album collector `register` a turn and
+- Register before any await. Between `bind_update` and its first wait (other
+  than the reset barrier, below, which does not suspend unless a reset is
+  queued), a handler makes itself visible: `run_agent` and the album collector `register` a turn and
   enter `pending_message_routes`, an edit restart registers its replacement, an
   edit for an unstored replacement joins `turn.edit_updates`, an edit waiting
   outside the lock joins `waiting_edits`, and `resetting_control` enters
@@ -1076,17 +1505,41 @@ Invariants:
   key, so a redelivery runs it again; one whose effect committed is not repeated,
   even if its reply then failed. A reply-button follow-up marks its state `used`
   where it records the press, saved in the same commit. Before its first
-  Telegram call, every tap writes once (`buttons_only`, through the fence)
-  without spending the button, so a fenced process makes no Telegram call for
-  any tap; until the press is recorded the in-memory claim
-  (`InteractionRegistry.begin`) stops a second click.
+  Telegram call, every tap writes once (`buttons_only`, through the fence:
+  `interactions._fence`) without spending the button, so a fenced process
+  makes no Telegram call for any tap; until the press is recorded the
+  in-memory claim (`InteractionRegistry.begin`) stops a second click. A press
+  or a Delete takes its place in line first: everything from binding to that
+  write is synchronous (what the tap is, its claim, its place), so the write's
+  await lets nothing sent after it take that place.
 - A reset has an arrival boundary. `pending_history_reset` snapshots the topic's
   pending inputs and waiting edits with their current receipts (`_clear_inputs`);
   `clear_history` retires exactly those in its own commit (discarded, keys
   processed, receipts recorded). It is keyed by message ID, so a retry of a
   cancelled pre-clear input is covered. An edit of an unstored input under a
   queued reset (`pending_resets_for`) waits behind it in `_edit_after_resets` and,
-  after a clear, becomes a standalone correction with its own receipt.
+  after a clear, becomes a standalone correction with its own receipt. The
+  snapshot (`ResetSnapshot`) also keeps `arrival`, the last arrival number
+  before the reset's own, which places each edit restart on one side of the
+  line. A `/clear` (`clearing_control`) that is not a redelivery (its update
+  neither processed nor already pending) records its line
+  (`pending_clear_lines`: those IDs and `arrival`) and calls
+  `cancel_answers_before_clear` in the same synchronous step: every live turn
+  in the topic is superseded, except an album collector still collecting
+  (`Turn.collecting`, cleared when its flush starts), which is released
+  instead from whatever superseded it. In the same step it forgets every
+  update with a lower ticket still waiting at the barrier that would be
+  answered (`BarrierWaiter.answers`: a message, photo, edit, content command
+  or button press): it is marked `forgotten`, its handler stops as it passes
+  (`wait_for_resets` returns false), and `clear_history` retires it
+  (`ResetSnapshot.forgotten`: key processed, an edit's receipt recorded).
+  Every turn is registered, with combining disabled too. An album's takeover
+  candidate, and what it ingests (`agent._run_turn`), leave out items behind a
+  queued `/clear`'s line (`before_a_queued_clear`), so an album that flushes
+  before the `/clear` runs stores and answers none of them; a late photo of an
+  album behind one starts an album of its own (`queued_clear_after`).
+  `/characterize` (`resetting_control`) records no line and cancels nothing,
+  since it may not clear.
 - A reset that does not clear (a redelivered command, cancellation, a
   `/characterize` that stops early) hands edits back synchronously: its `finally`
   calls each waiting edit's `on_reset_finished`, even when cancelled. After the
@@ -1094,40 +1547,538 @@ Invariants:
   `collect_if_unstored` queues it on the still-unstored collector without awaiting,
   because an album flush already ahead in the lock queue must see it before
   choosing a caption. With no collector left, it is applied as a correction.
+- A reset runs in its place in line. In its synchronous arrival step
+  (`pending_history_reset`) it takes its arrival number, snapshots, cancels
+  (a `/clear`) and closes the barrier; `scoped_control` then registers its
+  place (`register_place`, its number as sequence) and waits in it
+  (`SectorContext.wait_in_reset_place`): until no update with a lower ticket
+  is still at the barrier (a forgotten one stops as it passes, the rest
+  register as they pass), then until every turn and place with a lower
+  sequence is stored, except what it cancelled at arrival (a superseded turn)
+  and, for a `/clear`, an album still collecting: their input is before its
+  line, and it retires it. A turn it waits for that is superseded meanwhile
+  is waited for no longer (`Turn.superseded_event`, set by `supersede`,
+  cleared by `unsupersede`): it waits on its stored event or that, whichever
+  comes first. Then it queues on the lock, marks its place stored
+  and runs. Everything after it waits for its place (`wait_for_earlier`) or
+  at the barrier. So it runs after every earlier control, event, edit,
+  reaction, Delete, answer already sending (and, before a `/characterize`,
+  every earlier answer), and before everything later.
+- The reset barrier keeps input after a reset out of everything before it.
+  An update's place is its ticket, taken by `take_place` (or
+  `wait_for_resets`, which takes it first if needed) right after binding its
+  topic, before any await of its own. With nothing ahead of it (no reset it
+  must wait for, no update in `waiting`) it has passed at once, without
+  suspending. Otherwise it holds a `BarrierWaiter` in `waiting`, not `ready`
+  until its handler calls `wait_for_resets`: a button press and a Delete take
+  their place before acknowledging the press, so everything behind them
+  keeps waiting until they are ready. Once a reset has run, its control calls
+  `finish_reset` while it still holds the conversation lock (and
+  `pending_history_reset` again on exit, for a reset cancelled before it ran).
+  `ResetBarrier.release` lets go, in one synchronous step and in ticket order,
+  every ready waiter that nothing is ahead of; each then goes on only after
+  the one just before it (its `passed` event), so they pass in arrival order,
+  and before whatever queued for the lock behind the reset (an album flush,
+  say), as if sent just after it. Every handler calls the barrier once per
+  update, after `bind_update` (for a reaction, after finding and loading its
+  message's topic under the chat's admission, see above) and before
+  registering anything: `run_agent` for a
+  turn of its own (not an album flush or an edit restart, which pass their
+  `turn`), `handle_photo` before the album lookup, `handle_edited_message` and
+  `handle_message_edit`, `handle_message_reaction`, `scoped_control` for every
+  control but a reset (chat events and bot membership included),
+  `record_content_command`, `handle_poll_answer`, `handle_poll_result`, a
+  button press before its fence write and acknowledgement, and a Delete
+  before its fence write and deletions.
+  Handlers that only queue on the lock (`queues_on_lock`: commands, controls,
+  events, reactions, Delete) wait there only behind updates already waiting,
+  and for a reset before them in their place in line (its place is earlier).
+  A reset never waits at the barrier: it waits in its place.
+- A place in line holds from the barrier to the lock. Past the barrier every
+  update holds a turn among the topic's `turns`, registered without awaiting:
+  a message's own turn, or `debounce.register_place` for the rest (a
+  `Turn` with `command` set and no message: nothing takes it over, restarts
+  it or finds it by message). A content-producing command's and a button
+  press's place is its answer's turn (`answers`), live until it sends
+  something, so a `/clear` arriving first cancels it (rule 1): `run_agent`
+  runs it as any turn's graph; `record_content_command` runs the command in a
+  task of its own (`turn.task`), its message's `reply_*` calls claiming the
+  turn first (`debounce.gated_update`, the typing indicator excepted). Every
+  other place (a control, a chat event, a poll update, a reaction, a Delete
+  event, an edit) is committed from the start, never cancelled. Every turn
+  and place waits for each earlier one to be stored (`wait_for_earlier`,
+  combining disabled or not) before it queues on the lock. A place is stored
+  once it holds the lock and its work there is done (`history.in_place`: a
+  settings control's change applied, so a takeover put off for it is tried
+  under the new settings), an edit's once it holds the
+  lock (`chat_events._apply_bound_edit`), a reset's once it holds the lock,
+  an answer's once its input is saved.
+  So nothing overtakes what was sent before it, whatever it awaits first (a
+  reaction its message's acceptance, a button press its acknowledgement, a
+  Delete its deletions, an edit an earlier snapshot's watermark), and a
+  control never applies to an answer to an earlier message. Its pending
+  route, if any, is registered on passing the barrier, so a reset that runs
+  while it waits finds it; an edit is in `waiting_edits` while it waits
+  outside the lock, for the same reason.
+  Edits keep their existing paths, each in the edit's place
+  (`handle_edited_message` holds it from the barrier and leaves it in
+  `finally`). An edit of a message whose turn has not stored it is handed
+  to that turn (`_queue_unstored_edit`), stored with it in its place, and
+  leaves its own. One after a reset that may still leave its input live
+  (`_edit_after_resets`) waits for that input's turn, then applies or is
+  handed over as before. An edit restart is registered in the edit's place
+  (`debounce.restart_of`, through `register(place=)`: its sequence, right
+  after it; it copies what the restarted turn saved, decided and answers for,
+  its album included), so it answers in the
+  edit's place however long the edit waited before restarting; the edit's
+  correction waits in that place. An edit of a restart that has not run yet
+  (announced in its `edit_updates`) waits only for what is ahead of that
+  restart, the restart's own edit and the edits announced to it before
+  (`chat_events._behind`), never the restart or what comes after it, which
+  wait for the restart. An edit waits on an unchanged snapshot's watermark
+  only if that snapshot was sent before it (the watermark records its
+  place): a later snapshot waits for the edit's place, so the edit goes on
+  in arrival order. In the rare case where an earlier snapshot is withdrawn
+  (its handler cancelled), an edit older than a later snapshot is applied
+  in its place, and that snapshot then restores the newer text.
+- What a reset forgets. Everything that adds to the conversation, recorded in
+  its place before the reset runs, and dropped with the history. A reaction is
+  dropped if a clear ran since its message was stored
+  (`PendingMessage.accepted_epoch`) or, for one stored already, since it
+  arrived. A poll update, once its poll's registry entry is gone; a button
+  press's follow-up, by its generation; a Delete event, by its generation (a
+  clear also drops the topic's pending receipts). A chat event applies its
+  effect (`topic_metadata`, chat labels through `accept_update`) before its
+  entry is appended, so the effect stays whether the entry is later cleared or
+  never admitted. A settings or report control's own route has `command` set,
+  which no arrival snapshot (`_clear_inputs`) includes; it runs in its place,
+  before a later reset. `/temperature` and the model picker change bot-wide
+  settings without taking a topic's lock, and are not ordered within a topic.
+- Rule 1 has one choke point. Every write to a topic's transcript goes through
+  its `HistoryList` (`append`, `extend`, `insert`, `+=`), which drops an entry
+  if the update it was produced for (`arrival.ARRIVAL` of the writing task)
+  arrived before the topic's last clearing reset (`HistoryList.cleared`).
+  Replacing an entry already admitted (an edit's correction, compaction)
+  adds nothing and is not checked. A chat-wide event shows in a topic only if
+  it was sent after the topic's last clear (`_shows_shared_event`): in the run
+  that cleared the topic, by arrival numbers alone (`chat_arrival` against
+  `HistoryList.cleared`, both of this run); otherwise by what is persisted.
+  When an event is recorded, every topic whose clear in this run has a higher
+  number (`topic_clears`) is added to its `hidden_in_topics`; when a topic
+  clears (`_clear_shared_events`), it moves its `shared_events_after` cutoff
+  past every event recorded so far, takes itself out of both lists, and adds
+  itself to `shown_in_topics` of each event of this run with a higher number
+  (sent after it while it was queued). So the persisted rule (`hidden_in`,
+  else `shown_in`, else recorded after the cutoff) gives the same answer
+  after a restart; the cutoff alone decides only for an event recorded
+  without an arrival number. The chat body carrying these marks is saved
+  with the write that recorded the event or ran the clear. The per-route
+  retirement (snapshot, `discarded`, superseded turns) still cancels what it
+  can; the choke point is the guarantee. A write with no number (a test
+  helper, store recovery while loading) is not checked; after a restart the
+  numbers start again and nothing is dropped by them until a reset clears.
+- No deadlock, no lost wake-up. Every wait points to something with a lower
+  arrival number, to the lock, or to the waiter's own Telegram call, and
+  nothing that holds the lock waits for anything else:
+  - a waiter at the barrier holds nothing (no lock, route, turn, album slot or
+    waiting edit) and waits for a reset or a waiter with a lower ticket, or for
+    its own Telegram call (a not-ready waiter);
+  - a reset waits in its place for the waiters and turns with a lower number,
+    then for the lock; it holds nothing while it does (its place is a turn
+    nothing earlier waits for), and lets its waiters go before releasing the
+    lock. None of what it waits for waits for it: each waits only for lower
+    numbers (or, for a turn it skips, may run after it). A turn it skips at
+    first and must wait for later (an album whose flush started) waits only
+    for lower numbers and the lock;
+  - a turn or place waits for the turns and places with a lower sequence
+    (`wait_for_earlier`), a reset's included, then the lock; an edit's place
+    for an unchanged snapshot sent before it; an edit announced to a restart
+    that has not run for what is ahead of that restart, which the restart
+    waits for (`agent._changing_turn`) and which never waits for it;
+  - a restart takes an existing place's sequence, and a waiter that passes
+    the barrier registers with its own earlier number, so a turn with a lower
+    sequence can appear later; it too waits only for lower numbers.
+
+  So waits form no cycle. Every event that can unblock one is set on every
+  exit path: `release` runs when a reset finishes (or is cancelled), when a
+  waiter becomes ready, and when a waiter leaves (passed, forgotten,
+  cancelled or abandoned, `abandon_place`); a waiter's `passed` is set when
+  it leaves; a turn's or place's `stored_event` when it is stored or leaves
+  (`debounce.leave`, in every handler's `finally`, a reset's place included); a
+  watermark when its edit commits or exits (`_apply_bound_edit`'s `finally`).
+  A takeover put off for a settings control (`take_over_put_off`) is tried
+  again only while no settings control before it is pending, so a check that
+  puts it off again ends the loop; a control retrying the takeovers put off
+  for it (`retry_put_off`) has left its place and the lock first. An edit handler that tries a waiting turn's takeover
+  again (`take_over_again`) holds nothing: it has left its place (the turn
+  carries its edit) before it awaits. A control's place stored only after its
+  work is done delays nothing it could deadlock with: nothing in a control's
+  work waits for a turn.
+  Nothing that arrived before a reset is still pending when it clears, except
+  what its snapshot names and what it forgot at arrival (`forgotten`):
+  `clear_history` retires those, and every edit restart for an edit with a
+  lower ticket (`Turn.ticket`). A photo whose album, still collecting, a reset
+  retired entirely starts an album of its own, in its place (`handle_photo`):
+  the old one leaves the `turns` and the group at once and saves nothing.
+  `clear_history` also releases a collecting album whose every taker it
+  retired (a `/clear` already did so at arrival).
+  The arrival-boundary machinery stays as a safety net. With every
+  registering handler behind the barrier, these paths are unreachable in
+  normal operation: an edit of an input under a queued reset
+  (`pending_resets_for`, `_edit_after_resets`, `on_reset_finished`,
+  `collect_if_unstored`); an edit restart registered after a reset's
+  `arrival` while that reset is queued (the half of the `arrival` rule that
+  keeps what came after the reset); a late album photo behind a queued
+  `/clear` (`queued_clear_after`); a takeover, or an album candidate, holding
+  input from both sides of a reset that is still queued; an album straddling a reset (its photos after the
+  reset start their own album, so its partial retirement and the release of
+  a collecting album from what took it over matter only without the barrier);
+  and retiring a registration that came after a reset's arrival while it was
+  queued. Without the barrier, strict order is not complete: an album
+  straddling a `/clear` stays one turn, in its first photo's place, which the
+  `/clear` does not wait for; it answers only its photos after the line, but
+  if a place before the `/clear` delays it, that answer can come before the
+  `/clear` runs.
 - Recheck after waiting: code that read state before the lock compares
-  `clear_epoch` afterwards (reactions, `accepted_epoch`, `Turn.clear_epoch`) or
-  rechecks `is_processed`. An ingesting turn that took over others decides that
-  takeover outside the lock and records why it engaged: its messages addressed to
-  the bot (`addressed_ids`, recorded at a takeover judged "addressed" and
-  replaced for the turn's own messages by what it stores: only the stored
-  caption-bearing item counts, and nothing for a turn whose caller ruled out
-  answering, such as a context-only straggler), the engagement
-  decision judged a message relevant (`decided_on`, with `decided_epoch`: the
-  `clear_epoch` of the history that decision actually read, collected by
-  `SectorContext.history_reads`; it counts only if both survive the `/clear`, and
-  a decision that read history on both sides of a `/clear` is stale), the same
-  sender's engaged turn (resting on that turn), or its caller required an answer
-  (`owns_engagement`). Engagement also stands if any message the `/clear` kept and
-  that is addressed to the bot is in the surviving lineage (past retired turns
-  too): the turn that took it over owes it an answer. A takeover kept at
-  settlement is checked again after the turn stores its messages if a `/clear`
-  touched it (`touched_by_clear`): if what it stored no longer keeps it (an edit
-  withdrew the mention), it decides for itself. Only then is its engagement
-  marked owned. An album's edit restart carries `filed_update`, its
-  caption-bearing item in its latest version; an applied edit of that item
-  replaces it. `clear_history` records the
+  `clear_epoch` afterwards (reactions, `accepted_epoch`), rechecks
+  `is_processed`, or asks whether a reset retired its input (an edit restart). A takeover (rules 1 to 7 under
+  [Debouncing](#debouncing)) happens outside the lock, only for an instant
+  reason (`debounce._combines`: the message addresses the bot, by
+  `addressed_to_bot` with the autoreply mode in force, and takes over every
+  live turn before it; or live turns before it have its sender, decided or
+  not, and it takes over those only). A live turn here (`live_turns`) is
+  never a command's answer, nor a context-only turn (`engaged` False, a late
+  item of an answered album): that is owed no answer and stores its message
+  as context anyway, so no takeover gathers it and it never counts against
+  the restart cap. One that turns context only under the lock (its album
+  answered while it waited, `album_answered_meanwhile`) leaves the `replaced`
+  of whatever took it over meanwhile, its mention cleared (`answered_as_context`:
+  `Turn.addressed_ids`, the restarts recomputed up the path, its taker's
+  `engaged` reset when that held nothing else), so its taker inherits no
+  answer from it and decides on its own. A message that left without saving
+  (`_never_saved`: its ingestion failed, or it was a duplicate) counts for
+  nothing in the restart cap, like a retired one (`_counts_for_nothing`, in
+  `restarts_through` and `chain_restarts`), so taking it over charges no
+  restart. If it was the root of a takeover, its failure is raised where it
+  happens (`_run_turn`, around `ingest_message`; not when a `/clear` or a
+  newer message superseded it meanwhile, which then answers instead, or
+  nothing); the turns it took over stored their messages before it could
+  save its own, and their cancelled answers are not given again (the
+  documented limit under [Debouncing](#debouncing)). The takeover is settled once, under the lock, after the new turn
+  has saved its own input: `settle_takeover`, called in `_run_turn` right
+  after `ingest_message`; an edit restart whose answer was passed along to it
+  is settled the same way, under the lock, before it runs. `take_over`
+  awaits only the bot's username, then reads everything else (the targets,
+  the staleness cutoff, a pending settings control, the restart cap, the
+  reason) without awaiting, so nothing it reads changes under it, and two
+  calls for one turn never take the same target twice: the second finds it
+  no longer live. If the turn's message was edited while it awaited (its
+  `edit_counts` moved), it gives way: the check the edit started reads the
+  edited text. It records whether the message, as edited now, addresses the
+  bot (`Turn.addresses`), also for a turn already taken over (`take_over_again`
+  and `take_over_put_off` try such a turn too). One that does, a mention an
+  edit added, takes over what is live before it for its batch
+  (`_take_over_for_batch`: into its own `replaced`, inside the tree whose
+  root answers the batch, found by `_ancestors`, while that root is live and
+  not stored; the restart cap counts the chain up to the root, and the
+  restarts are recomputed up the path). If it no longer does, what only a
+  withdrawn mention combined is undone (`_release_withdrawn`), at every
+  level: from the root of each takeover tree (a root a `/clear` superseded
+  releases nothing, nor does a turn with input before a reset,
+  `_before_a_reset`), each turn a turn took over that has not saved its
+  message yet (`not Turn.stored`: still waiting for the lock, or storing it;
+  its own handler is still there to decide) and that no turn on its path up
+  to the root still covers (`_covers`: it addresses the bot, or has the same
+  sender) leaves its taker's `replaced` and is no longer superseded
+  (`_release_under`); its handler decides for it, in its place. One already
+  saved stays in the batch (the documented limit); since a turn's answer
+  only starts after it saved its message, one whose answer the takeover
+  cancelled always does. What a released turn took over is then judged by
+  its own reason alone; the restart charge is recomputed up the path
+  (`Turn.restarts`, at least `Turn.base_restarts`, the charge the turn
+  registered with). A later live
+  turn of a released turn's sender is put off (`Turn.deferred`), and the edit
+  handler tries it again at once (`retry_released`), so it combines with the
+  released one. This is the documented limit under
+  [Debouncing](#debouncing), exactly. No model call happens outside the lock: the relevance
+  decision (`should_respond`) runs only in the turn's own engagement node,
+  under the lock, on the stored message as edited and the settings then in
+  force, and records the message it judged (`record_decision`: `decided_on`,
+  an album's caption-bearing item; every item it judged, `decided_ids`, with
+  every message of what the turn took over that no reset retired, since the
+  decision read the combined input; the `clear_epoch`, `decided_epoch`; and
+  how many edits those messages had, `decided_edits`, each counted on the
+  turn of the batch that saved it, `batch_edits`). The decision prompt
+  presents that batch as the input (`engagement.batch_entries`, from
+  `debounce.batch_members`: what the turn took over, each marked, budgeted
+  before the optional recent history and taken out of it; each member is its
+  stored entry while retained history keeps it, else rebuilt from the
+  message its turn saved, `Turn.filed_update`, which every applied edit of
+  that message updates on each turn holding it, `_apply_bound_edit`), and
+  `autoreply.should_respond` asks the model if any message of the batch has
+  something to judge (an album if any item has, `_decidable`; the decision's
+  latest message is built from every item, with the files and transcripts of
+  the album's entry, found by any of its items, `engagement.stored_records`
+  and `_holds`, since an edit that moves its caption-bearing item leaves the
+  entry keyed by the item it was stored under). The history cap and compaction
+  keep every entry a turn not done yet holds, its own and its batch's
+  (`debounce.pending_input_ids`; `SectorContext._enforce_history_cap`,
+  `compact`), so the decision and the answer read the batch as stored,
+  extracted text included. A turn waiting for the lock is tried again by the edit
+  handler as soon as an edit reaches it (`_queue_unstored_edit`, then
+  `take_over_again`, which runs `Turn.retake`: `run_agent`'s takeover, on the
+  message as edited now, with the handler's context), since an answer still
+  preparing holds the lock and the turn would look again only once it was
+  sent. A takeover never happens for a message already past the staleness
+  cutoff (`debounce.waited_too_long`); under the lock the cutoff is measured
+  from the batch's freshest message (`waited_too_long` with the epoch: its
+  survivors' `filed_update`s count). A sender is `sender_chat.id` when there
+  is one, else `from_user.id` (`_sender_id`). A settings control's place is marked
+  (`Turn.changes_settings`, set by `history.settings_control`: `/autoreply`,
+  `/system`; not for a redelivery, which applies nothing, `is_processed`
+  checked as it registers, nor for a second delivery of one still holding a
+  place, `holds_place` by update ID); `take_over` takes nothing over while
+  one that is not stored yet was sent before the message
+  (`pending_settings_before`), and puts it off (`Turn.deferred`) instead.
+  The control tries the takeovers put off for it again as soon as it applied
+  (`retry_put_off`, after `in_place`), and `run_agent` does after
+  `wait_for_earlier` (`take_over_put_off`), once no such control is pending
+  and something before the message is still live. An edit while the control
+  is pending puts it off again; the later check reads the message as edited.
+  An answer that was asked for, owed to a mention, or passed along records no decision.
+  When a tool commits its turn follows its `AgentTool.effects`
+  (`tools.EXTERNAL`, the default, `TELEGRAM` or `NONE`). For an `EXTERNAL`
+  tool (every MCP tool, and any tool not marked otherwise) the tool node
+  records the call's write-ahead record (`active_tool_call_id`,
+  `started_tool_call_ids`) and commits the turn as the tool starts
+  (`debounce.commit_before_external_effect`): one save holds the record and
+  any album window its answer marks answered, then the last check, the commit
+  and the tool's start run with nothing awaited between; a turn superseded
+  during that save stops there, its record is dropped with its others and
+  its marks taken back. Every Telegram write later in the turn (the answer
+  after the tool's result, or the failure notice when the tool outlasts the
+  agent deadline) finds the album already saved. For a `TELEGRAM` tool (images,
+  pages, polls, files, voice, stickers, reactions, closing a poll) or a
+  `NONE` one (`describe_sticker`, `search_svg_fonts`, `offer_actions`) the
+  record is saved (`persist`) and the tool node only refuses to start for a
+  superseded turn (`stop_if_superseded`), and a `TELEGRAM` tool commits it
+  itself right before its first write, after its local checks
+  (`commit_durably`, where it marks `side_effect_started`; a poll is
+  validated first, `_checked_poll`, so one refused commits nothing). An
+  error or notice reply commits the turn before it is sent: a command's
+  error reply in the tool node (`commit_durably`), the failed-turn reply in
+  `_run_turn` (`try_commit_durably`), a notice (`LazyReply.notify`). A turn
+  superseded while it stored its message, whose storing then fails, ends
+  quietly (`_run_turn` around `ingest_message`): no error reply reaches
+  `error_handler` for a message a `/clear` or a newer one cancelled. The tool requests and results a turn recorded
+  while uncommitted (`unsent` in `_run_turn`) are removed if it is
+  superseded (`_discard_pending`). `edit_counts` counts every changed edit by message ID
+  until the turn answers: one queued before storage, or one applied to a saved
+  message (`saved_turns_for_message` finds each registered turn, or turn in a
+  registered turn's lineage, that saved it). Ingestion records the epoch it
+  saved in (`saved_epoch`), the update it answers (`filed_update`) and, unless
+  the caller ruled out answering (a context-only straggler), `addressed_ids`:
+  the saved messages, as edited, that mention or reply to the bot, every album
+  item included (`_addressed_ids`); an edit applied after storage updates them
+  on each turn that saved the message. Settlement answers without a decision
+  only if the turn or a turn in its surviving lineage is owed an answer
+  (`_owed`): that turn saved its input and is not retired, and either its caller
+  asked for an answer (`owns_engagement`, set only by `force`; an edit restart
+  copies it), or a saved message of it that no reset retired is addressed to
+  the bot, or its own decision under the lock judged it on this epoch's
+  history and none of its `decided_ids` was retired or edited since. A
+  settings control sent after such a decision cannot apply before the
+  settlement that relies on it: a takeover never crosses a pending one, and a
+  control queued after the taker comes after it. Otherwise the turn
+  decides for itself (rules 2, 4, 5 and 7). Without a reset or an edit,
+  whatever made a takeover combine is still owed (rule 3). A same-sender
+  takeover has no reason of its own: it stands on what it took over, and if
+  nothing there is owed (a burst of plain messages, none decided yet), it
+  decides for itself on the combined input. Settling
+  marks nothing as owned: a turn that later takes this one over judges the same
+  reasons again, as they stand then.
+- An edit restarts the batch it belongs to. `turn_for_message` finds the live
+  turn whose own messages, or surviving lineage, hold the edited message.
+  Else, for an item of an album (rule 6: one message), the live turn whose
+  batch holds an item of that album, whatever item it holds (a late item of
+  an album decided against, answering as a message of its own, holds only
+  its own message): the album is the edited message's group
+  (`chat_events._album_in_conversation`), and only while history holds the
+  edited message's own saved entry (`_in_history`: an edit event that refers
+  to it, recorded when it was edited after a `/clear` forgot it, does not
+  count) and no reset queued after it will retire it. History keeps only what
+  came after the last reset that cleared, so the group then names the album
+  sent after that line, never one before it with the same group, whose edit
+  restarts nothing. An item that left without saving its message counts for
+  nothing (`_never_saved`): it connects no edit to whatever took it over. A
+  turn reached so that is still storing its own message (a late item
+  downloading) is not restarted at once, which would cancel the download and
+  lose the error a failed one reports: the edit waits, in its place, until
+  that turn stored or left (`_turn_for_edit`), then looks again, so a stored
+  item's answer restarts and a failed one's error is reported. Only a turn
+  ahead of the edit is reached so (`turn_for_message(before=)`, the edit's
+  place): one registered after it (another member's question, a same-sender
+  follow-up or one more late item that took the downloading item over while
+  the edit waited) waits behind the edit's place, so waiting on it would be a
+  deadlock; it reads the edit, applied in its place, when it answers. The
+  watermark wait that follows never reaches such a turn: watermarks are only
+  put on stored turns, and nothing after the edit's place stores before it. The
+  replacement covers that turn's messages, copies its sender and what it saved
+  and decided (`saved_epoch`, `addressed_ids`, the decision fields,
+  `edit_counts`) and answers its `filed_update`, as edited (`agent.with_edit`: an edit of that
+  message, or of one item of an album, replaces it; an edit of another message
+  of the batch only corrects history). If the restarted turn had not saved yet,
+  the replacement reads `filed_update` from it once it has, and takes what it
+  saved and decided as it stands then (`adopt_saved`), so that a decision the
+  replacement makes afterwards counts for a takeover of it.
+- Retirement and lineage. `clear_history` records the
   message IDs it retires on each turn (`retired_ids`) and retires every finished
   turn a retired turn took over (`retire_lineage`); a turn is retired only when
-  all its IDs are. Under the lock, `settle_takeover` always rechecks the reason:
-  nothing from a retired turn counts, and a history-based decision stands only
-  if no `/clear` ran since. If nothing stands, the turn decides for itself. The
-  reply target is rebuilt there from the latest surviving turn whose own message
-  replied to media. The survivor walk continues past turns retired with their
-  input (an album may keep collecting after the `/clear`) but stops at an edit
-  restart retired by epoch. Answered media cover the whole surviving lineage; an
+  all its IDs are. An edit restart holds no pending input of its own: one
+  registered before the reset's `arrival`, or for an edit that reached the
+  barrier before the reset (`Turn.ticket`), has all its IDs retired; one
+  registered after (reachable only without the barrier) keeps whatever of its
+  batch came after the reset, and answers it. The restart cap counts a chain through what no reset has retired
+  (`chain_restarts`, `restarts_through`): a turn's recorded `restarts` stand
+  until a reset retires part of its lineage. The reply target is rebuilt under
+  the lock, before ingestion (`inherit_reply_target`), from the latest
+  surviving turn whose own message replied to media. The survivor walk
+  continues past turns retired with their input (an album may keep collecting
+  after the `/clear`) but stops at a retired edit restart. Answered media cover the whole surviving lineage; an
   edit restart's lineage is the turn it restarted. An album turn narrows
   `message_ids` to the members it ingests, so a member the reset retired cannot
   reach its answer or an edit restart of it.
+- An album straggler is judged by the epoch its album saved in. `flushed_albums`
+  remembers a flushed album for the straggler window, and `flushed_album_turns`
+  its turn, whose `saved_epoch` is the `clear_epoch` it saved its photos in;
+  if that turn saved nothing (its ingestion failed) but a late item of it
+  saved, the album is in history through that item, in the epoch it saved in
+  (`Turn.late_saved_epoch`, set as it saves; `images.album_epoch` reads
+  either). An album nothing of which saved is forgotten
+  (`_forget_unsaved_album`), but only once its own turn and every late item
+  admitted to it are done (its flush's `finally`, and each late item's):
+  while one of them may still save it, it keeps its group, so a late item
+  that saves gets the album's straggler window and marks it answered, and
+  later items are context, after a restart too. A
+  late photo of an album saved in an earlier epoch, of one a reset retired
+  whole while it was being stored, or of one registered before a queued
+  `/clear` arrived (`queued_clear_after`), starts an album of its own, which
+  later photos of the group join. A late item of an album no answer covering
+  it has started for is not context. In memory that is `Turn.answered`, set
+  as a turn commits on it and on every turn it took over that saved its
+  message (`try_commit`: one whose ingestion failed, `saved_epoch` None, is
+  in no answer and marks nothing); an
+  album's turn, an edit restart of it, and a late item run as a message of
+  its own carry the album's group (`Turn.album_group`), and a late item, or
+  that edit restart, its album's own turn
+  (`Turn.album_turn`; none after a restart, when a late item keeps the
+  window it was admitted with instead, `Turn.album_window`), so any one's
+  answer marks that album answered (`_album_windows`, likewise only through
+  an item that saved its message: by identity, the
+  album's own turn, never the group alone, and its persisted window only
+  while that album still holds the group in `flushed_album_turns`; a kept
+  window as kept, whatever a prune did since). A turn a `/clear` retired marks
+  nothing (`_retired`): Telegram keeps a group's ID across a `/clear`, and
+  the album sent after it is another one. Every commit saves first
+  (`_commit_saved_first`: through `commit_durably` and `try_commit_durably`
+  before every Telegram write, replies, notices, error replies, tool
+  deliveries, reactions, a gated command reply, the failed-turn reply; and
+  through `commit_before_external_effect` before an external tool starts):
+  the windows its answer covers are marked answered and saved while the turn
+  can still be cancelled (a window pruned since needs no save), then the turn
+  is checked again and committed with nothing awaited before its effect.
+  Until it commits, a mark it made counts as unanswered
+  (`Turn.saving_windows`, `window_answer_started`): every check, on arrival
+  and under the lock, counts an album as answered only once an answer
+  covering it has committed, so a late item arriving during that save is
+  judged as usual (its mention may take the unsent answer over). A turn
+  stopped during or after that save sent nothing: its marks are taken back
+  and that is saved too (`_take_back`). Cancelled (the bot stopping), the
+  save still runs, shielded, and the cancellation goes on; a save that fails
+  is logged, and the turn ends anyway. The store is still open then: PTB's
+  `Application.stop` waits for every handler task before `post_shutdown`
+  (`stop_storage`) disposes of the engine. A stop between the save and the
+  first message is the documented stop-time limit under
+  [Debouncing](#debouncing).
+  The persisted straggler window (`album_expiries[group]`, written as the
+  album or a late item of it is stored, `remember_ingested_album`) is
+  `{"until": ..., "answered": ...}`, updated in place so a late item's kept
+  window stays the saved one; an older entry, a bare number, counts as
+  answered, as it always did (`window_end`, `window_answered`). While the
+  album's turn has not read its items (`Turn.album_members`, the list its
+  flush passed it, cleared by `_run_turn` as it reads them under the lock,
+  and by the flush's `finally`) a late item joins them
+  (`_join_flushed_album`: inserted in item order, its ID added to the
+  turn's, the album's takeover tried again with its caption, its pending
+  route held until the album stored); after that (stored, deciding, or
+  decided against and done; or, after a restart, a window not answered), it
+  runs as a message of its own, registered with the album's group (`engage`
+  left to the decision), which a mention makes take the album's unsent
+  answer over, or be answered on its own: its answer is the album's, and a
+  later item is context. Judged on arrival, it checks again under the lock,
+  once stored (`Turn.late_album_item`, `debounce.album_answered_meanwhile`,
+  in `_run_turn`): if the album was answered meanwhile (by another late
+  item, or an answer that took the album over), and its batch holds nothing
+  but the album's own items, it is context only, and leaves the batch of
+  whatever took it over meanwhile (`answered_as_context`, in the takeover
+  bullet above). An edit restart of a late item carries this check
+  (`late_album_item`, `album_group`, `album_turn` and `album_window` copied
+  to the replacement by `restart_of`), and so does an edit restart of an
+  album's own answer (its `album_turn` is the turn it restarted, which
+  `flushed_album_turns` and earlier late items hold). An answer ahead of such
+  a restart never pre-empts its edit: under the lock, once stored, a turn
+  answering for itself (not taken over) whose batch holds an item of an album
+  (`_album_of`: the album's own turn by identity, or after a restart the
+  window kept) checks for a later, still live edit restart holding the same
+  album anywhere in its batch (`album_restart_after`: the restart of a text
+  message that took the album over holds it too, in what that text took
+  over). If there is one, and the restart's allowance permits taking it over
+  (`_folded_restarts`, counted as any takeover is, at most
+  `SECTOR_AI_DEBOUNCE_MAX_RESTARTS`), it yields to it
+  (`fold_into_album_restart`: superseded, it joins the restart's `replaced`
+  after the turn it restarted, the restart charge recomputed) and sends
+  nothing; the restart, holding more than the turn it restarted, answers on
+  that takeover while anything in its batch is owed (`_run_turn`, before
+  `settle_takeover`), from history with the edit applied in its place: one
+  answer for the album and the late item, as edited (rule 5). Beyond the
+  cap the turn does not yield: it answers in its own place, from history
+  before the edit, as any edit beyond the cap leaves the answer it would
+  restart, and the restart's charge is unchanged. A restart whose batch
+  holds nothing but the album's items then finds the album answered
+  (`album_answered_meanwhile`) and is context; one whose batch also holds
+  other messages (the restart of a text that took the album over) is not
+  silenced by that check: it is settled, or decided on its own, as any batch
+  is (rule 3), and its answer may cover the album, as edited. So no answer
+  ever moves past what was sent after it (a `/help`, say) through a chain
+  longer than the cap. An album still collecting has its
+  own takeover (`Turn.retake`, `_collecting_retake`, from its registration
+  until its flush's `run_agent` sets its own): on the album as one message so
+  far, as edited, without items a queued `/clear` will retire, through
+  `debounce.take_over`, so the staleness cutoff, the restart cap, a pending
+  settings control (put off, it is tried again once that applied) and the
+  reset rules apply. It is tried as each item arrives
+  (`_take_over_while_collecting`, through `take_over_again`): a mention or
+  reply in any caption takes over what is unanswered before it, and its
+  sender's own earlier unanswered messages combine with it. An edit that
+  reaches it while it collects tries it too (`take_over_again`): a mention
+  added takes over at once, one withdrawn releases what only it combined,
+  still unsaved (`_release_withdrawn`); and once its sender's next message
+  took it over, a mention a later item brings still takes what is unanswered
+  before it over for that batch (`_take_over_for_batch`). An album that took
+  something over so keeps `engaged` at its flush (`run_agent`).
+  Otherwise (answered in memory, or a window answered, or a flushed album
+  whose turn is not known) it runs as context only, with `context_only_if`:
+  under the lock, after any reset queued before it has run or not, it is
+  context only if its album saved in the current epoch (`album_epoch`: its
+  own turn, or a late item of it; or, known only by
+  its window, the window it was admitted with still says a committed answer
+  covered the album and the clear_epoch has not moved since its admission),
+  and otherwise decides as new conversation. A flush that
+  saved nothing (cancelled, failed, or emptied by a `/clear`) forgets its
+  album in its `finally` once no late item admitted to it may still save it
+  (`_forget_unsaved_album`), unless a newer album of the group has claimed its entries by
+  then, and `clear_history` drops the persisted windows
+  (`album_expiries`).
 
 Edit receipts. `_edit_version` records `at` (`edit_date` as a seconds-resolution
 UTC string), `sequence` (`update_id`) and `digest` (SHA-256 of text or caption and
@@ -1137,8 +2088,9 @@ one. `_edit_status` returns `ignored` for a processed update, an update older by
 textless edit of something never stored; `advance` for the same `at` and digest
 with a higher sequence (accept the key and move the receipt, leave history and
 turns alone); otherwise `changed`. An `advance` still committing for a stored live
-turn is a watermark in `pending_watermarks`, and a `changed` edit ordered at or
-before it waits for it before deciding whether to cancel the answer. Receipts never
+turn is a watermark in `pending_watermarks` (with the snapshot's place in line),
+and a `changed` edit sent after it and ordered at or before it waits for it,
+holding its own place, before deciding whether to cancel the answer. Receipts never
 hold the edited text. `at` is compared first, so `update_id` only orders snapshots
 from the same second, and Telegram picking a random `update_id` after a week
 without updates cannot reorder edits. Receipts and processed keys keep 512 per
@@ -1181,26 +2133,272 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_edit_without_its_own_edit_date_sets_no_labels`,
   `test_a_single_chat_label_marker_from_before_orders_every_field` and
   `test_click_waiting_behind_an_answer_runs_once_when_redelivered_after_a_restart`.
-- Takeovers, edit restarts and album edits: `tests/test_restart_ordering.py`,
-  in particular `test_takeover_keeps_engagement_owed_to_input_after_the_clear`,
-  `test_takeover_after_a_clear_queued_before_all_of_it_loses_nothing`,
-  `test_takeover_decided_on_cleared_history_decides_again`,
-  `test_follow_up_keeps_engagement_decided_on_the_cleared_history`,
+- The combining rules under [Debouncing](#debouncing), in
+  `tests/test_restart_ordering.py`:
+  - Rule 1 (`/clear` is a line; it cancels unsent answers before it):
+    `test_clear_cancels_unsent_answers_to_messages_before_it`,
+    `test_clear_cancels_an_unsent_answer_with_combining_disabled`,
+    `test_nothing_from_a_retired_album_item_reaches_a_decision_or_an_answer`,
+    `test_takeover_inherits_nothing_across_a_queued_clear`,
+    `test_late_photo_of_an_album_answered_before_a_clear_is_new_conversation`,
+    `test_late_photos_of_a_forgotten_album_are_one_post_clear_album`,
+    `test_late_photo_stays_context_unless_a_clear_ran_since_its_album`,
+    `test_album_emptied_by_a_clear_lets_a_later_photo_start_its_own_turn`,
+    `test_an_old_album_flush_leaves_a_newer_album_of_its_group_alone`.
+  - Rule 2 (no combining across it, not even restarts):
+    `test_a_same_person_message_never_combines_across_a_reset_line`,
+    `test_restart_allowance_is_not_passed_on_across_a_reset_line`,
+    `test_album_straddling_clear_keeps_only_engagement_its_kept_member_earned`,
+    `test_collecting_album_taken_over_before_a_clear_answers_its_kept_mention_itself`,
+    `test_takeover_through_a_retired_turn_reaches_nothing_from_before_the_clear`,
+    `test_album_member_retired_by_clear_cannot_restart_the_survivors_answer`,
+    and, across a `/characterize` (which cancels nothing at its arrival),
+    `test_takeover_keeps_engagement_owed_to_input_after_a_reset_line`,
+    `test_mention_withdrawn_before_storage_cannot_outlive_a_reset`,
+    `test_cancelled_album_owes_nothing_after_a_reset`,
+    `test_edit_restart_answers_the_input_a_reset_kept`.
+  - Rule 3 (nothing changes without one):
+    `test_takeover_after_a_clear_queued_before_all_of_it_loses_nothing`,
+    `test_takeover_whose_mention_is_withdrawn_before_storage_decides_with_or_without_a_clear`,
+    `test_late_photo_of_an_answered_album_stays_context_without_a_clear`, and the
+    failing `/characterize` case of
+    `test_restart_allowance_is_not_passed_on_across_a_reset_line`. Its
+    exception, combining only on clear signals (no model outside the lock):
+    `test_another_senders_message_combines_only_by_addressing_the_bot`,
+    `test_a_same_person_burst_while_the_bot_is_busy_gets_one_combined_decision`,
+    `test_a_combined_batch_is_decided_as_one_message`,
+    `test_a_question_and_a_captionless_document_are_decided_together`,
+    `test_posts_on_behalf_of_different_channels_are_different_senders`,
+    `test_an_edit_withdrawing_a_mention_undoes_its_takeover_of_another_persons_message`,
+    `test_undoing_a_takeover_takes_back_its_restart_charge`, through a chain
+    of takeovers and at every level,
+    `test_a_withdrawn_mention_releases_what_it_combined_whatever_took_it_over`,
+    a released message combining with its sender's later one,
+    `test_a_released_message_combines_with_its_senders_later_message`, the
+    documented limit of withdrawing a mention, both sides of it,
+    `test_a_withdrawn_mention_leaves_the_combining_standing_once_it_cannot_be_undone`,
+    `test_a_withdrawn_mention_leaves_a_message_already_saved_combined` and
+    `test_a_withdrawn_mention_releases_only_the_messages_not_saved_yet`,
+    a mention added to a message already taken over,
+    `test_an_edit_adding_a_mention_to_a_message_already_taken_over_combines_what_is_before_it`,
+    a batch decided and answered whole whatever retained history keeps,
+    `test_a_combined_batch_is_decided_whole_whatever_history_keeps`,
+    `test_a_combined_batch_is_answered_whole_whatever_history_keeps` and, as
+    edited, `test_a_restarted_decision_reads_the_batch_as_edited_whatever_history_keeps`,
+    `test_a_message_edited_to_address_the_bot_while_it_waits_takes_the_earlier_question_over`,
+    and in `tests/test_debounce.py` `test_an_irrelevant_message_does_not_restart`,
+    `test_a_burst_waiting_for_the_lock_collapses_into_one_answer`,
+    `test_messages_are_stored_in_arrival_order_without_a_takeover`.
+  - Rule 4 (decisions use the conversation the bot replies from, all made
+    under the lock):
+    `test_messages_sent_while_a_clear_is_queued_are_judged_on_the_cleared_history`,
+    `test_follow_up_keeps_engagement_decided_on_the_cleared_history`,
+    `test_messages_sent_after_a_settings_control_are_judged_under_it`,
+    `test_a_settings_control_before_both_messages_judges_each_under_it`.
+  - Rule 5 (edited form, everywhere; cancelled counts for nothing; passed
+    along is not a decision):
+    `test_edit_of_an_earlier_message_in_the_batch_restarts_the_answer`,
+    `test_edit_restart_keeps_the_sender_it_answers`,
+    `test_edit_restart_answers_without_deciding_only_while_something_is_owed`,
+    `test_an_edit_restart_keeps_the_decision_it_makes_after_its_batch_saved`,
+    `test_an_answer_passed_along_is_not_a_decision`,
+    `test_a_decision_stands_only_for_the_version_it_judged`,
+    `test_edit_of_a_saved_superseded_message_counts_in_its_edited_form`,
+    `test_album_edited_before_it_is_stored_is_judged_as_edited`,
+    `test_album_retried_after_a_cancelled_download_is_answered`; the
+    documented limit of a message that fails to save after it took unsent
+    answers over (they stay cancelled, its error the only reply, nothing left
+    waiting; a `/clear` during the failing download silencing the error, a
+    guard of the behaviour before),
+    `test_a_message_that_fails_to_save_leaves_what_it_took_over_cancelled`,
+    and taking a message that never saved over charging no restart,
+    `test_taking_over_a_message_that_never_saved_charges_no_restart`.
+  - Rule 6 (an album is one message with all its captions, never a command):
+    `test_album_is_addressed_by_any_of_its_captions`,
+    `test_a_caption_is_never_parsed_as_a_command`,
+    `test_album_decision_sees_every_caption`,
+    `test_album_mentioning_the_bot_on_a_later_caption_takes_over`,
+    `test_album_reply_to_the_bot_on_a_later_item_addresses_it_and_brings_the_target`,
+    `test_album_edit_restart_judges_the_album_by_all_its_captions`,
+    `test_editing_an_album_caption_keeps_the_album_reply`,
+    `test_a_video_carrying_an_albums_only_caption_is_part_of_it` (and, for
+    the handler routes, in `tests/test_main.py`
+    `test_every_kind_of_album_item_reaches_a_handler`),
+    `test_a_gif_sent_as_a_file_in_an_album_is_part_of_it`,
+    `test_an_edit_replacing_one_file_of_an_album_keeps_the_others`,
+    `test_an_edit_replacing_one_item_of_an_album_holding_a_gif_file_replaces_only_that_item`,
+    `test_a_captionless_album_is_decided_on_every_item`,
+    `test_an_edit_moving_an_albums_caption_keeps_its_files_in_the_decision`,
+    a late item of an album not answered yet,
+    `test_a_late_album_item_carrying_its_only_mention_is_answered` and
+    `test_a_late_album_item_mentioning_the_bot_is_context_only_once_the_album_answered`,
+    one answer per album, after a restart too,
+    `test_one_answer_covers_an_album_and_its_late_items`,
+    `test_an_albums_answer_is_saved_before_its_first_visible_write`,
+    `test_late_album_items_waiting_their_turn_get_one_answer_between_them`,
+    `test_an_answer_marks_answered_only_the_album_it_answers`, a mention
+    reaching an album still collecting,
+    `test_an_album_mentioning_the_bot_while_it_collects_takes_over_an_unsent_answer`,
+    `test_an_album_still_collecting_takes_over_an_unsent_answer`,
+    `test_a_withdrawn_mention_releases_an_unsaved_message_while_the_album_collects`,
+    `test_a_mention_reaching_a_collecting_album_already_taken_over_brings_in_what_is_before_it`,
+    a late item's edit restart, the late item ahead of it yielding so the
+    album's one answer reads the edit, after a restart too,
+    `test_an_edit_restart_of_a_late_album_item_keeps_one_answer_for_the_album`,
+    an album's answered state saved while its answer can still be cancelled,
+    `test_an_answer_saving_its_albums_answered_state_can_still_be_cancelled`,
+    an external tool's album answer saved before the tool starts (checked at
+    the tool's start in every case),
+    `test_an_albums_answer_by_an_external_tool_is_saved_before_the_tool_starts`,
+    an external tool's answer stopped during its one save of the call record
+    and the album window (a guard of a path no other test reaches; it passed
+    before it was added),
+    `test_an_external_tools_answer_stopped_during_its_one_save_never_starts_it`,
+    a stopped answer's mark taken back and saved,
+    `test_an_albums_answer_stopped_while_saving_it_saves_that_nothing_answered_it`,
+    `test_a_taken_back_album_answer_is_saved_whatever_happens_to_that_save`,
+    only a committed answer counting,
+    `test_a_late_mention_arriving_while_another_saves_the_albums_answer_is_judged_as_usual`,
+    a late item's kept window,
+    `test_late_album_items_keep_the_window_they_were_admitted_with`,
+    an edit restart of an album's own answer still that album's, its one
+    answer reading the edit (the late item ahead yields to it, whether the
+    album's own answer was owed or being judged),
+    `test_an_edit_restart_of_an_albums_answer_is_still_that_albums_one_answer`,
+    only an item that was saved marking its album,
+    `test_an_album_item_never_saved_leaves_its_album_unanswered`,
+    an album whose first item failed kept through a late item that saved (its
+    group and window; forgotten when nothing of it saved, a guard of the
+    behaviour before),
+    `test_an_album_answered_through_its_late_item_keeps_its_group`,
+    a context-only item never taken over nor costing a restart,
+    `test_a_context_only_album_item_is_never_taken_over_nor_costs_a_restart`,
+    and one turned context only under the lock passing no answer to what took
+    it over, `test_a_late_album_item_turned_context_only_passes_no_answer_on`,
+    a late item stored with its marker whatever its kind (the video cases;
+    the file, audio and GIF-file cases are guards of the same path),
+    `test_a_late_album_item_is_stored_with_its_marker_whatever_its_kind`,
+    a caption edit of a late file replacing nothing (the GIF-file case a
+    guard), `test_a_caption_edit_of_a_late_album_file_replaces_no_media`,
+    a late item yielding only within the restart cap, else answering in its
+    own place, `test_a_late_album_item_beyond_the_restart_cap_answers_in_its_own_place`,
+    an edit of any album item restarting the answer a late item of it holds,
+    after a restart too (an album before a `/clear` with the same group: a
+    guard), `test_an_edit_of_any_album_item_restarts_the_answer_a_late_item_of_it_holds`,
+    a late item yielding to the restart of a text that took its album over,
+    `test_an_edit_restart_of_a_text_that_took_an_album_over_takes_a_late_item_of_it`,
+    an edit event never making an album a `/clear` forgot look current,
+    `test_an_edit_event_never_makes_an_album_before_a_clear_current`,
+    an album edit waiting for a late item still downloading (its error
+    reported if it fails, its answer restarted if it stores),
+    `test_an_edit_of_an_album_item_waits_for_a_late_item_still_downloading`,
+    and never on a turn sent after it that took that item over (another
+    member's question, a same-sender follow-up, one more late item),
+    `test_an_album_edit_never_waits_on_a_turn_sent_after_it`,
+    a late item that never saved connecting no album edit to what took it
+    over, `test_an_album_item_that_never_saved_connects_no_edit_to_what_took_it_over`, and in
+    `tests/test_images.py` `test_editing_a_later_album_photo_matches_the_album`.
+  - Rule 7 (a post-clear message to the bot is answered, within the staleness
+    cutoff): `test_follow_up_answers_an_album_addressed_on_a_later_caption_after_a_clear`,
+    `test_album_owes_an_answer_to_a_kept_caption_mention_whatever_its_takeover_judged`,
+    `test_staleness_cutoff_applies_to_every_answer_not_asked_for`,
+    `test_an_edit_restart_waits_from_the_edit`,
+    `test_album_staleness_counts_from_its_newest_photo`.
+  Most of the rule tests above that send input while a reset is queued open
+  the reset barrier (the `without_reset_barrier` fixture, for the whole test
+  or for those cases) to reach the arrival-boundary safety net, which the
+  barrier makes unreachable in normal operation. The barrier tests below pin
+  what happens in normal operation.
+- The reset barrier, in the same file:
+  `test_messages_sent_while_a_reset_is_queued_wait_for_it` (arrival order,
+  with combining disabled too),
+  `test_edits_and_reactions_sent_while_a_reset_is_queued_wait_for_it`,
+  `test_input_between_two_queued_resets_is_forgotten_by_the_second`,
+  `test_a_reset_cancelled_while_queued_lets_waiting_input_through`,
+  `test_photos_sent_while_a_reset_is_queued_form_one_album_after_it`,
+  `test_photos_sent_while_a_clear_is_queued_form_their_own_album_after_the_old_one_saved_nothing`,
+  `test_a_photo_after_a_reset_starts_its_album_at_its_own_place`,
+  `test_a_question_and_its_clarification_sent_while_a_clear_is_queued_combine_after_it`,
+  `test_an_edit_sent_while_characterize_is_queued_cannot_restart_a_batch_before_it`,
+  `test_a_second_edit_sent_while_characterize_is_queued_brings_back_nothing_it_forgot`;
+  arrival order for what only queues on the lock (each with a case without a
+  reset where it applies):
+  `test_a_control_sent_after_a_waiting_message_applies_after_it`,
+  `test_a_chat_event_after_a_waiting_message_is_recorded_after_it`,
+  `test_a_control_never_overtakes_an_earlier_turn_still_to_be_stored`,
+  `test_an_edit_never_overtakes_an_earlier_turn_still_to_be_stored`,
+  `test_a_control_between_two_queued_clears_runs_between_them`; a place taken
+  before any wait of one's own:
+  `test_a_reaction_keeps_its_place_before_a_later_question`,
+  `test_a_follow_up_keeps_its_place_while_its_press_is_acknowledged`,
+  `test_a_delete_keeps_its_place_before_a_later_message`,
+  `test_an_edit_waiting_on_an_earlier_edit_keeps_its_place` (and, against a
+  wait cycle, `test_an_edit_never_waits_for_a_snapshot_sent_after_it`); what a reset
+  forgets, and what it does not:
+  `test_a_settings_control_before_a_later_clear_runs_before_it`,
+  `test_a_content_command_before_a_later_clear_is_forgotten`,
+  `test_a_content_command_before_a_clear_is_cancelled_until_it_sends`,
+  `test_a_poll_vote_before_a_later_clear_is_forgotten`,
+  `test_a_delete_event_is_forgotten_by_a_clear_sent_after_it`,
+  and in `tests/test_persistence.py`
+  `test_queued_clear_keeps_later_message_and_its_reaction` and both cases
+  (barrier and safety net) of
+  `test_collector_keeps_edits_when_reset_does_not_clear`.
+- Strict arrival order with resets, rule 1 at its choke point, what a
+  forgotten event still does, and settings controls between messages, in the
+  same file: a reset in its place in line,
+  `test_a_control_sent_before_a_clear_runs_before_it_while_waiting_for_an_earlier_turn`,
+  `/help` and `/start` answered behind a `/clear` sent before them,
+  `test_an_onboarding_reply_waits_behind_a_clear_sent_before_it`,
+  `test_an_event_sent_before_a_clear_is_recorded_before_it_and_forgotten`,
+  `test_input_between_two_queued_resets_is_forgotten_by_the_second`,
+  `test_photos_sent_while_a_reset_is_queued_form_one_album_after_it`, and in
+  `tests/test_persistence.py`
+  `test_clear_sent_during_a_delete_waits_for_it_and_forgets_its_event`; the
+  choke point, `test_history_admits_nothing_produced_for_an_update_older_than_the_last_clear`
+  and `test_a_chat_wide_event_sent_before_a_clear_in_another_topic_stays_out_of_it`;
+  a forgotten chat event's effect,
+  `test_a_chat_event_forgotten_by_a_clear_still_applies_its_effect`.
+  Chat-wide events judged durably by arrival,
+  `test_a_chat_wide_event_recorded_after_a_clear_it_preceded_stays_hidden_after_a_restart`
+  and `test_a_chat_wide_event_sent_after_a_queued_clear_reaches_that_topic_after_a_restart_too`;
+  a waiting message edited to address the bot,
+  `test_a_message_edited_to_address_the_bot_while_it_waits_takes_the_earlier_question_over`;
+  no takeover across a pending settings control,
+  `test_a_message_never_takes_over_across_a_settings_control_that_has_not_applied`
+  and `test_a_takeover_put_off_for_a_settings_control_is_decided_once_it_applied`,
+  but across a redelivered one,
+  `test_a_redelivered_settings_control_holds_no_message_back`;
+  an album entry stored before every caption was kept, upgraded by an edit,
+  `test_an_album_stored_before_every_caption_was_kept_keeps_an_edited_caption_in_full`;
+  a settings control before both messages, or delivered twice while queued,
+  `test_a_takeover_waits_for_a_settings_control_sent_before_both_messages`
+  and `test_a_second_delivery_of_a_queued_settings_control_is_not_another_change`;
+  a /clear while a tool still generates, and a tool without a visible effect,
+  `test_a_clear_cancels_an_answer_whose_tool_is_still_generating` and, in
+  `tests/test_debounce.py`, `test_a_tool_without_a_visible_effect_does_not_commit_the_turn`;
+  an external (MCP) tool committing its turn as it starts,
+  `test_an_external_tool_commits_its_turn_when_it_starts`, and never
+  starting once cancelled while its call was recorded,
+  `test_an_external_tool_never_starts_once_cancelled_while_its_call_is_recorded`;
+  an error reply, refused before it is sent or finishing once it is,
+  `test_an_error_reply_commits_its_turn_as_it_is_sent`, and none for a turn
+  cancelled while it stored its message,
+  `test_a_turn_cancelled_while_storing_its_message_reports_no_failure`; a
+  command's usage reply in its place,
+  `test_a_usage_reply_keeps_its_place_in_line`, and once only,
+  `test_a_usage_reply_is_not_sent_again_on_redelivery`;
+  a batch as fresh as its freshest message,
+  `test_a_delayed_message_never_drops_the_fresh_one_it_combined_with`;
+  an album of documents or audio files, `test_files_sent_together_are_one_message_with_one_answer`;
+  the staleness cutoff before a takeover,
+  `test_a_stale_message_never_takes_over_a_fresh_one` and
+  `test_staleness_cutoff_applies_to_every_answer_not_asked_for`.
+- Other takeover, edit restart and album edit mechanics, in the same file:
   `test_follow_up_answers_about_the_media_its_question_replied_to`,
-  `test_album_straddling_clear_keeps_only_engagement_its_kept_member_earned`,
-  `test_album_member_retired_by_clear_cannot_restart_the_survivors_answer`,
-  `test_takeover_decision_that_read_the_cleared_history_stands`,
-  `test_takeover_decision_that_read_history_on_both_sides_of_a_clear_decides_again`,
   `test_edit_restart_answer_covers_what_its_turn_took_over`,
   `test_retired_middle_turn_does_not_hide_an_album_member_kept_after_the_clear`,
-  `test_takeover_through_a_retired_turn_reaches_nothing_from_before_the_clear`,
-  `test_album_decision_stands_only_if_the_caption_it_judged_was_kept`,
-  `test_album_owes_an_answer_to_a_kept_caption_mention_whatever_its_takeover_judged` and
-  `test_superseded_collecting_album_owes_an_answer_to_a_caption_mention_after_the_clear`,
-  `test_context_only_straggler_cannot_cause_a_reply_after_a_clear`,
-  `test_mention_withdrawn_before_storage_cannot_outlive_a_clear`,
-  `test_album_is_judged_by_its_caption_bearing_item` and
-  `test_album_edit_restart_is_judged_by_its_caption_bearing_item`.
+  `test_album_answer_restarted_by_a_member_edit_owns_sibling_edits`.
 - `/clear`, `_clear_inputs` or anything new that holds input outside the lock:
   `test_queued_clear_keeps_later_message_and_its_reaction`,
   `test_collecting_album_edit_after_queued_clear_has_its_own_receipt`,
@@ -1210,7 +2408,8 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `_queue_unstored_edit`): `test_collector_keeps_edits_when_reset_does_not_clear`.
 - `_edit_status` or watermarks:
   `test_edit_during_ingestion_commit_answers_only_the_new_mention`,
-  `test_passive_unchanged_edit_blocks_intervening_snapshot_after_restart_and_clear`.
+  `test_passive_unchanged_edit_blocks_intervening_snapshot_after_restart_and_clear`,
+  `test_an_edit_never_waits_for_a_snapshot_sent_after_it`.
 - Store errors (never continue after a failed `persist()`):
   `test_concurrent_topics_and_failed_write`,
   `test_newer_process_fences_out_an_older_writer`,
@@ -1246,6 +2445,11 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   the excerpt and full source. With SQL enabled, loading a topic with this
   setting at zero also removes its previously retained artifact copies and
   excerpts before the first request uses them.
+
+Handlers are cancelled only when the bot is stopping. A message whose handler
+was cancelled mid-way (during a photo download, say) promises no reply across
+the stop, nor does an answer that a takeover by it had cancelled; after a
+restart, Telegram's redelivery of it is judged again.
 
 The bot serializes work within a conversation and deduplicates the most recent
 512 identifiable updates. Repeated identical tool calls in one run reuse their

@@ -60,6 +60,22 @@ def _no_network(monkeypatch):
 
 
 @pytest.fixture
+def without_reset_barrier(monkeypatch):
+    """Let input sent while a reset is queued register at once, as it could before the reset barrier.
+
+    For tests of the arrival-boundary safety net (``docs/agent.md``, "The reset
+    barrier"): with the barrier, those paths are unreachable in normal
+    operation, so these tests open the barrier to reach them. Input gets no
+    barrier ticket, so only the arrival boundary places it.
+    """
+
+    async def go_on(self, update, *, edit_version=None, queues_on_lock=False, answers=False):
+        return True
+
+    monkeypatch.setattr(SectorContext, "wait_for_resets", go_on)
+
+
+@pytest.fixture
 def make_settings():
     """Build settings with test defaults.
 

@@ -22,7 +22,8 @@ from dataclasses import dataclass, field
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest, NetworkError, TelegramError
 
-from .storage.hooks import bind_update, changing, persist
+from .debounce import leave, register_place
+from .storage.hooks import bind_update, persist
 
 logger = logging.getLogger(__name__)
 
@@ -628,10 +629,37 @@ async def _answer(query, text: str | None = None, *, alert: bool = False) -> Non
 
 
 def record_delete_receipt(context, receipt_id):
-    """Move a confirmed Delete into history under its topic lock, or discard it after a clear."""
+    """Move a confirmed Delete into history under its topic lock, or discard it after a clear.
+
+    A Delete's event adds to the conversation: any clear since its reply was
+    sent forgets it, whether that reset was sent before or after the Delete
+    (the deletion itself stays done).
+    """
     receipt = context.bot_data["delete_receipts"].pop(receipt_id, None)
     if receipt and receipt["generation"] == context.conversation_data.get("interaction_generation", 0):
         context.save_message_deleted(receipt["message_ids"])
+
+
+async def _fence(context) -> None:
+    """A write before any Telegram call, for every tap.
+
+    A process another one took over stops here instead of answering from its
+    stale registry (a duplicate tap, or a button it never saw) or
+    acknowledging a click and removing the current owner's keyboard. It does
+    not spend the button: the follow-up does that in the commit that records
+    the press. Until then the in-flight claim stops a second click, and a
+    click acknowledged but stopped while it waits for the lock stays unspent
+    in the database, so its redelivery after a restart still runs. A press or
+    Delete writes it only once it has its place in line, so the write's await
+    lets nothing sent after it take that place.
+    """
+    await persist(context, buttons_only=True)
+
+
+async def _fenced_answer(context, query, *args, **kwargs) -> None:
+    """Answer a tap that goes no further, after the fence write (``_fence``)."""
+    await _fence(context)
+    await _answer(query, *args, **kwargs)
 
 
 async def _delete_message(update, context, registry, state) -> None:
@@ -639,10 +667,16 @@ async def _delete_message(update, context, registry, state) -> None:
     update_id = getattr(update, "update_id", None)
     if type(update_id) is int:
         if update_id in state.delete_update_ids or context.is_processed(update):
-            await _answer(query)
+            await _fenced_answer(context, query)
             return
         state.delete_update_ids.append(update_id)
         del state.delete_update_ids[:-512]
+    # Its place in line, taken before any Telegram call of its own: the event
+    # recording the deletion keeps arrival order, though it is recorded after
+    # the deletions (and their acknowledgement) are done. Every path below
+    # writes the keyboard's state before its first Telegram call: the fence
+    # write (``_fence``) of a Delete.
+    place = register_place(update, context, answers=False) if context.take_place(update, queues_on_lock=True) else None
     keyboard = getattr(_query_message(query), "message_id", None)
     if state.delete_remaining_ids is None:
         state.delete_remaining_ids = list(state.message_ids)
@@ -710,9 +744,22 @@ async def _delete_message(update, context, registry, state) -> None:
         else:
             await _answer(query, DELETE_FAILED_TEXT, alert=True)
     finally:
-        if receipt_id in receipts:
-            async with changing(context):
-                record_delete_receipt(context, receipt_id)
+        try:
+            if receipt_id in receipts:
+                if place is None:
+                    # It waited at the reset barrier from its place: a reset
+                    # after it waits for it, then forgets the event it records.
+                    await context.wait_for_resets(update, queues_on_lock=True)
+                    place = register_place(update, context, answers=False)
+                from .history import in_place  # history imports the media modules, which import agent
+
+                async with in_place(context, place):
+                    record_delete_receipt(context, receipt_id)
+            elif place is None:
+                context.abandon_place(update)
+        finally:
+            if place is not None:
+                leave(context, place)
 
 
 async def _remove_keyboard(query) -> None:
@@ -754,7 +801,7 @@ def interaction_answered_instruction(trigger: "InteractionTrigger") -> str:
     )
 
 
-async def _run_follow_up(update, context, state: InteractionState, action: InteractionAction) -> None:
+async def _run_follow_up(update, context, state: InteractionState, action: InteractionAction, turn=None) -> None:
     # Imported here: agent imports the streaming layer, which imports this module.
     from .agent import run_agent
 
@@ -768,7 +815,9 @@ async def _run_follow_up(update, context, state: InteractionState, action: Inter
         source_user_id=state.source_user_id,
         generation=state.generation,
     )
-    await run_agent(update, context, force=True, ingest=False, interaction=trigger)
+    await run_agent(
+        update, context, force=True, ingest=False, interaction=trigger, turn=turn, topic_bound=turn is not None
+    )
 
 
 async def handle_interaction_callback(update, context) -> None:
@@ -779,73 +828,86 @@ async def handle_interaction_callback(update, context) -> None:
     # The topic-specific conversation data (including its /clear generation)
     # only exists after the update is bound.
     await bind_update(context, update)
-    # A write before any Telegram call, for every tap: a process another one
-    # took over stops here instead of answering from its stale registry (a
-    # duplicate tap, or a button it never saw) or acknowledging a click and
-    # removing the current owner's keyboard. It does not spend the button: the
-    # follow-up does that in the commit that records the press. Until then the
-    # in-flight claim stops a second click, and a click acknowledged but
-    # stopped while it waits for the lock stays unspent in the database, so
-    # its redelivery after a restart still runs.
-    await persist(context, buttons_only=True)
+    # Nothing awaits from here to the fence write (``_fence``) that comes
+    # before this tap's first Telegram call: what the tap is, its claim, and a
+    # press's or Delete's place in line are settled at once, so nothing sent
+    # after it takes its place while it writes.
     if not context.settings.reply_buttons:
-        await _answer(query, EXPIRED_TEXT, alert=True)
+        await _fenced_answer(context, query, EXPIRED_TEXT, alert=True)
         return
     parsed = parse_callback(getattr(query, "data", None))
     if parsed is None:
-        await _answer(query, EXPIRED_TEXT, alert=True)
+        await _fenced_answer(context, query, EXPIRED_TEXT, alert=True)
         return
     token, index = parsed
     registry = interaction_registry(context)
     state = registry.get(token)
     message = _query_message(query)
     if state is None:
-        await _answer(query, EXPIRED_TEXT, alert=True)
+        await _fenced_answer(context, query, EXPIRED_TEXT, alert=True)
         return
     generation = context.conversation_data.get("interaction_generation")
     if state.generation != (generation if type(generation) is int else 0):
-        await _answer(query, EXPIRED_TEXT, alert=True)
+        await _fenced_answer(context, query, EXPIRED_TEXT, alert=True)
         return
     if message is None or not _matches(state, message):
-        await _answer(query, INVALID_TEXT, alert=True)
+        await _fenced_answer(context, query, INVALID_TEXT, alert=True)
         return
     if index >= len(state.actions):
-        await _answer(query, EXPIRED_TEXT, alert=True)
+        await _fenced_answer(context, query, EXPIRED_TEXT, alert=True)
         return
     action = state.actions[index]
     if state.delete_remaining_ids is not None and action.action != "delete":
-        await _answer(query, EXPIRED_TEXT, alert=True)
+        await _fenced_answer(context, query, EXPIRED_TEXT, alert=True)
         return
     if action.action not in ALLOWED_ACTIONS:
-        await _answer(query, EXPIRED_TEXT, alert=True)
+        await _fenced_answer(context, query, EXPIRED_TEXT, alert=True)
         return
     clicker = getattr(getattr(query, "from_user", None), "id", None)
     if action.action == "delete" and state.source_user_id is not None and clicker != state.source_user_id:
-        await _answer(query, "Only the person who asked can delete this reply.", alert=True)
+        await _fenced_answer(context, query, "Only the person who asked can delete this reply.", alert=True)
         return
     if action.action != "delete" and getattr(message, "from_user", None) is None:
-        await _answer(query, "This message is too old to use these buttons.", alert=True)
+        await _fenced_answer(context, query, "This message is too old to use these buttons.", alert=True)
         return
     if not registry.begin(token, index):
         # A second delivery (or double tap) of the same button while the first
         # click runs, or after its press was recorded.
-        await _answer(query)
+        await _fenced_answer(context, query)
         return
     try:
         if not registry.allow_click(state.chat_id, clicker, context.settings.interaction_cooldown_sec):
-            await _answer(query, "Please wait a moment before pressing another button.", alert=True)
+            await _fenced_answer(context, query, "Please wait a moment before pressing another button.", alert=True)
             return
         if action.action == "delete":
             await _delete_message(update, context, registry, state)
             return
         context.observe_update(update)
-        await _answer(query)
-        await _remove_keyboard(query)
+        # Its place in line, taken before any call of its own: its answer keeps
+        # arrival order (a turn of its own, which a /clear arriving before it
+        # has sent anything cancels), though the press is acknowledged first.
+        # The button is spent only by the follow-up, in the commit that
+        # records the press (agent._run_turn).
+        turn = register_place(update, context, answers=True) if context.take_place(update, answers=True) else None
         try:
-            await _run_follow_up(update, context, state, action)
-        except Exception:
-            # The handler has already answered; a slow turn must not turn into
-            # an unhandled update error or a second callback answer.
-            logger.exception("Interaction follow-up failed")
+            await _fence(context)
+            await _answer(query)
+            await _remove_keyboard(query)
+            if turn is None:
+                # It waited at the reset barrier from its place.
+                if not await context.wait_for_resets(update, answers=True):
+                    return  # A /clear sent after it arrived while it waited, forgetting it.
+                turn = register_place(update, context, answers=True)
+            try:
+                await _run_follow_up(update, context, state, action, turn)
+            except Exception:
+                # The handler has already answered; a slow turn must not turn into
+                # an unhandled update error or a second callback answer.
+                logger.exception("Interaction follow-up failed")
+        finally:
+            if turn is None:
+                context.abandon_place(update)
+            else:
+                leave(context, turn)
     finally:
         registry.end(token, index)

@@ -379,5 +379,10 @@ def gif_marker(record: dict, number: int, total: int) -> str:
 async def handle_animation(update, context) -> None:
     """Route a GIF into the agent; its frames join the transcript like photos."""
     from .agent import run_agent
+    from .images import album_group, handle_album_item
 
+    if album_group(update.effective_message):
+        # An album item: one message with every caption (rule 6).
+        await handle_album_item(update, context)
+        return
     await run_agent(update, context, animations=[update.effective_message], debounce=True)

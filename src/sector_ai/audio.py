@@ -522,5 +522,10 @@ async def handle_audio(update, context) -> None:
     it in history, and the turn is registered in the right forum topic.
     """
     from .agent import run_agent
+    from .images import album_group, handle_album_item
 
+    if album_group(update.effective_message):
+        # Audio files sent together are one message with every caption (rule 6).
+        await handle_album_item(update, context)
+        return
     await run_agent(update, context, audios=[update.effective_message], debounce=True)

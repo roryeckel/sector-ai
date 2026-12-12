@@ -8,6 +8,7 @@ import httpx
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from telegram.constants import MessageLimit
 
+from sector_ai.arrival import HistoryList
 from sector_ai.sector_context import SectorContext
 
 # --- save_user_message ---
@@ -687,7 +688,10 @@ def test_chat_message_history_setter(make_context):
 
     context.chat_message_history = history
 
-    assert context.chat_message_history is history
+    # Kept as the topic's transcript, which checks every later addition
+    # (``arrival.HistoryList``).
+    assert context.chat_message_history == history
+    assert isinstance(context.chat_message_history, HistoryList)
 
 
 def test_decide_autoreply_prompt_comes_from_settings(make_context, sample_settings):
