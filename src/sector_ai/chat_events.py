@@ -15,6 +15,7 @@ from .chat_metadata import (
     edit_text_and_digest,
     message_excerpt,
     message_metadata,
+    receipt_matches,
     text_value,
     transcript_excerpt,
     utc_now,
@@ -25,8 +26,10 @@ from .debounce import (
     before_a_queued_clear,
     chain_restarts,
     count_edit,
+    late_album_items,
     leave,
     mark_stored,
+    pending_watermarks_through,
     register_place,
     restart_of,
     retry_released,
@@ -38,6 +41,7 @@ from .debounce import (
     wait_for_earlier,
 )
 from .documents import document_record, load_documents, message_document_records
+from .errors import StoreStopped
 from .gifs import animation_record, load_animations
 from .history import conversation_event, in_place
 from .images import album_group, image_mode, load_photos, message_photos, photo_records
@@ -182,8 +186,10 @@ def _edit_status(update, context, version, *, waiting=None):
         at, sequence = version["at"], version["sequence"]
         if at < previous["at"] or (at == previous["at"] and sequence < previous["sequence"]):
             return "ignored"
-        if at == previous["at"] and version["digest"] == previous["digest"]:
-            return "advance" if sequence > previous["sequence"] else "ignored"
+        if receipt_matches(previous, message):
+            # The same content, whatever its timestamp, changes nothing: a later
+            # snapshot of it only advances the recorded version (rules 3, 5).
+            return "advance" if (at, sequence) > (previous["at"], previous["sequence"]) else "ignored"
     if (
         waiting is None
         and not version["text"]
@@ -195,6 +201,23 @@ def _edit_status(update, context, version, *, waiting=None):
         # A stored message that lost its caption still counts.
         return "ignored"
     return "changed"
+
+
+async def _loaded(load, messages, settings, *args, **kwargs) -> list[dict]:
+    """``load`` (a media loader) on an edit's new attachment; if it raises, a failure marker in its place.
+
+    As at ingestion (``agent._failed_records``): the edit is applied with its
+    caption, the error logged under the reference its marker names, and an
+    answer it restarts goes on. A stopped store stops the edit, as anywhere.
+    """
+    try:
+        return await load(messages, settings, *args, **kwargs)
+    except StoreStopped:
+        raise
+    except Exception as error:
+        from .agent import _failed_records, _load_failure
+
+        return _failed_records(messages, settings, _load_failure(error))
 
 
 async def _edited_images(message, settings, images, album_ids):
@@ -222,9 +245,9 @@ async def _edited_images(message, settings, images, album_ids):
         return images  # Caption-only edits must not reattach evicted pixels.
     elif photos:
         siblings = images[:position] + images[position + 1 :]
-        updated = await load_photos([message], settings, retained=siblings)
+        updated = await _loaded(load_photos, [message], settings, retained=siblings)
     else:
-        updated = await load_animations([message], settings, image_mode(settings))
+        updated = await _loaded(load_animations, [message], settings, image_mode(settings))
     return [*images[:position], *updated, *images[position + 1 :]]
 
 
@@ -241,7 +264,7 @@ async def _edited_records(message, settings, stored, fresh, load, album_ids=()):
             # were kept): a file this edit brought in is kept beside what is there.
             if fresh is None or any(record.get("id") == fresh.get("id") for record in stored):
                 return stored
-            return [*stored, *await load([message], settings)]
+            return [*stored, *await _loaded(load, [message], settings)]
         position = album_ids.index(message.message_id)
         kept = await _edited_records(message, settings, stored[position : position + 1], fresh, load)
         if not kept:
@@ -254,7 +277,7 @@ async def _edited_records(message, settings, stored, fresh, load, album_ids=()):
         if old_id == fresh.get("id") or (not old_id and fresh["type"] in {"voice", "audio"}):
             # Older audio records may carry a transcript without a file identity.
             return stored
-    return await load([message], settings)
+    return await _loaded(load, [message], settings)
 
 
 _ALBUM_LISTS = ("images", "documents", "audio")
@@ -312,15 +335,15 @@ async def _edited_album_item(message, settings, entry, album_ids, slots):
     updated = [*slots[:position], new, *slots[position + 1 :]]
     if new == "images":
         if photo_records([message], settings.image_max_side):
-            fresh = await load_photos([message], settings, retained=lists["images"])
+            fresh = await _loaded(load_photos, [message], settings, retained=lists["images"])
         elif animation_record(message):
-            fresh = await load_animations([message], settings, image_mode(settings))
+            fresh = await _loaded(load_animations, [message], settings, image_mode(settings))
         else:
             fresh = [{"type": "non_image"}]
     elif new == "documents":
-        fresh = await load_documents([message], settings) or [document_record(message)]
+        fresh = await _loaded(load_documents, [message], settings) or [document_record(message)]
     else:
-        fresh = await load_audios([message], settings) or [audio_record(message)]
+        fresh = await _loaded(load_audios, [message], settings) or [audio_record(message)]
     index = updated[:position].count(new)
     lists[new][index:index] = fresh[:1]
     return lists, updated
@@ -346,15 +369,24 @@ def _in_history(context, message_id: int) -> bool:
 def _album_in_conversation(context, message) -> str | None:
     """The album (group) an edited message is an item of, while the conversation holds it.
 
-    None for a message no album holds, or one before a reset: history keeps
-    only what came after the last reset that cleared, and one before a reset
-    still queued is before its line. So the group names the album sent after
-    that line (``debounce.turn_for_message``), never an earlier one Telegram
-    gave the same group.
+    None for a message no album holds, or one before a reset: the
+    conversation's ingested messages (``ingested_messages``, every album item
+    included) are only those after the last reset that cleared, and one before
+    a reset still queued is before its line. So the group names the album sent
+    after that line (``debounce.turn_for_message``), never an earlier one
+    Telegram gave the same group. An item stays in the conversation once the
+    history cap or compaction has dropped its entry.
     """
     group = album_group(message)
     message_id = getattr(message, "message_id", None)
-    if group is None or not _in_history(context, message_id) or before_a_queued_clear(context, message_id):
+    if (
+        group is None
+        or (
+            not _in_history(context, message_id)
+            and message_id not in context.conversation_data.get("ingested_messages", ())
+        )
+        or before_a_queued_clear(context, message_id)
+    ):
         return None
     return group
 
@@ -564,17 +596,19 @@ async def _turn_for_edit(context, update, version, place):
         album = _album_in_conversation(context, update.effective_message)
         if (turn := turn_for_message(context, message_id, album=album, before=place.sequence)) is None:
             return None
-        if turn.ingests and not turn.stored and turn_for_message(context, message_id) is None:
+        if turn.ingests and not turn.stored and turn_for_message(context, message_id, before=place.sequence) is None:
             # Reached through its album only, and still storing its own message
-            # (a late item downloading): restarting it now would cancel that,
-            # and lose the error a failed download reports. Wait until it stored
-            # (then restart it) or left, and look again.
+            # (a late item downloading): restarting it now would cancel that.
+            # Wait until it stored (then restart it) or left, and look again.
             with context.waiting_edit(update, version):
                 await turn.stored_event.wait()
             continue
-        if not turn.pending_watermarks or _edit_status(update, context, version) != "changed":
+        # A snapshot waits on the turn it found: this one, or one it took over
+        # since (a newer message took over the edited message's unsent answer).
+        watermarks = pending_watermarks_through(turn)
+        if not watermarks or _edit_status(update, context, version) != "changed":
             return turn
-        for settled, (identifier, at, sequence, owner) in turn.pending_watermarks.items():
+        for settled, (identifier, at, sequence, owner) in watermarks.items():
             # Only a snapshot sent before this edit: one sent after it waits
             # for this edit's place, so it cannot hold this edit back.
             if identifier == message_id and owner < place.sequence and order <= (at, sequence):
@@ -634,6 +668,16 @@ async def _apply_bound_edit(update, context, version, place, *, replacement=None
                 for holder in holders:
                     count_edit(holder, message_id)
                     (holder.addressed_ids.add if addressed else holder.addressed_ids.discard)(message_id)
+            if applied and album is not None:
+                # An album is one message (rule 6): an edit of any item of it
+                # in the conversation is an edit of a late item of it judged as
+                # a message of its own, for every unanswered turn holding one.
+                # A decision on that item judged the album: it is stale, and
+                # the bot decides again on the album as edited.
+                for holder in late_album_items(context, album):
+                    if message_id not in holder.message_ids:
+                        for identifier in holder.message_ids:
+                            count_edit(holder, identifier)
             return applied
     finally:
         if done is not None:

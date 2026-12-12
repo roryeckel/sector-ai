@@ -452,10 +452,10 @@ async def test_photo_replaced_during_download_commits_matching_bytes_and_receipt
     ctx.chat_autoreply_mode = False
     started, release = asyncio.Event(), asyncio.Event()
 
-    async def download(messages, settings):
+    async def download(messages, settings, **kwargs):
         started.set()
         await release.wait()
-        return await load_photos(messages, settings)
+        return await load_photos(messages, settings, **kwargs)
 
     monkeypatch.setattr("sector_ai.agent.load_photos", download)
     storing = asyncio.create_task(handle_photo(original, ctx))
@@ -670,10 +670,10 @@ async def test_queued_photo_replaced_by_document_extracts_latest_file_once(
 
     started, release = asyncio.Event(), asyncio.Event()
 
-    async def download(messages, settings):
+    async def download(messages, settings, **kwargs):
         started.set()
         await release.wait()
-        return await load_photos(messages, settings)
+        return await load_photos(messages, settings, **kwargs)
 
     monkeypatch.setattr("sector_ai.agent.load_photos", download)
     async with ctx.conversation_lock:

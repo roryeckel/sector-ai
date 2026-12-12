@@ -304,6 +304,30 @@ async def test_zero_restarts_disables_debouncing(make_context, make_settings, ma
     assert old.superseded is False
 
 
+def test_an_edit_reaches_only_answers_held_ahead_of_its_place(make_context):
+    """``turn_for_message(before=)``, an edit's place: it reaches an earlier turn and its own restart, never a later turn (rule 5).
+
+    A turn registered after the edit's place, holding the message through
+    what it took over (or as an album's late item, through the album), waits
+    behind the edit and reads it applied in its place.
+    """
+    context = make_context()
+    earlier = debounce.Turn(message_ids={10}, sender_id=99, sequence=1)
+    context.conversation_data[debounce.TURNS] = [earlier]
+    assert debounce.turn_for_message(context, 10, before=3) is earlier  # An earlier turn: restarted.
+
+    earlier.superseded = True
+    later = debounce.Turn(message_ids={12}, sender_id=98, sequence=4, replaced=[earlier], album_group="group")
+    context.conversation_data[debounce.TURNS] = [earlier, later]
+    assert debounce.turn_for_message(context, 10) is later  # Without a place: any batch holding it.
+    assert debounce.turn_for_message(context, 10, before=3) is None  # After the edit's place.
+    assert debounce.turn_for_message(context, 10, album="group", before=3) is None
+
+    own = debounce.Turn(message_ids={10, 12}, sender_id=98, sequence=3, ingests=False)
+    context.conversation_data[debounce.TURNS] = [earlier, own, later]
+    assert debounce.turn_for_message(context, 10, before=3) is own  # Its own restart, in its place.
+
+
 async def test_a_write_queued_by_a_superseded_turn_never_goes_out(make_context):
     # The stream's preview update runs as its own task. If it becomes runnable
     # in the same loop pass that the turn is superseded, it must not send.

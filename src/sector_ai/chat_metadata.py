@@ -63,20 +63,72 @@ def text_value(value, limit=256) -> str | None:
     return value[:limit] if isinstance(value, str) and value else None
 
 
-def edit_text_and_digest(message) -> tuple[str | None, str]:
-    """Fingerprint text and attachment identity in the format stored in edit receipts."""
-    text = text_value(getattr(message, "text", None), 4096) or text_value(getattr(message, "caption", None), 4096)
-    content = text or "[non-text edit]"
+#: Starts what a version with an attachment hashes: a byte no UTF-8 text holds.
+MEDIA_DIGEST_TAG = b"\xff"
+#: Starts every digest ``edit_text_and_digest`` makes: an edit receipt without it was saved before this form.
+DIGEST_FORM = "v2:"
+
+
+def _edit_text(message) -> str | None:
+    return text_value(getattr(message, "text", None), 4096) or text_value(getattr(message, "caption", None), 4096)
+
+
+def _attachment_identity(message) -> list | None:
+    """What identifies a message's attachment in its digest: a photo's renditions, or another attachment's kind and ID."""
     photos = message_photos(message)
     if photos:
-        content = json.dumps([content, [size.file_unique_id for size in photos]])
+        return [[size.file_unique_id for size in photos]]
+    media = animation_record(message) or audio_record(message) or document_record(message) or sticker_record(message)
+    return [media.get("type"), media.get("id")] if media else None
+
+
+def edit_text_and_digest(message) -> tuple[str | None, str]:
+    """Fingerprint text and attachment identity in the format stored in edit receipts.
+
+    Three forms that no two versions of different content can share. Plain
+    text hashes its UTF-8 bytes, which never hold the byte ``0xFF``; a version
+    with an attachment hashes ``MEDIA_DIGEST_TAG`` (``0xFF``) and then JSON of
+    its text (a quoted string, or ``null`` without one) and the attachment's
+    identity, so it never has the digest of any text; and a version with
+    neither hashes the empty string, which Telegram text never is. Every
+    digest starts with ``DIGEST_FORM``, so a receipt saved before this form is
+    told apart (``receipt_matches``).
+    """
+    text = _edit_text(message)
+    identity = _attachment_identity(message)
+    if identity is None:
+        content = (text or "").encode()
     else:
-        media = (
-            animation_record(message) or audio_record(message) or document_record(message) or sticker_record(message)
-        )
-        if media:
-            content = json.dumps([content, media.get("type"), media.get("id")])
-    return text, sha256(content.encode()).hexdigest()
+        content = MEDIA_DIGEST_TAG + json.dumps([text, *identity]).encode()
+    return text, DIGEST_FORM + sha256(content).hexdigest()
+
+
+def receipt_matches(receipt: dict, message) -> bool:
+    """Whether an edit receipt is of this version of ``message``: the same text and attachment.
+
+    A receipt in ``DIGEST_FORM`` is compared with that form only, so no
+    version, text or not, matches a receipt of other content. One saved before
+    it is in one of two forms, and is compared as 2.4.0 compared receipts:
+    only at the same edit time, its digest that of this version's text (or
+    ``[non-text edit]`` without one), 2.4.0's form, or for a version with an
+    attachment, of JSON of that and the attachment's identity (a3e0645's).
+    Neither form tells every two versions apart (a text could read as such
+    JSON; 2.4.0's says nothing of the attachment), so a receipt saved before
+    the upgrade can only confuse two versions edited in the same second, as
+    2.4.0 did (an attachment replaced, or added, under the same text). Its
+    unchanged snapshot stamped a second later is a change, once.
+    """
+    saved = receipt.get("digest")
+    if isinstance(saved, str) and saved.startswith(DIGEST_FORM):
+        return saved == edit_text_and_digest(message)[1]
+    if receipt.get("at") != message_metadata(message).get("edited_at"):
+        return False
+    content = _edit_text(message) or "[non-text edit]"
+    forms = [content]
+    identity = _attachment_identity(message)
+    if identity is not None:
+        forms.append(json.dumps([content, *identity]))
+    return saved in {sha256(form.encode()).hexdigest() for form in forms}
 
 
 def _is_preformatted(message) -> bool:

@@ -12,7 +12,10 @@ A document record holds:
 * ``id``, ``file_id`` - Telegram identifiers, kept like photos'.
 * ``file_name`` - sanitized when the record is built, and re-sanitized when
   a record is rendered, so a persisted or hand-built record cannot regress.
-* ``mime_type``, ``size`` - as Telegram reported them.
+* ``mime_type`` - as Telegram reported it.
+* ``size`` - as Telegram reported it, until the file is downloaded: then the
+  bytes downloaded, which ``measured_size`` also holds. Only a downloaded
+  file has ``measured_size``, so a ``size`` without it is a declaration.
 * ``format`` - ``pdf``, ``docx`` or ``text``; absent when unsupported.
 * ``status`` - ``pending`` (metadata only), ``extracted``, ``failed`` or
   ``unsupported``; ``error`` explains a failure in a few words.
@@ -53,7 +56,9 @@ from types import SimpleNamespace
 
 import pypdfium2 as pdfium
 
+from .errors import StoreStopped
 from .gifs import message_animation
+from .logging_utils import unexpected_error_reason
 
 logger = logging.getLogger(__name__)
 
@@ -323,6 +328,27 @@ def document_record(message) -> dict | None:
     # it; an unsupported one is final, so no download is ever attempted.
     record["status"] = "pending" if fmt is not None else "unsupported"
     return record
+
+
+def document_inputs(message, settings, measured=None) -> dict | None:
+    """What ``load_documents`` takes from a message's document, each as it takes effect.
+
+    Two versions with the same inputs are read alike: the same file,
+    classified as the same format (``_classify``: its name's extension, else
+    its MIME type, so another name or MIME type classified alike is the same
+    read), on the same side of the size limit. Its size is ``measured``, the
+    one an earlier load downloaded (the same bytes, whatever a version
+    declares), else the declared one.
+    """
+    record = document_record(message)
+    if record is None:
+        return None
+    declared = measured or record.get("size") or 0
+    return {
+        "id": record.get("id"),
+        "format": record.get("format"),
+        "too_large": bool(declared) and declared > int(settings.document_max_bytes),
+    }
 
 
 def message_document_records(message) -> list[dict]:
@@ -1317,10 +1343,12 @@ async def _load_one(record: dict, message, settings) -> None:
     if not data:
         record.update(status="failed", error="empty download")
         return
+    # Downloaded, so measured, also when it is too large: its size for every
+    # version since (``document_inputs``).
+    record["size"] = record["measured_size"] = len(data)
     if len(data) > limit:
         record.update(status="failed", error="too large")
         return
-    record["size"] = len(data)
     fmt = record.get("format")
     try:
         if fmt == "pdf":
@@ -1376,7 +1404,13 @@ async def load_documents(messages, settings) -> list[dict]:
     try:
         async with asyncio.timeout(DOCUMENT_LOAD_TIMEOUT):
             for record, message in targets:
-                await _load_one(record, message, settings)
+                try:
+                    await _load_one(record, message, settings)
+                except StoreStopped:
+                    raise
+                except Exception as error:
+                    # Only this file failed: the others keep what they loaded.
+                    record.update(status="failed", error=unexpected_error_reason(error))
     except TimeoutError:
         logger.warning("Document loading hit its %.0fs overall bound", DOCUMENT_LOAD_TIMEOUT)
     for record in records:
