@@ -2805,6 +2805,104 @@ async def test_an_edit_never_waits_for_a_snapshot_sent_after_it(boot, make_updat
     assert not ctx.conversation_data.get("turns") and not ctx.conversation_data.get("waiting_edits")
 
 
+@pytest.mark.parametrize("made", ["a-second-later", "at-the-same-moment"])
+async def test_an_unchanged_edit_costs_no_restart_whatever_its_edit_time(boot, make_update, monkeypatch, made):
+    """A snapshot repeating a saved correction changes nothing, whatever its edit time: it only advances the recorded version (rules 3, 5).
+
+    With one restart allowed, a question is corrected before it is stored.
+    While its answer is prepared, Telegram sends the correction again,
+    unchanged, stamped a second later (or at the same moment, a guard of the
+    behaviour before). It restarts nothing, so the questioner's follow-up
+    still takes the answer over: one answer, covering both. The version
+    recorded is the snapshot's.
+    """
+    ctx = await boot(*(["Answer"] * 8))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 1
+    question = post(make_update, 10, "@testbot first draft")
+    at = datetime.now(UTC) + timedelta(seconds=1)
+    correction = edit_of(make_update, 10, 111, "@testbot corrected")
+    correction.edited_message.edit_date = at
+    snapshot = edit_of(make_update, 10, 114, "@testbot corrected")
+    snapshot.edited_message.edit_date = at + timedelta(seconds=1 if made == "a-second-later" else 0)
+    follow_up = post(make_update, 16, "@testbot also explain the details")
+    await bind_update(ctx, question)
+    entered, release = hold_first_answer(monkeypatch, keep_lock=True)
+    async with ctx.conversation_lock:  # A busy topic: the question waits, and takes its correction.
+        tasks = [asyncio.create_task(handle_message(question, handler(ctx)))]
+        await until(lambda: registered(ctx, 10))
+        await handle_edited_message(correction, handler(ctx))
+    await asyncio.wait_for(entered.wait(), 5)  # Answering the corrected question: nothing sent yet.
+    tasks.append(asyncio.create_task(handle_edited_message(snapshot, handler(ctx))))
+    await until(lambda: any(turn.filed_update is snapshot for turn in ctx.conversation_data["turns"]))
+    await settle_loop()
+    assert restarts_of(ctx) == []  # Unchanged: no restart spent.
+    tasks.append(asyncio.create_task(handle_message(follow_up, handler(ctx))))
+    await until(lambda: turn_for(ctx, 10).superseded)  # The follow-up took the answer over.
+    since = len(ctx.bot_llm.received)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    shown = [update.effective_message.shown() for update in (question, correction, snapshot, follow_up)]
+    assert shown == [[], [], [], ["Answer"]]
+    calls = model_inputs(ctx, since)
+    assert calls and all(text in calls[-1] for text in ("@testbot corrected", "also explain the details"))
+    assert ctx.conversation_data["message_edits"][10]["sequence"] == 114  # The snapshot's version, recorded.
+
+
+async def test_a_stale_edit_never_cancels_the_answer_of_what_took_its_message_over(boot, make_update, monkeypatch):
+    """An edit that the snapshot before it may make stale waits for it, wherever the edited message's answer went (rules 5, 7).
+
+    A question, corrected before it was stored, is being answered when an
+    unchanged snapshot of the correction arrives and waits to record its
+    version, on the question's turn. Another member's mention then takes the
+    question's unsent answer over. An edit of the question made in the same
+    second as the snapshot, but delivered before it, arrives last: it finds
+    the mention's turn, and waits for the snapshot on the question's turn,
+    which that turn took over. Once the snapshot recorded its version, the
+    edit is stale and restarts nothing: one answer covers both mentions, as
+    corrected.
+    """
+    ctx = await boot(*(["Answer"] * 8))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 4
+    question = post(make_update, 10, "@testbot first draft")
+    made = datetime.now(UTC) + timedelta(seconds=1)
+
+    def edit(update_id, text):
+        update = edit_of(make_update, 10, update_id, text)
+        update.edited_message.edit_date = made
+        return update
+
+    correction = edit(111, "@testbot corrected")
+    snapshot = edit(114, "@testbot corrected")  # Unchanged: it only advances the receipt.
+    stale = edit(113, "@testbot obsolete")  # A change, but older than the snapshot.
+    mention = post(make_update, 16, "@testbot also explain the details", sender=556)
+    await bind_update(ctx, question)
+    entered, release = hold_first_answer(monkeypatch, keep_lock=True)
+    async with ctx.conversation_lock:  # A busy topic: the question waits, and takes its correction.
+        tasks = [asyncio.create_task(handle_message(question, handler(ctx)))]
+        await until(lambda: registered(ctx, 10))
+        await handle_edited_message(correction, handler(ctx))
+    await asyncio.wait_for(entered.wait(), 5)  # Answering the corrected question: nothing sent yet.
+    tasks.append(asyncio.create_task(handle_edited_message(snapshot, handler(ctx))))
+    await until(lambda: turn_for(ctx, 10).pending_watermarks)  # The snapshot, waiting to record its version.
+    tasks.append(asyncio.create_task(handle_message(mention, handler(ctx))))
+    await until(lambda: turn_for(ctx, 10).superseded)  # The mention took the question's answer over.
+    tasks.append(asyncio.create_task(handle_edited_message(stale, handler(ctx))))
+    await until(lambda: waiting_edit(ctx, stale))
+    assert restarts_of(ctx) == []  # It waits for the snapshot: nothing restarted.
+    since = len(ctx.bot_llm.received)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    shown = [update.effective_message.shown() for update in (question, correction, snapshot, stale, mention)]
+    assert shown == [[], [], [], [], ["Answer"]]
+    assert "obsolete" not in str(ctx.chat_message_history[0].content)  # The stale edit, not applied.
+    calls = model_inputs(ctx, since)
+    assert calls and all(text in calls[-1] for text in ("@testbot corrected", "also explain the details"))
+
+
 async def test_an_edit_never_overtakes_an_earlier_turn_still_to_be_stored(boot, make_update, monkeypatch):
     """An edit waits for every turn sent before it to be stored, as a control does.
 
@@ -6742,6 +6840,255 @@ async def test_an_album_edit_never_waits_on_a_turn_sent_after_it(boot, make_upda
     calls = model_inputs(ctx, since)
     assert calls and all("background revised" in call for call in calls)  # Its answer reads the edit.
     assert "inspect this download" in calls[-1]
+
+
+async def test_an_edit_never_restarts_an_answer_registered_after_its_place(boot, make_update, monkeypatch):
+    """An edit restarts only an answer held ahead of its place: one registered after it reads the edit applied there (rule 5).
+
+    A question to the bot is being answered when it is edited. The edit is
+    slow to look for the answer to restart (held back here, as it would be
+    waiting for a late album item to be stored): meanwhile another member's
+    mention, sent after the edit, takes the question's unsent answer over.
+    The edit then restarts nothing: it applies in its place, before the
+    mention, whose answer reads it. One answer covers both, and no restart is
+    spent.
+    """
+    import sector_ai.chat_events as chat_events_module
+
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.debounce_max_restarts = 3
+    question = post(make_update, 10, "@testbot explain", sender=555)
+    edit = edit_of(make_update, 10, 115, "@testbot explain in French")
+    mention = post(make_update, 16, "@testbot also explain the details", sender=556)
+    looks = asyncio.Event()
+    find, restart = chat_events_module._turn_for_edit, chat_events_module.restart_of
+    restarted = []
+
+    async def looking(context, update, version, place):
+        if update is edit:
+            await looks.wait()
+        return await find(context, update, version, place)
+
+    def counted(update, context, turn, **kwargs):
+        restarted.append(sorted(turn.message_ids))
+        return restart(update, context, turn, **kwargs)
+
+    monkeypatch.setattr(chat_events_module, "_turn_for_edit", looking)
+    monkeypatch.setattr(chat_events_module, "restart_of", counted)
+    await bind_update(ctx, question)
+    entered, release = hold_first_answer(monkeypatch, keep_lock=True)
+    tasks = [asyncio.create_task(handle_message(question, handler(ctx)))]
+    await asyncio.wait_for(entered.wait(), 5)  # Its answer, unsent.
+    tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
+    await until(lambda: any(turn.filed_update is edit for turn in ctx.conversation_data["turns"]))  # Its place.
+    tasks.append(asyncio.create_task(handle_message(mention, handler(ctx))))
+    await until(lambda: turn_for(ctx, 10).superseded)  # Sent after the edit, the mention took the answer over.
+    looks.set()
+    await settle_loop()
+    since = len(ctx.bot_llm.received)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert restarted == []  # Nothing registered after the edit's place is restarted.
+    shown = [update.effective_message.shown() for update in (question, edit, mention)]
+    assert shown == [[], [], ["Answer"]]
+    calls = model_inputs(ctx, since)
+    assert calls and all(text in calls[-1] for text in ("explain in French", "also explain the details"))
+
+
+async def test_an_album_edit_reaching_a_restart_registered_after_it_restarts_nothing(
+    boot, make_update, topic_photo, monkeypatch
+):
+    """An album edit that finds a restart registered after its place restarts nothing: the restart reads it (rule 5).
+
+    An album was decided against; a late item of it mentioning the bot is
+    downloading when the album's caption is edited, and the edit waits for
+    it. A second edit of that caption, sent after the first, finds the late
+    item as it is stored, before the first edit looks again, and restarts its
+    unsent answer in the second edit's place. The first edit restarts
+    nothing: the restart, after it, reads both edits. One answer, restarted
+    once (a guard of the behaviour before, where the first edit joined that
+    restart as a correction).
+    """
+    import sector_ai.chat_events as chat_events_module
+
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.album_wait = 0
+    ctx.settings.debounce_max_restarts = 3
+    ctx.settings.agent_tools_enabled = False
+    judge(monkeypatch, lambda message_id, history: False)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    album = topic_photo(10, 110, "a", "background", album="group")
+    await bind_update(ctx, album)
+    await handle_photo(album, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+    assert not album.message.shown()  # Decided against.
+    first = album_edit(topic_photo, 10, 115, "a", "background, first correction")
+    second = album_edit(topic_photo, 10, 116, "a", "background, second correction")
+    loaded, store, looks = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    load, save = agent_module._load_turn_media, SectorContext.save_user_message
+    find, restart = chat_events_module._turn_for_edit, chat_events_module.restart_of
+    restarted = []
+
+    async def stored_once_released(settings, edits, media, **kwargs):
+        loaded_media = await load(settings, edits, media, **kwargs)
+        if media and media[0].message_id == 12:
+            loaded.set()
+            await store.wait()  # From here until it is stored, nothing awaits.
+        return loaded_media
+
+    def saving(self, message, **kwargs):
+        if getattr(message, "message_id", None) == 12:
+            looks.set()  # The second edit looks for its answer before the first looks again.
+        return save(self, message, **kwargs)
+
+    async def looking(context, update, version, place):
+        if update is second:
+            await looks.wait()
+        return await find(context, update, version, place)
+
+    def counted(update, context, turn, **kwargs):
+        restarted.append((update, sorted(turn.message_ids), turn.ingests))
+        return restart(update, context, turn, **kwargs)
+
+    monkeypatch.setattr(agent_module, "_load_turn_media", stored_once_released)
+    monkeypatch.setattr(SectorContext, "save_user_message", saving)
+    monkeypatch.setattr(chat_events_module, "_turn_for_edit", looking)
+    monkeypatch.setattr(chat_events_module, "restart_of", counted)
+    late = topic_photo(12, 112, "b", "@testbot inspect this download", album="group")
+    tasks = [asyncio.create_task(handle_photo(late, handler(ctx)))]
+    await asyncio.wait_for(loaded.wait(), 5)  # The late item, downloaded, not stored yet.
+    tasks.append(asyncio.create_task(handle_edited_message(first, handler(ctx))))
+    await until(lambda: waiting_edit(ctx, first))  # For the late item to be stored.
+    tasks.append(asyncio.create_task(handle_edited_message(second, handler(ctx))))
+    await until(lambda: any(turn.filed_update is second for turn in ctx.conversation_data["turns"]))
+    since = len(ctx.bot_llm.received)
+    store.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert restarted == [(second, [12], True)]  # Only the second edit restarted: the late item's own answer.
+    shown = late.message.shown() + first.effective_message.shown() + second.effective_message.shown()
+    assert shown == ["Answer"]
+    calls = model_inputs(ctx, since)
+    assert calls and all(text in calls[-1] for text in ("first correction", "second correction"))
+
+
+@pytest.mark.parametrize("edit", ["adds-a-mention", "adds-no-mention"])
+async def test_a_mention_edited_into_an_albums_caption_addresses_the_bot_for_its_late_item(
+    boot, make_update, topic_photo, monkeypatch, edit
+):
+    """A mention edited into an album's caption addresses the bot for a late item of it whose answer the edit restarts (rules 6, 7).
+
+    After a /clear, an album is decided against. While a late item of it is
+    downloading, an edit adds a mention of the bot to the album's caption.
+    Once the late item is stored, the edit restarts its unsent answer, which
+    answers without asking the model: an album is one message, any caption
+    of it addresses the bot, and its batch holds that caption, as edited. An
+    edit adding no mention restarts it too, and the model decides, against (a
+    guard of the behaviour before).
+    """
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.album_wait = 0
+    ctx.settings.debounce_max_restarts = 4
+    decisions = judge(monkeypatch, lambda message_id, history: False)
+    reset = post(make_update, 8, "/clear")
+    await bind_update(ctx, reset)
+    await clear_cmd(reset, handler(ctx))
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    album = topic_photo(10, 110, "a", "original caption", album="group")
+    await handle_photo(album, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+    assert not album.message.shown()  # Decided against.
+    downloading, finish = _hold_the_nth_store(monkeypatch, 1)
+    late = topic_photo(12, 112, "b", "second view", album="group")
+    caption = "compare these two views" if edit == "adds-no-mention" else "@testbot compare these two views"
+    revised = album_edit(topic_photo, 10, 115, "a", caption)
+    tasks = [asyncio.create_task(handle_photo(late, handler(ctx)))]
+    await asyncio.wait_for(downloading.wait(), 5)  # The late item, downloading.
+    tasks.append(asyncio.create_task(handle_edited_message(revised, handler(ctx))))
+    await until(lambda: waiting_edit(ctx, revised))  # For the late item to be stored.
+    since = len(ctx.bot_llm.received)
+    finish.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    shown = album.message.shown() + late.message.shown() + revised.effective_message.shown()
+    judged = [message_id for message_id, _ in decisions]
+    if edit == "adds-no-mention":
+        assert shown == [] and judged == [10, 12]
+        return
+    assert shown == ["Answer"] and judged == [10]  # Owed to the mention: not judged.
+    calls = model_inputs(ctx, since)
+    assert calls and all(text in calls[-1] for text in ("@testbot compare these two views", "second view"))
+
+
+@pytest.mark.parametrize("judged", ["worth-answering-then-not", "worth-answering-again", "not-worth-answering"])
+async def test_an_album_caption_edit_makes_a_decision_on_a_late_item_of_it_stale(
+    boot, make_update, topic_photo, monkeypatch, judged
+):
+    """A decision on a late album item judged its album: an edit of the album's caption before the reply makes the bot decide again (rules 5, 6).
+
+    An album is decided against. A late item of it, judged as a message of
+    its own, is found worth answering, and its answer is being prepared when
+    the album's caption is edited. The edit restarts the answer, and the bot
+    decides again, on the album as edited: it answers once, reading the
+    edit, or not at all. A late item found not worth answering has no answer
+    left to restart: the edit changes nothing (a guard of the behaviour
+    before).
+    """
+    ctx = await boot(*(["Answer"] * 10))
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.album_wait = 0
+    ctx.settings.debounce_max_restarts = 4
+    decisions = []
+
+    async def should_respond(update, context):
+        message_id = update.effective_message.message_id
+        edited = any("never mind" in str(item.content) for item in context.chat_message_history)
+        decisions.append((message_id, edited))
+        if message_id == 10:
+            return False  # The album.
+        if edited:
+            return judged == "worth-answering-again"
+        return judged != "not-worth-answering"
+
+    monkeypatch.setattr(agent_module, "should_respond", should_respond)
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    album = topic_photo(10, 110, "a", "original caption", album="group")
+    await bind_update(ctx, album)
+    await handle_photo(album, handler(ctx))
+    await asyncio.wait_for(held.pop(), 10)
+    assert not album.message.shown()  # Decided against.
+    entered, release = hold_first_answer(monkeypatch, keep_lock=True)
+    late = topic_photo(12, 112, "b", "second view", album="group")
+    revised = album_edit(topic_photo, 10, 115, "a", "original caption, never mind")
+    tasks = [asyncio.create_task(handle_photo(late, handler(ctx)))]
+    if judged == "not-worth-answering":
+        await asyncio.wait_for(asyncio.gather(*tasks), 10)
+        await handle_edited_message(revised, handler(ctx))
+
+        assert decisions == [(10, False), (12, False)]
+        assert album.message.shown() + late.message.shown() + revised.effective_message.shown() == []
+        return
+    await asyncio.wait_for(entered.wait(), 5)  # Found worth answering: its answer, unsent.
+    tasks.append(asyncio.create_task(handle_edited_message(revised, handler(ctx))))
+    await until(lambda: restarts_of(ctx))  # The late item's answer, restarted.
+    since = len(ctx.bot_llm.received)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+
+    assert decisions == [(10, False), (12, False), (12, True)]  # Decided again, on the album as edited.
+    shown = album.message.shown() + late.message.shown() + revised.effective_message.shown()
+    if judged == "worth-answering-then-not":
+        assert shown == []
+        return
+    assert shown == ["Answer"]
+    calls = model_inputs(ctx, since)
+    assert calls and "never mind" in calls[-1]
 
 
 @pytest.mark.parametrize("command", ["/chat", "/html"])

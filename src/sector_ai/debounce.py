@@ -1432,11 +1432,17 @@ def turn_for_message(context, message_id: int, *, album: str | None = None, befo
     after the last reset, so the group names that album. An item that left
     without saving its message counts for nothing (``_never_saved``): it
     connects no edit to the batch that took it over. ``before``: the edit's
-    place in line; a turn registered after it is never reached through the
-    album (it waits behind the edit, and reads the edit applied in its place).
+    place in line; a turn registered after it (one that took over the edited
+    message's unsent answer while the edit waited, say) is never reached,
+    through its batch or the album: it waits behind the edit, and reads the
+    edit applied in its place. The edit's own restart, in its place, is.
     """
     epoch = context.conversation_data.get("clear_epoch", 0)
-    turns = [turn for turn in context.conversation_data.get(TURNS, []) if turn.live]
+    turns = [
+        turn
+        for turn in context.conversation_data.get(TURNS, [])
+        if turn.live and (before is None or turn.sequence <= before)
+    ]
     for turn in turns:
         if message_id in turn.message_ids:
             return turn
@@ -1446,8 +1452,6 @@ def turn_for_message(context, message_id: int, *, album: str | None = None, befo
             return turn
     if album is not None:
         for turn in turns:
-            if before is not None and turn.sequence > before:
-                continue
             if any(
                 item.album_group == album and not _retired(item, epoch) and not _never_saved(item)
                 for item in (turn, *survivors(turn, epoch))
@@ -1492,6 +1496,38 @@ def saved_turns_for_message(context, message_id: int, *, owing: bool = True) -> 
                 and all(item is not other for other in found)
             ):
                 found.append(item)
+    return found
+
+
+def late_album_items(context, album: str) -> list[Turn]:
+    """Turns of late items of album ``album`` judged as messages of their own, that saved them and may still be owed an answer.
+
+    Registered turns and every turn in their lineage, as ``saved_turns_for_message``.
+    """
+    found = []
+    for turn in context.conversation_data.get(TURNS, []):
+        for item in (turn, *_lineage(turn)):
+            if (
+                item.late_album_item
+                and item.ingests
+                and item.album_group == album
+                and item.saved_epoch is not None
+                and item.engaged is not False
+                and all(item is not other for other in found)
+            ):
+                found.append(item)
+    return found
+
+
+def pending_watermarks_through(turn: Turn) -> dict:
+    """The unchanged snapshots waiting to record their version on ``turn``'s batch: on it, or on a turn it took over.
+
+    A snapshot waits on the turn it found (``chat_events._apply_bound_edit``),
+    which a newer message may have taken over since.
+    """
+    found = {}
+    for item in (turn, *_lineage(turn)):
+        found.update(item.pending_watermarks)
     return found
 
 

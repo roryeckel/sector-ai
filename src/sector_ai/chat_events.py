@@ -25,8 +25,10 @@ from .debounce import (
     before_a_queued_clear,
     chain_restarts,
     count_edit,
+    late_album_items,
     leave,
     mark_stored,
+    pending_watermarks_through,
     register_place,
     restart_of,
     retry_released,
@@ -182,8 +184,10 @@ def _edit_status(update, context, version, *, waiting=None):
         at, sequence = version["at"], version["sequence"]
         if at < previous["at"] or (at == previous["at"] and sequence < previous["sequence"]):
             return "ignored"
-        if at == previous["at"] and version["digest"] == previous["digest"]:
-            return "advance" if sequence > previous["sequence"] else "ignored"
+        if version["digest"] == previous["digest"]:
+            # The same content, whatever its timestamp, changes nothing: a later
+            # snapshot of it only advances the recorded version (rules 3, 5).
+            return "advance" if (at, sequence) > (previous["at"], previous["sequence"]) else "ignored"
     if (
         waiting is None
         and not version["text"]
@@ -564,17 +568,19 @@ async def _turn_for_edit(context, update, version, place):
         album = _album_in_conversation(context, update.effective_message)
         if (turn := turn_for_message(context, message_id, album=album, before=place.sequence)) is None:
             return None
-        if turn.ingests and not turn.stored and turn_for_message(context, message_id) is None:
+        if turn.ingests and not turn.stored and turn_for_message(context, message_id, before=place.sequence) is None:
             # Reached through its album only, and still storing its own message
-            # (a late item downloading): restarting it now would cancel that,
-            # and lose the error a failed download reports. Wait until it stored
-            # (then restart it) or left, and look again.
+            # (a late item downloading): restarting it now would cancel that.
+            # Wait until it stored (then restart it) or left, and look again.
             with context.waiting_edit(update, version):
                 await turn.stored_event.wait()
             continue
-        if not turn.pending_watermarks or _edit_status(update, context, version) != "changed":
+        # A snapshot waits on the turn it found: this one, or one it took over
+        # since (a newer message took over the edited message's unsent answer).
+        watermarks = pending_watermarks_through(turn)
+        if not watermarks or _edit_status(update, context, version) != "changed":
             return turn
-        for settled, (identifier, at, sequence, owner) in turn.pending_watermarks.items():
+        for settled, (identifier, at, sequence, owner) in watermarks.items():
             # Only a snapshot sent before this edit: one sent after it waits
             # for this edit's place, so it cannot hold this edit back.
             if identifier == message_id and owner < place.sequence and order <= (at, sequence):
@@ -634,6 +640,16 @@ async def _apply_bound_edit(update, context, version, place, *, replacement=None
                 for holder in holders:
                     count_edit(holder, message_id)
                     (holder.addressed_ids.add if addressed else holder.addressed_ids.discard)(message_id)
+            if applied and album is not None:
+                # An album is one message (rule 6): an edit of any item of it
+                # in the conversation is an edit of a late item of it judged as
+                # a message of its own, for every unanswered turn holding one.
+                # A decision on that item judged the album: it is stale, and
+                # the bot decides again on the album as edited.
+                for holder in late_album_items(context, album):
+                    if message_id not in holder.message_ids:
+                        for identifier in holder.message_ids:
+                            count_edit(holder, identifier)
             return applied
     finally:
         if done is not None:

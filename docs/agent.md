@@ -567,7 +567,14 @@ sending finishes, an error reply included:
   batch that reset forgets. Only an
   edit that changes the message does this: a redelivered, stale or unchanged
   edit is ignored, and so is any edit once the chain has used up
-  `SECTOR_AI_DEBOUNCE_MAX_RESTARTS` (it then only corrects history).
+  `SECTOR_AI_DEBOUNCE_MAX_RESTARTS` (it then only corrects history). An
+  unchanged edit (the same content sent again) is one whatever its edit
+  time: it spends no restart. An edit that a snapshot sent before it may make
+  stale restarts nothing until that snapshot has recorded its version, even
+  once another message took the edited message's answer over. And an edit
+  restarts only an answer held ahead of it in arrival order: a message sent
+  after the edit that took the edited message's unsent answer over reads the
+  edit, applied in its place.
 - An edit that arrives before its turn has stored the message (while the turn
   waits for the lock or for an album) is kept on the turn. The turn stores,
   decides on and answers the edited text, with no separate edit event.
@@ -864,7 +871,13 @@ judged on its own. An edit of any item of the album (its caption, or a late
 item's) sent before any reply restarts the album's unsent answer in the
 edit's place, wherever that answer is held: by the album's own turn, by a
 message that took the album over, or by a late item of it answering as a
-message of its own once the album was decided against. A late item already
+message of its own once the album was decided against. The album being one
+message (rule 6), a late item answering as a message of its own counts such
+an edit as its own: a mention of the bot the edit puts in the album's
+caption addresses the bot for it, so the restarted answer answers without
+asking the model (rule 7), and a relevance decision it had (found worth
+answering) judged the album, so after the edit the bot decides again, on the
+album as edited. A late item already
 waiting ahead of such a restart yields to it, which answers both, as
 edited: one answer, and it reads the edit (rule 5). So too after a restart,
 the album known only by its saved window. Only within the restart cap: if
@@ -1903,7 +1916,17 @@ Invariants:
   the caller ruled out answering (a context-only straggler), `addressed_ids`:
   the saved messages, as edited, that mention or reply to the bot, every album
   item included (`_addressed_ids`); an edit applied after storage updates them
-  on each turn that saved the message. Settlement answers without a decision
+  on each turn that saved the message, an edit restart included: it holds
+  the edited message (`restart_of` registers it with the edit's update), so
+  an edit that reaches a late album item's answer through its album records
+  there whether that caption, as edited, addresses the bot. The decision of a
+  late album item (`agent.decide`, `Turn.late_album_item`) counts those beside
+  its own caption: any caption of its album in its batch addresses the bot
+  for it (rule 6). An applied edit of an album item also counts as an edit of
+  each late item of that album that an unanswered turn saved as a message of
+  its own (`late_album_items`, by the album's group, counted under the late
+  item's ID), so a decision that judged the late item, which judged its
+  album, is stale. Settlement answers without a decision
   only if the turn or a turn in its surviving lineage is owed an answer
   (`_owed`): that turn saved its input and is not retired, and either its caller
   asked for an answer (`owns_engagement`, set only by `force`; an edit restart
@@ -1940,11 +1963,15 @@ Invariants:
   then looks again, so a stored item's answer restarts (its photo loaded or a
   failure marker in its place) and one that failed to save reports its error.
   Only a turn
-  ahead of the edit is reached so (`turn_for_message(before=)`, the edit's
-  place): one registered after it (another member's question, a same-sender
-  follow-up or one more late item that took the downloading item over while
-  the edit waited) waits behind the edit's place, so waiting on it would be a
-  deadlock; it reads the edit, applied in its place, when it answers. The
+  ahead of the edit is reached, through its batch or the album
+  (`turn_for_message(before=)`, the edit's place; the edit's own restart, in
+  that place, is): one registered after it (another member's question, a
+  same-sender follow-up or one more late item that took the downloading item
+  over while the edit waited, or a message that took the edited message's
+  unsent answer over before the edit looked) waits behind the edit's place, so
+  waiting on it would be a deadlock, and restarting it would spend a restart
+  on an answer that reads the edit anyway: it reads the edit, applied in its
+  place, when it answers. The
   watermark wait that follows never reaches such a turn: watermarks are only
   put on stored turns, and nothing after the edit's place stores before it. The
   replacement covers that turn's messages, copies its sender and what it saved
@@ -2108,13 +2135,18 @@ Edit receipts. `_edit_version` records `at` (`edit_date` as a seconds-resolution
 UTC string), `sequence` (`update_id`) and `digest` (SHA-256 of text or caption and
 attachment identity), compared with the waiting `Turn`'s receipt, else the stored
 one. `_edit_status` returns `ignored` for a processed update, an update older by
-`(at, sequence)`, one with the same `at` and digest and no higher sequence, or a
-textless edit of something never stored; `advance` for the same `at` and digest
-with a higher sequence (accept the key and move the receipt, leave history and
-turns alone); otherwise `changed`. An `advance` still committing for a stored live
+`(at, sequence)`, one with the same digest and no newer `(at, sequence)`, or a
+textless edit of something never stored; `advance` for the same digest with a
+newer `(at, sequence)`, whatever its `at` (Telegram may stamp a repeated snapshot
+a second later): accept the key and move the receipt, leave history and turns
+alone, and spend no restart; otherwise `changed`. An `advance` still committing for a stored live
 turn is a watermark in `pending_watermarks` (with the snapshot's place in line),
 and a `changed` edit sent after it and ordered at or before it waits for it,
-holding its own place, before deciding whether to cancel the answer. Receipts never
+holding its own place, before deciding whether to cancel the answer. It looks on
+the turn it would restart and on every turn that one took over
+(`pending_watermarks_through`): a newer message may have taken the snapshot's
+turn over since, and the edit must not cancel the newer message's answer
+before the snapshot shows whether the edit is stale. Receipts never
 hold the edited text. `at` is compared first, so `update_id` only orders snapshots
 from the same second, and Telegram picking a random `update_id` after a week
 without updates cannot reorder edits. Receipts and processed keys keep 512 per
@@ -2339,7 +2371,17 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     member's question, a same-sender follow-up, one more late item),
     `test_an_album_edit_never_waits_on_a_turn_sent_after_it`,
     a late item that never saved connecting no album edit to what took it
-    over, `test_an_album_item_that_never_saved_connects_no_edit_to_what_took_it_over`, and in
+    over, `test_an_album_item_that_never_saved_connects_no_edit_to_what_took_it_over`,
+    an album edit that finds a restart registered after its place restarting
+    nothing (a guard of the behaviour before),
+    `test_an_album_edit_reaching_a_restart_registered_after_it_restarts_nothing`,
+    a mention edited into an album's caption addressing the bot for a late
+    item of it whose answer the edit restarts (an edit adding none: a guard),
+    `test_a_mention_edited_into_an_albums_caption_addresses_the_bot_for_its_late_item`,
+    an album caption edit making a decision on a late item of it stale, so
+    the bot decides again on the album as edited (a late item found not worth
+    answering: a guard),
+    `test_an_album_caption_edit_makes_a_decision_on_a_late_item_of_it_stale`, and in
     `tests/test_images.py` `test_editing_a_later_album_photo_matches_the_album`.
   - Rule 7 (a post-clear message to the bot is answered, within the staleness
     cutoff): `test_follow_up_answers_an_album_addressed_on_a_later_caption_after_a_clear`,
@@ -2452,7 +2494,16 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
 - `_edit_status` or watermarks:
   `test_edit_during_ingestion_commit_answers_only_the_new_mention`,
   `test_passive_unchanged_edit_blocks_intervening_snapshot_after_restart_and_clear`,
-  `test_an_edit_never_waits_for_a_snapshot_sent_after_it`.
+  `test_an_edit_never_waits_for_a_snapshot_sent_after_it`, an unchanged edit
+  costing no restart whatever its edit time (the same moment: a guard),
+  `test_an_unchanged_edit_costs_no_restart_whatever_its_edit_time`, and a
+  stale edit waiting for the snapshot on the turn a newer message took over,
+  `test_a_stale_edit_never_cancels_the_answer_of_what_took_its_message_over`.
+- What an edit restarts (`turn_for_message(before=)`): an edit never
+  restarting an answer registered after its place,
+  `test_an_edit_never_restarts_an_answer_registered_after_its_place`, and in
+  `tests/test_debounce.py` `test_an_edit_reaches_only_answers_held_ahead_of_its_place`
+  (an earlier turn and the edit's own restart reached, a later turn never).
 - Store errors (never continue after a failed `persist()`):
   `test_concurrent_topics_and_failed_write`,
   `test_newer_process_fences_out_an_older_writer`,
