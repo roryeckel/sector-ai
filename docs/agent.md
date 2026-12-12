@@ -819,9 +819,11 @@ marker in place of the attachment, and an answer it restarts goes on. An
 edit that arrives while an album still loads (replacing one item's file, say)
 loads only what it changed: every other item keeps what it loaded, so no
 item is downloaded, read or transcribed twice in one turn. An item changed
-only if what it holds did (its file, or a GIF's preview), never because
-Telegram gave the same file a new handle; one the album's time limit cut
-short, or never reached, loads again.
+only if what is loaded from it did (its file, a GIF's preview, how a file
+is read), never because Telegram gave the same file a new handle or now
+states the MIME type it was read as anyway. One the album's time limit cut
+short, or never reached, photos included, loads again when the album does,
+even if only another kind of item in it changed.
 
 Album items arrive as separate updates. The first one starts a
 `SECTOR_AI_ALBUM_WAIT` timer that restarts with each new item, and the album is
@@ -973,8 +975,8 @@ because Telegram includes the media object in `reply_to_message`; an
 explicitly replied-to target gets cap priority and is re-inserted even if
 compaction removed it, though it remains subject to the prompt's token
 budget. If the topic still has an edit receipt for the removed target, only
-a matching snapshot is restored (a receipt saved before an upgrade still
-matches the version it describes). Without a receipt, Telegram's quoted
+a matching snapshot is restored (a receipt saved before an upgrade matches
+the version edited at the time it records). Without a receipt, Telegram's quoted
 snapshot is used. Very old pending media with no explicit reply can still be summarized
 away, so the explicit reply is the durable recovery path.
 
@@ -1834,18 +1836,27 @@ Invariants:
   failed and goes on with the next, so the others keep what they loaded;
   `StoreStopped` passes through all of these, stopping the turn as anywhere.
   When an edit queued meanwhile changed a kind already loaded,
-  `_load_turn_media` loads that kind again, but only its changed items: each
-  item whose version (its metadata-only record, a GIF's with its thumbnail's
-  `file_unique_id`, `_media_version`) holds what the one loaded before held,
-  by message ID, keeps that record (`kept`). Handles are not what an item
-  holds (`_content` compares without `file_id`, which Telegram may refresh on
-  a caption edit); the kept record takes the current ones. Only a record
-  whose loading ended for the item itself is kept (`_attempted`): never one
-  its batch's time bound cut short or never reached (`document load timed
-  out`, `media load timed out`), nor one of a loader that raised, which load
-  again. So a file, a GIF or an audio file is downloaded, extracted, sampled
-  or transcribed at most once per turn; photos reuse theirs through
-  `load_photos(previous=)`, budgeted again as one batch.
+  `_load_turn_media` loads that kind again, but only its changed items: an
+  item's version (`_media_version`) is its metadata-only record and what its
+  loader takes from it, each as it takes effect (`audio.audio_inputs`: kind,
+  file, upload name and MIME type after `_upload_name`'s defaults, each
+  limit's outcome; `documents.document_inputs`: file, `_classify`'s format,
+  the size limit's outcome; `gifs.animation_inputs`: file, size, duration,
+  thumbnail identity and size, the size limit's outcome). Each item whose
+  inputs are the ones loaded before, by message ID, keeps that record
+  (`kept`), so neither a refreshed `file_id` nor an absent field against its
+  default loads it again. The kept record keeps what its load added, over
+  the current metadata (`_reused`: the new `file_id`, a MIME type now
+  stated). Only a record whose loading ended for the item itself is kept
+  (`_attempted`): never one its batch's time bound cut short or never reached
+  (`document load timed out`, `media load timed out`), nor one of a loader
+  that raised, which load again; a kind left with such an item loads again
+  with any kind that does, its versions unchanged. So a file, a GIF or an
+  audio file is downloaded, extracted, sampled or transcribed at most once
+  per turn; photos reuse theirs through `load_photos(previous=)` on every
+  pass after the first, a lone photo's included, budgeted again as one batch,
+  which never reuses a `media load timed out` record (a failed download is
+  not tried twice).
   `_load_failure` (`logging_utils.unexpected_error_reason`) logs the error under a reference
   (`logging_utils.log_error_reference`) that the marker names. An edit's new
   attachment loads through `chat_events._loaded`, which falls back the same
@@ -2237,19 +2248,26 @@ attachment or of one without text. Each starts with `DIGEST_FORM` (`v2:`), so
 a receipt saved before this form is told apart), compared with the waiting
 `Turn`'s receipt, else the stored one, by `chat_metadata.receipt_matches`. A
 receipt in this form is compared in this form only, so no earlier form of a
-version, plain text's included, matches it. One saved before it is compared
-as its release compared it: the SHA-256 of the text, or of `[non-text edit]`
-without one, and for a version with an attachment of JSON of that and the
-attachment's identity (the form just before this one); releases up to 2.4.0
-hashed only the text, so such a receipt matches a version with an attachment
-only at the same `at`, as they did, never one replaced under the same
-caption. So there is no upgrade mismatch: a receipt saved before the upgrade
-keeps matching the version it describes, as its release matched it (after a
-2.4.0 receipt of a version with an attachment, a snapshot of the same content
-stamped with a later edit time is a change, as it was in 2.4.0). `_edit_status` returns `ignored` for a processed update, an update older by
+version, plain text's included, matches it. A receipt without `v2:` was
+saved before the upgrade, and two forms of it are recognised: 2.4.0's (every
+release's), the SHA-256 of the text, or of `[non-text edit]` without one;
+and a3e0645's, for a version with an attachment the SHA-256 of JSON of that
+and the attachment's identity (a photo's renditions, another attachment's
+kind and ID). It is compared as 2.4.0 compared receipts: it matches only at
+the same `at`, its digest either form of the version. No other form is
+recognised: the ones between a3e0645 and `v2:` (JSON with `null` for no
+text, then `0xFF` and JSON), which no release saved, never match. Neither form tells every two versions apart, a text reading as
+such JSON or 2.4.0's saying nothing of the attachment, so compared at its
+edit time only, a receipt saved before the upgrade confuses only two
+versions edited in the same second, as 2.4.0 did: an attachment replaced
+(or added) under the same text within that second is taken for the version
+it records, and a reply quoting the replaced one restores that. That is a
+limit of receipts saved before the upgrade. Its cost: an unchanged
+snapshot of it stamped with a later edit time is a change once (its receipt
+is then in this form), as in 2.4.0. `_edit_status` returns `ignored` for a processed update, an update older by
 `(at, sequence)`, one with the same digest and no newer `(at, sequence)`, or a
 textless edit of something never stored; `advance` for the same digest with a
-newer `(at, sequence)`, whatever its `at` (Telegram may stamp a repeated snapshot
+newer `(at, sequence)`, whatever its `at` against a `v2:` receipt (Telegram may stamp a repeated snapshot
 a second later): accept the key and move the receipt, leave history and turns
 alone, and spend no restart; otherwise `changed`. An `advance` still committing for a stored live
 turn is a watermark in `pending_watermarks` (with the snapshot's place in line),
@@ -2413,6 +2431,17 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     bound cut short or never reached loaded again when the album loads again,
     the file read before kept,
     `test_a_file_its_album_ran_out_of_time_for_loads_when_the_album_loads_again`,
+    an edit that states the MIME type an audio file or a file was already
+    loaded as loading nothing again, the record stating it,
+    `test_an_edit_that_states_what_its_loader_assumed_loads_nothing_again`, a
+    photo the album's time bound cut short or never reached downloaded when
+    the album loads again, the photo loaded before kept,
+    `test_a_photo_its_album_ran_out_of_time_for_loads_when_the_album_loads_again`,
+    files a time bound left unread loaded again when only another kind of
+    item changed, `test_a_kind_left_unfinished_loads_again_when_another_kind_does`,
+    a lone photo whose handle an edit refreshes downloaded once, its record
+    taking the new handle,
+    `test_a_lone_photo_whose_handle_is_refreshed_downloads_once`,
     and taking a message that never saved over charging no restart,
     `test_taking_over_a_message_that_never_saved_charges_no_restart`.
   - Rule 6 (an album is one message with all its captions, never a command):
@@ -2668,14 +2697,17 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   digest of a version with an attachment, plain text hashed as it always was,
   in the receipts' form,
   `test_no_text_has_the_digest_of_a_version_with_an_attachment`, a receipt
-  saved before the upgrade (2.4.0's, or in the form just before this one)
-  still matching the version it describes, each reply quoting an evicted
-  photo it describes bringing the photo back,
-  `test_each_reply_to_a_photo_edited_before_the_upgrade_brings_it_back`, and
-  never another (its unchanged snapshot unchanged, the photo replaced under
-  the same caption a change, no earlier form matching a receipt in this
-  form),
-  `test_a_receipt_saved_before_the_upgrade_matches_only_the_version_it_describes`.
+  saved before the upgrade (2.4.0's text-only form, or a3e0645's JSON)
+  matching the version edited at its edit time, each reply quoting an
+  evicted photo it describes bringing the photo back,
+  `test_each_reply_to_a_photo_edited_before_the_upgrade_brings_it_back`,
+  compared only at its edit time (its unchanged snapshot unchanged then, a
+  change stamped a second later, the photo replaced under the same caption a
+  change, no earlier form matching a receipt in this form),
+  `test_a_receipt_saved_before_the_upgrade_matches_only_the_version_it_describes`,
+  and a text whose receipt was saved before the upgrade never taken for a
+  photo edited in later, however the text reads,
+  `test_a_text_whose_receipt_was_saved_before_the_upgrade_becomes_a_photo_later`.
 - What an edit restarts (`turn_for_message(before=)`): an edit never
   restarting an answer registered after its place,
   `test_an_edit_never_restarts_an_answer_registered_after_its_place`, an

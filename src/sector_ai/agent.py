@@ -21,15 +21,15 @@ from telegram.error import NetworkError, TelegramError
 from . import debounce as debounce_turns
 from .arrival import ARRIVAL
 from .artifacts import ARTIFACT_SOURCE, reply_artifact
-from .audio import audio_record, load_audios
+from .audio import audio_inputs, audio_record, load_audios
 from .autoreply import should_respond
 from .capabilities import builtin_tools
 from .chat_events import accept_queued_edits, flush_deferred_poll_events
 from .chat_metadata import is_message_edit, message_metadata, utc_now
-from .documents import document_record, load_documents
+from .documents import document_inputs, document_record, load_documents
 from .errors import StoreStopped, UserFacingError
 from .generation import closing_stream
-from .gifs import animation_record, load_animations, message_animation
+from .gifs import animation_inputs, animation_record, load_animations, message_animation
 from .images import describe_pending_images, image_mode, load_photos, photo_records, remember_ingested_album
 from .interactions import (
     clear_pending_actions,
@@ -1287,31 +1287,33 @@ def _media_kind(message, settings) -> tuple[str | None, dict | None]:
     return None, None
 
 
-#: A Telegram file handle: it addresses a file, Telegram may refresh it, and it never changes what the file holds.
-_HANDLES = ("file_id",)
 #: A batch-wide load bound ran out before the item's loading ended: not a failure of the item itself.
 _BATCH_TIMEOUTS = frozenset({"document load timed out", "media load timed out"})
+#: Per kind, what its loader takes from a message, each as it takes effect.
+_LOAD_INPUTS = {"gif": animation_inputs, "audio": audio_inputs, "document": document_inputs}
 
 
-def _media_version(kind, message, record) -> dict:
-    """An item's version: its metadata-only record, and for a GIF its thumbnail's identity.
+def _media_version(kind, message, record, settings) -> dict:
+    """An item's version: its metadata-only record, and what its loader takes from it (``inputs``).
 
-    A GIF's thumbnail is the frame the model gets when frame sampling is off
-    or fails, so a changed thumbnail is a changed GIF.
+    Two versions with the same inputs load alike (the kind's ``*_inputs``:
+    never a handle such as ``file_id``, which Telegram may refresh, nor an
+    absent field against its default; a GIF's preview counts). A photo's are
+    its record: ``load_photos(previous=)`` reuses by rendition.
     """
-    if kind != "gif":
-        return record
-    thumbnail = getattr(message_animation(message), "thumbnail", None)
-    return {**record, "thumbnail_id": getattr(thumbnail, "file_unique_id", None)}
+    inputs = _LOAD_INPUTS.get(kind)
+    return {"record": record, "inputs": inputs(message, settings) if inputs else record}
 
 
-def _content(version) -> dict:
-    """What an item holds: its version without handles, so a refreshed ``file_id`` is the same item."""
-    return {key: value for key, value in version.items() if key not in _HANDLES}
+def _reused(kept: tuple, version: dict) -> dict:
+    """A kept record for an item's current version: what its load added, over the current metadata.
 
-
-def _handles(version) -> dict:
-    return {key: version[key] for key in _HANDLES if key in version}
+    The inputs are the same, but metadata the loader does not take (a
+    refreshed ``file_id``, a MIME type now stated) is the current version's.
+    """
+    _, record, metadata = kept
+    added = {key: value for key, value in record.items() if key not in metadata or metadata[key] != value}
+    return {**version["record"], **added}
 
 
 def _attempted(record) -> bool:
@@ -1369,13 +1371,14 @@ async def _load_turn_media(settings, edits, messages, *, album=False):
     again: every other item keeps the record it loaded, so nothing is
     downloaded, extracted or transcribed twice for it (photos reuse theirs
     through ``load_photos(previous=)``, budgeted again as one batch). An item
-    is unchanged while what it holds is (``_content``: never a handle such as
-    ``file_id``, which Telegram may refresh, and for a GIF its thumbnail too);
+    is unchanged while what its loader takes from it is (``_media_version``);
     only a record whose loading was attempted and ended is kept (``_attempted``).
+    A kind whose last pass left an item to load (one not kept) loads again
+    with any other kind that does, its kept items still reused.
     """
     loaded = {}
     previous = {}
-    #: Each kind's last pass, by message ID: what the item held, and the record it loaded.
+    #: Each kind's last pass, by message ID: the inputs it loaded, its record, and its metadata then.
     kept = {}
     while True:
         batches = {}
@@ -1387,7 +1390,7 @@ async def _load_turn_media(settings, edits, messages, *, album=False):
             member_kinds.append(kind)
             if kind is not None:
                 batches.setdefault(kind, []).append(message)
-                versions.setdefault(kind, []).append(_media_version(kind, message, record))
+                versions.setdefault(kind, []).append(_media_version(kind, message, record, settings))
 
         # A caption-only edit keeps the bytes already loaded. If Telegram
         # replaced the attachment, dispatch the new kind just like a fresh upload.
@@ -1397,20 +1400,24 @@ async def _load_turn_media(settings, edits, messages, *, album=False):
             del loaded[removed]
             kept.pop(removed, None)
         for kind, batch in batches.items():
-            if versions[kind] == previous.get(kind):
+            settled = all(
+                type(identifier := getattr(message, "message_id", None)) is not int or identifier in kept.get(kind, {})
+                for message in batch
+            )
+            if versions[kind] == previous.get(kind) and settled:
                 continue
             last = kept.get(kind, {}) if kind != "photo" else {}
             reused = [
                 type(identifier := getattr(message, "message_id", None)) is int
                 and identifier in last
-                and last[identifier][0] == _content(version)
+                and last[identifier][0] == version["inputs"]
                 for message, version in zip(batch, versions[kind], strict=True)
             ]
             fresh = [message for message, reuse in zip(batch, reused, strict=True) if not reuse]
             whole_kind_failed = False
             try:
                 if kind == "photo":
-                    if kind in loaded and len(messages) > 1:
+                    if kind in loaded:
                         records = await load_photos(batch, settings, previous=loaded[kind])
                     else:
                         records = await load_photos(batch, settings)
@@ -1429,12 +1436,11 @@ async def _load_turn_media(settings, edits, messages, *, album=False):
                 whole_kind_failed = True
             records = iter(records)
             loaded[kind] = [
-                # A reused record takes the item's current handles (a refreshed ``file_id``).
-                {**last[message.message_id][1], **_handles(version)} if reuse else next(records)
+                _reused(last[message.message_id], version) if reuse else next(records)
                 for message, version, reuse in zip(batch, versions[kind], reused, strict=True)
             ]
             kept[kind] = {
-                message.message_id: (_content(version), record)
+                message.message_id: (version["inputs"], record, version["record"])
                 for message, version, record, reuse in zip(batch, versions[kind], loaded[kind], reused, strict=True)
                 if type(getattr(message, "message_id", None)) is int
                 and (reuse or (not whole_kind_failed and _attempted(record)))

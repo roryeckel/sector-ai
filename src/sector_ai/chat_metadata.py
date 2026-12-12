@@ -108,26 +108,27 @@ def receipt_matches(receipt: dict, message) -> bool:
 
     A receipt in ``DIGEST_FORM`` is compared with that form only, so no
     version, text or not, matches a receipt of other content. One saved before
-    it is compared as its release compared it, so receipts saved before the
-    upgrade keep matching. That digest hashed the text, or a placeholder
-    without one; a version with an attachment hashed JSON of that and the
-    attachment's identity, except in the released versions (2.4.0 and before),
-    which hashed only the text. Such a text-only receipt says nothing of the
-    attachment, so for a version with one it counts only at the same edit time,
-    as those releases told a redelivery apart: never for an attachment replaced
-    under the same caption.
+    it is in one of two forms, and is compared as 2.4.0 compared receipts:
+    only at the same edit time, its digest that of this version's text (or
+    ``[non-text edit]`` without one), 2.4.0's form, or for a version with an
+    attachment, of JSON of that and the attachment's identity (a3e0645's).
+    Neither form tells every two versions apart (a text could read as such
+    JSON; 2.4.0's says nothing of the attachment), so a receipt saved before
+    the upgrade can only confuse two versions edited in the same second, as
+    2.4.0 did (an attachment replaced, or added, under the same text). Its
+    unchanged snapshot stamped a second later is a change, once.
     """
     saved = receipt.get("digest")
     if isinstance(saved, str) and saved.startswith(DIGEST_FORM):
         return saved == edit_text_and_digest(message)[1]
+    if receipt.get("at") != message_metadata(message).get("edited_at"):
+        return False
     content = _edit_text(message) or "[non-text edit]"
-    text_only = sha256(content.encode()).hexdigest()
+    forms = [content]
     identity = _attachment_identity(message)
-    if identity is None:
-        return saved == text_only
-    if saved == sha256(json.dumps([content, *identity]).encode()).hexdigest():
-        return True
-    return saved == text_only and receipt.get("at") == message_metadata(message).get("edited_at")
+    if identity is not None:
+        forms.append(json.dumps([content, *identity]))
+    return saved in {sha256(form.encode()).hexdigest() for form in forms}
 
 
 def _is_preformatted(message) -> bool:

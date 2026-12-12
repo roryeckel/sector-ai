@@ -2916,31 +2916,31 @@ async def test_no_text_has_the_digest_of_a_version_with_an_attachment(
     assert text_digest != edit_text_and_digest(as_photo.edited_message)[1]
 
 
-def pre_upgrade_photo_digest(message, release) -> str:
+def pre_upgrade_photo_digest(message, form) -> str:
     """The digest of a photo's version an edit receipt saved before the upgrade holds.
 
-    ``released``: 2.4.0's, and every release before it, its text alone (a
-    placeholder without one). ``unreleased``: the form just before this one,
-    JSON of that and the photo's renditions.
+    ``2.4.0``: 2.4.0's (every release's), its text alone (``[non-text edit]``
+    without one). ``a3e0645``: JSON of that and the photo's renditions.
     """
     from hashlib import sha256
 
     content = message.caption or "[non-text edit]"
-    if release == "unreleased":
+    if form == "a3e0645":
         content = json.dumps([content, [size.file_unique_id for size in message.photo]])
     return sha256(content.encode()).hexdigest()
 
 
-@pytest.mark.parametrize("release", ["released", "unreleased"])
+@pytest.mark.parametrize("form", ["2.4.0", "a3e0645"])
 async def test_each_reply_to_a_photo_edited_before_the_upgrade_brings_it_back(
-    boot, make_update, topic_photo, monkeypatch, release
+    boot, make_update, topic_photo, monkeypatch, form
 ):
     """A receipt saved before the upgrade still matches the version it describes: each reply to it brings the photo back (rule 5).
 
-    A photo's caption is corrected, its receipt saved as a release before the
-    upgrade saved it (the caption alone, as 2.4.0 did, or with the photo's
-    identity), and the photo leaves history. After a restart, two replies
-    quote its corrected version: each answer gets the photo.
+    A photo's caption is corrected, its receipt saved as before the upgrade
+    (the caption alone, as 2.4.0 saved it, or with the photo's identity), and
+    the photo leaves history. After a restart, two replies quote its
+    corrected version, edited when the receipt says: each answer gets the
+    photo.
     """
     ctx = await boot()
     ctx.settings.compaction_max_messages = 1
@@ -2954,7 +2954,7 @@ async def test_each_reply_to_a_photo_edited_before_the_upgrade_brings_it_back(
     corrected.edited_message.edit_date = datetime.now(UTC) + timedelta(seconds=5)
     await handle_edited_message(corrected, handler(ctx))
     receipt = ctx.conversation_data["message_edits"][10]
-    receipt["digest"] = pre_upgrade_photo_digest(corrected.edited_message, release)  # As saved before.
+    receipt["digest"] = pre_upgrade_photo_digest(corrected.edited_message, form)  # As saved before.
     await handle_message(post(make_update, 12, "filler"), handler(ctx))
     assert not any(item.additional_kwargs.get("images") for item in ctx.chat_message_history)  # Evicted.
     await persist(ctx)
@@ -2973,17 +2973,18 @@ async def test_each_reply_to_a_photo_edited_before_the_upgrade_brings_it_back(
     assert shown == [{"photo-a"}, {"photo-a"}]
 
 
-@pytest.mark.parametrize("release", ["released", "unreleased"])
+@pytest.mark.parametrize("form", ["2.4.0", "a3e0645"])
 async def test_a_receipt_saved_before_the_upgrade_matches_only_the_version_it_describes(
-    boot, make_update, topic_photo, monkeypatch, release
+    boot, make_update, topic_photo, monkeypatch, form
 ):
-    """A receipt saved before the upgrade is compared as its release compared it: no mismatch, no false match (rule 5).
+    """A receipt saved before the upgrade is compared as 2.4.0 compared receipts: at its edit time only (rule 5).
 
     A photo's corrected caption has its receipt saved as before the upgrade.
-    The same version, delivered again, is unchanged. The photo replaced under
-    the same caption a second later is a change, whatever the receipt's form.
-    And a receipt in this form never matches an earlier form of a version: a
-    text whose bare hash is the photo's earlier digest is not that photo.
+    The same version, delivered again at that edit time, is unchanged; stamped
+    a second later, it is a change (once: its receipt is then in this form).
+    The photo replaced under the same caption a second later is a change. And
+    a receipt in this form never matches an earlier form of a version: a text
+    whose bare hash is the photo's earlier digest is not that photo.
     """
     from sector_ai.chat_events import _edit_status, _edit_version
 
@@ -2996,21 +2997,52 @@ async def test_a_receipt_saved_before_the_upgrade_matches_only_the_version_it_de
     corrected.edited_message.edit_date = datetime.now(UTC) + timedelta(seconds=5)
     await handle_edited_message(corrected, handler(ctx))
     receipt = ctx.conversation_data["message_edits"][10]
-    receipt["digest"] = pre_upgrade_photo_digest(corrected.edited_message, release)  # As saved before.
+    receipt["digest"] = pre_upgrade_photo_digest(corrected.edited_message, form)  # As saved before.
 
     again = topic_photo(10, 112, "photo-a", "corrected caption", edited=True)
     again.edited_message.edit_date = corrected.edited_message.edit_date
-    assert _edit_status(again, ctx, _edit_version(again)) == "advance"  # Unchanged: no upgrade mismatch.
-    replaced = topic_photo(10, 113, "photo-b", "corrected caption", edited=True)
+    assert _edit_status(again, ctx, _edit_version(again)) == "advance"  # Unchanged at its edit time.
+    later = topic_photo(10, 113, "photo-a", "corrected caption", edited=True)
+    later.edited_message.edit_date = corrected.edited_message.edit_date + timedelta(seconds=1)
+    assert _edit_status(later, ctx, _edit_version(later)) == "changed"  # Stamped later: a change, as in 2.4.0.
+    replaced = topic_photo(10, 114, "photo-b", "corrected caption", edited=True)
     replaced.edited_message.edit_date = corrected.edited_message.edit_date + timedelta(seconds=1)
     assert _edit_status(replaced, ctx, _edit_version(replaced)) == "changed"
-    if release == "unreleased":
+    if form == "a3e0645":
         from sector_ai.chat_metadata import DIGEST_FORM, edit_text_and_digest, receipt_matches
 
         reads_like_it = make_update(text=json.dumps(["corrected caption", ["photo-a"]]), message_id=10).message
         text_receipt = {**receipt, "digest": edit_text_and_digest(reads_like_it)[1]}
         assert text_receipt["digest"] == DIGEST_FORM + receipt["digest"]  # Its bare hash: the photo's earlier digest.
         assert not receipt_matches(text_receipt, corrected.edited_message)
+
+
+async def test_a_text_whose_receipt_was_saved_before_the_upgrade_becomes_a_photo_later(
+    boot, make_update, topic_photo, monkeypatch
+):
+    """A text's receipt saved before the upgrade never matches a photo edited in later, however the text reads (rule 5).
+
+    A message's text is corrected to read as a photo's digest content once did
+    (JSON of its caption and renditions), its receipt saved as 2.4.0 saved it.
+    Two seconds later the message becomes that photo: a change, applied with
+    the photo.
+    """
+    from hashlib import sha256
+
+    ctx = await boot()
+    judge(monkeypatch, lambda message_id, history: False)
+    original = post(make_update, 10, "original")
+    await bind_update(ctx, original)
+    await handle_message(original, handler(ctx))
+    reads_like_a_photo = json.dumps(["caption", ["a"]])
+    as_text = edit_of(make_update, 10, 120, reads_like_a_photo)
+    await handle_edited_message(as_text, handler(ctx))
+    ctx.conversation_data["message_edits"][10]["digest"] = sha256(reads_like_a_photo.encode()).hexdigest()  # 2.4.0's.
+    as_photo = topic_photo(10, 121, "a", "caption", edited=True)
+    as_photo.edited_message.edit_date = as_text.edited_message.edit_date + timedelta(seconds=2)
+    await handle_edited_message(as_photo, handler(ctx))
+
+    assert stored_image_ids(ctx.chat_message_history) == ["a"]  # The photo, applied.
 
 
 async def test_a_stale_edit_never_cancels_the_answer_of_what_took_its_message_over(boot, make_update, monkeypatch):
@@ -6646,7 +6678,8 @@ def album_file(make_update, make, kind, message_id, identifier, caption, *, hand
     goes to ``make``, the kind's fixture.
     """
     if kind == "audio":
-        item = make(kind="audio", mime_type="audio/mpeg", file_name=f"{identifier}.mp3", file_unique_id=identifier)
+        media = {"mime_type": "audio/mpeg", "file_name": f"{identifier}.mp3", **media}
+        item = make(kind="audio", file_unique_id=identifier, **media)
         update = post(make_update, message_id, None, caption=caption, audio=item)
     elif kind == "document":
         item = make(file_name=f"{identifier}.txt", file_unique_id=identifier, **media)
@@ -6853,6 +6886,211 @@ async def test_a_file_its_album_ran_out_of_time_for_loads_when_the_album_loads_a
         ("untried", "extracted", "third text"),
     ]
     assert [len(item.downloads) for _, item in items] == [1, 0, 1]  # The first, once; the third, when tried.
+
+
+@pytest.mark.parametrize("kind", ["audio", "document"])
+async def test_an_edit_that_states_what_its_loader_assumed_loads_nothing_again(
+    boot, make_update, make_voice, make_document, monkeypatch, kind
+):
+    """An item is changed by what its loader takes from it: stating its default MIME type changes nothing (rule 6).
+
+    An album of two audio files (two files) mentions the bot. The first, sent
+    without a MIME type, has loaded, as the default ``audio/ogg`` (as text,
+    its ``.txt`` name deciding); the second is loading when the first's
+    caption is edited and Telegram now states that MIME type. The album's load
+    goes again, but the first is transcribed (downloaded) once, uploaded as
+    before, and its record states the MIME type now. One answer.
+    """
+    import sector_ai.audio as audio_module
+    import sector_ai.documents as documents_module
+    from tests.test_audio import canned, json_response, use_transport
+
+    ctx = await boot("Answer")
+    ctx.settings.album_wait = 0
+    ctx.settings.agent_tools_enabled = False
+    held, requests = [], []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    if kind == "audio":
+        ctx.settings.transcription_base_url = "http://example.invalid/v1"
+        ctx.settings.transcription_model = "test-asr"
+        use_transport(monkeypatch, canned([json_response("words") for _ in range(5)], requests))
+    module, name, make, stated = {
+        "audio": (audio_module, "_transcribe_record", make_voice, "audio/ogg"),
+        "document": (documents_module, "_load_one", make_document, "text/plain"),
+    }[kind]
+    load = getattr(module, name)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def second_item_waits(record, message, settings):
+        if record.get("id") == "other":
+            entered.set()
+            await release.wait()
+        return await load(record, message, settings)
+
+    monkeypatch.setattr(module, name, second_item_waits)
+    named = {"file_name": "first.ogg"} if kind == "audio" else {}
+    first, original = album_file(
+        make_update, make, kind, 10, "first", "@testbot compare these", mime_type=None, data=b"first", **named
+    )
+    second, _ = album_file(make_update, make, kind, 11, "other", "another one")
+    handle = handle_audio if kind == "audio" else handle_document
+    await bind_update(ctx, first)
+    await handle(first, handler(ctx))
+    await handle(second, handler(ctx))
+    task = asyncio.create_task(held.pop())
+    await asyncio.wait_for(entered.wait(), 5)  # The first, loaded; the second, loading.
+    stating, same = album_file(
+        make_update,
+        make,
+        kind,
+        10,
+        "first",
+        "@testbot compare these again",
+        edit=120,
+        mime_type=stated,
+        data=b"first",
+        **named,
+    )
+    await handle_edited_message(stating, handler(ctx))
+    release.set()
+    await asyncio.wait_for(task, 10)
+
+    if kind == "audio":
+        uploads = [request.content for request in requests if b'filename="first.ogg"' in request.content]
+        assert len(uploads) == 1 and b"Content-Type: audio/ogg\r\n\r\nfirst\r\n" in uploads[0]  # Once, as before.
+    else:
+        assert len(original.downloads) + len(same.downloads) == 1  # Once.
+    (entry,) = [item for item in ctx.chat_message_history if item.type == "human"]
+    (record, _) = entry.additional_kwargs["audio" if kind == "audio" else "documents"]
+    assert record.get("mime_type") == stated  # As the item states it now.
+    assert record["status"] == ("transcribed" if kind == "audio" else "extracted")
+    assert first.message.shown() + second.message.shown() + stating.effective_message.shown() == ["Answer"]
+
+
+async def test_a_photo_its_album_ran_out_of_time_for_loads_when_the_album_loads_again(boot, topic_photo, monkeypatch):
+    """A photo the album's time bound cut short or never reached loads when the album loads again (rule 6).
+
+    An album of three photos mentions the bot. The first loads; the second
+    stalls until the album's time bound runs out, so the third is never
+    tried. Meanwhile an edit replaces the second, and the album loads again:
+    the first keeps its bytes (downloaded once), and the replacement and the
+    third are downloaded. One answer.
+    """
+    import sector_ai.gifs as gifs_module
+
+    ctx = await boot(*(["Answer"] * 5))  # Counting the pictures' tokens asks the model too.
+    ctx.settings.album_wait = 0
+    ctx.settings.agent_tools_enabled = False
+    ctx.settings.default_model_vision = True
+    held = []
+    ctx.application.create_task = lambda coro, **kwargs: held.append(coro)
+    monkeypatch.setattr(gifs_module, "MEDIA_LOAD_TIMEOUT", 0.5)
+    items = [
+        topic_photo(10, 110, "read", "@testbot compare these", album="items"),
+        topic_photo(11, 111, "stalls", "second", album="items"),
+        topic_photo(12, 112, "untried", "third", album="items"),
+    ]
+    entered = asyncio.Event()
+
+    async def stall(read_timeout=None, connect_timeout=None):
+        entered.set()
+        await asyncio.Future()
+
+    items[1].message.photo[-1].get_file = stall
+    await bind_update(ctx, items[0])
+    for update in items:
+        await handle_photo(update, handler(ctx))
+    task = asyncio.create_task(held.pop())
+    await asyncio.wait_for(entered.wait(), 5)  # The second, stalling.
+    replaced = topic_photo(11, 120, "replacement", "second", album="items", edited=True)
+    replaced.edited_message.edit_date = datetime.now(UTC) + timedelta(seconds=5)
+    await handle_edited_message(replaced, handler(ctx))
+    await asyncio.wait_for(task, 10)
+
+    (entry,) = [item for item in ctx.chat_message_history if item.type == "human"]
+    images = entry.additional_kwargs["images"]
+    assert [(image["id"], bool(image.get("data"))) for image in images] == [
+        ("read", True),
+        ("replacement", True),
+        ("untried", True),
+    ]
+    assert [items[0].message.photo[-1].downloads, items[2].message.photo[-1].downloads] == [["read"], ["untried"]]
+    assert [text for update in items for text in update.message.shown()] + replaced.effective_message.shown() == [
+        "Answer"
+    ]
+
+
+async def test_a_kind_left_unfinished_loads_again_when_another_kind_does(
+    boot, make_update, make_document, make_animation, monkeypatch
+):
+    """A kind whose items its time bound cut short loads them again with any kind that loads again (rule 6).
+
+    An album of two files and a GIF sent as a file. The first file stalls
+    until the files' time bound runs out, so the second is never tried; an
+    edit meanwhile replaces the GIF. The album loads again: the new GIF loads,
+    and so do both files, the files' own versions unchanged.
+    """
+    import sector_ai.documents as documents_module
+
+    ctx = await boot()
+    ctx.settings.gif_max_frames = 0
+    ctx.settings.default_model_vision = True
+    monkeypatch.setattr(documents_module, "DOCUMENT_LOAD_TIMEOUT", 0.1)
+    edits = {}
+    stalls, untried = (
+        make_document(file_name="first.txt", file_unique_id="first"),
+        make_document(file_name="untried.txt", file_unique_id="untried"),
+    )
+    gifs = [make_animation(file_unique_id=identifier, mime_type="image/gif") for identifier in ("old", "new")]
+    messages = [
+        post(make_update, message_id, None, document=media).message
+        for message_id, media in ((10, stalls), (11, untried), (12, gifs[0]))
+    ]
+    get_file = stalls.get_file
+
+    async def stall_once(**kwargs):
+        stalls.get_file = get_file
+        edits[12] = post(make_update, 12, None, document=gifs[1]).message  # The GIF, replaced.
+        edits[12].media_group_id = "files"
+        await asyncio.Future()
+
+    stalls.get_file = stall_once
+    for message in messages:
+        message.media_group_id = "files"
+    images, _, records = await agent_module._load_turn_media(ctx.settings, edits, messages, album=True)
+
+    assert [image["id"] for image in images] == ["new"]
+    assert [(record["id"], record["status"]) for record in records] == [
+        ("first", "extracted"),
+        ("untried", "extracted"),
+    ]
+    assert [stalls.downloads, untried.downloads] == [["first"], ["untried"]]  # Each read once.
+
+
+async def test_a_lone_photo_whose_handle_is_refreshed_downloads_once(boot, topic_photo):
+    """A message's only photo, its handle refreshed by an edit, keeps its bytes: one download (rule 6).
+
+    A photo is loading when an edit of its caption arrives, and Telegram hands
+    the same photo a new ``file_id``. The photo loads again with the edit, but
+    keeps the bytes it downloaded, its record taking the new handle.
+    """
+    ctx = await boot()
+    ctx.settings.default_model_vision = True
+    edits = {}
+    original = topic_photo(10, 110, "a", "first").message
+    refreshed = topic_photo(10, 111, "a", "corrected", edited=True).edited_message
+    original.photo[0].file_id, refreshed.photo[0].file_id = "old-handle", "new-handle"
+    get_file = original.photo[0].get_file
+
+    async def edited_meanwhile(**kwargs):
+        edits[10] = refreshed
+        return await get_file(**kwargs)
+
+    original.photo[0].get_file = edited_meanwhile
+    images, _, _ = await agent_module._load_turn_media(ctx.settings, edits, [original], album=True)
+
+    assert images[0]["file_id"] == "new-handle"
+    assert original.photo[0].downloads + refreshed.photo[0].downloads == ["a"]
 
 
 async def test_taking_over_a_message_that_never_saved_charges_no_restart(boot, make_update, topic_photo, monkeypatch):

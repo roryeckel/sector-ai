@@ -327,6 +327,25 @@ def document_record(message) -> dict | None:
     return record
 
 
+def document_inputs(message, settings) -> dict | None:
+    """What ``load_documents`` takes from a message's document, each as it takes effect.
+
+    Two versions with the same inputs are read alike: the same file,
+    classified as the same format (``_classify``: its name's extension, else
+    its MIME type, so another name or MIME type classified alike is the same
+    read), on the same side of the size limit.
+    """
+    record = document_record(message)
+    if record is None:
+        return None
+    declared = record.get("size") or 0
+    return {
+        "id": record.get("id"),
+        "format": record.get("format"),
+        "too_large": bool(declared) and declared > int(settings.document_max_bytes),
+    }
+
+
 def message_document_records(message) -> list[dict]:
     """The document records attached to a stored message, if any."""
     records = getattr(message, "additional_kwargs", {}).get("documents") or []

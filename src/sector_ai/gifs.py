@@ -107,6 +107,33 @@ def animation_record(message) -> dict | None:
     return record
 
 
+def animation_inputs(message, settings) -> dict | None:
+    """What ``load_animations`` takes from a message's GIF, each as it takes effect.
+
+    Two versions with the same inputs are sampled alike: the same animation,
+    size and duration (absent ones are left out of the record, as ``0`` is),
+    the same preview (its thumbnail is the frame shown when sampling is off or
+    fails), on the same side of the size limit.
+    """
+    record = animation_record(message)
+    if record is None:
+        return None
+    animation = message_animation(message)
+    thumbnail = getattr(animation, "thumbnail", None)
+    declared = _positive_int(getattr(animation, "file_size", None))
+    return {
+        **{key: record.get(key) for key in ("id", "width", "height", "duration")},
+        "thumbnail": None
+        if thumbnail is None
+        else (
+            getattr(thumbnail, "file_unique_id", None),
+            _positive_int(getattr(thumbnail, "width", None)),
+            _positive_int(getattr(thumbnail, "height", None)),
+        ),
+        "too_large": bool(declared) and declared > int(settings.gif_max_bytes),
+    }
+
+
 def find_ffmpeg(settings) -> str | None:
     """The configured ffmpeg, or one on PATH, or None for still previews only."""
     configured = (getattr(settings, "ffmpeg_path", "") or "ffmpeg").strip() or "ffmpeg"

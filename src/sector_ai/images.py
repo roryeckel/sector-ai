@@ -166,7 +166,9 @@ async def load_photos(messages, settings, *, previous=(), retained=()) -> list[d
                             record["data"] = encoded
                             total += byte_count
                         continue
-                    if old.get("error") in {"download failed", "empty download", "media load timed out"}:
+                    # A download that failed is not tried twice. One the batch's
+                    # time bound cut short, or never reached, is tried now.
+                    if old.get("error") in {"download failed", "empty download"}:
                         record.update(status="failed", error=old["error"])
                         continue
                     try:

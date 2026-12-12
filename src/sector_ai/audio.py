@@ -356,6 +356,30 @@ def _upload_name(record: dict) -> tuple[str, str]:
     )
 
 
+def audio_inputs(message, settings) -> dict | None:
+    """What ``load_audios`` takes from a message's audio, each as it takes effect.
+
+    Two versions with the same inputs are transcribed alike: the same file and
+    kind, uploaded under the same name and MIME type (``_upload_name``, so an
+    absent MIME type is the default it falls back to), on the same side of
+    each limit. Nothing else, a refreshed ``file_id`` say, changes the result.
+    """
+    record = audio_record(message)
+    if record is None:
+        return None
+    media, _ = message_voice(message)
+    limit_duration = float(getattr(settings, "transcription_max_duration", 0) or 0)
+    limit_bytes = int(getattr(settings, "transcription_max_bytes", 0) or 0)
+    declared = getattr(media, "file_size", None)
+    return {
+        "type": record["type"],
+        "id": record.get("id"),
+        "upload": _upload_name(record),
+        "too_long": bool(limit_duration) and (record.get("duration") or 0) > limit_duration,
+        "too_large": type(declared) is int and bool(limit_bytes) and declared > limit_bytes,
+    }
+
+
 async def _download(media) -> bytes | None:
     try:
         file = await media.get_file(read_timeout=30, connect_timeout=30)
