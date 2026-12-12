@@ -207,6 +207,8 @@ async def _still(animation, record: dict, reason: str | None) -> dict:
         return record
     try:
         data = await _download(thumbnail)
+    except StoreStopped:
+        raise  # A stopped store stops the turn, as anywhere; not a failed download.
     except Exception as error:
         logger.warning("Could not download a GIF thumbnail: %s", error)
         record.update(status="failed", error="download failed")
@@ -267,6 +269,8 @@ async def load_animations(messages, settings, mode: str) -> list[dict]:
                         continue
                     try:
                         data = await _download(animation)
+                    except StoreStopped:
+                        raise
                     except Exception as error:
                         logger.warning("Could not download a GIF: %s", error)
                         await _still(animation, record, "download failed")

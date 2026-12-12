@@ -27,6 +27,7 @@ from .capabilities import builtin_tools
 from .chat_events import accept_queued_edits, flush_deferred_poll_events
 from .chat_metadata import is_message_edit, message_metadata, utc_now
 from .documents import document_inputs, document_record, load_documents
+from .engagement import album_addresses_bot
 from .errors import StoreStopped, UserFacingError
 from .generation import closing_stream
 from .gifs import animation_inputs, animation_record, load_animations, message_animation
@@ -516,6 +517,10 @@ async def _run_turn(
                 accept_queued_edits(context, turn, album_updates)
                 if turn is not None:
                     turn.saved_epoch = epoch
+                    if turn.album_group is not None:
+                        # Its album's items that it saved: what a late item of
+                        # the album is judged with, after a restart too (rule 6).
+                        debounce_turns.record_album_items(context, turn, debounce_turns.judged_ids(message))
                     if turn.album_turn is not None and turn.album_turn.saved_epoch is None:
                         # A late item of an album whose own turn saved nothing:
                         # the album is in history through it, and keeps its
@@ -577,18 +582,12 @@ async def _run_turn(
             # whether it was addressed. Respect autoreply=off for mentions.
             if await debounce_turns.addressed_to_bot(update, context):
                 return True
-            if (
-                turn is not None
-                and turn.late_album_item
-                and (turn.addressed_ids - turn.retired_ids - debounce_turns.judged_ids(update.effective_message))
-            ):
-                # A late album item, judged as a message of its own: a caption
-                # of its album in its batch that addresses the bot, as edited
-                # (the edit of it that restarted this answer, which recorded
-                # it under the autoreply mode in force here), addresses the
-                # bot for it too: an album is one message (rule 6). Its own
-                # message is checked just above, under that mode: what it
-                # recorded when stored, under another, no longer counts.
+            if turn is not None and await album_addresses_bot(update, context):
+                # A late album item judged as a message of its own, or a batch
+                # holding one: a caption of its album, as history holds it now,
+                # that mentions or replies to the bot addresses the bot for it
+                # too, under the autoreply mode in force now, as its own
+                # message just above (an album is one message, rule 6).
                 return True
             judged = True
             return bool(await should_respond(update, context))

@@ -42,16 +42,21 @@ async def should_respond(update: Update, context: SectorContext) -> bool | str:
 
     A combined batch is judged as one input (rule 3): it can be decided if any
     of its messages can, not only the newest (a captionless document after a
-    question about it).
+    question about it). A late album item, or a batch holding one, can be if
+    its album can, as history holds it (rule 6: a captionless late video is
+    judged with its album's captions).
     """
     message = update.effective_message
     from .debounce import batch_members
+    from .engagement import album_decidable
 
     batch = [item.filed_update.effective_message for item in batch_members(context) if item.filed_update is not None]
     text = message.text or getattr(message, "caption", None) or ""
     if not isinstance(text, str):
         text = ""
-    if context.chat_autoreply_mode and any(_decidable(item) for item in (message, *batch)):
+    if context.chat_autoreply_mode and (
+        any(_decidable(item) for item in (message, *batch)) or album_decidable(context, message)
+    ):
         # The autoreply prompt has no {input} placeholder: the incoming text
         # only satisfies the template's input list, and the message itself
         # (with its photo/GIF/sticker/voice markers) reaches the model as the

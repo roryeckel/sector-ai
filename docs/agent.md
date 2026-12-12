@@ -392,9 +392,14 @@ described as ingestion stored them, so an attachment that failed to load
 shows its failure marker there too. The decision is text only: no picture in
 it, the latest message's, an earlier message's of its batch, an album's or
 recent history's, carries its pixels, so none is marked as attached. A late
-item of an album, judged as a message of its own, is decided about with the
-album's other items, as history holds them now, whatever the recent-history
-count: an album is one message. Only the latest message's own album is marked
+item of an album, judged as a message of its own, is decided about with every
+other item of the album, as history holds them now, whatever the
+recent-history count: the album's own items and earlier late items, captions
+as edited, after a bot restart too; an item whose entry history dropped
+appears as its latest correction, while history holds that. An album is one
+message: any caption of it that mentions or replies to the bot addresses the
+bot for the late item too, and a late item with nothing of its own to judge
+(a video without a caption) is decided about with its album's captions. Only the latest message's own album is marked
 as the same album as the latest; another album, which an earlier message of
 the batch is an item of (its sender's text took that item over, say), is
 marked as an album of the batch, each kept apart. This decision neither
@@ -888,7 +893,18 @@ message with every caption, so a mention it carries, maybe the album's only
 one, is answered with the album); after that, while the album is stored,
 decided or even decided against, the late item is judged as any message (a
 mention in it takes the album's unsent answer over, or is answered on its
-own, once), and that answer is the album's, so a later item is context. A
+own, once), and that answer is the album's, so a later item is context.
+Judged as a message, it is still one with its album (rule 6): the decision on
+it, or on a batch holding it, reads every other item of the album that
+history holds, the album's own and earlier late items, captions as edited,
+after a restart too (the album's items are saved with its straggler window);
+an item whose entry the history cap or compaction dropped is read as its
+latest correction, while history holds that. It is addressed if any caption
+of its album, as history holds it, mentions or replies to the bot, however
+that came to be (written so, edited in before the late item arrived or
+after) and whoever's message took it over, under the autoreply mode in force
+when it is decided, as any mention; and a late item with nothing of its own
+to judge (a video without a caption) is judged with its album's captions. A
 late item judged so that waits its turn (behind another, or a settings
 control) checks again where it would answer, under the lock: if another
 answer covered the album meanwhile, it is context, and owes nothing to a
@@ -901,16 +917,17 @@ message of its own once the album was decided against. It does so even once
 the history cap or compaction has dropped the edited item's entry from
 history: the item is still one the conversation took in after the last
 reset, and the edit's correction, which carries the new caption, reaches
-the restarted answer. The answer then reads what history still holds: the
-late item and the correction, but none of the album's other captions. A late
+the restarted answer and its decision. The answer then reads what history
+still holds: the late item and the correction, but none of the album's other
+captions. A late
 item's answer does not keep its album's entry in history the way the
 history cap and compaction keep a pending batch (an album's own answer does:
 its turn holds every item), edited or not. The album being one
 message (rule 6), a late item answering as a message of its own counts such
 an edit as its own: a mention of the bot the edit puts in the album's
-caption addresses the bot for it, so the restarted answer answers without
-asking the model (rule 7; a mention counts only while autoreply is on, as for
-any message, and the late item's own mention is judged under the setting in
+caption addresses the bot for it, as any caption of its album does, so the
+restarted answer answers without asking the model (rule 7; a mention counts
+only while autoreply is on, as for any message, judged under the setting in
 force when the restarted answer decides), and a relevance decision it had (found worth
 answering) judged the album, so after the edit the bot decides again, on the
 album as edited. A late item already
@@ -1834,7 +1851,10 @@ Invariants:
   (`_failed_records`), and each loader (`load_photos`, `load_animations`,
   `load_documents`, `load_audios`) records an item whose loading raises as
   failed and goes on with the next, so the others keep what they loaded;
-  `StoreStopped` passes through all of these, stopping the turn as anywhere.
+  `StoreStopped` passes through all of these, and through each loader's own
+  download catch (a photo's, a GIF's or its preview's, a file's, an audio
+  file's, and the transcription's), stopping the turn as anywhere: it is
+  never a failed download.
   When an edit queued meanwhile changed a kind already loaded,
   `_load_turn_media` loads that kind again, but only its changed items: an
   item's version (`_media_version`) is its metadata-only record and what its
@@ -1936,13 +1956,19 @@ Invariants:
   message its turn saved, `Turn.filed_update`, which every applied edit of
   that message updates on each turn holding it, `_apply_bound_edit`). A late
   album item's decision (or one on a batch holding one) also presents its
-  album's other items, as history holds their entries now, captions as
-  edited, budgeted the same way (`engagement.album_entries`: the items of the
-  album's own turn, `Turn.album_turn`, while this process knows it, and an
-  edit restart's own message, the album item whose edit restarted it, in the
-  album whose own turn holds it; only one no album is known to hold is the
-  latest's own album's, or the batch's only album's, else an album of its
-  own). They
+  whole album, every other item of it as history holds it now, captions as
+  edited, budgeted the same way (`engagement.album_entries`). Its items are
+  every item of the album that saved, its own and each late item's
+  (`debounce.album_items`: recorded by `debounce.record_album_items` as each
+  saves, on the album's own turn, `Turn.album_item_ids`, while this process
+  knows it, and with its persisted straggler window, read from the window a
+  late item was admitted with after a restart), and an edit restart's own
+  message, the album item whose edit restarted it, in the album holding it;
+  only one no album is known to hold is the latest's own album's, or the
+  batch's only album's, else an album of its own. Each item is its entry in
+  history, and for one whose entry history dropped (the cap, compaction), the
+  edit event of its latest correction while history still holds that
+  (`_album_item_history`). They
   are kept apart per album (`debounce._album_of`, by identity): the latest
   message's own album, when the latest is a late item of it, is marked as the
   same album as the latest (`ALBUM_PREFIX`); each other album, which an
@@ -1951,7 +1977,9 @@ Invariants:
   an album's, recent history's) is rendered without its pixels
   (`_without_pixels`), so no marker says "attached". And
   `autoreply.should_respond` asks the model if any message of the batch has
-  something to judge (an album if any item has, `_decidable`; the decision's
+  something to judge (an album if any item has, `_decidable`), or a late
+  album item's album has, as history holds it (`engagement.album_decidable`:
+  a captionless late video is judged with its album's captions; the decision's
   latest message is built from every item, with the files, transcripts and
   picture records of the album's entry, found by any of its items,
   `engagement.stored_records`, `stored_images` without pixels, and `_holds`,
@@ -2017,17 +2045,18 @@ Invariants:
   the saved messages, as edited, that mention or reply to the bot, every album
   item included (`_addressed_ids`); an edit applied after storage updates them
   on each turn that saved the message, an edit restart included: it holds
-  the edited message (`restart_of` registers it with the edit's update), so
-  an edit that reaches a late album item's answer through its album records
-  there whether that caption, as edited, addresses the bot. The decision of a
-  late album item (`agent.decide`, `Turn.late_album_item`) counts those beside
-  its own caption: any caption of its album in its batch addresses the bot
-  for it (rule 6). Its own message is judged by `addressed_to_bot`, under the
-  autoreply mode in force then, never by what was recorded when it was
-  stored, so a mention recorded while autoreply was on no longer counts once
-  `/autoreply` turned it off, as for any message; an album caption's entry was
-  recorded by the edit that restarted it, in the same place, so under that
-  same mode. An applied edit of an album item also counts as an edit of
+  the edited message (`restart_of` registers it with the edit's update). The
+  decision of a late album item, or of a batch holding one (`agent.decide`),
+  is addressed by its album as well as by its own message: any caption of
+  the album, as history holds it now, that mentions or replies to the bot
+  (`engagement.album_addresses_bot`, on the entries `album_entries` gives:
+  whichever item carries it, written so or edited since, before the late item
+  arrived or after, whoever's message took the late item over; rule 6). Both
+  are judged under the autoreply mode in force then, as any message is
+  (`addressed_to_bot`, `text_mentions_bot`: a mention only while autoreply is
+  on, a reply to the bot always), never by what was recorded when stored, so
+  a mention recorded while autoreply was on no longer counts once
+  `/autoreply` turned it off. An applied edit of an album item also counts as an edit of
   each late item of that album that an unanswered turn saved as a message of
   its own (`late_album_items`, by the album's group, counted under the late
   item's ID), so a decision that judged the late item, which judged its
@@ -2170,8 +2199,12 @@ Invariants:
   [Debouncing](#debouncing).
   The persisted straggler window (`album_expiries[group]`, written as the
   album or a late item of it is stored, `remember_ingested_album`) is
-  `{"until": ..., "answered": ...}`, updated in place so a late item's kept
-  window stays the saved one; an older entry, a bare number, counts as
+  `{"until": ..., "answered": ..., "message_ids": [...]}`, updated in place so
+  a late item's kept window stays the saved one; `message_ids` lists the
+  album's items that saved, its own and its late items'
+  (`debounce.record_album_items`), so a late item after a restart is judged
+  with its album, and a `/clear` drops it with the window. An older entry,
+  without `message_ids`, knows no items; one that is a bare number counts as
   answered, as it always did (`window_end`, `window_answered`). While the
   album's turn has not read its items (`Turn.album_members`, the list its
   flush passed it, cleared by `_run_turn` as it reads them under the lock,
@@ -2279,7 +2312,12 @@ versions edited in the same second, as 2.4.0 did: an attachment replaced
 it records, and a reply quoting the replaced one restores that. That is a
 limit of receipts saved before the upgrade. Its cost: an unchanged
 snapshot of it stamped with a later edit time is a change once (its receipt
-is then in this form), as in 2.4.0. `_edit_status` returns `ignored` for a processed update, an update older by
+is then in this form), as in 2.4.0. A stored message with no receipt yet
+is compared with the version an unanswered turn saved (`_stored_version`,
+from `Turn.filed_update`; no edit of it was recorded since, so that is the
+version history holds), taken to come before every edit of it: its first
+snapshot repeating that version is `advance`, as any later one is, and
+spends no restart. `_edit_status` returns `ignored` for a processed update, an update older by
 `(at, sequence)`, one with the same digest and no newer `(at, sequence)`, or a
 textless edit of something never stored; `advance` for the same digest with a
 newer `(at, sequence)`, whatever its `at` against a `v2:` receipt (Telegram may stamp a repeated snapshot
@@ -2574,6 +2612,12 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     a mention edited into an album's caption addressing the bot for a late
     item of it whose answer the edit restarts (an edit adding none: a guard),
     `test_a_mention_edited_into_an_albums_caption_addresses_the_bot_for_its_late_item`,
+    a mention edited into a declined album's caption, before a late item
+    arrived, addressing the bot for it (autoreply turned off first: a guard),
+    `test_a_mention_edited_into_a_declined_albums_caption_addresses_the_bot_for_a_later_late_item`,
+    a mention edited into the album while its late item is stored carrying
+    to its sender's text that took the late item over,
+    `test_an_album_mention_carries_to_the_follow_up_that_took_its_late_item_over`,
     and counting only as a mention of any message does: not while autoreply
     is off, nor the late item's own mention, recorded while autoreply was on,
     once `/autoreply` turned it off before the restarted answer decides
@@ -2598,6 +2642,14 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     the album item whose edit restarted a decision labelled with its own
     album, never as the latest's,
     `test_the_album_item_whose_edit_restarted_a_decision_keeps_its_own_albums_label`,
+    a late item's decision reading every item of its album history holds,
+    marked as the same album: an earlier late item's caption, the album's
+    caption after a bot restart (its items saved with its straggler window),
+    and the album's caption for a captionless late video, no longer ruled out,
+    `test_a_late_album_items_decision_reads_every_item_of_its_album`, a
+    redecision reading the correction of an album item whose entry the
+    history cap dropped,
+    `test_a_late_album_items_redecision_reads_a_correction_whose_item_left_history`,
     no picture in a decision marked attached, whether an album's, a batch's
     or recent history's (the last two could be before #48 too),
     `test_no_picture_in_a_decision_is_marked_attached`, and in
@@ -2715,7 +2767,10 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   `test_passive_unchanged_edit_blocks_intervening_snapshot_after_restart_and_clear`,
   `test_an_edit_never_waits_for_a_snapshot_sent_after_it`, an unchanged edit
   costing no restart whatever its edit time (the same moment: a guard),
-  `test_an_unchanged_edit_costs_no_restart_whatever_its_edit_time`, and a
+  `test_an_unchanged_edit_costs_no_restart_whatever_its_edit_time`, a first
+  unchanged snapshot of a stored message with no receipt yet costing none
+  either, compared with the version stored,
+  `test_a_first_unchanged_snapshot_of_a_stored_message_costs_no_restart`, a
   stale edit waiting for the snapshot on the turn a newer message took over,
   `test_a_stale_edit_never_cancels_the_answer_of_what_took_its_message_over`,
   and a version without text never the digest of any text,
@@ -2755,7 +2810,10 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
   a loader, one item inside a loader, or the media load around the loaders
   raises it (that last case a guard of the behaviour before), in
   `tests/test_restart_ordering.py`
-  `test_chat_persistence_stopping_while_an_attachment_loads_still_stops_the_turn`.
+  `test_chat_persistence_stopping_while_an_attachment_loads_still_stops_the_turn`,
+  and whether a photo's, an audio file's, a file's or a GIF preview's
+  download itself raises it,
+  `test_chat_persistence_stopping_inside_a_download_still_stops_the_turn`.
 - Tables or migrations: `test_schema_module_matches_migrations`,
   `test_upgrade_from_first_revision_keeps_history`,
   `test_concurrent_migrations_of_one_sqlite_file_both_succeed`,

@@ -22,6 +22,7 @@ from .chat_metadata import (
     utc_timestamp,
 )
 from .debounce import (
+    AlbumMessage,
     addressed_to_bot,
     before_a_queued_clear,
     chain_restarts,
@@ -142,13 +143,19 @@ async def handle_chat_event(update, context):
     context._enforce_history_cap()
 
 
+#: Starts an observed event's entry; JSON of the event follows.
+EVENT_PREFIX = "Telegram event (observed data): "
+#: An edit event's text when the edit left the message none.
+NO_EDITED_TEXT = "[non-text message edited]"
+
+
 def observed_event(event: dict, metadata: dict, extra: dict | None = None):
     additional_kwargs = {"telegram": {"kind": "chat_event", **metadata}}
     if extra:
         additional_kwargs.update(extra)
     return HumanMessage(
         name="telegram_event",
-        content="Telegram event (observed data): " + json.dumps(event, ensure_ascii=False),
+        content=EVENT_PREFIX + json.dumps(event, ensure_ascii=False),
         additional_kwargs=additional_kwargs,
     )
 
@@ -174,6 +181,23 @@ def edit_changes_message(update, context, *, waiting=None) -> bool:
     return _edit_status(update, context, _edit_version(update), waiting=waiting) == "changed"
 
 
+def _stored_version(context, message_id: int) -> dict | None:
+    """A receipt of the version of ``message_id`` that an unanswered turn saved, for a message with none yet.
+
+    No edit of it was recorded since (each records a receipt), so the turn
+    holds the version history holds (``Turn.filed_update``). It comes before
+    every edit of the message: its first snapshot repeating it is unchanged,
+    as any later one is, and spends no restart (rules 3, 5).
+    """
+    for holder in saved_turns_for_message(context, message_id, owing=False):
+        saved = getattr(holder.filed_update, "effective_message", None)
+        items = saved.album_messages if isinstance(saved, AlbumMessage) else [saved]
+        for item in items:
+            if getattr(item, "message_id", None) == message_id:
+                return {"at": "", "sequence": -1, "digest": edit_text_and_digest(item)[1]}
+    return None
+
+
 def _edit_status(update, context, version, *, waiting=None):
     """Distinguish a content change from an unchanged snapshot that advances the update sequence."""
     if version is None or context.is_processed(update):
@@ -182,6 +206,8 @@ def _edit_status(update, context, version, *, waiting=None):
     previous = waiting.edit_versions.get(message.message_id) if waiting is not None else None
     if previous is None:
         previous = context.conversation_data.get("message_edits", {}).get(message.message_id)
+    if previous is None and waiting is None:
+        previous = _stored_version(context, message.message_id)
     if previous:
         at, sequence = version["at"], version["sequence"]
         if at < previous["at"] or (at == previous["at"] and sequence < previous["sequence"]):
@@ -821,7 +847,7 @@ async def _apply_edit(update, context, version) -> bool:
         break
     event["original_in_recent_history"] = found
     context.accept_update(update)
-    event["new_excerpt" if found else "new_content"] = (text or "[non-text message edited]")[: 600 if found else 4096]
+    event["new_excerpt" if found else "new_content"] = (text or NO_EDITED_TEXT)[: 600 if found else 4096]
     context.record_edit_version(message_id, version)
     context.chat_message_history.append(observed_event(event, metadata))
     context._enforce_history_cap()

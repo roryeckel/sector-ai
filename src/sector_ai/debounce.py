@@ -160,6 +160,11 @@ class Turn:
     #: Telegram keeps a group's ID across a /clear, so an album before the
     #: line and one after can share it.
     album_turn: "Turn | None" = field(default=None, repr=False)
+    #: An album's own turn: every item of the album that saved, its own and
+    #: each late item's (``record_album_items``), so a late item is judged
+    #: with its whole album (rule 6). Persisted with its straggler window
+    #: (``album_expiries[group]["message_ids"]``) for after a restart.
+    album_item_ids: set[int] = field(default_factory=set, repr=False)
     #: An album's own turn that saved nothing (saving it failed): the
     #: clear_epoch in which a late item of it saved its message instead
     #: (``agent._run_turn``). The album is in history through that item: it
@@ -668,6 +673,43 @@ def _album_of(turn: Turn):
     return turn
 
 
+def album_items(album) -> set[int]:
+    """The items of ``album`` (``_album_of``) that saved, its own and its late items (rule 6).
+
+    Its own turn's record while this process knows it, else the IDs persisted
+    with the straggler window it is known by (after a restart; an older window
+    holds none).
+    """
+    if isinstance(album, Turn):
+        return album.album_item_ids | (album.message_ids - album.retired_ids)
+    if isinstance(album, dict):
+        return {identifier for identifier in album.get("message_ids") or () if type(identifier) is int}
+    return set()
+
+
+def record_album_items(context, turn: Turn, identifiers) -> None:
+    """``identifiers``, items of ``turn``'s album that it saved, join what is known of the album (rule 6).
+
+    An album's own turn records its items, a late item its own: in memory on
+    the album's own turn (``Turn.album_item_ids``) and in its persisted
+    straggler window (``album_expiries[group]["message_ids"]``), the window
+    being the album's only while no newer album of the group flushed since. A
+    late item known only by its window (after a restart) records there.
+    """
+    album = _album_of(turn)
+    saved = {identifier for identifier in identifiers if type(identifier) is int}
+    if album is None or not saved:
+        return
+    window = album
+    if isinstance(album, Turn):
+        album.album_item_ids |= saved
+        key = (getattr(context, "_chat_id", None), turn.album_group)
+        current = getattr(context, "bot_data", {}).get("flushed_album_turns", {}).get(key)
+        window = context.conversation_data.get("album_expiries", {}).get(turn.album_group) if current is album else None
+    if isinstance(window, dict):
+        window["message_ids"] = sorted(album_items(window) | saved)
+
+
 def album_restart_after(context, turn: Turn, epoch: int) -> Turn | None:
     """A later edit restart of an album that ``turn``'s answer would cover, still waiting; under the lock.
 
@@ -898,11 +940,17 @@ def mentions_bot(message, context, username: str | None) -> bool:
     reply = getattr(message, "reply_to_message", None)
     if reply and getattr(getattr(reply, "from_user", None), "id", None) == context.bot.id:
         return True
-    if context.chat_autoreply_mode and username:
-        body = message.text or getattr(message, "caption", None) or ""
-        if isinstance(body, str) and re.search(rf"(?<!\w)@{re.escape(username)}(?!\w)", body, re.IGNORECASE):
-            return True
-    return False
+    return text_mentions_bot(message.text or getattr(message, "caption", None) or "", context, username)
+
+
+def text_mentions_bot(text, context, username: str | None) -> bool:
+    """Whether ``text`` @mentions the bot, counted only while autoreply is on (``username`` is then known)."""
+    return bool(
+        context.chat_autoreply_mode
+        and username
+        and isinstance(text, str)
+        and re.search(rf"(?<!\w)@{re.escape(username)}(?!\w)", text, re.IGNORECASE)
+    )
 
 
 def _combines(update, targets: list[Turn], addressed: bool) -> tuple[str, list[Turn]] | None:

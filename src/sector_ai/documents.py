@@ -1336,6 +1336,8 @@ async def _load_one(record: dict, message, settings) -> None:
         return
     try:
         data = await _download(document)
+    except StoreStopped:
+        raise  # A stopped store stops the turn, as anywhere; not a failed download.
     except Exception as error:
         logger.warning("Could not download a document: %s", error)
         record.update(status="failed", error="download failed")

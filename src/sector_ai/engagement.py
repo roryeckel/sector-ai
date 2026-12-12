@@ -1,5 +1,6 @@
 """Bounded, text-only engagement context. No tools or history mutation."""
 
+import json
 from copy import deepcopy
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -254,24 +255,82 @@ def _stored_entry(context, message):
     return None
 
 
+def _edit_event(entry) -> dict | None:
+    """The edit an entry of history records, when it is an edit event (``chat_events.observed_event``)."""
+    from .chat_events import EVENT_PREFIX
+
+    kwargs = getattr(entry, "additional_kwargs", {})
+    content = getattr(entry, "content", None)
+    if (kwargs.get("telegram") or {}).get("kind") != "chat_event" or not isinstance(content, str):
+        return None
+    if not content.startswith(EVENT_PREFIX):
+        return None
+    try:
+        event = json.loads(content[len(EVENT_PREFIX) :])
+    except ValueError:
+        return None
+    return event if isinstance(event, dict) and event.get("event") == "message_edited" else None
+
+
+def _album_item_history(history, items: set, own: set, taken: list) -> list:
+    """The entries of history holding album ``items`` as it holds them now, in order (rule 6).
+
+    Each item's own entry (an album's entry holds each item's caption, as
+    edited), and for an item whose entry history dropped (the history cap,
+    compaction) the edit event of its latest correction, if history still
+    holds one. Entries of ``own`` (the latest message's) and ``taken`` (the
+    batch's, another album's) are left out.
+    """
+    stored = set().union(
+        *(
+            {(item.additional_kwargs.get("telegram") or {}).get("message_id")}
+            | set(item.additional_kwargs.get("album_message_ids") or ())
+            for item in history
+            if item.type == "human" and (item.additional_kwargs.get("telegram") or {}).get("kind") != "chat_event"
+        )
+    )
+    corrections = {}
+    for item in history:
+        identifier = (item.additional_kwargs.get("telegram") or {}).get("message_id")
+        if identifier in items and identifier not in stored and _edit_event(item) is not None:
+            corrections[identifier] = item  # Its latest correction.
+    return [
+        item
+        for item in history
+        if item.type == "human"
+        and all(item is not entry for entry in taken)
+        and (
+            any(item is correction for correction in corrections.values())
+            or (
+                (item.additional_kwargs.get("telegram") or {}).get("kind") != "chat_event"
+                and _holds(item, items)
+                and not _holds(item, own)
+            )
+        )
+    ]
+
+
 def album_entries(context, message, batch: list) -> list[tuple[str, object]]:
     """Late album items' albums, as history holds them now: their other items' entries, captions as edited (rule 6).
 
     An album is one message, so a decision about a late item of it judged as
     a message of its own (or about a batch holding one) is a decision about
     the album: its other items are part of what is decided about, whatever the
-    optional recent history keeps. They are those of the album's own turn
-    (``Turn.album_turn``, while this process knows it) and, for an edit
-    restart, the album item whose edit restarted it, in its own album (the one
-    whose own turn holds it). ``batch``'s entries, and
-    ``message``'s own, are left out.
+    optional recent history keeps. They are every item of it that saved, its
+    own and each late item before this one (``debounce.album_items``: its own
+    turn's record, else the IDs persisted with its straggler window, after a
+    restart), and, for an edit restart, the album item whose edit restarted
+    it, in its own album (the one holding it). Each is shown as history holds
+    it now (``_album_item_history``: its entry, or once the cap dropped that,
+    its latest correction). ``batch``'s entries, and ``message``'s own, are
+    left out.
 
     Returns (label, entry) pairs, kept apart per album: the latest message's
     own album first, when the latest is a late item of it, as the same album
     as the latest (``ALBUM_PREFIX``); then each other album a message of the
     batch is a late item of, numbered (``BATCH_ALBUM_PREFIX``).
     """
-    from .debounce import _album_of, judged_ids, survivors
+    from .debounce import _album_of, album_items, judged_ids, survivors
 
     turn = getattr(context, "_turn", None)
     if turn is None or turn.command:
@@ -290,8 +349,7 @@ def album_entries(context, message, batch: list) -> list[tuple[str, object]]:
         if found is None:
             found = [identity, latest, set()]
             albums.append(found)
-        if item.album_turn is not None:
-            found[2] |= item.album_turn.message_ids - item.album_turn.retired_ids
+        found[2] |= album_items(identity)
         return found[2]
 
     if turn.late_album_item:
@@ -311,22 +369,11 @@ def album_entries(context, message, batch: list) -> list[tuple[str, object]]:
                 home = fallback = [None, False, set()]
                 albums.append(home)
             home[2].add(identifier)
-    history = [
-        item
-        for item in context.chat_message_history
-        if item.type == "human"
-        and (item.additional_kwargs.get("telegram") or {}).get("kind") != "chat_event"
-        and not _holds(item, own)
-        and all(item is not entry for entry in batch)
-    ]
+    history = list(context.chat_message_history)
     labelled, number = [], 0
     for _, latest, items in sorted(albums, key=lambda entry: not entry[1]):
         items = items - held - own
-        entries = [
-            item
-            for item in history
-            if items and _holds(item, items) and all(item is not entry for _, entry in labelled)
-        ]
+        entries = _album_item_history(history, items, own, [*batch, *(entry for _, entry in labelled)]) if items else []
         if not entries:
             continue
         if not latest:
@@ -334,6 +381,62 @@ def album_entries(context, message, batch: list) -> list[tuple[str, object]]:
         label = ALBUM_PREFIX if latest else BATCH_ALBUM_PREFIX.format(number=number)
         labelled.extend((label, entry) for entry in entries)
     return labelled
+
+
+def _album_texts(entry) -> list[str]:
+    """What an album entry says: each caption of an album's entry, an item's own text, or a correction's new text."""
+    from .chat_events import NO_EDITED_TEXT
+    from .sector_context import SectorContext
+
+    event = _edit_event(entry)
+    if event is not None:
+        text = event.get("new_content") or event.get("new_excerpt")
+        return [text] if isinstance(text, str) and text != NO_EDITED_TEXT else []
+    captions = SectorContext.album_captions_of(entry)
+    return captions if captions is not None else [SectorContext.entry_text(entry)]
+
+
+async def album_addresses_bot(update, context) -> bool:
+    """Whether a caption of a late album item's album, as history holds it now, mentions or replies to the bot (rules 6, 7).
+
+    An album is one message: a late item judged as a message of its own (or a
+    batch holding one) is addressed if any caption of its album is, whichever
+    item carries it, whether written so or edited since, before the late item
+    arrived or after, and whoever's message took it over (``album_entries``).
+    Judged as an ordinary mention is (``debounce.mentions_bot``): under the
+    autoreply mode in force now, a mention counting only while autoreply is
+    on, a reply to the bot always.
+    """
+    from .debounce import text_mentions_bot
+
+    entries = album_entries(context, update.effective_message, [])
+    if not entries:
+        return False
+    username = await context.get_username() if context.chat_autoreply_mode else None
+    for _, entry in entries:
+        reply = (entry.additional_kwargs.get("telegram") or {}).get("reply_to") or {}
+        if (reply.get("sender") or {}).get("id") == context.bot.id:
+            return True
+        if any(text_mentions_bot(text, context, username) for text in _album_texts(entry)):
+            return True
+    return False
+
+
+def album_decidable(context, message) -> bool:
+    """Whether a late album item's album, as history holds it, has something a decision can judge (rule 6).
+
+    Text (a caption, as edited), a photo or a GIF, a sticker or a voice note,
+    as ``autoreply._decidable`` asks of a message: a captionless late item (a
+    video) is judged with its album's captions, not ruled out without them.
+    """
+    for _, entry in album_entries(context, message, []):
+        kwargs = entry.additional_kwargs
+        pictures = [record for record in kwargs.get("images") or () if isinstance(record, dict)]
+        if any(text.strip() for text in _album_texts(entry)) or kwargs.get("audio") or kwargs.get("stickers"):
+            return True
+        if any(record.get("type") != "non_image" for record in pictures):
+            return True
+    return False
 
 
 def batch_entries(context, message) -> list:

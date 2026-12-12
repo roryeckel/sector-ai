@@ -1207,17 +1207,22 @@ class SectorContext(CallbackContext):
         captions = kwargs.get("album_captions")
         if isinstance(captions, list) and len(captions) == len(ids):
             return list(captions)
+        captions = [""] * len(ids)
+        primary = kwargs.get("telegram", {}).get("message_id")
+        captions[ids.index(primary) if primary in ids else 0] = SectorContext.entry_text(entry)
+        return captions
+
+    @staticmethod
+    def entry_text(entry) -> str:
+        """A stored user entry's text (its captions, as one), without the sender label its content starts with."""
         content = entry.content if isinstance(entry.content, str) else ""
-        sender = kwargs.get("telegram", {}).get("sender") or {}
+        sender = entry.additional_kwargs.get("telegram", {}).get("sender") or {}
         label = sender.get("username") or sender.get("display_name") or str(sender.get("id", "unknown"))
         if content.startswith(label + ":"):
             text = content[len(label) + 1 :]
         else:
             text = content.partition(":")[2]
-        captions = [""] * len(ids)
-        primary = kwargs.get("telegram", {}).get("message_id")
-        captions[ids.index(primary) if primary in ids else 0] = text.removeprefix(" ")
-        return captions
+        return text.removeprefix(" ")
 
     def with_album_caption(self, entry, message):
         """An album's entry with ``message``'s caption, as edited; every other caption stays."""
