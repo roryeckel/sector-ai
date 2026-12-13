@@ -967,58 +967,84 @@ async def test_the_agent_can_inspect_its_source_by_default(agent_context, make_u
 async def test_an_undetermined_window_does_not_offer_source_inspection(agent_context, make_update, monkeypatch):
     # Detection fails first and only later reports a small window: the tool must
     # not have been bound on the strength of the default.
-    context = agent_context(
-        AIMessage(content="Hello."), AIMessage(content="Again."), context_length=0, llm_provider="ollama"
-    )
-    answers = [RuntimeError("timeout")]
+    def turn(**settings):
+        context = agent_context(AIMessage(content="Hello."), context_length=0, llm_provider="ollama", **settings)
+        answers = [RuntimeError("timeout")]
+        attempts = []
 
-    async def detect():
-        if answers:
-            raise answers.pop(0)
-        return 6000, False
+        async def detect():
+            attempts.append(1)
+            if answers:
+                raise answers.pop(0)
+            return 6000, False
 
-    monkeypatch.setattr(context, "_ollama_context_length", detect)
+        monkeypatch.setattr(context, "_ollama_context_length", detect)
+        return context, attempts
 
+    context, attempts = turn()
     await run_agent(make_update(text="Hi"), context, force=True)
 
     assert "inspect_source" not in offered(context)
     assert context.known_context_budget() == 6000
+    # The check asked the server nothing: no more lookups than with the tool disabled.
+    baseline, baseline_attempts = turn(disabled_tools=["inspect_source"])
+    await run_agent(make_update(text="Hi"), baseline, force=True)
+    assert len(attempts) == len(baseline_attempts)
 
 
-async def test_a_server_that_reports_no_window_gets_the_default(agent_context, make_update, monkeypatch):
-    context = agent_context(AIMessage(content="Hello."), context_length=0, llm_provider="ollama")
+async def test_the_window_is_taken_from_an_earlier_lookup(agent_context, make_update, monkeypatch):
+    context = agent_context(
+        AIMessage(content="Hello."), AIMessage(content="Again."), context_length=0, llm_provider="ollama"
+    )
 
     async def detect():
         return None, False
 
     monkeypatch.setattr(context, "_ollama_context_length", detect)
+    assert context.settled_context_budget() is None
 
     await run_agent(make_update(text="Hi"), context, force=True)
+    # Not known when the first turn started, so the tool waited one turn.
+    assert "inspect_source" not in offered(context)
+    # The server reports no window: settled as unknown, and the default 8192 applies.
+    assert context.settled_context_budget() == 8192
 
-    # Unknown but settled: the default 8192 applies, as it does everywhere else.
-    assert await context.settled_context_budget() == 8192
-    assert "inspect_source" in offered(context)
+    await run_agent(make_update(text="Hi again", message_id=5), context, force=True)
+    assert "inspect_source" in [tool["function"]["name"] for tool in context.bot_llm.received_kwargs[-1]["tools"]]
 
 
-async def test_a_window_another_conversation_detected_counts_after_a_failed_lookup(make_context, make_settings):
+def test_a_settled_window_is_whatever_is_cached(make_context, make_settings):
+    assert make_context(settings=make_settings(context_length=4096)).settled_context_budget() == 4096
     context = make_context(settings=make_settings(context_length=0, llm_provider="ollama"))
+    assert context.settled_context_budget() is None
+    cache = context.bot_data.setdefault("context_lengths", {})
+    cache[context._context_length_key()] = 6000
+    assert context.settled_context_budget() == 6000
+    cache[context._context_length_key()] = (32768, 0.0)
+    assert context.settled_context_budget() == 32768
 
-    async def detect():
-        # Meanwhile another conversation cached the real, small window.
-        context.bot_data.setdefault("context_lengths", {})[context._context_length_key()] = 6000
-        raise RuntimeError("timeout")
 
-    context._ollama_context_length = detect
+async def test_reserved_output_counts_against_the_room_for_source_inspection(agent_context, make_update):
+    # An 8192 window with half of it reserved for the answer is a small window for input.
+    context = agent_context(
+        AIMessage(content="Hello."),
+        context_length=8192,
+        generation={"chat": {"max_output_tokens": 4096}},
+    )
+    update = make_update(text="Hi")
 
-    assert await context.settled_context_budget() == 6000
+    await run_agent(update, context, force=True)
 
-    context.bot_data["context_lengths"].clear()
+    assert update.message.texts("reply_text") == ["Hello."]
+    assert "inspect_source" not in offered(context)
 
-    async def fail():
-        raise RuntimeError("timeout")
-
-    context._ollama_context_length = fail
-    assert await context.settled_context_budget() is None
+    roomy = agent_context(
+        AIMessage(content="Hello."),
+        context_length=16384,
+        generation={"chat": {"max_output_tokens": 4096}},
+    )
+    await run_agent(make_update(text="Hi"), roomy, force=True)
+    assert "inspect_source" in offered(roomy)
 
 
 @pytest.mark.parametrize("window,expected", [(6000, False), (8191, False), (8192, True)])

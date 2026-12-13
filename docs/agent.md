@@ -1504,13 +1504,17 @@ result is cut at a whole entry or line: a read or listing then carries
 cancels it. Text in source files is data to the model, not instructions.
 
 The tool's schema and its line of instructions add roughly 300 tokens to every
-tool-capable request. With a context window under 8192 tokens the tool is not
-offered at all, since its schema and results would crowd out the conversation;
-the other tools are unaffected. The same holds for a turn in which the window
-could not be determined (the model server timed out or refused the lookup),
-because a later lookup may report a small one; set `SECTOR_AI_CONTEXT_LENGTH`
-to make it certain. A server that answers without advertising a window gets
-the default of 8192, and the tool is offered.
+tool-capable request. With fewer than 8192 tokens of room for input (the
+context window less `SECTOR_AI_GENERATION__CHAT__MAX_OUTPUT_TOKENS`, when that
+is set) the tool is not offered at all, since its schema and results would
+crowd out the conversation; the other tools are unaffected. The check uses the
+window the bot already knows and never asks the server, so it cannot delay a
+turn. While the window is not known yet the tool is left out: with
+`SECTOR_AI_CONTEXT_LENGTH` unset that is the first turn after a start, and
+every turn for as long as the model server times out or refuses the lookup;
+set `SECTOR_AI_CONTEXT_LENGTH` to make it certain. A server that answers
+without advertising a window gets the default of 8192, and the tool is offered
+from the next turn. The check runs once, when a turn starts.
 
 If the installation carries no Python source (bytecode only, or a zip
 archive), the tool is not offered and the model is not told about it. The

@@ -619,12 +619,13 @@ async def _run_turn(
                     for name in getattr(context.settings, "disabled_tools", ()):
                         tools.pop(name, None)
                     if "inspect_source" in tools:
-                        # On a small window its schema and results would crowd
-                        # out the conversation, so it is not offered there, nor
-                        # while the window could not be determined: a later
-                        # lookup in this turn may find a small one.
-                        window = await context.settled_context_budget()
-                        if window is None or window < SOURCE_MIN_WINDOW:
+                        # With little room for input its schema and results
+                        # would crowd out the conversation, so it is not offered
+                        # there, nor while the window is not yet known: the
+                        # turn's own lookup may find a small one. This asks
+                        # nothing of the server, so it cannot delay a turn.
+                        window = context.settled_context_budget()
+                        if window is None or context.generation_input_budget("chat", window) < SOURCE_MIN_WINDOW:
                             del tools["inspect_source"]
                 # With every tool disabled this is plain chat: an empty tool
                 # list is not bound, and no tool instructions are sent.

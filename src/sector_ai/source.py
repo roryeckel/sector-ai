@@ -57,8 +57,9 @@ RESULT_MARGIN = 64
 WINDOW_SHARE = 8
 CHARS_PER_TOKEN = 3
 MIN_RESULT_CHARS = 1000
-#: Below this context window (in tokens) the tool is not offered: its schema and
-#: results would crowd out the conversation.
+#: With fewer input tokens than this (the context window less the reserved
+#: output) the tool is not offered: its schema and results would crowd out the
+#: conversation.
 SOURCE_MIN_WINDOW = 8192
 
 OUT_OF_SCOPE = "That path is outside the readable source tree."
