@@ -55,6 +55,9 @@ RESULT_MARGIN = 64
 WINDOW_SHARE = 8
 CHARS_PER_TOKEN = 3
 MIN_RESULT_CHARS = 1000
+#: Below this context window (in tokens) the tool is not offered: its schema and
+#: results would crowd out the conversation.
+SOURCE_MIN_WINDOW = 8192
 
 OUT_OF_SCOPE = "That path is outside the readable source tree."
 NOT_FOUND = "No such source file or directory. Use action=list to see the files."
@@ -151,19 +154,19 @@ def _display(root: Path, target: Path) -> str:
 
 
 class _Scan:
-    """What one list or search may still look at; ``complete`` turns False when a limit cut it short."""
+    """What one list or search has used. ``complete`` turns False when a limit left something out."""
 
     def __init__(self):
         self.entries = 0
+        self.files = 0
         self.bytes = 0
         self.complete = True
+        #: Set once the file or byte limit is reached: nothing further is opened.
+        self.stopped = False
 
-    def spent(self) -> bool:
-        """True once a limit was hit: nothing further is opened."""
-        if self.entries >= MAX_ENTRIES or self.bytes >= MAX_SCAN_BYTES:
-            self.complete = False
-            return True
-        return False
+    def stop(self) -> None:
+        self.complete = False
+        self.stopped = True
 
 
 def _files(start: Path, scan: _Scan):
@@ -171,11 +174,11 @@ def _files(start: Path, scan: _Scan):
     if start.is_file():
         yield start
         return
-    count = 0
 
     def walk(directory: Path, depth: int):
-        nonlocal count
-        if scan.spent():
+        if scan.entries >= MAX_ENTRIES:
+            # Its contents cannot be counted without spending more than allowed.
+            scan.complete = False
             return
         names = []
         try:
@@ -189,22 +192,27 @@ def _files(start: Path, scan: _Scan):
         except OSError:
             scan.complete = False
             return
+        # The entries that were admitted are still used; only what lies beyond them is lost.
         for name in sorted(names):
-            if not scan.complete and (scan.spent() or count >= MAX_FILES):
+            if scan.stopped:
                 return
             entry = directory / name
             if not _visible_name(name, directory=True) or not _plain(entry):
                 continue
+            if scan.bytes >= MAX_SCAN_BYTES:
+                # Only now, with something left to open, is the result incomplete.
+                scan.stop()
+                return
             if entry.is_dir():
                 if depth >= MAX_DEPTH:
                     scan.complete = False
                 else:
                     yield from walk(entry, depth + 1)
             elif entry.is_file() and _visible_name(name, directory=False):
-                if count >= MAX_FILES:
-                    scan.complete = False
+                if scan.files >= MAX_FILES:
+                    scan.stop()
                     return
-                count += 1
+                scan.files += 1
                 yield entry
 
     yield from walk(start, 1)
@@ -212,10 +220,12 @@ def _files(start: Path, scan: _Scan):
 
 def _read_lines(target: Path, scan: _Scan | None = None) -> list[str] | None:
     """The file's lines, or None when it is too large, unreadable or not a regular file."""
+    if scan is not None and scan.bytes >= MAX_SCAN_BYTES:
+        scan.stop()
+        return None
     # The path was checked a moment ago. Where the platform can, open it without
     # following a link put there since, and judge the opened file, not the name.
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    allowance = MAX_FILE_BYTES if scan is None else min(MAX_FILE_BYTES, MAX_SCAN_BYTES - scan.bytes)
     try:
         descriptor = os.open(target, flags)
     except OSError:
@@ -225,9 +235,12 @@ def _read_lines(target: Path, scan: _Scan | None = None) -> list[str] | None:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
             return None
-        # Read one byte past the allowance, to notice a file that outgrew its size.
-        while len(data) <= allowance:
-            chunk = os.read(descriptor, allowance + 1 - len(data))
+        if scan is not None and scan.bytes + info.st_size > MAX_SCAN_BYTES:
+            scan.stop()
+            return None
+        # Never past the size just checked: a file that grows meanwhile is read up to there.
+        while len(data) < info.st_size:
+            chunk = os.read(descriptor, info.st_size - len(data))
             if not chunk:
                 break
             data += chunk
@@ -236,18 +249,15 @@ def _read_lines(target: Path, scan: _Scan | None = None) -> list[str] | None:
     finally:
         os.close(descriptor)
         if scan is not None:
-            # What was actually read counts, whatever the size said.
             scan.bytes += len(data)
-    if len(data) > allowance:
-        if scan is not None and allowance < MAX_FILE_BYTES:
-            scan.complete = False
-        return None
     # Only real line breaks count, so line numbers match an editor's.
     lines = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n").split("\n")
     return lines[:-1] if lines[-1] == "" else lines
 
 
-SCAN_CUT = "The scan stopped at a size limit, so this is incomplete; pass a narrower path."
+SCAN_CUT = (
+    "The scan stopped early (a size limit or an unreadable directory), so this is incomplete; pass a narrower path."
+)
 TOO_SMALL = "The tool result limit is too small for this."
 
 
@@ -291,7 +301,8 @@ def list_source(root: Path, path=None, start=None, *, limit: int) -> dict:
         if lines is not None:
             entries.append({"path": _display(root, target), "lines": len(lines)})
     if first > max(len(entries), 1):
-        raise SourceError(f"There are only {len(entries)} files here.")
+        # A count is only stated when the scan established it.
+        raise SourceError(f"There are only {len(entries)} files here." if scan.complete else SCAN_CUT)
     page = entries[first - 1 :]
 
     def build(count):
@@ -414,15 +425,13 @@ def inspect_source(root: Path, arguments: dict, *, limit: int) -> dict:
     return {"status": "error", "error": "action must be list, search or read."}
 
 
-async def result_limit(context) -> int:
+def result_limit(context) -> int:
     """Characters one result may take: the configured cap, and a share of the model's window."""
     limit = context.settings.tool_result_max_chars - RESULT_MARGIN
-    try:
-        window = await context.get_context_budget()
-    except Exception:
-        return limit
     # The newest tool results cannot be compacted away before the model reads
     # them, so one read must leave room for the conversation and a second read.
+    # The window is the one already known: this tool never asks the server.
+    window = context.known_context_budget()
     return max(MIN_RESULT_CHARS, min(limit, window * CHARS_PER_TOKEN // WINDOW_SHARE))
 
 
@@ -430,7 +439,7 @@ def inspect_source_tool(context, root: Path) -> AgentTool:
     """Let the model read the bot's own source; it cannot change anything."""
 
     async def invoke(arguments):
-        return await asyncio.to_thread(inspect_source, root, arguments, limit=await result_limit(context))
+        return await asyncio.to_thread(inspect_source, root, arguments, limit=result_limit(context))
 
     # Kept short: every chat request carries this schema.
     return AgentTool(

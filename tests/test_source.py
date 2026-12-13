@@ -7,6 +7,7 @@ import tokenize
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 
@@ -483,10 +484,9 @@ def test_oversized_and_unreadable_files_are_skipped(tree, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(source.os, "read", refuse)
         assert run(tree, action="list")["files"] == []
-    # A file that grew after its size was checked is still not read whole.
-    monkeypatch.setattr(source, "MAX_FILE_BYTES", 5)
-    monkeypatch.setattr(source.os, "fstat", lambda descriptor: SimpleNamespace(st_mode=0o100644, st_size=1))
-    assert run(tree, action="list")["files"] == []
+    # A file that grew after its size was checked is read only up to that size.
+    monkeypatch.setattr(source.os, "fstat", lambda descriptor: SimpleNamespace(st_mode=0o100644, st_size=6))
+    assert run(tree, action="read", path="agent.py")["content"] == "1: import"
 
 
 def test_walk_limits_bound_the_work(tree, monkeypatch):
@@ -530,58 +530,115 @@ def test_scan_limits_stop_the_work_itself(tree, monkeypatch):
     for name in ("b", "c", "d"):
         (tree / name).mkdir()
         (tree / name / "module.py").write_text("needle = 1\n", encoding="utf-8")
-    scanned, opened = [], []
-    real_scandir, real_open = os.scandir, os.open
+    scanned, opened, read = [], [], []
+    real_scandir, real_open, real_read = os.scandir, os.open, os.read
     monkeypatch.setattr(source.os, "scandir", lambda path: scanned.append(path) or real_scandir(path))
     monkeypatch.setattr(source.os, "open", lambda path, flags: opened.append(path) or real_open(path, flags))
 
+    def counted(descriptor, size):
+        chunk = real_read(descriptor, size)
+        read.append(len(chunk))
+        return chunk
+
+    monkeypatch.setattr(source.os, "read", counted)
+
+    def reset():
+        scanned.clear()
+        opened.clear()
+        read.clear()
+
     with monkeypatch.context() as patch:
-        # The budget is spent in the first directory: no other directory is opened.
+        # The budget is spent in the first directory: no other directory is opened,
+        # and the entries that were admitted are still searched.
         patch.setattr(source, "MAX_ENTRIES", 3)
-        assert run(tree, action="search", query="needle")["note"] == source.SCAN_CUT
+        result = run(tree, action="search", query="needle")
+        assert result["note"] == source.SCAN_CUT
         assert scanned == [tree]
-    scanned.clear()
-    opened.clear()
+    reset()
     with monkeypatch.context() as patch:
+        # A directory larger than what is left keeps the names that fitted.
+        patch.setattr(source, "MAX_ENTRIES", 2)
+        result = run(tree, action="list", path="storage")
+        assert len(result["files"]) == 2 and "note" not in result
+        (tree / "storage" / "third.py").write_text("x = 1\n", encoding="utf-8")
+        result = run(tree, action="list", path="storage")
+        assert len(result["files"]) == 2 and result["note"] == source.SCAN_CUT
+        (tree / "storage" / "third.py").unlink()
+    reset()
+    with monkeypatch.context() as patch:
+        # After the last allowed file nothing else is opened, directories included.
         patch.setattr(source, "MAX_FILES", 1)
         result = run(tree, action="list")
         assert len(result["files"]) == 1 and result["note"] == source.SCAN_CUT
-        assert len(opened) == 1
-    scanned.clear()
-    opened.clear()
+        assert len(opened) == 1 and scanned == [tree]
+        assert run(tree, action="list", start=2) == {"status": "error", "error": source.SCAN_CUT}
+    reset()
+    sizes = [(tree / name).stat().st_size for name in ("__init__.py", "agent.py")]
     with monkeypatch.context() as patch:
-        # What was read counts, so the total holds even for a file that grew.
-        patch.setattr(source, "MAX_SCAN_BYTES", 20)
+        # Exactly the total: both files are read, not one byte more, and nothing after them.
+        patch.setattr(source, "MAX_SCAN_BYTES", sum(sizes))
         result = run(tree, action="list")
-        assert result["files"] == [{"path": "sector_ai/__init__.py", "lines": 1}]
+        assert [entry["path"] for entry in result["files"]] == ["sector_ai/__init__.py", "sector_ai/agent.py"]
+        assert sum(read) == sum(sizes)
         assert result["note"] == source.SCAN_CUT and "total_files" not in result
         assert len(opened) == 2 and scanned == [tree]
+    reset()
+    with monkeypatch.context() as patch:
+        # One byte short: the second file is not read at all.
+        patch.setattr(source, "MAX_SCAN_BYTES", sum(sizes) - 1)
+        result = run(tree, action="list")
+        assert result["files"] == [{"path": "sector_ai/__init__.py", "lines": 1}]
+        assert sum(read) == sizes[0]
+        assert result["note"] == source.SCAN_CUT
+    reset()
+    # With room to spare nothing is reported as cut.
+    assert "truncated" not in run(tree, action="list")
 
 
-async def test_a_result_takes_a_bounded_share_of_the_context_window(make_context, make_settings, make_update):
+def test_a_result_takes_a_bounded_share_of_the_known_context_window(make_context, make_settings, make_update):
     context = make_context(settings=make_settings(context_length=8192))
+
+    assert source.result_limit(context) == 8192 * 3 // 8
+    assert source.result_limit(make_context(settings=make_settings(context_length=200000))) == (
+        16000 - source.RESULT_MARGIN
+    )
+    assert source.result_limit(make_context(settings=make_settings(context_length=1024))) == source.MIN_RESULT_CHARS
+
+    # Without a configured window: what a lookup already cached, else the default.
+    unknown = make_context(settings=make_settings(context_length=0))
+    assert unknown.known_context_budget() == 8192
+    cache = unknown.bot_data.setdefault("context_lengths", {})
+    cache[unknown._context_length_key()] = 32768
+    assert unknown.known_context_budget() == 32768
+    cache[unknown._context_length_key()] = (65536, 0.0)  # provisional and expired: still a size
+    assert unknown.known_context_budget() == 65536
+    cache[unknown._context_length_key()] = None  # the server advertises none
+    assert unknown.known_context_budget() == 8192
+
+
+async def test_reading_source_never_asks_the_model_server(make_context, make_settings, make_update, monkeypatch):
+    # The window is not configured and not cached: the tool still must not look it up.
+    context = make_context(settings=make_settings(context_length=0))
+
+    def reached(*args, **kwargs):
+        raise AssertionError("the tool made a network request")
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", reached)
+    monkeypatch.setattr(httpx.Client, "send", reached)
+    monkeypatch.setattr(context, "get_context_length", reached)
+    monkeypatch.setattr(context, "get_context_budget", reached)
     tool = next(
         item
         for item in builtin_tools(make_update(text="hi"), context, context.bot_llm)
         if item.name == "inspect_source"
     )
 
-    assert await source.result_limit(context) == 8192 * 3 // 8
     read = await tool.invoke({"action": "read", "path": "sector_ai/prompts.py"})
-    # A default read no longer fills a small window, and still says where to continue.
+    # A default read does not fill a small window, and says where to continue.
     assert len(json.dumps(read, ensure_ascii=False)) <= 3072
     assert read["next_start"] == read["end"] + 1
-
-    large = make_context(settings=make_settings(context_length=200000))
-    assert await source.result_limit(large) == 16000 - source.RESULT_MARGIN
-    tiny = make_context(settings=make_settings(context_length=1024))
-    assert await source.result_limit(tiny) == source.MIN_RESULT_CHARS
-
-    async def unknown():
-        raise RuntimeError("no server")
-
-    large.get_context_budget = unknown
-    assert await source.result_limit(large) == 16000 - source.RESULT_MARGIN
+    assert (await tool.invoke({"action": "list"}))["status"] == "success"
+    assert (await tool.invoke({"action": "search", "query": "def run_agent"}))["status"] == "success"
 
 
 def test_a_vanished_root_degrades_to_an_error(tmp_path):
@@ -643,8 +700,9 @@ def test_source_root_is_the_installed_package(monkeypatch, tmp_path):
         source.source_root.cache_clear()
 
 
-async def test_the_real_tool_reads_the_real_package(make_context, make_update):
-    context = make_context()
+async def test_the_real_tool_reads_the_real_package(make_context, make_settings, make_update):
+    # A window large enough that the whole listing is one page.
+    context = make_context(settings=make_settings(context_length=200000))
     update = make_update(text="what can you do?")
     tool = next(item for item in builtin_tools(update, context, context.bot_llm) if item.name == "inspect_source")
 
@@ -701,7 +759,7 @@ def agent_context(make_context, make_settings):
         return make_context(
             model=ToolModel(responses=list(responses)),
             settings=make_settings(
-                context_length=16384, streaming_interval_sec=999, streaming_chunk_size=999999, **settings
+                **{"context_length": 16384, "streaming_interval_sec": 999, "streaming_chunk_size": 999999, **settings}
             ),
         )
 
@@ -739,53 +797,20 @@ async def test_the_agent_can_inspect_its_source_by_default(agent_context, make_u
     assert any("inspect_source reads" in (message.content or "") for message in counted)
 
 
-async def test_a_small_context_window_gives_up_source_inspection_instead_of_failing(
-    agent_context, make_update, monkeypatch
-):
-    context = agent_context(AIMessage(content="Hello."))
-
-    async def exceeds(messages, window, *, include_tools=False):
-        # The window fits everything except the source tool's schema and note.
-        return any(
-            schema["function"]["name"] == "inspect_source" for schema in context.conversation_data["tool_schemas"]
-        )
-
-    monkeypatch.setattr(context, "chat_prompt_exceeds", exceeds)
+@pytest.mark.parametrize("window,expected", [(6000, False), (8191, False), (8192, True)])
+async def test_source_inspection_is_not_offered_on_a_small_context_window(window, expected, agent_context, make_update):
+    context = agent_context(AIMessage(content="Hello."), context_length=window)
     update = make_update(text="Hi")
 
     await run_agent(update, context, force=True)
 
     assert update.message.texts("reply_text") == ["Hello."]
     names = offered(context)
-    assert "inspect_source" not in names and "generate_svg" in names
-    assert "inspect_source" not in tool_prompt(context)
+    assert ("inspect_source" in names) is expected
+    assert "generate_svg" in names
+    assert ("inspect_source" in tool_prompt(context)) is expected
     counted = await context._current_context_messages()
-    assert not any("inspect_source" in (message.content or "") for message in counted)
-
-
-async def test_a_window_too_small_without_the_source_tool_still_refuses(agent_context, make_update, monkeypatch):
-    context = agent_context()
-    monkeypatch.setattr(context, "chat_prompt_exceeds", AsyncMock(return_value=True))
-    update = make_update(text="Hi")
-
-    await run_agent(update, context, force=True)
-
-    assert "exceed the model's context window" in update.message.texts("reply_text")[-1]
-    assert context.bot_llm.received == []
-
-
-async def test_the_last_tool_is_not_given_up(agent_context, make_update, monkeypatch):
-    # With nothing else enabled, dropping it would not leave a tool turn to send.
-    spec = AgentTool("inspect_source", "Read", {"type": "object"}, AsyncMock(), 1, effects=NONE)
-    monkeypatch.setattr("sector_ai.agent.builtin_tools", lambda *args, **kwargs: [spec])
-    context = agent_context()
-    monkeypatch.setattr(context, "chat_prompt_exceeds", AsyncMock(return_value=True))
-    update = make_update(text="Hi")
-
-    await run_agent(update, context, force=True)
-
-    assert "exceed the model's context window" in update.message.texts("reply_text")[-1]
-    assert [schema["function"]["name"] for schema in context.conversation_data["tool_schemas"]] == ["inspect_source"]
+    assert any("inspect_source" in (message.content or "") for message in counted) is expected
 
 
 async def test_disabled_tools_opt_out_of_source_inspection(agent_context, make_update):

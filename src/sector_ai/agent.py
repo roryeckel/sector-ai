@@ -44,6 +44,7 @@ from .interactions import (
 from .logging_utils import log_prompt, unexpected_error_reason, user_error_text
 from .mcp_tools import MCPRegistry
 from .prompts import agent_system_prompt
+from .source import SOURCE_MIN_WINDOW
 from .stickers import sticker_record
 from .storage.hooks import bind_update, changing, persist
 from .streaming_handler import LazyReply, handle_streaming_response
@@ -617,6 +618,10 @@ async def _run_turn(
                     # A command names its capability explicitly and keeps it.
                     for name in getattr(context.settings, "disabled_tools", ()):
                         tools.pop(name, None)
+                    if "inspect_source" in tools and await context.get_context_budget() < SOURCE_MIN_WINDOW:
+                        # On a small window its schema and results would crowd
+                        # out the conversation, so it is not offered there.
+                        del tools["inspect_source"]
                 # With every tool disabled this is plain chat: an empty tool
                 # list is not bound, and no tool instructions are sent.
                 if not command and tools:
@@ -738,37 +743,21 @@ async def _run_turn(
             await describe_pending_images(context)
             await persist(context)
             budget = await context.get_context_budget()
-
-            async def tool_prompt():
-                prompt = context.get_templated_messages(tool_history=True).format_messages(
-                    **await context.get_system_template_dict()
-                )
-                prompt.insert(
-                    1,
-                    SystemMessage(
-                        content=agent_system_prompt(
-                            speech=bool(getattr(context.settings, "speech_base_url", "").strip()),
-                            describe=image_mode(context.settings) != "off",
-                            source="inspect_source" in tools,
-                            disabled=getattr(context.settings, "disabled_tools", ()),
-                        )
-                    ),
-                )
-                return prompt
-
-            messages = await tool_prompt()
-            exceeds = await context.chat_prompt_exceeds(messages, budget, include_tools=True)
-            if exceeds and len(tools) > 1 and tools.pop("inspect_source", None) is not None:
-                # Source inspection is the one tool nobody asked for by
-                # configuring it. On a small context window, give up its schema
-                # for the rest of the turn before refusing to answer at all.
-                logger.info("inspect_source is left out of this turn: the prompt does not fit the context window")
-                schemas = [tool.schema for tool in sorted(tools.values(), key=lambda item: item.name)]
-                bound_model = context.generation_request(model, "chat", workload="agent", tool_schemas=schemas)
-                context.conversation_data["tool_schemas"] = schemas
-                messages = await tool_prompt()
-                exceeds = await context.chat_prompt_exceeds(messages, budget, include_tools=True)
-            if exceeds:
+            messages = context.get_templated_messages(tool_history=True).format_messages(
+                **await context.get_system_template_dict()
+            )
+            messages.insert(
+                1,
+                SystemMessage(
+                    content=agent_system_prompt(
+                        speech=bool(getattr(context.settings, "speech_base_url", "").strip()),
+                        describe=image_mode(context.settings) != "off",
+                        source="inspect_source" in tools,
+                        disabled=getattr(context.settings, "disabled_tools", ()),
+                    )
+                ),
+            )
+            if await context.chat_prompt_exceeds(messages, budget, include_tools=True):
                 raise UserFacingError(
                     "Conversation and enabled tools exceed the model's context window. Reduce the tool allowlist or clear context."
                 )

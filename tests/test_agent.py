@@ -992,9 +992,8 @@ async def test_post_tool_plain_fallback_does_not_send_oversized_context(
 ):
     # 4000 tokens leaves room for the fixed tool-schema overhead (the native
     # tools plus MCP) while still forcing compaction of the oversized result.
-    # Vision, reply buttons and source inspection are off so the optional
-    # describe_sticker, offer_actions and inspect_source schemas stay out; this
-    # test is about compaction only.
+    # Vision and reply buttons are off so the optional describe_sticker and
+    # offer_actions schemas stay out; this test is about compaction only.
     model = ToolModel(responses=[tool_call("mcp_demo__read"), AIMessage(content="Short summary.")])
     context = make_context(
         model=model,
@@ -1002,7 +1001,6 @@ async def test_post_tool_plain_fallback_does_not_send_oversized_context(
             context_length=4000,
             default_model_vision=False,
             reply_buttons=False,
-            disabled_tools=["inspect_source"],
             agent_max_tool_calls=max_calls,
             mcp_config="unused",
             streaming_interval_sec=999,

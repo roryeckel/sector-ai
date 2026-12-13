@@ -43,7 +43,6 @@ def test_defaults_match_the_shipped_configuration(make_settings):
     assert settings.llm_timeout == 200.0
     assert settings.llm_headers == {}
     assert settings.llm_disallowed_models == []
-    assert settings.disabled_tools == []
     assert settings.log_level == "INFO"
     assert settings.log_prompts is True
     assert settings.speech_base_url == ""

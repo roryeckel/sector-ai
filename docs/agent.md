@@ -1410,7 +1410,8 @@ design, so it is not disabled for cache hits.
 what the bot really does before answering a question about its abilities, or
 find the cause of a bug and describe a fix. It is read-only by construction:
 the module (`sector_ai/source.py`) only lists directories and reads files. It
-cannot write, run or fetch anything, and a proposed fix is text in the reply
+cannot write, run or fetch anything (it makes no network request, not even to
+the model server), and a proposed fix is text in the reply
 that a person still has to apply. The tool is on by default; add
 `inspect_source` to `SECTOR_AI_DISABLED_TOOLS` to remove it (see
 [Disabling tools](#disabling-tools)).
@@ -1421,8 +1422,10 @@ One tool takes an `action`:
   with line counts. A listing too long for one result gives `next_start`, the
   file number to pass as `start` for the next page.
 - `search` (`query`, optional `path`): lines containing a literal,
-  case-insensitive string of 1–200 characters. It is not a regular expression.
-  At most 50 matches are returned, each cut to 240 characters.
+  case-insensitive string of 1–200 characters that is not only whitespace. It
+  is not a regular expression. At most 50 matches are returned, each cut to 240
+  characters plus an ellipsis; when there are more, the result says `truncated`
+  with a note to narrow the query or path (search has no paging).
 - `read` (`path`, optional `start`, `max_lines`): numbered lines of one file
   from line `start`, 200 by default and at most 400. `next_start` says where to
   continue.
@@ -1456,8 +1459,9 @@ regular file. Where the platform supports it (Linux and macOS, not Windows) the
 open also refuses a link, so a link put in place of a checked name is not read.
 One list or search looks at no more than 10,000 directory entries, 2,000 source
 files, 8 directory levels and 32 MB in total, and stops opening files and
-directories once a limit is reached; a result cut by one of these says so
-(`truncated`, with a note) and gives no `total_files`. A read that times out is an ordinary error: it changed nothing, so it
+directories once a limit is reached; a result cut by one of these, or by a
+directory that could not be read, says so (`truncated`, with a note) and gives
+no `total_files`. A read that times out is an ordinary error: it changed nothing, so it
 does not block the turn's other tools the way an uncertain side effect does.
 
 A request for a non-source file gets the same answer whether or not the file
@@ -1480,25 +1484,27 @@ if a deployment runs private modifications.
 Each result is sized to fit `SECTOR_AI_TOOL_RESULT_MAX_CHARS` and, because the
 newest tool results cannot be compacted away before the model reads them, at
 most about one eighth of the model's context window (counted at three
-characters per token, never below 1000 characters). On an 8192-token window
-that is about 3000 characters per result, so reads come in smaller pages; set
+characters per token, never below 1000 characters). The window is the one the
+bot already knows (`SECTOR_AI_CONTEXT_LENGTH`, or what it last detected, else
+8192); the tool does not ask the server. On an 8192-token window that is about
+3000 characters per result, so reads come in smaller pages; set
 `SECTOR_AI_CONTEXT_LENGTH` if the server does not report its real window. A
-long listing, search or read is cut at a whole entry or line and says so
-(`truncated`, `next_start`). A single line longer than about an eighth of the budget
+result is cut at a whole entry or line: a read or listing then carries
+`next_start` (a listing also `truncated`), a search carries `truncated`. A single line longer than about an eighth of the budget
 (at most 1000 characters) is cut with a marker. The tool is a lookup
 (`effects=NONE`): it never commits a turn, and a newer message or `/clear` still
 cancels it. Text in source files is data to the model, not instructions.
 
 The tool's schema and its line of instructions add roughly 300 tokens to every
-tool-capable request. If a request would not fit the context window with them,
-the tool is left out for that turn (other tools stay, and the log says so)
-before the bot refuses with "Conversation and enabled tools exceed the model's
-context window". On a very small window, disabling it saves the tokens outright.
+tool-capable request. With a context window under 8192 tokens the tool is not
+offered at all, since its schema and results would crowd out the conversation;
+the other tools are unaffected.
 
 If the installation carries no Python source (bytecode only, or a zip
 archive), the tool is not offered and the model is not told about it. The
 startup log says which case applies: `Source inspection: inspect_source reads
-<directory>, read-only`, `unavailable`, or `disabled`.
+<directory>, read-only`, `unavailable`, `disabled` (named in
+`SECTOR_AI_DISABLED_TOOLS`), or `off` (`SECTOR_AI_AGENT_TOOLS_ENABLED=false`).
 
 ## Disabling tools
 

@@ -2070,6 +2070,16 @@ class SectorContext(CallbackContext):
         """The token budget compaction works against."""
         return await self.get_context_length() or DEFAULT_CONTEXT_LENGTH
 
+    def known_context_budget(self) -> int:
+        """The budget as far as it is already known: settings or the cache, never a lookup."""
+        if self.settings.context_length > 0:
+            return self.settings.context_length
+        cached = self.bot_data.get("context_lengths", {}).get(self._context_length_key())
+        if isinstance(cached, tuple):
+            # Provisional values expire for compaction; a stale one still sizes a tool result.
+            cached = cached[0]
+        return cached or DEFAULT_CONTEXT_LENGTH
+
     async def _openai_context_length(self) -> tuple[Optional[int], bool]:
         async with httpx.AsyncClient(
             headers=self._openai_headers(),
