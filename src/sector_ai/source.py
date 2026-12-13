@@ -534,5 +534,8 @@ def inspect_source_tool(context, root: Path) -> AgentTool:
         },
         invoke,
         context.settings.tool_timeout,
+        # Not served from the turn's result cache: a repeated call must pass
+        # the turn budget like any other, or repeats would fill the window.
+        cacheable=False,
         effects=NONE,
     )

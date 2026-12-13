@@ -883,6 +883,7 @@ async def test_the_real_tool_reads_the_real_package(make_context, make_settings,
 
     assert tool.effects == NONE
     assert not tool.marks_side_effects
+    assert tool.cacheable is False
     assert tool.parameters["properties"]["action"]["enum"] == ["list", "search", "read"]
     assert tool.parameters["additionalProperties"] is False
 
@@ -1180,6 +1181,29 @@ async def test_several_reads_in_one_response_still_get_an_answer(make_context, m
     assert update.message.texts("reply_text") == ["Here is what I found."]
     receipts = [json.loads(m.content) for m in context.chat_message_history if isinstance(m, ToolMessage)]
     assert [receipt["status"] for receipt in receipts] == ["success", "success", "error", "error", "error"]
+
+
+async def test_repeated_identical_reads_are_budgeted_too(make_context, make_settings, make_update):
+    # The agent answers identical calls of a cacheable tool from its per-turn
+    # cache, which would skip the budget and append the full text each time.
+    response = tool_call("inspect_source", action="read", path="agent.py")
+    for number, path in enumerate(("sector_context.py", "agent.py", "sector_context.py"), 2):
+        response.tool_calls.extend(
+            tool_call("inspect_source", identifier=f"call-{number}", action="read", path=path).tool_calls
+        )
+    context = make_context(
+        model=RepeatingModel(responses=[response, AIMessage(content="Here is what I found.")]),
+        settings=make_settings(context_length=8192, streaming_interval_sec=999, streaming_chunk_size=999999),
+    )
+    update = make_update(text="How do you work?")
+
+    await run_agent(update, context, force=True)
+
+    assert update.message.texts("reply_text") == ["Here is what I found."]
+    receipts = [m.content for m in context.chat_message_history if isinstance(m, ToolMessage)]
+    assert [json.loads(receipt)["status"] for receipt in receipts] == ["success", "success", "error", "error"]
+    assert json.loads(receipts[2]) == {"status": "error", "error": source.TURN_SPENT}
+    assert sum(len(receipt) for receipt in receipts[:2]) <= source.turn_limit(context)
 
 
 async def test_disabled_tools_opt_out_of_source_inspection(agent_context, make_update):
