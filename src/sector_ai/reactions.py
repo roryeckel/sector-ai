@@ -369,8 +369,11 @@ async def _commit_with_record_forgotten(context, message_id: int, stored: str | 
     call's own change (:func:`_mark_reaction_change`).
     """
     if stored is None:
+        # Numbered before the commit, which may wait on a save: a record another
+        # call writes meanwhile then shows as a newer change.
+        mark = _mark_reaction_change(context, message_id)
         await commit_durably(context)
-        return _mark_reaction_change(context, message_id)
+        return mark
     _remember_own_reaction(context, message_id, None)
     mark = _latest_reaction_change(context, message_id)
     try:

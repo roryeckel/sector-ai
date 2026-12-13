@@ -1503,3 +1503,35 @@ async def test_a_clear_is_not_retried_over_a_reaction_set_through_another_item_o
 
     assert sent == [(101, []), (102, ["🔥"])]
     assert result["status"] == "delivery_uncertain"
+
+
+async def test_a_record_written_during_the_commit_is_forgotten_and_saved_before_the_call(
+    make_context, make_update, monkeypatch
+):
+    from sector_ai import debounce
+
+    # Nothing was recorded when this clear started, so nothing was saved; but
+    # its commit can wait on a save, and another topic set 🔥 meanwhile.
+    root, topic = _two_topics(make_context)
+    saves = []
+
+    async def commit(target):
+        if target is root:
+            await reaction_tool(make_update(text="react", message_id=78), topic).invoke(
+                {"emoji": "🔥", "message_id": 55}
+            )
+        await debounce.commit_durably(target)
+
+    async def save(target):
+        saves.append(own_reaction(root, 55))
+
+    monkeypatch.setattr("sector_ai.reactions.commit_durably", commit)
+    monkeypatch.setattr("sector_ai.reactions.persist", save)
+
+    result = await reaction_tool(make_update(text="undo", message_id=79), root).invoke(
+        {"action": "clear", "message_id": 55}
+    )
+
+    assert result["reaction"] == {"message_id": 55, "status": "cleared"}
+    assert saves == [None]
+    assert own_reaction(root, 55) is None
