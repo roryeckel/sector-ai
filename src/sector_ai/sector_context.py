@@ -2076,9 +2076,12 @@ class SectorContext(CallbackContext):
         if length:
             return length
         # A server that advertises no window is cached as unknown and gets the
-        # default; a timeout or auth failure is not cached at all.
-        settled = self._context_length_key() in self.bot_data.get("context_lengths", {})
-        return DEFAULT_CONTEXT_LENGTH if settled else None
+        # default; a timeout or auth failure is not cached at all. The cache is
+        # shared, so another conversation may have filled it meanwhile: its
+        # value counts, not the default.
+        if self._context_length_key() in self.bot_data.get("context_lengths", {}):
+            return self.known_context_budget()
+        return None
 
     def known_context_budget(self) -> int:
         """The budget as far as it is already known: settings or the cache, never a lookup."""

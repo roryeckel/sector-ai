@@ -630,6 +630,12 @@ def test_scan_limits_stop_the_work_itself(tree, monkeypatch):
         assert len(result["files"]) == 1 and result["note"] == source.SCAN_CUT
         assert len(opened) == 1 and scanned == [tree]
         assert run(tree, action="list", start=2) == {"status": "error", "error": source.SCAN_CUT}
+        # Nothing after the last allowed file is examined at all.
+        examined = []
+        real_plain = source._plain
+        patch.setattr(source, "_plain", lambda entry, scan=None: examined.append(entry.name) or real_plain(entry, scan))
+        run(tree, action="list")
+        assert examined == ["sector_ai", "__init__.py"]
     reset()
     sizes = [(tree / name).stat().st_size for name in ("__init__.py", "agent.py")]
     with monkeypatch.context() as patch:
@@ -742,6 +748,35 @@ def test_paths_too_long_to_ask_for_again_are_not_listed(tree, monkeypatch):
     # Every path the tool hands out is one it accepts back.
     assert all(run(tree, action="read", path=entry["path"])["status"] == "success" for entry in result["files"])
     assert result["note"] == source.SCAN_CUT
+    # Naming the long file directly does not get around it.
+    direct = run(tree, action="list", path="storage/script.py.mako")
+    assert direct["files"] == [] and direct["note"] == source.SCAN_CUT and "total_files" not in direct
+    found = run(tree, action="search", query="revision", path="storage/script.py.mako")
+    assert found["matches"] == [] and found["note"] == source.SCAN_CUT
+
+
+def test_an_entry_that_cannot_be_examined_makes_the_result_partial(tree, monkeypatch):
+    real = source.Path.resolve
+
+    def resolve(self, strict=False):
+        if self.name == "agent.py":
+            raise PermissionError("denied")
+        return real(self, strict=strict)
+
+    monkeypatch.setattr(source.Path, "resolve", resolve)
+
+    listing = run(tree, action="list")
+    assert "sector_ai/agent.py" not in json.dumps(listing)
+    assert listing["note"] == source.SCAN_CUT and "total_files" not in listing
+    found = run(tree, action="search", query="def run_agent")
+    assert found["matches"] == [] and found["truncated"] is True and found["note"] == source.SCAN_CUT
+
+
+def test_links_left_out_on_purpose_do_not_make_a_result_partial(tree):
+    link(tree / "agent.py", tree / "alias.py")
+
+    listing = run(tree, action="list")
+    assert listing["total_files"] == 4 and "truncated" not in listing
 
 
 def test_a_linked_module_does_not_move_the_root(tmp_path, monkeypatch):
@@ -902,7 +937,9 @@ async def test_the_agent_can_inspect_its_source_by_default(agent_context, make_u
 async def test_an_undetermined_window_does_not_offer_source_inspection(agent_context, make_update, monkeypatch):
     # Detection fails first and only later reports a small window: the tool must
     # not have been bound on the strength of the default.
-    context = agent_context(AIMessage(content="Hello."), AIMessage(content="Again."), context_length=0)
+    context = agent_context(
+        AIMessage(content="Hello."), AIMessage(content="Again."), context_length=0, llm_provider="ollama"
+    )
     answers = [RuntimeError("timeout")]
 
     async def detect():
@@ -919,7 +956,7 @@ async def test_an_undetermined_window_does_not_offer_source_inspection(agent_con
 
 
 async def test_a_server_that_reports_no_window_gets_the_default(agent_context, make_update, monkeypatch):
-    context = agent_context(AIMessage(content="Hello."), context_length=0)
+    context = agent_context(AIMessage(content="Hello."), context_length=0, llm_provider="ollama")
 
     async def detect():
         return None, False
@@ -931,6 +968,27 @@ async def test_a_server_that_reports_no_window_gets_the_default(agent_context, m
     # Unknown but settled: the default 8192 applies, as it does everywhere else.
     assert await context.settled_context_budget() == 8192
     assert "inspect_source" in offered(context)
+
+
+async def test_a_window_another_conversation_detected_counts_after_a_failed_lookup(make_context, make_settings):
+    context = make_context(settings=make_settings(context_length=0, llm_provider="ollama"))
+
+    async def detect():
+        # Meanwhile another conversation cached the real, small window.
+        context.bot_data.setdefault("context_lengths", {})[context._context_length_key()] = 6000
+        raise RuntimeError("timeout")
+
+    context._ollama_context_length = detect
+
+    assert await context.settled_context_budget() == 6000
+
+    context.bot_data["context_lengths"].clear()
+
+    async def fail():
+        raise RuntimeError("timeout")
+
+    context._ollama_context_length = fail
+    assert await context.settled_context_budget() is None
 
 
 @pytest.mark.parametrize("window,expected", [(6000, False), (8191, False), (8192, True)])

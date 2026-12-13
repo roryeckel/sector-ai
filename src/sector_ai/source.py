@@ -118,13 +118,16 @@ def _request_parts(path) -> list[str]:
     return parts
 
 
-def _plain(entry: Path) -> bool:
+def _plain(entry: Path, scan: "_Scan | None" = None) -> bool:
     """True for a real file or directory: no symlink, no junction, no alias."""
     try:
         # Compared as text: Windows paths compare equal across letter case, which
         # would let AGENT.PY or __PYCACHE__ stand in for the real name.
         return not entry.is_symlink() and str(entry.resolve(strict=True)) == str(entry)
     except (OSError, RuntimeError):
+        # Not a link that is left out on purpose: the entry could not be examined.
+        if scan is not None:
+            scan.complete = False
         return False
 
 
@@ -174,7 +177,10 @@ class _Scan:
 def _files(root: Path, start: Path, scan: _Scan):
     """Yield visible source files at or under ``start`` in a stable order, within the scan limits."""
     if start.is_file():
-        yield start
+        if len(_display(root, start)) > MAX_PATH_CHARS:
+            scan.complete = False
+        else:
+            yield start
         return
 
     def walk(directory: Path, depth: int):
@@ -204,12 +210,15 @@ def _files(root: Path, start: Path, scan: _Scan):
             if scan.stopped:
                 return
             entry = directory / name
-            if not _visible_name(name, directory=True) or not _plain(entry):
+            if not _visible_name(name, directory=True):
                 continue
             if scan.bytes >= MAX_SCAN_BYTES or scan.files >= MAX_FILES:
-                # Only now, with something left to open, is the result incomplete.
+                # Before the entry is even examined. Something that might be
+                # source is left, so the result is incomplete.
                 scan.stop()
                 return
+            if not _plain(entry, scan):
+                continue
             if entry.is_dir():
                 if depth >= MAX_DEPTH:
                     scan.complete = False
