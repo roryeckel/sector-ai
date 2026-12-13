@@ -613,6 +613,10 @@ async def _run_turn(
                             raise ValueError(f"Duplicate tool name: {tool.name}")
                         tools[tool.name] = tool
                 if not command:
+                    # The operator's opt-out covers built-in and MCP tools alike.
+                    # A command names its capability explicitly and keeps it.
+                    for name in getattr(context.settings, "disabled_tools", ()):
+                        tools.pop(name, None)
                     try:
                         schemas = [tool.schema for tool in sorted(tools.values(), key=lambda item: item.name)]
                         bound_model = context.generation_request(model, "chat", workload="agent", tool_schemas=schemas)
@@ -740,6 +744,8 @@ async def _run_turn(
                     content=agent_system_prompt(
                         speech=bool(getattr(context.settings, "speech_base_url", "").strip()),
                         describe=image_mode(context.settings) != "off",
+                        source="inspect_source" in tools,
+                        disabled=getattr(context.settings, "disabled_tools", ()),
                     )
                 ),
             )

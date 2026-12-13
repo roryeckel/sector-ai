@@ -2757,7 +2757,8 @@ class SectorContext(CallbackContext):
         return True
 
     async def _current_context_messages(self) -> list:
-        has_tools = bool(self.conversation_data.get("tool_schemas"))
+        schemas = self.conversation_data.get("tool_schemas") or []
+        has_tools = bool(schemas)
         messages = self.get_templated_messages(tool_history=has_tools).format_messages(
             **(await self.get_system_template_dict())
         )
@@ -2768,6 +2769,10 @@ class SectorContext(CallbackContext):
                     content=agent_system_prompt(
                         speech=bool(getattr(self.settings, "speech_base_url", "").strip()),
                         describe=image_mode(self.settings) != "off",
+                        source=any(
+                            (schema.get("function") or {}).get("name") == "inspect_source" for schema in schemas
+                        ),
+                        disabled=getattr(self.settings, "disabled_tools", ()),
                     )
                 ),
             )

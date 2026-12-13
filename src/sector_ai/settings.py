@@ -264,6 +264,9 @@ class Settings(BaseSettings):
     # A single bounded tool-calling agent. Explicit commands remain available
     # when autonomous tools are disabled or unsupported by the selected model.
     agent_tools_enabled: bool = True
+    # Tool names the model is never offered, built-in or MCP, e.g.
+    # "inspect_source". Explicit commands such as /svg keep working.
+    disabled_tools: Annotated[list[str], NoDecode] = []
     agent_max_tool_calls: int = Field(default=6, ge=1, le=30)
     agent_max_iterations: int = Field(default=8, ge=1, le=40)
     agent_timeout: float = Field(default=240.0, gt=0)
@@ -316,6 +319,21 @@ class Settings(BaseSettings):
     @classmethod
     def _list_fields(cls, value: object) -> object:
         return _split_list(value)
+
+    @field_validator("disabled_tools", mode="before")
+    @classmethod
+    def _tool_names(cls, value: object) -> object:
+        items = _split_list(value)
+        if not isinstance(items, (list, tuple)):
+            return items
+        names = []
+        for item in items:
+            if not isinstance(item, str):
+                raise ValueError(f"must be a tool name, got {item!r}")
+            name = item.strip()
+            if name and name not in names:
+                names.append(name)
+        return names
 
     @field_validator("admin_user_ids", mode="before")
     @classmethod

@@ -70,6 +70,7 @@ from .poll import poll_cmd, quiz_cmd, stop_poll_cmd
 from .rate_limit import OutboundRateLimiter
 from .sector_context import SectorContext
 from .settings import LLM_PROVIDERS, LOG_LEVELS, Settings
+from .source import source_root
 from .speech import speak_cmd, speech_enabled
 from .stickers import handle_sticker
 from .summarize import summarize_cmd
@@ -379,6 +380,17 @@ def main(argv: list[str] | None = None) -> None:
             settings.speech_voice,
             settings.speech_format,
         )
+    if settings.disabled_tools:
+        logger.info(
+            "Disabled tools (SECTOR_AI_DISABLED_TOOLS): %s; a name that matches no tool disables nothing",
+            ", ".join(settings.disabled_tools),
+        )
+    if "inspect_source" in settings.disabled_tools:
+        logger.info("Source inspection: disabled")
+    elif source_root() is None:
+        logger.info("Source inspection: unavailable (this installation carries no Python source files)")
+    else:
+        logger.info("Source inspection: inspect_source reads %s, read-only", source_root())
     if settings.observe_reactions or settings.observe_reaction_counts:
         kinds = []
         if settings.observe_reactions:

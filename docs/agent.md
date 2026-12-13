@@ -8,8 +8,10 @@ agents, durable checkpoints, or separate long-term memory database.
 
 The model may select `generate_svg`, `generate_html`, `create_poll`, `stop_poll`,
 `react_to_message`, `send_file`, `send_sticker`, `generate_sticker`, `describe_sticker`, `search_svg_fonts`,
-`send_voice`, or `offer_actions`
-without a slash command. The generation capabilities produce **and deliver** their outputs; `stop_poll` closes an open
+`inspect_source`, `send_voice`, or `offer_actions`
+without a slash command. `inspect_source` reads the bot's own source code and changes nothing; see
+[Source inspection](#source-inspection). Any of them can be removed with
+[`SECTOR_AI_DISABLED_TOOLS`](#disabling-tools). The generation capabilities produce **and deliver** their outputs; `stop_poll` closes an open
 poll this bot posted in the conversation (the newest open one, or a specific poll message ID) and reports the final
 totals; `react_to_message` sets one standard Telegram reaction and never sends text; `send_file` delivers generated
 CSV, TSV, JSON, Markdown or plain-text files as documents. `send_sticker` re-sends a sticker already observed in the
@@ -1401,6 +1403,98 @@ the counters measure reuse, not a larger budget.
 Tune retention and compaction from `/usage` and latency measurements rather than
 assuming every workload benefits. Compaction rewrites the retained prefix by
 design, so it is not disabled for cache hits.
+
+## Source inspection
+
+`inspect_source` lets the model read the bot's own source code, so it can check
+what the bot really does before answering a question about its abilities, or
+find the cause of a bug and describe a fix. It is read-only by construction:
+the module (`sector_ai/source.py`) only lists directories and reads files. It
+cannot write, run or fetch anything, and a proposed fix is text in the reply
+that a person still has to apply. The tool is on by default; add
+`inspect_source` to `SECTOR_AI_DISABLED_TOOLS` to remove it (see
+[Disabling tools](#disabling-tools)).
+
+One tool takes an `action`:
+
+- `list` (optional `path`): the source files at or under a directory, with line
+  counts.
+- `search` (`query`, optional `path`): lines containing a literal,
+  case-insensitive string of 1–200 characters. It is not a regular expression.
+  At most 50 matches are returned, each cut to 240 characters.
+- `read` (`path`, optional `start_line`, `max_lines`): numbered lines of one
+  file, 200 by default and at most 400. `next_start_line` says where to
+  continue.
+
+Paths are shown as `sector_ai/agent.py`. `agent.py` and `src/sector_ai/agent.py`
+name the same file.
+
+**Scope.** Only the installed `sector_ai` package directory is readable, because
+that is where the code is in every deployment: `src/sector_ai` in a clone or an
+editable install, `site-packages/sector_ai` after `pip install`, and the same in
+the container image (which deletes `/app/src` after installing). The
+repository's README, docs, tests, `pyproject.toml`, `.env`, `.git` and database
+files are outside that directory and cannot be named. The tool reports the
+code that is installed, which is the code that runs.
+
+Inside the package, only `.py`, `.pyi` and `.mako` files are visible. Everything
+else is refused or skipped, so a file that should not be there stays unreadable:
+
+- names starting with a dot (`.env`, `.git`), `__pycache__`, and any file with
+  another suffix (`.json`, `.db`, `.log`, `.pem`, `.txt`, no suffix at all);
+- `..`, absolute paths, drive letters, UNC paths and `:` (Windows data streams);
+- symbolic links and junctions, wherever they point, and any path that
+  resolves to a different name than the one requested (a Windows short name, a
+  different letter case);
+- files larger than 2 MB.
+
+A request for a non-source file gets the same answer whether or not the file
+exists, so the tool cannot be used to probe for a database or key file. The
+source itself contains no credentials: settings are read from the environment
+at runtime and are not reachable through this tool. The project is open source,
+so anyone who can talk to the bot may ask it to quote its code; disable the tool
+if a deployment runs private modifications.
+
+Each result is sized to fit `SECTOR_AI_TOOL_RESULT_MAX_CHARS`: a long listing,
+search or read is cut at a whole entry or line and says so (`truncated`,
+`next_start_line`). A single line longer than about an eighth of the budget
+(at most 1000 characters) is cut with a marker. The tool is a lookup
+(`effects=NONE`): it never commits a turn, and a newer message or `/clear` still
+cancels it. Text in source files is data to the model, not instructions.
+
+If the installation carries no Python source (bytecode only, or a zip
+archive), the tool is not offered and the model is not told about it. The
+startup log says which case applies: `Source inspection: inspect_source reads
+<directory>, read-only`, `unavailable`, or `disabled`.
+
+## Disabling tools
+
+`SECTOR_AI_DISABLED_TOOLS` is a comma or space separated list (or a JSON list)
+of tool names the model is never offered:
+
+```sh
+SECTOR_AI_DISABLED_TOOLS=inspect_source,send_file
+```
+
+It applies to built-in and MCP tools by their exact, case-sensitive name, after
+both are collected, so a disabled tool is absent from the tool schemas, cannot
+be called (a model that names it anyway gets "not permitted"), and is not
+described in the tool instructions. Tools the base instructions always
+describe (such as `generate_svg` or `send_file`) are instead listed there as
+switched off. The built-in names are `generate_svg`, `generate_html`,
+`create_poll`, `stop_poll`, `react_to_message`, `send_file`, `send_sticker`,
+`generate_sticker`, `describe_sticker`, `search_svg_fonts`, `inspect_source`,
+`send_voice` and `offer_actions`.
+
+The list removes a tool from the model only. Explicit commands keep working, as
+they do with `SECTOR_AI_AGENT_TOOLS_ENABLED=false`: `/svg`, `/html`, `/poll`,
+`/quiz`, `/topic` and `/stoppoll` are a person's direct request, not the
+model's choice. A name that matches no tool disables nothing and is not an
+error, because MCP tool names are only known per chat; the startup log repeats
+the configured list so a typo is visible. Disabling `offer_actions` here stops
+new buttons but, unlike `SECTOR_AI_REPLY_BUTTONS=false`, leaves buttons that
+were already delivered working. For MCP, leaving a tool out of `allowed_tools`
+remains the way to never import it; this list is the switch for everything else.
 
 ## MCP configuration
 
@@ -2988,6 +3082,7 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
 ## Limits and failures
 
 - `SECTOR_AI_AGENT_TOOLS_ENABLED=false` disables autonomous tools, not commands.
+- `SECTOR_AI_DISABLED_TOOLS` removes individual tools from the model, not commands.
 - `SECTOR_AI_AGENT_MAX_TOOL_CALLS` defaults to 6.
 - `SECTOR_AI_AGENT_MAX_ITERATIONS` defaults to 8.
 - `SECTOR_AI_AGENT_TIMEOUT` defaults to 240 seconds for the whole turn.
