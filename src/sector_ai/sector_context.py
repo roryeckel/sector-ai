@@ -2070,6 +2070,16 @@ class SectorContext(CallbackContext):
         """The token budget compaction works against."""
         return await self.get_context_length() or DEFAULT_CONTEXT_LENGTH
 
+    async def settled_context_budget(self) -> int | None:
+        """The budget, or None when detection failed just now and may answer differently later."""
+        length = await self.get_context_length()
+        if length:
+            return length
+        # A server that advertises no window is cached as unknown and gets the
+        # default; a timeout or auth failure is not cached at all.
+        settled = self._context_length_key() in self.bot_data.get("context_lengths", {})
+        return DEFAULT_CONTEXT_LENGTH if settled else None
+
     def known_context_budget(self) -> int:
         """The budget as far as it is already known: settings or the cache, never a lookup."""
         if self.settings.context_length > 0:

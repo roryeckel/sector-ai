@@ -1431,9 +1431,11 @@ One tool takes an `action`:
   continue.
 
 Paths are shown as `sector_ai/agent.py`. `agent.py` and `src/sector_ai/agent.py`
-name the same file.
+name the same file. A path may be at most 300 characters; a file whose path
+would be longer is left out of listings and searches.
 
-**Scope.** Only the installed `sector_ai` package directory is readable, because
+**Scope.** Only the installed `sector_ai` package directory (the directory this
+code was loaded from, with its own `__init__.py`) is readable, because
 that is where the code is in every deployment: `src/sector_ai` in a clone or an
 editable install, `site-packages/sector_ai` after `pip install`, and the same in
 the container image (which deletes `/app/src` after installing). The
@@ -1459,9 +1461,12 @@ regular file. Where the platform supports it (Linux and macOS, not Windows) the
 open also refuses a link, so a link put in place of a checked name is not read.
 One list or search looks at no more than 10,000 directory entries, 2,000 source
 files, 8 directory levels and 32 MB in total, and stops opening files and
-directories once a limit is reached; a result cut by one of these, or by a
-directory that could not be read, says so (`truncated`, with a note) and gives
-no `total_files`. A read that times out is an ordinary error: it changed nothing, so it
+directories once a limit is reached. A result that left anything out, because
+of one of these limits or because a file or directory could not be read or was
+too large, says so (`truncated`, with a note) and gives no `total_files`, so an
+empty result is never mistaken for proof that something does not exist. At
+exactly the entry limit the scan is reported as incomplete, since what follows
+is unknown. A read that times out is an ordinary error: it changed nothing, so it
 does not block the turn's other tools the way an uncertain side effect does.
 
 A request for a non-source file gets the same answer whether or not the file
@@ -1498,7 +1503,11 @@ cancels it. Text in source files is data to the model, not instructions.
 The tool's schema and its line of instructions add roughly 300 tokens to every
 tool-capable request. With a context window under 8192 tokens the tool is not
 offered at all, since its schema and results would crowd out the conversation;
-the other tools are unaffected.
+the other tools are unaffected. The same holds for a turn in which the window
+could not be determined (the model server timed out or refused the lookup),
+because a later lookup may report a small one; set `SECTOR_AI_CONTEXT_LENGTH`
+to make it certain. A server that answers without advertising a window gets
+the default of 8192, and the tool is offered.
 
 If the installation carries no Python source (bytecode only, or a zip
 archive), the tool is not offered and the model is not told about it. The

@@ -618,10 +618,14 @@ async def _run_turn(
                     # A command names its capability explicitly and keeps it.
                     for name in getattr(context.settings, "disabled_tools", ()):
                         tools.pop(name, None)
-                    if "inspect_source" in tools and await context.get_context_budget() < SOURCE_MIN_WINDOW:
+                    if "inspect_source" in tools:
                         # On a small window its schema and results would crowd
-                        # out the conversation, so it is not offered there.
-                        del tools["inspect_source"]
+                        # out the conversation, so it is not offered there, nor
+                        # while the window could not be determined: a later
+                        # lookup in this turn may find a small one.
+                        window = await context.settled_context_budget()
+                        if window is None or window < SOURCE_MIN_WINDOW:
+                            del tools["inspect_source"]
                 # With every tool disabled this is plain chat: an empty tool
                 # list is not bound, and no tool instructions are sent.
                 if not command and tools:

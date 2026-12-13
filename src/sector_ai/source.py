@@ -72,8 +72,10 @@ class SourceError(ValueError):
 def source_root() -> Path | None:
     """The package directory, or None when the deployment carries no source."""
     try:
-        root = Path(__file__).resolve().parent
-        if root.name == PACKAGE and (root / "__init__.py").is_file():
+        # The directory this module was loaded from, resolved as a directory: a
+        # source.py that is itself a link must not move the root to its target.
+        root = Path(__file__).parent.resolve(strict=True)
+        if root.name == PACKAGE and _plain(root / "__init__.py") and (root / "__init__.py").is_file():
             return root
     except (OSError, RuntimeError):
         pass
@@ -169,7 +171,7 @@ class _Scan:
         self.stopped = True
 
 
-def _files(start: Path, scan: _Scan):
+def _files(root: Path, start: Path, scan: _Scan):
     """Yield visible source files at or under ``start`` in a stable order, within the scan limits."""
     if start.is_file():
         yield start
@@ -183,9 +185,14 @@ def _files(start: Path, scan: _Scan):
         names = []
         try:
             with os.scandir(directory) as entries:
-                for entry in entries:
+                while True:
+                    # Checked before the next entry is fetched, so the limit is
+                    # the work done; at exactly the limit the rest is unknown.
                     if scan.entries >= MAX_ENTRIES:
                         scan.complete = False
+                        break
+                    entry = next(entries, None)
+                    if entry is None:
                         break
                     scan.entries += 1
                     names.append(entry.name)
@@ -199,7 +206,7 @@ def _files(start: Path, scan: _Scan):
             entry = directory / name
             if not _visible_name(name, directory=True) or not _plain(entry):
                 continue
-            if scan.bytes >= MAX_SCAN_BYTES:
+            if scan.bytes >= MAX_SCAN_BYTES or scan.files >= MAX_FILES:
                 # Only now, with something left to open, is the result incomplete.
                 scan.stop()
                 return
@@ -209,9 +216,10 @@ def _files(start: Path, scan: _Scan):
                 else:
                     yield from walk(entry, depth + 1)
             elif entry.is_file() and _visible_name(name, directory=False):
-                if scan.files >= MAX_FILES:
-                    scan.stop()
-                    return
+                if len(_display(root, entry)) > MAX_PATH_CHARS:
+                    # A path the tool would not accept back is not offered.
+                    scan.complete = False
+                    continue
                 scan.files += 1
                 yield entry
 
@@ -220,6 +228,15 @@ def _files(start: Path, scan: _Scan):
 
 def _read_lines(target: Path, scan: _Scan | None = None) -> list[str] | None:
     """The file's lines, or None when it is too large, unreadable or not a regular file."""
+    lines = _read(target, scan)
+    if lines is None and scan is not None:
+        # A file left out, whatever the reason, makes a listing or search partial:
+        # an empty result must not read as proof that something does not exist.
+        scan.complete = False
+    return lines
+
+
+def _read(target: Path, scan: _Scan | None) -> list[str] | None:
     if scan is not None and scan.bytes >= MAX_SCAN_BYTES:
         scan.stop()
         return None
@@ -255,9 +272,7 @@ def _read_lines(target: Path, scan: _Scan | None = None) -> list[str] | None:
     return lines[:-1] if lines[-1] == "" else lines
 
 
-SCAN_CUT = (
-    "The scan stopped early (a size limit or an unreadable directory), so this is incomplete; pass a narrower path."
-)
+SCAN_CUT = "Incomplete: a size limit was reached or something could not be read. Pass a narrower path."
 TOO_SMALL = "The tool result limit is too small for this."
 
 
@@ -296,7 +311,7 @@ def list_source(root: Path, path=None, start=None, *, limit: int) -> dict:
     top = _locate(root, path)
     scan = _Scan()
     entries = []
-    for target in _files(top, scan):
+    for target in _files(root, top, scan):
         lines = _read_lines(target, scan)
         if lines is not None:
             entries.append({"path": _display(root, target), "lines": len(lines)})
@@ -333,7 +348,7 @@ def search_source(root: Path, query, path=None, *, limit: int) -> dict:
     scan = _Scan()
     matches = []
     more = False
-    for target in _files(top, scan):
+    for target in _files(root, top, scan):
         for number, line in enumerate(_read_lines(target, scan) or [], 1):
             if needle not in line.casefold():
                 continue

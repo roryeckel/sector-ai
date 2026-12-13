@@ -469,7 +469,10 @@ def test_list_and_search_truncate_inside_the_limit(tree):
 def test_oversized_and_unreadable_files_are_skipped(tree, monkeypatch):
     monkeypatch.setattr(source, "MAX_FILE_BYTES", 20)
 
-    assert [entry["path"] for entry in run(tree, action="list")["files"]] == ["sector_ai/__init__.py"]
+    skipped = run(tree, action="list")
+    assert [entry["path"] for entry in skipped["files"]] == ["sector_ai/__init__.py"]
+    # The files left out are not hidden behind a total.
+    assert skipped["note"] == source.SCAN_CUT and "total_files" not in skipped
     assert run(tree, action="read", path="agent.py")["error"] == "That file is too large or cannot be read."
 
     monkeypatch.setattr(source, "MAX_FILE_BYTES", 2_000_000)
@@ -479,11 +482,21 @@ def test_oversized_and_unreadable_files_are_skipped(tree, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(source.os, "open", refuse)
-        assert run(tree, action="list")["files"] == []
-        assert run(tree, action="search", query="run")["matches"] == []
+        # Nothing could be read: that is not evidence that nothing is there.
+        assert run(tree, action="list") == {
+            "status": "success",
+            "root": "sector_ai",
+            "files": [],
+            "truncated": True,
+            "note": source.SCAN_CUT,
+        }
+        found = run(tree, action="search", query="run")
+        assert found["matches"] == [] and found["truncated"] is True and found["note"] == source.SCAN_CUT
+        assert run(tree, action="list", path="agent.py")["note"] == source.SCAN_CUT
     with monkeypatch.context() as patch:
         patch.setattr(source.os, "read", refuse)
-        assert run(tree, action="list")["files"] == []
+        unread = run(tree, action="list")
+        assert unread["files"] == [] and unread["note"] == source.SCAN_CUT and "total_files" not in unread
     # A file that grew after its size was checked is read only up to that size.
     monkeypatch.setattr(source.os, "fstat", lambda descriptor: SimpleNamespace(st_mode=0o100644, st_size=6))
     assert run(tree, action="read", path="agent.py")["content"] == "1: import"
@@ -556,14 +569,59 @@ def test_scan_limits_stop_the_work_itself(tree, monkeypatch):
         assert scanned == [tree]
     reset()
     with monkeypatch.context() as patch:
-        # A directory larger than what is left keeps the names that fitted.
+        # A directory larger than what is left keeps the names that fitted, and
+        # no entry beyond the allowance is even fetched.
         patch.setattr(source, "MAX_ENTRIES", 2)
-        result = run(tree, action="list", path="storage")
-        assert len(result["files"]) == 2 and "note" not in result
         (tree / "storage" / "third.py").write_text("x = 1\n", encoding="utf-8")
+        fetched = []
+
+        class Counting:
+            def __init__(self, path):
+                self.inner = real_scandir(path)
+
+            def __enter__(self):
+                self.inner.__enter__()
+                return self
+
+            def __exit__(self, *details):
+                return self.inner.__exit__(*details)
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                entry = next(self.inner)
+                fetched.append(entry.name)
+                return entry
+
+        patch.setattr(source.os, "scandir", Counting)
         result = run(tree, action="list", path="storage")
         assert len(result["files"]) == 2 and result["note"] == source.SCAN_CUT
+        assert len(fetched) == 2
         (tree / "storage" / "third.py").unlink()
+    reset()
+    with monkeypatch.context() as patch:
+        # At exactly the allowance the rest is unknown, so it is not called complete.
+        patch.setattr(source, "MAX_ENTRIES", 2)
+        assert run(tree, action="list", path="storage")["note"] == source.SCAN_CUT
+        patch.setattr(source, "MAX_ENTRIES", 3)
+        assert "note" not in run(tree, action="list", path="storage")
+    reset()
+    with monkeypatch.context() as patch:
+        # A directory right after the last allowed file is not opened either.
+        patch.setattr(source, "MAX_FILES", 1)
+        only = tree / "only"
+        (only / "sub").mkdir(parents=True)
+        (only / "a.py").write_text("x = 1\n", encoding="utf-8")
+        (only / "sub" / "b.py").write_text("x = 1\n", encoding="utf-8")
+        reset()
+        result = run(tree, action="list", path="only")
+        assert result["files"] == [{"path": "sector_ai/only/a.py", "lines": 1}]
+        assert result["note"] == source.SCAN_CUT and scanned == [only]
+        (only / "sub" / "b.py").unlink()
+        (only / "sub").rmdir()
+        (only / "a.py").unlink()
+        only.rmdir()
     reset()
     with monkeypatch.context() as patch:
         # After the last allowed file nothing else is opened, directories included.
@@ -669,6 +727,50 @@ def test_an_unlistable_directory_is_skipped(tree, monkeypatch):
     result = run(tree, action="list")
     assert [entry["path"] for entry in result["files"]] == ["sector_ai/__init__.py", "sector_ai/agent.py"]
     assert result["note"] == source.SCAN_CUT
+
+
+def test_paths_too_long_to_ask_for_again_are_not_listed(tree, monkeypatch):
+    monkeypatch.setattr(source, "MAX_PATH_CHARS", 30)
+
+    result = run(tree, action="list")
+
+    assert [entry["path"] for entry in result["files"]] == [
+        "sector_ai/__init__.py",
+        "sector_ai/agent.py",
+        "sector_ai/storage/store.py",
+    ]
+    # Every path the tool hands out is one it accepts back.
+    assert all(run(tree, action="read", path=entry["path"])["status"] == "success" for entry in result["files"])
+    assert result["note"] == source.SCAN_CUT
+
+
+def test_a_linked_module_does_not_move_the_root(tmp_path, monkeypatch):
+    # sector_ai/source.py is a link into another directory that is also named sector_ai.
+    other = tmp_path / "elsewhere" / "sector_ai"
+    other.mkdir(parents=True)
+    (other / "__init__.py").write_text("", encoding="utf-8")
+    (other / "source.py").write_text("", encoding="utf-8")
+    (other / "extra.py").write_text(f"TOKEN = '{SECRET}'\n", encoding="utf-8")
+    installed = tmp_path / "site-packages" / "sector_ai"
+    installed.mkdir(parents=True)
+    (installed / "__init__.py").write_text("", encoding="utf-8")
+    link(other / "source.py", installed / "source.py")
+    monkeypatch.setattr(source, "__file__", str(installed / "source.py"))
+    source.source_root.cache_clear()
+    try:
+        root = source.source_root()
+        assert root == installed.resolve()
+        listing = run(root, action="list")
+        assert [entry["path"] for entry in listing["files"]] == ["sector_ai/__init__.py"]
+        assert run(root, action="read", path="extra.py")["status"] == "error"
+
+        # A package whose __init__.py is a link has no trustworthy anchor.
+        (installed / "__init__.py").unlink()
+        link(other / "__init__.py", installed / "__init__.py")
+        source.source_root.cache_clear()
+        assert source.source_root() is None
+    finally:
+        source.source_root.cache_clear()
 
 
 def test_source_root_is_the_installed_package(monkeypatch, tmp_path):
@@ -795,6 +897,40 @@ async def test_the_agent_can_inspect_its_source_by_default(agent_context, make_u
     # The token estimate reads the same instruction the model was sent.
     counted = await context._current_context_messages()
     assert any("inspect_source reads" in (message.content or "") for message in counted)
+
+
+async def test_an_undetermined_window_does_not_offer_source_inspection(agent_context, make_update, monkeypatch):
+    # Detection fails first and only later reports a small window: the tool must
+    # not have been bound on the strength of the default.
+    context = agent_context(AIMessage(content="Hello."), AIMessage(content="Again."), context_length=0)
+    answers = [RuntimeError("timeout")]
+
+    async def detect():
+        if answers:
+            raise answers.pop(0)
+        return 6000, False
+
+    monkeypatch.setattr(context, "_ollama_context_length", detect)
+
+    await run_agent(make_update(text="Hi"), context, force=True)
+
+    assert "inspect_source" not in offered(context)
+    assert context.known_context_budget() == 6000
+
+
+async def test_a_server_that_reports_no_window_gets_the_default(agent_context, make_update, monkeypatch):
+    context = agent_context(AIMessage(content="Hello."), context_length=0)
+
+    async def detect():
+        return None, False
+
+    monkeypatch.setattr(context, "_ollama_context_length", detect)
+
+    await run_agent(make_update(text="Hi"), context, force=True)
+
+    # Unknown but settled: the default 8192 applies, as it does everywhere else.
+    assert await context.settled_context_budget() == 8192
+    assert "inspect_source" in offered(context)
 
 
 @pytest.mark.parametrize("window,expected", [(6000, False), (8191, False), (8192, True)])
