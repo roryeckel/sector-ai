@@ -1431,8 +1431,9 @@ One tool takes an `action`:
   continue.
 
 Paths are shown as `sector_ai/agent.py`. `agent.py` and `src/sector_ai/agent.py`
-name the same file. A path may be at most 300 characters; a file whose path
-would be longer is left out of listings and searches.
+name the same file. A path may be at most 300 characters as the tool shows it
+(with the `sector_ai/` prefix); a file whose path would be longer is left out
+of listings and searches and cannot be read.
 
 **Scope.** Only the installed `sector_ai` package directory (the directory this
 code was loaded from, with its own `__init__.py`) is readable, because
@@ -1449,9 +1450,10 @@ else is refused or skipped, so a file that should not be there stays unreadable:
 - names starting with a dot (`.env`, `.git`), `__pycache__`, and any file with
   another suffix (`.json`, `.db`, `.log`, `.pem`, `.txt`, no suffix at all);
 - `..`, absolute paths, drive letters, UNC paths and `:` (Windows data streams);
-- symbolic links and junctions, wherever they point, and any path that
-  resolves to a different name than the one requested (a Windows short name, a
-  different letter case);
+- symbolic links and junctions, wherever they point (refused by looking at the
+  entry itself, without following it), and any path that resolves to a
+  different name than the one requested (a Windows short name, a different
+  letter case);
 - Windows device names (`NUL`, `CON`, `COM1`…), refused before the file system
   is consulted, and names with control characters or undecodable bytes;
 - files larger than 2 MB, and anything that is not a regular file.
@@ -1460,8 +1462,9 @@ A file is opened read-only and the opened file itself is checked to be a
 regular file. Where the platform supports it (Linux and macOS, not Windows) the
 open also refuses a link, so a link put in place of a checked name is not read.
 One list or search looks at no more than 10,000 directory entries, 2,000 source
-files, 8 directory levels and 32 MB in total, and stops opening files and
-directories once a limit is reached. A result that left anything out, because
+files, 8 directory levels and 32 MB in total. At the entry limit it stops
+listing directories and still reads the files it already found; at the file
+or byte limit it opens nothing further. A result that left anything out, because
 of one of these limits or because a file or directory could not be read or was
 too large, says so (`truncated`, with a note) and gives no `total_files`, so an
 empty result is never mistaken for proof that something does not exist. At
@@ -3165,6 +3168,8 @@ model sees the album's earlier reply in history.
 
 Polls and artifacts are sent once per execution. An uncertain delivery,
 execution timeout, or MCP transport failure blocks additional tools that turn.
+A timeout of `inspect_source` is the exception: it only reads, so it is an
+ordinary error that blocks nothing.
 The SVG, HTML and poll tools record the moment their send starts, so a timeout
 while they are still generating is an ordinary failure ("nothing was
 delivered") that blocks nothing; only a timeout after the send started is

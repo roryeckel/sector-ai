@@ -31,6 +31,8 @@ PACKAGE = "sector_ai"
 #: The only file types the tool shows; everything else in the tree is invisible.
 SOURCE_SUFFIXES = frozenset({".py", ".pyi", ".mako"})
 MAX_PATH_CHARS = 300
+#: stat.FILE_ATTRIBUTE_REPARSE_POINT: a Windows symbolic link, junction or other redirection.
+REPARSE_POINT = 0x400
 MAX_QUERY_CHARS = 200
 #: Larger files are not source anyone wrote by hand; they are skipped.
 MAX_FILE_BYTES = 2_000_000
@@ -115,15 +117,24 @@ def _request_parts(path) -> list[str]:
         parts = parts[1:]
     if any(part == ".." for part in parts):
         raise SourceError(OUT_OF_SCOPE)
+    # Measured as the tool shows it, so every path it returns is accepted back.
+    if len("/".join((PACKAGE, *parts))) > MAX_PATH_CHARS:
+        raise SourceError(f"path must be text of at most {MAX_PATH_CHARS} characters.")
     return parts
 
 
 def _plain(entry: Path, scan: "_Scan | None" = None) -> bool:
     """True for a real file or directory: no symlink, no junction, no alias."""
     try:
+        # A link or Windows junction is refused by looking at the entry itself,
+        # before anything follows it: its target may be anywhere, a network
+        # share included.
+        info = entry.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & REPARSE_POINT:
+            return False
         # Compared as text: Windows paths compare equal across letter case, which
         # would let AGENT.PY or __PYCACHE__ stand in for the real name.
-        return not entry.is_symlink() and str(entry.resolve(strict=True)) == str(entry)
+        return str(entry.resolve(strict=True)) == str(entry)
     except (OSError, RuntimeError):
         # Not a link that is left out on purpose: the entry could not be examined.
         if scan is not None:

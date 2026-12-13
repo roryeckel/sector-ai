@@ -233,6 +233,34 @@ def test_symlinks_are_never_followed(tree):
             assert SECRET not in json.dumps(result)
 
 
+def test_a_junction_or_other_redirection_is_refused_without_following_it(tree, monkeypatch):
+    # What Windows reports for a junction: not a symbolic link, but a reparse point.
+    (tree / "mounted").mkdir()
+    (tree / "mounted" / "inside.py").write_text("x = 1\n", encoding="utf-8")
+    real_lstat, real_resolve = source.Path.lstat, source.Path.resolve
+
+    def lstat(self):
+        info = real_lstat(self)
+        if self.name == "mounted":
+            return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=0x10 | source.REPARSE_POINT)
+        return info
+
+    def resolve(self, strict=False):
+        # Following it is what could reach another disk or a network share.
+        assert "mounted" not in self.parts, "the redirection was followed"
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(source.Path, "lstat", lstat)
+    monkeypatch.setattr(source.Path, "resolve", resolve)
+
+    listing = run(tree, action="list")
+    assert "mounted" not in json.dumps(listing) and listing["total_files"] == 4
+    assert run(tree, action="search", query="x = 1")["matches"] == []
+    for action in ("read", "list", "search"):
+        for path in ("mounted", "mounted/inside.py"):
+            assert run(tree, action=action, path=path, query="x")["status"] == "error", (action, path)
+
+
 def test_other_spellings_of_a_name_are_not_resolved(tree, monkeypatch):
     # A case-insensitive or short-name match resolves to a different path.
     real = source.Path.resolve
@@ -343,6 +371,7 @@ def test_only_real_line_breaks_number_lines(tree):
         ({"action": "read", "path": "agent.py", "start": 99}, "only 9 lines"),
         ({"action": "read", "path": "agent.py", "max_lines": 401}, "max_lines"),
         ({"action": "read", "path": "a" * 301}, "at most 300"),
+        ({"action": "read", "path": "a" * 288 + ".py"}, "at most 300"),
         ({"action": "read", "path": 7}, "read needs the path"),
         ({"action": "list", "path": 7}, "at most 300"),
         ({"action": "search"}, "query must be"),
@@ -748,11 +777,12 @@ def test_paths_too_long_to_ask_for_again_are_not_listed(tree, monkeypatch):
     # Every path the tool hands out is one it accepts back.
     assert all(run(tree, action="read", path=entry["path"])["status"] == "success" for entry in result["files"])
     assert result["note"] == source.SCAN_CUT
-    # Naming the long file directly does not get around it.
-    direct = run(tree, action="list", path="storage/script.py.mako")
-    assert direct["files"] == [] and direct["note"] == source.SCAN_CUT and "total_files" not in direct
-    found = run(tree, action="search", query="revision", path="storage/script.py.mako")
-    assert found["matches"] == [] and found["note"] == source.SCAN_CUT
+    # Naming the long file directly does not get around it, in any spelling,
+    # so a read never hands back a path that the next page would be refused for.
+    for path in ("storage/script.py.mako", "sector_ai/storage/script.py.mako", "src/sector_ai/storage/script.py.mako"):
+        for action in ("read", "list", "search"):
+            refused = run(tree, action=action, path=path, query="revision")
+            assert refused == {"status": "error", "error": "path must be text of at most 30 characters."}
 
 
 def test_an_entry_that_cannot_be_examined_makes_the_result_partial(tree, monkeypatch):
