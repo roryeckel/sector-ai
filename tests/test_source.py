@@ -1,7 +1,10 @@
 """The inspect_source tool: read-only, confined to the package, and opt-out."""
 
+import asyncio
 import json
 import os
+import tokenize
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -220,6 +223,65 @@ def test_other_spellings_of_a_name_are_not_resolved(tree, monkeypatch):
     assert "AGENT~1" not in json.dumps(run(tree, action="list"))
 
 
+def test_letter_case_is_exact_even_where_the_file_system_ignores_it(tree):
+    if not (tree / "AGENT.PY").exists():
+        # A case-sensitive file system: the other spelling is simply absent.
+        assert run(tree, action="read", path="AGENT.PY")["error"] == source.NOT_FOUND
+        return
+    for path in ("AGENT.PY", "Agent.py", "STORAGE/store.py", "__PYCACHE__/agent.py", "__PYCACHE__"):
+        for action in ("read", "list", "search"):
+            result = run(tree, action=action, path=path, query="hunter")
+            assert result["status"] == "error", (path, action, result)
+            assert SECRET not in json.dumps(result)
+
+
+@pytest.mark.parametrize("name", ["NUL", "nul.py", "CON.py", "com1.py", "LPT9.py", "aux", "storage/PRN.py"])
+def test_windows_device_names_are_refused_before_touching_the_file_system(tree, name, monkeypatch):
+    def touched(*args, **kwargs):
+        raise AssertionError("the file system was consulted")
+
+    real = source._plain
+    if "/" not in name:
+        # Only the root itself may be looked at.
+        monkeypatch.setattr(source, "_plain", lambda entry: real(entry) if entry == tree else touched())
+        monkeypatch.setattr(source.os, "open", touched)
+
+    assert run(tree, action="read", path=name) == {"status": "error", "error": source.OUT_OF_SCOPE}
+
+
+def test_a_link_put_in_place_after_the_check_is_not_followed(tree):
+    # The opened file is judged, not the name that was checked a moment before.
+    if not getattr(os, "O_NOFOLLOW", 0):
+        pytest.skip("this platform cannot refuse a link at open time")
+    link(tree.parent / "outside" / "secret.py", tree / "late.py")
+
+    assert source._read_lines(tree / "late.py") is None
+    assert source._read_lines(tree / "storage") is None
+    assert source._read_lines(tree / "agent.py")[0] == "import os"
+
+
+def test_a_root_that_became_a_link_is_not_read_through(tree):
+    moved = tree.parent / "moved"
+    tree.rename(moved)
+    link(tree.parent / "outside", tree, directory=True)
+
+    for action in ("list", "search", "read"):
+        result = run(tree, action=action, path="secret.py", query="TOKEN")
+        assert result == {"status": "error", "error": source.UNAVAILABLE}
+
+
+def test_only_real_line_breaks_number_lines(tree):
+    (tree / "breaks.py").write_bytes(b"a = 1\r\nb = '\x0c\xe2\x80\xa8'\rc = 3\n\xff = 4")
+
+    result = run(tree, action="read", path="breaks.py")
+
+    assert result["total_lines"] == 4
+    assert result["content"].split("\n")[2:] == ["3: c = 3", "4: \ufffd = 4"]
+    (tree / "empty.py").write_bytes(b"")
+    assert run(tree, action="read", path="empty.py")["total_lines"] == 0
+    assert run(tree, action="read", path="empty.py")["content"] == ""
+
+
 @pytest.mark.parametrize(
     "arguments,fragment",
     [
@@ -265,30 +327,38 @@ def test_the_tree_is_left_untouched(tree):
 
 
 def test_the_module_has_no_write_execute_or_network_path():
-    text = source.Path(source.__file__).read_text(encoding="utf-8")
-    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(("#", '"')))
+    # A tripwire for a later edit, next to the behavioural checks around it:
+    # the identifiers the module uses, without comments or strings.
+    with tokenize.open(source.__file__) as handle:
+        names = [token.string for token in tokenize.generate_tokens(handle.readline) if token.type == tokenize.NAME]
 
-    for forbidden in (
-        "subprocess",
-        "socket",
-        "httpx",
-        "urllib",
-        "requests",
-        "shutil",
-        "write_text",
-        "write_bytes",
-        "unlink",
-        "rename",
-        "mkdir",
-        "rmdir",
-        "chmod",
-        "os.system",
-        "exec(",
-        "eval(",
-        "open(",
-        "importlib",
-    ):
-        assert forbidden not in code, forbidden
+    forbidden = {
+        "subprocess", "socket", "httpx", "httpx2", "urllib", "requests", "shutil", "importlib", "__import__",
+        "write", "write_text", "write_bytes", "unlink", "remove", "rename", "mkdir", "rmdir", "chmod", "truncate",
+        "touch", "O_WRONLY", "O_RDWR", "O_CREAT", "O_APPEND", "O_TRUNC", "system", "popen", "exec", "eval",
+        "compile", "read_text", "read_bytes", "fdopen",
+    }  # fmt: skip
+    assert not forbidden & set(names)
+    # The one way a file is opened, and it is read-only.
+    assert names.count("open") == 1
+    assert "O_RDONLY" in names
+
+
+def test_files_are_only_ever_opened_for_reading(tree, monkeypatch):
+    real = os.open
+    modes = []
+
+    def opened(path, flags, *args, **kwargs):
+        modes.append(flags)
+        return real(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(source.os, "open", opened)
+    run(tree, action="list")
+    run(tree, action="search", query="run")
+    run(tree, action="read", path="agent.py")
+
+    writing = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
+    assert modes and not any(flags & writing for flags in modes)
 
 
 def test_read_fits_the_result_limit_and_says_where_to_continue(tree):
@@ -355,23 +425,57 @@ def test_oversized_and_unreadable_files_are_skipped(tree, monkeypatch):
 
     monkeypatch.setattr(source, "MAX_FILE_BYTES", 2_000_000)
 
-    def refuse(self, *args, **kwargs):
+    def refuse(*args, **kwargs):
         raise PermissionError("denied")
 
-    monkeypatch.setattr(source.Path, "read_text", refuse)
+    with monkeypatch.context() as patch:
+        patch.setattr(source.os, "open", refuse)
+        assert run(tree, action="list")["files"] == []
+        assert run(tree, action="search", query="run")["matches"] == []
+    with monkeypatch.context() as patch:
+        patch.setattr(source.os, "read", refuse)
+        assert run(tree, action="list")["files"] == []
+    # A file that grew after its size was checked is still not read whole.
+    monkeypatch.setattr(source, "MAX_FILE_BYTES", 5)
+    monkeypatch.setattr(source.os, "fstat", lambda descriptor: SimpleNamespace(st_mode=0o100644, st_size=1))
     assert run(tree, action="list")["files"] == []
-    assert run(tree, action="search", query="run")["matches"] == []
 
 
 def test_walk_limits_bound_the_work(tree, monkeypatch):
     deep = tree / "a" / "b"
     deep.mkdir(parents=True)
     (deep / "deep.py").write_text("x = 1\n", encoding="utf-8")
-    monkeypatch.setattr(source, "MAX_DEPTH", 2)
-    assert "sector_ai/a/b/deep.py" not in json.dumps(run(tree, action="list"))
+    complete = run(tree, action="list")
+    assert "truncated" not in complete and "sector_ai/a/b/deep.py" in json.dumps(complete)
 
-    monkeypatch.setattr(source, "MAX_FILES", 2)
-    assert len(run(tree, action="list")["files"]) == 2
+    with monkeypatch.context() as patch:
+        patch.setattr(source, "MAX_DEPTH", 2)
+        shallow = run(tree, action="list")
+        assert "sector_ai/a/b/deep.py" not in json.dumps(shallow)
+        assert shallow["truncated"] is True and shallow["note"] == source.SCAN_CUT
+    with monkeypatch.context() as patch:
+        patch.setattr(source, "MAX_FILES", 2)
+        few = run(tree, action="list")
+        assert len(few["files"]) == 2 and few["note"] == source.SCAN_CUT
+    with monkeypatch.context() as patch:
+        # Entries count whether or not they are source, so junk cannot stall a scan.
+        patch.setattr(source, "MAX_ENTRIES", 3)
+        cut = run(tree, action="search", query="zzz-absent")
+        assert cut == {
+            "status": "success",
+            "query": "zzz-absent",
+            "matches": [],
+            "truncated": True,
+            "note": source.SCAN_CUT,
+        }
+    with monkeypatch.context() as patch:
+        patch.setattr(source, "MAX_SCAN_BYTES", 40)
+        capped = run(tree, action="list")
+        # agent.py would pass the total, so it is left out and the result says so.
+        assert "sector_ai/agent.py" not in json.dumps(capped) and "sector_ai/__init__.py" in json.dumps(capped)
+        assert capped["note"] == source.SCAN_CUT
+        # One named file is not subject to the scan total.
+        assert run(tree, action="read", path="agent.py")["total_lines"] == 9
 
 
 def test_a_vanished_root_degrades_to_an_error(tmp_path):
@@ -380,20 +484,28 @@ def test_a_vanished_root_degrades_to_an_error(tmp_path):
     assert result == {"status": "error", "error": source.UNAVAILABLE}
 
 
+def test_a_failure_while_reading_degrades_to_an_error(tree, monkeypatch):
+    def broken(root, path):
+        raise OSError("device gone")
+
+    monkeypatch.setattr(source, "_locate", broken)
+
+    assert run(tree, action="list") == {"status": "error", "error": source.UNAVAILABLE}
+
+
 def test_an_unlistable_directory_is_skipped(tree, monkeypatch):
-    real = source.Path.iterdir
+    real = os.scandir
 
-    def iterdir(self):
-        if self.name == "storage":
+    def scandir(path):
+        if source.Path(path).name == "storage":
             raise PermissionError("denied")
-        return real(self)
+        return real(path)
 
-    monkeypatch.setattr(source.Path, "iterdir", iterdir)
+    monkeypatch.setattr(source.os, "scandir", scandir)
 
-    assert [entry["path"] for entry in run(tree, action="list")["files"]] == [
-        "sector_ai/__init__.py",
-        "sector_ai/agent.py",
-    ]
+    result = run(tree, action="list")
+    assert [entry["path"] for entry in result["files"]] == ["sector_ai/__init__.py", "sector_ai/agent.py"]
+    assert result["note"] == source.SCAN_CUT
 
 
 def test_source_root_is_the_installed_package(monkeypatch, tmp_path):
@@ -566,7 +678,66 @@ async def test_disabling_every_tool_falls_back_to_plain_chat(agent_context, make
     await run_agent(update, context, force=True)
 
     assert update.message.texts("reply_text") == ["plain"]
-    assert not context.bot_llm.received_kwargs[0].get("tools")
+    # Not an empty tool list: nothing is bound and no tool instructions are sent.
+    assert "tools" not in context.bot_llm.received_kwargs[0]
+    assert not any("available tools" in (message.content or "") for message in context.bot_llm.received[0])
+    assert context.conversation_data["tool_schemas"] == []
+    counted = await context._current_context_messages()
+    assert not any("available tools" in (message.content or "") for message in counted)
+
+
+async def test_disabled_tools_apply_to_mcp_tools(agent_context, make_update):
+    kept = AsyncMock(return_value={"status": "success", "result": "Sunny"})
+    dropped = AsyncMock(return_value={"status": "success", "result": "deleted"})
+    registry = SimpleNamespace(
+        tools_for_chat=AsyncMock(
+            return_value=[
+                AgentTool("mcp_weather__lookup", "Read weather", {"type": "object"}, kept, 1),
+                AgentTool("mcp_files__delete", "Delete a file", {"type": "object"}, dropped, 1),
+            ]
+        )
+    )
+    response = tool_call("mcp_files__delete", file="x")
+    response.tool_calls.extend(tool_call("mcp_weather__lookup", identifier="call-2", location="NYC").tool_calls)
+    context = agent_context(
+        response,
+        AIMessage(content="Done."),
+        mcp_config="unused.json",
+        disabled_tools=["mcp_files__delete"],
+    )
+    context.bot_data["mcp_registry"] = registry
+
+    await run_agent(make_update(text="weather?"), context, force=True)
+
+    names = offered(context)
+    assert "mcp_weather__lookup" in names and "mcp_files__delete" not in names
+    # The model named the disabled tool anyway: it never runs.
+    dropped.assert_not_awaited()
+    kept.assert_awaited_once_with({"location": "NYC"})
+    receipts = [json.loads(m.content) for m in context.chat_message_history if isinstance(m, ToolMessage)]
+    assert [receipt["status"] for receipt in receipts] == ["error", "success"]
+
+
+async def test_a_source_timeout_is_an_ordinary_error(agent_context, make_update, monkeypatch):
+    async def slow(arguments):
+        await asyncio.Event().wait()
+
+    weather = AsyncMock(return_value={"status": "success", "result": "Sunny"})
+    specs = [
+        AgentTool("inspect_source", "Read", {"type": "object"}, slow, 0.01, effects=NONE),
+        AgentTool("weather", "Weather", {"type": "object"}, weather, 1),
+    ]
+    monkeypatch.setattr("sector_ai.agent.builtin_tools", lambda *args, **kwargs: specs)
+    response = tool_call("inspect_source", action="list")
+    response.tool_calls.extend(tool_call("weather", identifier="call-2", location="NYC").tool_calls)
+    context = agent_context(response, AIMessage(content="Done."))
+
+    await run_agent(make_update(text="look"), context, force=True)
+
+    receipts = [json.loads(m.content) for m in context.chat_message_history if isinstance(m, ToolMessage)]
+    assert receipts[0] == {"status": "error", "error": "Reading the source timed out; nothing was changed."}
+    # A lookup cannot leave a side effect behind, so later tools still run.
+    assert receipts[1]["status"] == "success"
 
 
 async def test_a_disabled_tool_keeps_its_explicit_command(agent_context, make_update):
@@ -593,6 +764,8 @@ def test_startup_logs_say_whether_source_inspection_is_on(tmp_path, monkeypatch,
     assert lines() == ["Source inspection: unavailable (this installation carries no Python source files)"]
     monkeypatch.setenv("SECTOR_AI_DISABLED_TOOLS", "inspect_source,send_file")
     assert lines() == ["Source inspection: disabled"]
+    monkeypatch.setenv("SECTOR_AI_AGENT_TOOLS_ENABLED", "false")
+    assert lines() == ["Source inspection: off (SECTOR_AI_AGENT_TOOLS_ENABLED is false)"]
     assert any(
         record.getMessage().startswith("Disabled tools (SECTOR_AI_DISABLED_TOOLS): inspect_source, send_file;")
         for record in caplog.records

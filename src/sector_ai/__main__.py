@@ -385,7 +385,9 @@ def main(argv: list[str] | None = None) -> None:
             "Disabled tools (SECTOR_AI_DISABLED_TOOLS): %s; a name that matches no tool disables nothing",
             ", ".join(settings.disabled_tools),
         )
-    if "inspect_source" in settings.disabled_tools:
+    if not settings.agent_tools_enabled:
+        logger.info("Source inspection: off (SECTOR_AI_AGENT_TOOLS_ENABLED is false)")
+    elif "inspect_source" in settings.disabled_tools:
         logger.info("Source inspection: disabled")
     elif source_root() is None:
         logger.info("Source inspection: unavailable (this installation carries no Python source files)")

@@ -1446,12 +1446,29 @@ else is refused or skipped, so a file that should not be there stays unreadable:
 - symbolic links and junctions, wherever they point, and any path that
   resolves to a different name than the one requested (a Windows short name, a
   different letter case);
-- files larger than 2 MB.
+- Windows device names (`NUL`, `CON`, `COM1`…), refused before the file system
+  is consulted;
+- files larger than 2 MB, and anything that is not a regular file.
+
+A file is opened read-only without following a link, and the opened file
+itself is checked, so a link put in place of a checked name is not read. One
+list or search looks at no more than 10,000 directory entries, 2,000 source
+files, 8 directory levels and 32 MB in total; a result cut by one of these
+says so. A read that times out is an ordinary error: it changed nothing, so it
+does not block the turn's other tools the way an uncertain side effect does.
 
 A request for a non-source file gets the same answer whether or not the file
 exists, so the tool cannot be used to probe for a database or key file. The
 source itself contains no credentials: settings are read from the environment
-at runtime and are not reachable through this tool. The project is open source,
+at runtime and are not reachable through this tool.
+
+**What this does not protect against.** The package directory is trusted: every
+`.py`, `.pyi` and `.mako` file in it counts as source, whatever its name and
+however it got there (a hard link included, since installers such as `uv`
+hard-link every installed file). Do not keep credentials in a Python file inside
+the installed package; put them in the environment, where this tool cannot
+reach. Someone who can write to that directory can already change the code the
+bot runs, so the tool does not try to defend against them. The project is open source,
 so anyone who can talk to the bot may ask it to quote its code; disable the tool
 if a deployment runs private modifications.
 
@@ -1491,7 +1508,8 @@ they do with `SECTOR_AI_AGENT_TOOLS_ENABLED=false`: `/svg`, `/html`, `/poll`,
 `/quiz`, `/topic` and `/stoppoll` are a person's direct request, not the
 model's choice. A name that matches no tool disables nothing and is not an
 error, because MCP tool names are only known per chat; the startup log repeats
-the configured list so a typo is visible. Disabling `offer_actions` here stops
+the configured list so a typo is visible. If the list leaves no tool at all,
+the turn is plain chat, as with a model that cannot call tools. Disabling `offer_actions` here stops
 new buttons but, unlike `SECTOR_AI_REPLY_BUTTONS=false`, leaves buttons that
 were already delivered working. For MCP, leaving a tool out of `allowed_tools`
 remains the way to never import it; this list is the switch for everything else.
@@ -2175,7 +2193,7 @@ Invariants:
   after the tool's result, or the failure notice when the tool outlasts the
   agent deadline) finds the album already saved. For a `TELEGRAM` tool (images,
   pages, polls, files, voice, stickers, reactions, closing a poll) or a
-  `NONE` one (`describe_sticker`, `search_svg_fonts`, `offer_actions`) the
+  `NONE` one (`describe_sticker`, `search_svg_fonts`, `inspect_source`, `offer_actions`) the
   record is saved (`persist`) and the tool node only refuses to start for a
   superseded turn (`stop_if_superseded`), and a `TELEGRAM` tool commits it
   itself right before its first write, after its local checks

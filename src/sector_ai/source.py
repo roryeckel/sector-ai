@@ -18,6 +18,8 @@ directory is still out of reach. A deployment that ships no ``.py`` files
 import asyncio
 import json
 import logging
+import os
+import stat
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
@@ -34,6 +36,15 @@ MAX_QUERY_CHARS = 200
 MAX_FILE_BYTES = 2_000_000
 MAX_DEPTH = 8
 MAX_FILES = 2000
+#: Directory entries one request may look at, whether or not they are source.
+MAX_ENTRIES = 10_000
+#: Bytes one list or search may read in total; the package is about 2 MB.
+MAX_SCAN_BYTES = 32_000_000
+WINDOWS_DEVICES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+    | {f"COM{digit}" for digit in "123456789"}
+    | {f"LPT{digit}" for digit in "123456789"}
+)
 MAX_SEARCH_MATCHES = 50
 DEFAULT_READ_LINES = 200
 MAX_READ_LINES = 400
@@ -63,7 +74,10 @@ def source_root() -> Path | None:
 
 
 def _visible_name(name: str, *, directory: bool) -> bool:
-    if not name or name.startswith(".") or name == "__pycache__":
+    if not name or name.startswith(".") or name.lower() == "__pycache__":
+        return False
+    # Refused before anything touches the file system: Windows opens these as devices.
+    if name.split(".")[0].upper() in WINDOWS_DEVICES:
         return False
     # Windows opens "x.py." and "x.py " as "x.py", and ":" names a data stream.
     if name != name.strip() or name.endswith(".") or any(char in name for char in ':\\/*?"<>|'):
@@ -96,7 +110,9 @@ def _request_parts(path) -> list[str]:
 def _plain(entry: Path) -> bool:
     """True for a real file or directory: no symlink, no junction, no alias."""
     try:
-        return not entry.is_symlink() and entry.resolve(strict=True) == entry
+        # Compared as text: Windows paths compare equal across letter case, which
+        # would let AGENT.PY or __PYCACHE__ stand in for the real name.
+        return not entry.is_symlink() and str(entry.resolve(strict=True)) == str(entry)
     except (OSError, RuntimeError):
         return False
 
@@ -128,40 +144,89 @@ def _display(root: Path, target: Path) -> str:
     return "/".join((PACKAGE, *target.relative_to(root).parts))
 
 
-def _files(root: Path, start: Path) -> list[Path]:
-    """Every visible source file at or under ``start``, in a stable order."""
+class _Scan:
+    """What one request may still look at; ``complete`` turns False when a limit cut it short."""
+
+    def __init__(self):
+        self.entries = 0
+        self.bytes = 0
+        self.complete = True
+
+
+def _files(start: Path, scan: _Scan) -> list[Path]:
+    """Visible source files at or under ``start``, in a stable order, within the scan limits."""
     if start.is_file():
         return [start]
     found = []
 
     def walk(directory: Path, depth: int) -> None:
+        names = []
         try:
-            entries = sorted(directory.iterdir(), key=lambda entry: entry.name)
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    scan.entries += 1
+                    if scan.entries > MAX_ENTRIES:
+                        scan.complete = False
+                        break
+                    names.append(entry.name)
         except OSError:
+            scan.complete = False
             return
-        for entry in entries:
-            if len(found) >= MAX_FILES:
-                return
-            if not _plain(entry):
+        for name in sorted(names):
+            entry = directory / name
+            if not _visible_name(name, directory=True) or not _plain(entry):
                 continue
             if entry.is_dir():
-                if depth < MAX_DEPTH and _visible_name(entry.name, directory=True):
+                if depth >= MAX_DEPTH:
+                    scan.complete = False
+                else:
                     walk(entry, depth + 1)
-            elif entry.is_file() and _visible_name(entry.name, directory=False):
+            elif entry.is_file() and _visible_name(name, directory=False):
+                if len(found) >= MAX_FILES:
+                    scan.complete = False
+                    return
                 found.append(entry)
 
     walk(start, 1)
     return found
 
 
-def _read_lines(target: Path) -> list[str] | None:
-    """The file's lines, or None when it is too large or unreadable."""
+def _read_lines(target: Path, scan: _Scan | None = None) -> list[str] | None:
+    """The file's lines, or None when it is too large, unreadable or not a regular file."""
+    # The path was checked a moment ago; open it without following a link put
+    # there since, and judge the opened file itself, not the name.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
-        if target.stat().st_size > MAX_FILE_BYTES:
-            return None
-        return target.read_text(encoding="utf-8", errors="replace").splitlines()
+        descriptor = os.open(target, flags)
     except OSError:
         return None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
+            return None
+        if scan is not None:
+            if scan.bytes + info.st_size > MAX_SCAN_BYTES:
+                scan.complete = False
+                return None
+            scan.bytes += info.st_size
+        data = b""
+        while len(data) <= MAX_FILE_BYTES:
+            chunk = os.read(descriptor, MAX_FILE_BYTES + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+    if len(data) > MAX_FILE_BYTES:
+        return None
+    # Only real line breaks count, so line numbers match an editor's.
+    lines = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return lines[:-1] if lines[-1] == "" else lines
+
+
+SCAN_CUT = "The scan stopped at a size limit, so this is incomplete; pass a narrower path."
 
 
 def _size(result: dict) -> int:
@@ -188,9 +253,10 @@ def _largest(count: int, build, limit: int) -> dict | None:
 
 def list_source(root: Path, path=None, *, limit: int) -> dict:
     start = _locate(root, path)
+    scan = _Scan()
     entries = []
-    for target in _files(root, start):
-        lines = _read_lines(target)
+    for target in _files(start, scan):
+        lines = _read_lines(target, scan)
         if lines is not None:
             entries.append({"path": _display(root, target), "lines": len(lines)})
 
@@ -198,6 +264,8 @@ def list_source(root: Path, path=None, *, limit: int) -> dict:
         result = {"status": "success", "root": _display(root, start), "files": entries[:count]}
         if count < len(entries):
             result.update(truncated=True, total_files=len(entries), note="Pass a subdirectory as path to see the rest.")
+        elif not scan.complete:
+            result.update(truncated=True, note=SCAN_CUT)
         return result
 
     return _largest(len(entries), build, limit) or {"status": "error", "error": "The tool result limit is too small."}
@@ -208,10 +276,11 @@ def search_source(root: Path, query, path=None, *, limit: int) -> dict:
         raise SourceError(f"query must be 1-{MAX_QUERY_CHARS} characters of literal text to find.")
     start = _locate(root, path)
     needle = query.casefold()
+    scan = _Scan()
     matches = []
     more = False
-    for target in _files(root, start):
-        for number, line in enumerate(_read_lines(target) or [], 1):
+    for target in _files(start, scan):
+        for number, line in enumerate(_read_lines(target, scan) or [], 1):
             if needle not in line.casefold():
                 continue
             if len(matches) >= MAX_SEARCH_MATCHES:
@@ -228,6 +297,8 @@ def search_source(root: Path, query, path=None, *, limit: int) -> dict:
         result = {"status": "success", "query": query, "matches": matches[:count]}
         if more or count < len(matches):
             result.update(truncated=True, note="More matches exist; narrow the query or pass a path.")
+        elif not scan.complete:
+            result.update(truncated=True, note=SCAN_CUT)
         return result
 
     return _largest(len(matches), build, limit) or {"status": "error", "error": "The tool result limit is too small."}
@@ -281,8 +352,10 @@ def inspect_source(root: Path, arguments: dict, *, limit: int) -> dict:
     """Run one read-only action; every refusal comes back as an error result."""
     action = arguments.get("action")
     try:
-        # Every later check compares against fully resolved paths.
-        root = root.resolve(strict=True)
+        # The root is fixed at startup; if it is gone or has become a link
+        # since, nothing is read through it.
+        if not _plain(root) or not root.is_dir():
+            return {"status": "error", "error": UNAVAILABLE}
         if action == "list":
             return list_source(root, arguments.get("path"), limit=limit)
         if action == "search":

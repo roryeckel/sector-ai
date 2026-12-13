@@ -617,6 +617,9 @@ async def _run_turn(
                     # A command names its capability explicitly and keeps it.
                     for name in getattr(context.settings, "disabled_tools", ()):
                         tools.pop(name, None)
+                # With every tool disabled this is plain chat: an empty tool
+                # list is not bound, and no tool instructions are sent.
+                if not command and tools:
                     try:
                         schemas = [tool.schema for tool in sorted(tools.values(), key=lambda item: item.name)]
                         bound_model = context.generation_request(model, "chat", workload="agent", tool_schemas=schemas)
@@ -962,6 +965,10 @@ async def _run_turn(
                                 "status": "error",
                                 "error": "Tool timed out before sending anything; nothing was delivered.",
                             }
+                        elif call["name"] == "inspect_source":
+                            # It only reads files, so a timeout cannot have left
+                            # anything half done; other tools need not be blocked.
+                            result = {"status": "error", "error": "Reading the source timed out; nothing was changed."}
                         else:
                             result = {
                                 "status": "execution_uncertain",
