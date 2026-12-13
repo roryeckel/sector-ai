@@ -1240,6 +1240,9 @@ async def test_a_message_the_bot_sent_in_another_topic_is_still_its_own(make_con
 
     assert guarded["status"] == "delivered"
     assert guarded["reaction"] == {"emoji": "👍", "message_id": 55, "status": "cleared"}
+    # The receipt says whose message it was, whichever topic sent it.
+    assert guarded["target"]["own_message"] is True
+    assert "your own message 55" in guarded["note"]
 
 
 async def test_a_turn_stopped_before_its_call_does_not_undo_another_topics_reaction(
@@ -1328,3 +1331,100 @@ async def test_reaction_change_marks_are_bounded(make_context, make_update):
         await tool.invoke({"emoji": "👍", "message_id": message_id})
 
     assert len(context.chat_data["own_reaction_changes"]) == MAX_OWN_REACTIONS
+
+
+def _two_topics(make_context):
+    from langchain_core.messages import HumanMessage
+
+    from sector_ai.sector_context import SectorContext
+
+    root = make_context()
+    root.chat_message_history.append(
+        HumanMessage(content="user: hello", additional_kwargs={"telegram": {"message_id": 55}})
+    )
+    topic = SectorContext(root.application, chat_id=1)
+    topic.bind_topic(22)
+    return root, topic
+
+
+async def test_a_clear_of_one_emoji_is_not_retried_over_another_topics_new_reaction(
+    make_context, make_update, monkeypatch
+):
+    # The clear of 👍 gets no answer. While it waits to retry, another topic
+    # sets 🔥 and is confirmed: a retry would now remove the 🔥.
+    root, topic = _two_topics(make_context)
+    await reaction_tool(make_update(text="react", message_id=77), root).invoke({"emoji": "👍", "message_id": 55})
+    sent = []
+
+    async def react(**kwargs):
+        sent.append([item.emoji for item in kwargs["reaction"]])
+        if sent == [[]]:
+            raise NetworkError("lost")
+        return True
+
+    async def backoff(delay):
+        await reaction_tool(make_update(text="react", message_id=78), topic).invoke({"emoji": "🔥", "message_id": 55})
+
+    root.bot.set_message_reaction = AsyncMock(side_effect=react)
+    monkeypatch.setattr("sector_ai.reactions.asyncio.sleep", backoff)
+
+    result = await reaction_tool(make_update(text="undo", message_id=79), root).invoke(
+        {"action": "clear", "emoji": "👍", "message_id": 55}
+    )
+
+    assert sent == [[], ["🔥"]]
+    assert result["status"] == "delivery_uncertain"
+    assert "changed by another conversation" in result["reaction"]["error"]
+    # Which of the two requests Telegram applied last is not known.
+    assert own_reaction(root, 55) is None
+
+
+async def test_a_clear_of_one_emoji_is_not_sent_once_the_reaction_changed(make_context, make_update, monkeypatch):
+    root, topic = _two_topics(make_context)
+    await reaction_tool(make_update(text="react", message_id=77), root).invoke({"emoji": "👍", "message_id": 55})
+    first = True
+
+    async def save(target):
+        nonlocal first
+        if first:
+            first = False
+            await reaction_tool(make_update(text="react", message_id=78), topic).invoke(
+                {"emoji": "🔥", "message_id": 55}
+            )
+
+    monkeypatch.setattr("sector_ai.reactions.persist", save)
+    root.bot.set_message_reaction.reset_mock()
+
+    result = await reaction_tool(make_update(text="undo", message_id=79), root).invoke(
+        {"action": "clear", "emoji": "👍", "message_id": 55}
+    )
+
+    assert result["status"] == "error"
+    assert "Nothing was removed" in result["error"]
+    # Only the other topic's set reached Telegram, and its record stands.
+    assert root.bot.set_message_reaction.await_count == 1
+    assert own_reaction(root, 55) == "🔥"
+    assert "side_effect_started" not in root.conversation_data
+
+
+async def test_a_refusal_keeps_a_record_for_a_message_it_cannot_place_right_now(make_context, make_update):
+    # The message left history, so the record is not trusted for this call.
+    # Telegram refused, so nothing changed, and the record must still be there
+    # when a reply to the message makes it placeable again.
+    context = make_context()
+    context.chat_data["own_reactions"] = {55: "👍"}
+    context.bot.set_message_reaction = AsyncMock(side_effect=RetryAfter(5))
+
+    refused = await reaction_tool(make_update(text="undo", message_id=200), context).invoke(
+        {"action": "clear", "message_id": 55}
+    )
+
+    assert refused["status"] == "delivery_failed"
+    assert "👍" not in str(refused)
+    assert own_reaction(context, 55) == "👍"
+    context.bot.set_message_reaction = AsyncMock(return_value=True)
+    reply = SimpleNamespace(message_id=55, text="hello", from_user=SimpleNamespace(id=9, username="someone"))
+    cleared = await reaction_tool(make_update(text="undo", message_id=201, reply_to_message=reply), context).invoke(
+        {"action": "clear", "emoji": "👍", "target": "reply_to"}
+    )
+    assert cleared["reaction"] == {"emoji": "👍", "message_id": 55, "status": "cleared"}

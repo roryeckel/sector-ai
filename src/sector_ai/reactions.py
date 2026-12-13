@@ -114,9 +114,23 @@ def _target(sender, excerpt) -> dict:
     return result
 
 
+def _conversations(context) -> list[dict]:
+    """The loaded data of every conversation in this chat: the root's, then each topic's."""
+    topics = context.chat_data.get("topics")
+    conversations = [context.chat_data]
+    if isinstance(topics, dict):
+        conversations.extend(data for data in topics.values() if isinstance(data, dict))
+    return conversations
+
+
+def _sent_in_chat(context, message_id: int) -> bool:
+    """Whether the bot sent this message in any loaded topic: a message ID names one message in the chat."""
+    return any(message_id in (data.get("sent_message_ids") or ()) for data in _conversations(context))
+
+
 def is_own_message(context, update, message_id: int) -> bool:
     """Whether the target is a message the bot sent, so its receipt can say so."""
-    if message_id in own_message_ids(context):
+    if message_id in own_message_ids(context) or _sent_in_chat(context, message_id):
         return True
     # By ID, never by is_bot: another bot's message is not this bot's own.
     sender = target_details(context, update, message_id).get("sender") or {}
@@ -218,11 +232,7 @@ def tracks_reaction(context, update, message_id: int) -> bool:
     for candidate in (message, getattr(message, "reply_to_message", None)):
         if candidate is not None and getattr(candidate, "message_id", None) == message_id:
             return not isinstance(getattr(candidate, "media_group_id", None), str)
-    topics = context.chat_data.get("topics")
-    conversations = [context.chat_data]
-    if isinstance(topics, dict):
-        conversations.extend(data for data in topics.values() if isinstance(data, dict))
-    for data in conversations:
+    for data in _conversations(context):
         for item in data.get("message_history") or ():
             extra = item.additional_kwargs
             album = extra.get("album_message_ids") or ()
@@ -235,8 +245,7 @@ def tracks_reaction(context, update, message_id: int) -> bool:
                 continue
             if metadata.get("message_id") == message_id:
                 return not (album or extra.get("album_item"))
-    # Sent by the bot in any topic: a message ID names one message in the chat.
-    return any(message_id in (data.get("sent_message_ids") or ()) for data in conversations)
+    return _sent_in_chat(context, message_id)
 
 
 def own_reaction(context, message_id: int) -> str | None:
@@ -388,7 +397,9 @@ async def deliver_reaction(
     # From here a timeout may mean Telegram already changed the reaction;
     # before, nothing was sent.
     context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
-    result = await _change_reaction(context, chat_id, message_id, emoji, target, action, previous, tracked, mark)
+    result = await _change_reaction(
+        context, chat_id, message_id, emoji, target, action, previous, tracked, mark, stored
+    )
     # The outcome is known now (a cancellation skips this on purpose).
     context.conversation_data.pop("side_effect_started", None)
     return result
@@ -404,6 +415,7 @@ async def _change_reaction(
     previous: str | None,
     tracked: bool,
     mark: int,
+    stored: str | None,
 ) -> dict:
     """Make the Telegram call for :func:`deliver_reaction` and keep the bot's record true to its outcome.
 
@@ -411,8 +423,11 @@ async def _change_reaction(
     forgotten, also when another topic's turn recorded a reaction on the same
     message while this call was in flight: this call's answer is the later
     one. A definite refusal of the only attempt changed nothing, so it puts
-    the earlier record back, unless another call changed the record since this
-    one forgot it (``mark``).
+    the stored record back (``stored``, also one not trusted for this call),
+    unless another call changed the record since this one forgot it
+    (``mark``). The same check runs before a clear limited to one emoji is
+    sent, and before any retry: what another call learned meanwhile is newer
+    than what this one was asked to do.
     """
     clear = action == "clear"
     reaction = {"message_id": message_id}
@@ -435,6 +450,18 @@ async def _change_reaction(
             f"your reaction on this message changed; do not automatically {again}."
         )
 
+    if clear and emoji is not None and _latest_reaction_change(context, message_id) != mark:
+        # The emoji was checked before the old record was saved as forgotten;
+        # another topic's turn changed the reaction during that save.
+        return {
+            "status": "error",
+            "action": "clear",
+            "error": (
+                f"Your reaction on message {message_id} changed while this was being prepared, so it may no "
+                f"longer be {emoji}. Nothing was removed."
+            ),
+            "target": target,
+        }
     try:
         try:
             confirmed = await context.bot.set_message_reaction(chat_id=chat_id, message_id=message_id, reaction=payload)
@@ -445,6 +472,13 @@ async def _change_reaction(
             # Unlike a message send, a repeated reaction cannot duplicate anything.
             retried = True
             await asyncio.sleep(0.5)
+            if _latest_reaction_change(context, message_id) != mark:
+                # Another call changed this message's reaction during the
+                # wait: repeating this one could undo it.
+                return unknown(
+                    "The first attempt got no answer, and your reaction on this message was changed by another "
+                    f"conversation before a retry, so it is not known what is there now; do not automatically {again}."
+                )
             confirmed = await context.bot.set_message_reaction(chat_id=chat_id, message_id=message_id, reaction=payload)
         if confirmed is not True:
             reason = (
@@ -548,8 +582,8 @@ async def _change_reaction(
         if retried:
             return unknown_after(reason)
         # A definite refusal of the only attempt changed nothing.
-        if previous is not None and _latest_reaction_change(context, message_id) == mark:
-            _remember_own_reaction(context, message_id, previous)
+        if stored is not None and _latest_reaction_change(context, message_id) == mark:
+            _remember_own_reaction(context, message_id, stored)
         return _receipt(failed, {**reaction, "status": failed, "error": reason}, target, action=action)
     except NetworkError as error:
         logger.warning("Telegram reaction delivery was uncertain: %s", error)
