@@ -1516,12 +1516,16 @@ turn. While the window is not known when a turn's tools are prepared, the tool
 is left out of that turn. With `SECTOR_AI_CONTEXT_LENGTH` unset, the window is
 known once one of the bot's own lookups has answered (the engagement decision
 may already do that earlier in the same turn, otherwise the turn itself does,
-for the next one); it stays unknown for as long as the model server times out
-or refuses the lookup, and a provisional value that has expired counts as
-unknown until it is detected again. Set `SECTOR_AI_CONTEXT_LENGTH` to make it
-certain. A server that answers without advertising a window gets the default
-of 8192, which passes the check only when no output tokens are reserved. The
-check runs once, when a turn starts.
+for the next one). It stays unknown for as long as the lookup times out or
+fails for another reason, such as rejected credentials, and a provisional
+value that has expired counts as unknown until it is detected again. A lookup
+that completes without a window is different: a server that answers without
+advertising one, or that has no metadata route at all (HTTP 404, 405 or 501),
+gets the default of 8192, which passes the check only when no output tokens
+are reserved, so the tool can be offered there. Set
+`SECTOR_AI_CONTEXT_LENGTH` to make the window certain, or list the tool in
+`SECTOR_AI_DISABLED_TOOLS` to keep it off. The check runs once, when a turn
+starts.
 
 If the installation carries no Python source (bytecode only, or a zip
 archive), the tool is not offered and the model is not told about it. The
