@@ -2074,11 +2074,20 @@ class SectorContext(CallbackContext):
         """The budget once settings or an earlier lookup settled it, else None. Never a lookup."""
         if self.settings.context_length > 0:
             return self.settings.context_length
+        cache = self.bot_data.get("context_lengths", {})
+        key = self._context_length_key()
         # A server that advertises no window is cached as unknown and gets the
         # default; a timeout or auth failure is not cached at all.
-        if self._context_length_key() not in self.bot_data.get("context_lengths", {}):
+        if key not in cache:
             return None
-        return self.known_context_budget()
+        cached = cache[key]
+        if isinstance(cached, tuple):
+            # A provisional value past its time is due for a fresh lookup, which
+            # may answer differently: not settled.
+            if time() >= cached[1]:
+                return None
+            cached = cached[0]
+        return cached or DEFAULT_CONTEXT_LENGTH
 
     def known_context_budget(self) -> int:
         """The budget as far as it is already known: settings or the cache, never a lookup."""
@@ -2089,6 +2098,10 @@ class SectorContext(CallbackContext):
             # Provisional values expire for compaction; a stale one still sizes a tool result.
             cached = cached[0]
         return cached or DEFAULT_CONTEXT_LENGTH
+
+    def chat_input_room(self, window: int) -> int:
+        """Tokens of ``window`` left for input after the chat output reservation; never raises."""
+        return max(0, window - (self.settings.generation_for("chat").max_output_tokens or 0))
 
     async def _openai_context_length(self) -> tuple[Optional[int], bool]:
         async with httpx.AsyncClient(

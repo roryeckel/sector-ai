@@ -625,7 +625,7 @@ async def _run_turn(
                         # turn's own lookup may find a small one. This asks
                         # nothing of the server, so it cannot delay a turn.
                         window = context.settled_context_budget()
-                        if window is None or context.generation_input_budget("chat", window) < SOURCE_MIN_WINDOW:
+                        if window is None or context.chat_input_room(window) < SOURCE_MIN_WINDOW:
                             del tools["inspect_source"]
                 # With every tool disabled this is plain chat: an empty tool
                 # list is not bound, and no tool instructions are sent.

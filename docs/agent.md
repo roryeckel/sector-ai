@@ -1491,10 +1491,11 @@ if a deployment runs private modifications.
 
 Each result is sized to fit `SECTOR_AI_TOOL_RESULT_MAX_CHARS` and, because the
 newest tool results cannot be compacted away before the model reads them, at
-most about one eighth of the model's context window (counted at three
-characters per token, never below 1000 characters). The window is the one the
-bot already knows (`SECTOR_AI_CONTEXT_LENGTH`, or what it last detected, else
-8192); the tool does not ask the server. On an 8192-token window that is about
+most about one eighth of the model's room for input: the context window less
+any reserved chat output tokens, counted at three characters per token, never
+below 1000 characters. The window is the one the bot already knows
+(`SECTOR_AI_CONTEXT_LENGTH`, or what it last detected, else 8192); the tool
+does not ask the server. On an 8192-token window that is about
 3000 characters per result, so reads come in smaller pages; set
 `SECTOR_AI_CONTEXT_LENGTH` if the server does not report its real window. A
 result is cut at a whole entry or line: a read or listing then carries
@@ -1509,12 +1510,16 @@ context window less `SECTOR_AI_GENERATION__CHAT__MAX_OUTPUT_TOKENS`, when that
 is set) the tool is not offered at all, since its schema and results would
 crowd out the conversation; the other tools are unaffected. The check uses the
 window the bot already knows and never asks the server, so it cannot delay a
-turn. While the window is not known yet the tool is left out: with
-`SECTOR_AI_CONTEXT_LENGTH` unset that is the first turn after a start, and
-every turn for as long as the model server times out or refuses the lookup;
-set `SECTOR_AI_CONTEXT_LENGTH` to make it certain. A server that answers
-without advertising a window gets the default of 8192, and the tool is offered
-from the next turn. The check runs once, when a turn starts.
+turn. While the window is not known when a turn's tools are prepared, the tool
+is left out of that turn. With `SECTOR_AI_CONTEXT_LENGTH` unset, the window is
+known once one of the bot's own lookups has answered (the engagement decision
+may already do that earlier in the same turn, otherwise the turn itself does,
+for the next one); it stays unknown for as long as the model server times out
+or refuses the lookup, and a provisional value that has expired counts as
+unknown until it is detected again. Set `SECTOR_AI_CONTEXT_LENGTH` to make it
+certain. A server that answers without advertising a window gets the default
+of 8192, which passes the check only when no output tokens are reserved. The
+check runs once, when a turn starts.
 
 If the installation carries no Python source (bytecode only, or a zip
 archive), the tool is not offered and the model is not told about it. The

@@ -467,8 +467,9 @@ def result_limit(context) -> int:
     # The newest tool results cannot be compacted away before the model reads
     # them, so one read must leave room for the conversation and a second read.
     # The window is the one already known: this tool never asks the server.
-    window = context.known_context_budget()
-    return max(MIN_RESULT_CHARS, min(limit, window * CHARS_PER_TOKEN // WINDOW_SHARE))
+    # What counts is the room for input, after any reserved output.
+    room = context.chat_input_room(context.known_context_budget())
+    return max(MIN_RESULT_CHARS, min(limit, room * CHARS_PER_TOKEN // WINDOW_SHARE))
 
 
 def inspect_source_tool(context, root: Path) -> AgentTool:

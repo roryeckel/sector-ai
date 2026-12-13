@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import time
 import tokenize
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -696,6 +697,11 @@ def test_a_result_takes_a_bounded_share_of_the_known_context_window(make_context
         16000 - source.RESULT_MARGIN
     )
     assert source.result_limit(make_context(settings=make_settings(context_length=1024))) == source.MIN_RESULT_CHARS
+    # Tokens reserved for the answer are not room for a result.
+    reserved = make_context(
+        settings=make_settings(context_length=40960, generation={"chat": {"max_output_tokens": 32768}})
+    )
+    assert source.result_limit(reserved) == 8192 * 3 // 8
 
     # Without a configured window: what a lookup already cached, else the default.
     unknown = make_context(settings=make_settings(context_length=0))
@@ -1020,8 +1026,47 @@ def test_a_settled_window_is_whatever_is_cached(make_context, make_settings):
     cache = context.bot_data.setdefault("context_lengths", {})
     cache[context._context_length_key()] = 6000
     assert context.settled_context_budget() == 6000
-    cache[context._context_length_key()] = (32768, 0.0)
+    cache[context._context_length_key()] = (32768, time.time() + 60)
     assert context.settled_context_budget() == 32768
+    # A provisional value past its time is due for re-detection: not settled,
+    # though it still sizes a result.
+    cache[context._context_length_key()] = (32768, 0.0)
+    assert context.settled_context_budget() is None
+    assert context.known_context_budget() == 32768
+    cache[context._context_length_key()] = None
+    assert context.settled_context_budget() == 8192
+
+
+async def test_a_stale_small_window_does_not_stop_the_chat_from_recovering(agent_context, make_update, monkeypatch):
+    # An expired 4096 estimate with 4096 tokens reserved for output leaves no
+    # room at all; the check must neither fail the turn nor block the fresh lookup.
+    context = agent_context(
+        AIMessage(content="Hello."),
+        context_length=0,
+        llm_provider="ollama",
+        generation={"chat": {"max_output_tokens": 4096}},
+    )
+    context.bot_data.setdefault("context_lengths", {})[context._context_length_key()] = (4096, 0.0)
+
+    async def detect():
+        return 16384, False
+
+    monkeypatch.setattr(context, "_ollama_context_length", detect)
+    update = make_update(text="Hi")
+
+    await run_agent(update, context, force=True)
+
+    assert update.message.texts("reply_text") == ["Hello."]
+    assert "inspect_source" not in offered(context)
+    assert context.settled_context_budget() == 16384
+
+
+def test_input_room_never_raises(make_context, make_settings):
+    context = make_context(settings=make_settings(generation={"chat": {"max_output_tokens": 4096}}))
+    assert context.chat_input_room(16384) == 12288
+    assert context.chat_input_room(4096) == 0
+    assert context.chat_input_room(1024) == 0
+    assert make_context(settings=make_settings()).chat_input_room(8192) == 8192
 
 
 async def test_reserved_output_counts_against_the_room_for_source_inspection(agent_context, make_update):
