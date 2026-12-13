@@ -1165,6 +1165,10 @@ class SectorContext(CallbackContext):
                 # it loads (a GIF sent as a file is a picture): an edit that
                 # replaces one item's file replaces that record only.
                 additional_kwargs["album_media"] = [album_slot(item, self.settings) for item in album]
+        if any(isinstance(getattr(item, "media_group_id", None), str) for item in album or [message]):
+            # Also on an item stored alone (a late one): Telegram keeps one
+            # reaction for the whole album, so the bot records none for its items.
+            additional_kwargs["album_item"] = True
         if images:
             additional_kwargs["images"] = images
             # Until a turn that owns this message delivers a reply, the media
