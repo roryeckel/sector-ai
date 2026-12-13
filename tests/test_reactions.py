@@ -690,12 +690,29 @@ async def test_clear_reports_a_false_confirmation_and_an_unexpected_error(make_c
 
     assert unconfirmed["status"] == "delivery_failed"
     assert "did not confirm removing" in unconfirmed["reaction"]["error"]
+    # Not a refusal: the request may have reached Telegram before this was
+    # raised, so it is uncertain, never a definite failure.
     context.bot.set_message_reaction = AsyncMock(side_effect=RuntimeError("boom"))
     for arguments, expected in (({"action": "clear"}, "Could not remove"), ({"emoji": "👍"}, "Could not set")):
         failed = await tool.invoke(arguments)
-        assert failed["status"] == "delivery_failed"
+        assert failed["status"] == "delivery_uncertain"
         assert expected in failed["reaction"]["error"]
+        assert "not known whether it changed" in failed["reaction"]["error"]
         assert "boom" not in failed["reaction"]["error"]
+
+
+@pytest.mark.parametrize("action", ["set", "clear"])
+async def test_an_answer_that_is_neither_true_nor_false_confirms_nothing(make_context, make_update, action):
+    context = make_context()
+    tool = reaction_tool(make_update(text="react", message_id=77), context)
+    await tool.invoke({"emoji": "👍"})
+    context.bot.set_message_reaction = AsyncMock(return_value=None)
+
+    result = await tool.invoke({"action": "clear"} if action == "clear" else {"emoji": "🔥"})
+
+    assert result["status"] == "delivery_uncertain"
+    assert "did not confirm" in result["reaction"]["error"]
+    assert own_reaction(context, 77) is None
 
 
 async def test_clear_records_an_interrupted_removal(make_context, make_update):
@@ -729,6 +746,9 @@ async def test_clear_on_a_message_without_an_id_is_refused(make_context, make_up
 async def test_own_reactions_are_bounded_and_ignore_a_malformed_record(make_context, make_update):
     context = make_context()
     tool = reaction_tool(make_update(text="react", message_id=77), context)
+    # Messages the bot sent itself: known not to be album items, so recorded.
+    for message_id in (*range(1, MAX_OWN_REACTIONS + 3), 9000):
+        context.remember_sent(SimpleNamespace(message_id=message_id))
     for message_id in range(1, MAX_OWN_REACTIONS + 3):
         await tool.invoke({"emoji": "👍", "message_id": message_id})
 
@@ -938,11 +958,16 @@ async def test_a_turn_stopped_before_its_reaction_keeps_the_record(make_context,
 
 
 async def test_the_record_is_shared_by_every_topic_of_the_chat(make_context, make_update):
-    from sector_ai.sector_context import SectorContext
-
     # A message ID names one message in the chat, so a reaction changed from
     # another topic's turn must not leave this topic believing the old one.
+    from langchain_core.messages import HumanMessage
+
+    from sector_ai.sector_context import SectorContext
+
     root = make_context()
+    root.chat_message_history.append(
+        HumanMessage(content="user: hello", additional_kwargs={"telegram": {"message_id": 55}})
+    )
     topic = SectorContext(root.application, chat_id=1)
     topic.bind_topic(22)
     await reaction_tool(make_update(text="react", message_id=77), root).invoke({"emoji": "👍", "message_id": 55})
@@ -961,30 +986,139 @@ async def test_the_record_is_shared_by_every_topic_of_the_chat(make_context, mak
     assert root.bot.set_message_reaction.await_count == 2
 
 
-async def test_items_of_one_album_share_one_reaction_record(make_context, make_update):
+async def test_no_record_is_kept_for_an_album_item(make_context, make_update):
     from langchain_core.messages import HumanMessage
 
-    # Telegram puts a reaction on any album item onto the album's first message.
+    # Telegram puts a reaction on any album item onto the album's first
+    # message, so a record per item could name a reaction another item's call
+    # replaced. None is kept: an item's reaction is always "unknown".
     context = make_context()
-    context.chat_message_history.append(
-        HumanMessage(
-            content="user: album",
-            additional_kwargs={"telegram": {"message_id": 101}, "album_message_ids": [101, 102]},
-        )
+    context.chat_message_history.extend(
+        [
+            HumanMessage(
+                content="user: album",
+                additional_kwargs={"telegram": {"message_id": 101}, "album_message_ids": [101, 102]},
+            ),
+            # A late item, stored on its own.
+            HumanMessage(content="user:", additional_kwargs={"telegram": {"message_id": 103}, "album_item": True}),
+        ]
     )
     tool = reaction_tool(make_update(text="react", message_id=200), context)
-    await tool.invoke({"emoji": "👍", "message_id": 101})
 
+    for message_id in (101, 102, 103):
+        result = await tool.invoke({"emoji": "👍", "message_id": message_id})
+        assert result["status"] == "delivered"
+        assert own_reaction(context, message_id) is None
     replaced = await tool.invoke({"emoji": "🔥", "message_id": 102})
     guarded = await tool.invoke({"action": "clear", "emoji": "👍", "message_id": 101})
-
-    assert replaced["reaction"]["replaced"] == "👍"
-    assert own_reaction(context, 101) == own_reaction(context, 102) == "🔥"
-    assert guarded["status"] == "error"
-    assert "is 🔥, not 👍" in guarded["error"]
     cleared = await tool.invoke({"action": "clear", "message_id": 101})
-    assert cleared["reaction"]["emoji"] == "🔥"
-    assert own_reaction(context, 102) is None
+
+    assert "replaced" not in replaced["reaction"]
+    assert guarded["status"] == "error"
+    assert "no record of a 👍 reaction" in guarded["error"]
+    assert cleared["reaction"] == {"message_id": 101, "status": "cleared"}
+    assert "do not say which emoji was removed" in cleared["note"]
+    assert "own_reactions" not in context.chat_data
+
+
+async def test_no_record_is_kept_for_a_message_the_bot_cannot_place(make_context, make_update):
+    # An explicit ID outside every loaded history may be an album item, and an
+    # earlier record for it may be stale: it is dropped, not trusted.
+    context = make_context()
+    context.chat_data["own_reactions"] = {55: "👍"}
+    tool = reaction_tool(make_update(text="react", message_id=200), context)
+
+    guarded = await tool.invoke({"action": "clear", "emoji": "👍", "message_id": 55})
+    result = await tool.invoke({"emoji": "🔥", "message_id": 55})
+
+    assert guarded["status"] == "error"
+    assert "replaced" not in result["reaction"]
+    assert own_reaction(context, 55) is None
+
+
+async def test_an_album_item_in_hand_is_not_recorded_and_a_stored_one_is_marked(make_context, make_update):
+    context = make_context()
+    update = make_update(text="look", message_id=77)
+    update.message.media_group_id = "album"
+
+    result = await reaction_tool(update, context).invoke({"emoji": "👍"})
+
+    assert result["status"] == "delivered"
+    assert own_reaction(context, 77) is None
+    assert context.make_user_message(update.message).additional_kwargs["album_item"] is True
+    plain = make_update(text="plain", message_id=78)
+    assert "album_item" not in context.make_user_message(plain.message).additional_kwargs
+
+
+async def test_a_clear_that_finishes_after_another_topics_set_leaves_no_record(make_context, make_update):
+    from langchain_core.messages import HumanMessage
+
+    from sector_ai.sector_context import SectorContext
+
+    # Two topics' turns can change one message's reaction at once. The clear's
+    # answer is the later one, so the 🔥 recorded meanwhile must not survive it.
+    root = make_context()
+    root.chat_message_history.append(
+        HumanMessage(content="user: hello", additional_kwargs={"telegram": {"message_id": 55}})
+    )
+    topic = SectorContext(root.application, chat_id=1)
+    topic.bind_topic(22)
+    calls = 0
+
+    async def react(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            # While the clear is in flight, the other topic sets and is confirmed.
+            await reaction_tool(make_update(text="react", message_id=78), topic).invoke(
+                {"emoji": "🔥", "message_id": 55}
+            )
+            assert own_reaction(root, 55) == "🔥"
+        return True
+
+    root.bot.set_message_reaction = AsyncMock(side_effect=react)
+
+    result = await reaction_tool(make_update(text="undo", message_id=79), root).invoke(
+        {"action": "clear", "message_id": 55}
+    )
+
+    assert result["reaction"]["status"] == "cleared"
+    assert own_reaction(root, 55) is None
+
+
+async def test_a_timeout_before_the_telegram_call_sent_nothing(make_context, make_update):
+    # The agent reads this marker: a timeout while the old record is still
+    # being saved is an ordinary failure, not an uncertain side effect.
+    context = make_context()
+    context.conversation_data["active_tool_call_id"] = "call-1"
+    tool = reaction_tool(make_update(text="react", message_id=77), context)
+    await tool.invoke({"emoji": "👍"})
+    seen = []
+
+    async def save(target, **kwargs):
+        seen.append(("save", target.conversation_data.get("side_effect_started")))
+
+    async def react(**kwargs):
+        seen.append(("telegram", context.conversation_data.get("side_effect_started")))
+        return True
+
+    context.bot_data["chat_store"] = SimpleNamespace(save=save)
+    context.bot.set_message_reaction = AsyncMock(side_effect=react)
+
+    await tool.invoke({"action": "clear"})
+
+    assert seen == [("save", None), ("telegram", {"call_id": "call-1"})]
+    assert "side_effect_started" not in context.conversation_data
+    assert tool.marks_side_effects is True
+
+
+def test_the_description_fits_endpoints_that_cap_it(make_context, make_update):
+    context = make_context()
+    description = reaction_tool(make_update(text="react", message_id=77), context).description
+
+    # Some OpenAI-compatible endpoints reject a function description over 1024 characters.
+    assert len(description) <= 1024
+    assert "clear" in description
 
 
 async def test_an_explicit_null_is_not_a_default(make_context, make_update):

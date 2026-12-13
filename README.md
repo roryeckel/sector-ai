@@ -261,8 +261,9 @@ Operating notes:
   backups accordingly.
 - **Erasing a chat.** `/clear` removes a topic's history, summary, polls and
   buttons and returns it to the default system prompt. It keeps settings such as
-  autoreply, and SHA-256 hashes of edited messages' text (enough to confirm a
-  guessed short message); nothing is removed when the bot leaves a chat. To
+  autoreply, SHA-256 hashes of edited messages' text (enough to confirm a
+  guessed short message), and the chat's record of which reaction the bot set on
+  up to 512 messages (message ID and emoji, needed to remove one later); nothing is removed when the bot leaves a chat. To
   erase everything stored for a chat, run `sector-ai-erase-chat CHAT_ID` with the
   same database URL (`--bot-id` limits it to one bot). With Docker Compose:
   `docker compose run --rm --no-deps --entrypoint sector-ai-erase-chat sector-ai

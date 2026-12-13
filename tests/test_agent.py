@@ -990,7 +990,7 @@ async def test_real_openai_adapter_accepts_normalized_tool_call_completion(agent
 async def test_post_tool_plain_fallback_does_not_send_oversized_context(
     status, max_calls, make_context, make_settings, make_update, monkeypatch
 ):
-    # 4000 tokens leaves room for the fixed tool-schema overhead (the native
+    # 4040 tokens leaves room for the fixed tool-schema overhead (the native
     # tools plus MCP) while still forcing compaction of the oversized result.
     # Vision and reply buttons are off so the optional describe_sticker and
     # offer_actions schemas stay out; this test is about compaction only.
@@ -998,7 +998,7 @@ async def test_post_tool_plain_fallback_does_not_send_oversized_context(
     context = make_context(
         model=model,
         settings=make_settings(
-            context_length=4000,
+            context_length=4040,
             default_model_vision=False,
             reply_buttons=False,
             agent_max_tool_calls=max_calls,
@@ -1010,7 +1010,7 @@ async def test_post_tool_plain_fallback_does_not_send_oversized_context(
     invocation = AsyncMock(return_value={"status": status, "result": "x" * 12000})
     spec = AgentTool("mcp_demo__read", "Read", {"type": "object"}, invocation, 1)
     context.bot_data["mcp_registry"] = SimpleNamespace(tools_for_chat=AsyncMock(return_value=[spec]))
-    monkeypatch.setattr(context, "count_context_tokens", AsyncMock(return_value=4000))
+    monkeypatch.setattr(context, "count_context_tokens", AsyncMock(return_value=4040))
     compact = AsyncMock(wraps=context.maybe_compact)
     monkeypatch.setattr(context, "maybe_compact", compact)
     update = make_update(text="read it")
