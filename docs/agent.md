@@ -1501,8 +1501,10 @@ does not ask the server. On an 8192-token window that is about
 result is cut at a whole entry or line: a read or listing then carries
 `next_start` (a listing also `truncated`), a search carries `truncated`. A single line longer than about an eighth of the budget
 (at most 1000 characters) is cut with a marker. The tool is a lookup
-(`effects=NONE`): it never commits a turn, and a newer message or `/clear` still
-cancels it. Text in source files is data to the model, not instructions.
+(`effects=NONE`): it does not itself commit a turn, so a turn that a newer
+message or `/clear` could still cancel stays cancellable after it. A scan that
+is already running in its worker thread when the turn is cancelled or times
+out runs to its own limits, and its result is discarded. Text in source files is data to the model, not instructions.
 
 The tool's schema and its line of instructions add roughly 300 tokens to every
 tool-capable request. With fewer than 8192 tokens of room for input (the
@@ -1553,8 +1555,10 @@ model's choice. A name that matches no tool disables nothing and is not an
 error, because MCP tool names are only known per chat; the startup log repeats
 the configured list so a typo is visible. If the list leaves no tool at all,
 the turn is plain chat, as with a model that cannot call tools. Disabling `offer_actions` here stops
-new buttons but, unlike `SECTOR_AI_REPLY_BUTTONS=false`, leaves buttons that
-were already delivered working. For MCP, leaving a tool out of `allowed_tools`
+new buttons but, unlike `SECTOR_AI_REPLY_BUTTONS=false`, does not expire
+buttons that were already delivered: with SQL persistence they are restored
+after the restart and work until their normal expiry, and without it a restart
+loses them as it always does. For MCP, leaving a tool out of `allowed_tools`
 remains the way to never import it; this list is the switch for everything else.
 
 ## MCP configuration
