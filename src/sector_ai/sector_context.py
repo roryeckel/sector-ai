@@ -2074,6 +2074,39 @@ class SectorContext(CallbackContext):
         """The token budget compaction works against."""
         return await self.get_context_length() or DEFAULT_CONTEXT_LENGTH
 
+    def settled_context_budget(self) -> int | None:
+        """The budget once settings or an earlier lookup settled it, else None. Never a lookup."""
+        if self.settings.context_length > 0:
+            return self.settings.context_length
+        cache = self.bot_data.get("context_lengths", {})
+        key = self._context_length_key()
+        # A server that advertises no window is cached as unknown and gets the
+        # default; a timeout or auth failure is not cached at all.
+        if key not in cache:
+            return None
+        cached = cache[key]
+        if isinstance(cached, tuple):
+            # A provisional value past its time is due for a fresh lookup, which
+            # may answer differently: not settled.
+            if time() >= cached[1]:
+                return None
+            cached = cached[0]
+        return cached or DEFAULT_CONTEXT_LENGTH
+
+    def known_context_budget(self) -> int:
+        """The budget as far as it is already known: settings or the cache, never a lookup."""
+        if self.settings.context_length > 0:
+            return self.settings.context_length
+        cached = self.bot_data.get("context_lengths", {}).get(self._context_length_key())
+        if isinstance(cached, tuple):
+            # Provisional values expire for compaction; a stale one still sizes a tool result.
+            cached = cached[0]
+        return cached or DEFAULT_CONTEXT_LENGTH
+
+    def chat_input_room(self, window: int) -> int:
+        """Tokens of ``window`` left for input after the chat output reservation; never raises."""
+        return max(0, window - (self.settings.generation_for("chat").max_output_tokens or 0))
+
     async def _openai_context_length(self) -> tuple[Optional[int], bool]:
         async with httpx.AsyncClient(
             headers=self._openai_headers(),
@@ -2761,7 +2794,8 @@ class SectorContext(CallbackContext):
         return True
 
     async def _current_context_messages(self) -> list:
-        has_tools = bool(self.conversation_data.get("tool_schemas"))
+        schemas = self.conversation_data.get("tool_schemas") or []
+        has_tools = bool(schemas)
         messages = self.get_templated_messages(tool_history=has_tools).format_messages(
             **(await self.get_system_template_dict())
         )
@@ -2772,6 +2806,10 @@ class SectorContext(CallbackContext):
                     content=agent_system_prompt(
                         speech=bool(getattr(self.settings, "speech_base_url", "").strip()),
                         describe=image_mode(self.settings) != "off",
+                        source=any(
+                            (schema.get("function") or {}).get("name") == "inspect_source" for schema in schemas
+                        ),
+                        disabled=getattr(self.settings, "disabled_tools", ()),
                     )
                 ),
             )

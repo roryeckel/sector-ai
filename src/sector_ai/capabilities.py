@@ -48,6 +48,7 @@ from .message_text import message_refused, message_text, output_was_truncated
 from .poll_tracking import find_open_poll, track_delivered_poll
 from .prompts import STICKER_ART_DIRECTION
 from .reactions import reaction_tool
+from .source import inspect_source_tool, source_root
 from .speech import (
     VOICE_COMPATIBLE_FORMATS,
     SpeechAudio,
@@ -1750,6 +1751,9 @@ def builtin_tools(update, context, model, *, topic=False) -> list[AgentTool]:
     tools.append(send_sticker_tool(update, context))
     tools.append(generate_sticker_tool(update, context, model))
     tools.append(search_svg_fonts_tool(context))
+    root = source_root()
+    if root is not None:
+        tools.append(inspect_source_tool(context, root))
     if image_mode(context.settings) != "off":
         tools.append(describe_sticker_tool(update, context, model))
     if speech_enabled(context.settings):

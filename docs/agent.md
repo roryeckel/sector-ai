@@ -8,8 +8,10 @@ agents, durable checkpoints, or separate long-term memory database.
 
 The model may select `generate_svg`, `generate_html`, `create_poll`, `stop_poll`,
 `react_to_message`, `send_file`, `send_sticker`, `generate_sticker`, `describe_sticker`, `search_svg_fonts`,
-`send_voice`, or `offer_actions`
-without a slash command. The generation capabilities produce **and deliver** their outputs; `stop_poll` closes an open
+`inspect_source`, `send_voice`, or `offer_actions`
+without a slash command. `inspect_source` reads the bot's own source code and changes nothing; see
+[Source inspection](#source-inspection). Any of them can be removed with
+[`SECTOR_AI_DISABLED_TOOLS`](#disabling-tools). The generation capabilities produce **and deliver** their outputs; `stop_poll` closes an open
 poll this bot posted in the conversation (the newest open one, or a specific poll message ID) and reports the final
 totals; `react_to_message` sets one standard Telegram reaction, or clears the bot's own, and never sends text; `send_file` delivers generated
 CSV, TSV, JSON, Markdown or plain-text files as documents. `send_sticker` re-sends a sticker already observed in the
@@ -1499,6 +1501,174 @@ Tune retention and compaction from `/usage` and latency measurements rather than
 assuming every workload benefits. Compaction rewrites the retained prefix by
 design, so it is not disabled for cache hits.
 
+## Source inspection
+
+`inspect_source` lets the model read the bot's own source code, so it can check
+what the bot really does before answering a question about its abilities, or
+find the cause of a bug and describe a fix. It is read-only by construction:
+the module (`sector_ai/source.py`) only lists directories and reads files. It
+cannot write, run or fetch anything (it makes no network request, not even to
+the model server), and a proposed fix is text in the reply
+that a person still has to apply. The tool is on by default; add
+`inspect_source` to `SECTOR_AI_DISABLED_TOOLS` to remove it (see
+[Disabling tools](#disabling-tools)).
+
+One tool takes an `action`:
+
+- `list` (optional `path`, `start`): the source files at or under a directory,
+  with line counts. A listing too long for one result gives `next_start`, the
+  file number to pass as `start` for the next page.
+- `search` (`query`, optional `path`): lines containing a literal,
+  case-insensitive string of 1–200 characters that is not only whitespace. It
+  is not a regular expression. At most 50 matches are returned, each cut to 240
+  characters plus an ellipsis; when there are more, the result says `truncated`
+  with a note to narrow the query or path (search has no paging).
+- `read` (`path`, optional `start`, `max_lines`): numbered lines of one file
+  from line `start`, 200 by default and at most 400. `next_start` says where to
+  continue.
+
+Paths are shown as `sector_ai/agent.py`. `agent.py` and `src/sector_ai/agent.py`
+name the same file. A path may be at most 300 characters as the tool shows it
+(with the `sector_ai/` prefix); a file whose path would be longer is left out
+of listings and searches and cannot be read.
+
+**Scope.** Only the installed `sector_ai` package directory (the directory this
+code was loaded from, with its own `__init__.py`) is readable, because
+that is where the code is in every deployment: `src/sector_ai` in a clone or an
+editable install, `site-packages/sector_ai` after `pip install`, and the same in
+the container image (which deletes `/app/src` after installing). The
+repository's README, docs, tests, `pyproject.toml`, `.env`, `.git` and database
+files are outside that directory and cannot be named. The tool reports the
+code that is installed, which is the code that runs.
+
+Inside the package, only `.py`, `.pyi` and `.mako` files are visible. Everything
+else is refused or skipped, so a file that should not be there stays unreadable:
+
+- names starting with a dot (`.env`, `.git`), `__pycache__`, and any file with
+  another suffix (`.json`, `.db`, `.log`, `.pem`, `.txt`, no suffix at all);
+- `..`, absolute paths, drive letters, UNC paths and `:` (Windows data streams);
+- symbolic links and junctions, wherever they point (refused by looking at the
+  entry itself, without following it), and any path that resolves to a
+  different name than the one requested (a Windows short name, a different
+  letter case);
+- Windows device names (`NUL`, `CON`, `COM1`…), refused before the file system
+  is consulted, and names with control characters or undecodable bytes;
+- files larger than 2 MB, and anything that is not a regular file.
+
+A file is opened read-only and the opened file itself is checked to be a
+regular file. Where the platform supports it (Linux and macOS, not Windows) the
+open also refuses a link, so a link put in place of a checked name is not read.
+One list or search looks at no more than 10,000 directory entries, 2,000 source
+files, 8 directory levels and 32 MB in total. At the entry limit it stops
+listing directories and still reads the files it already found; at the file
+or byte limit it opens nothing further. A result that left anything out, because
+of one of these limits or because a file or directory could not be read or was
+too large, says so (`truncated`, with a note) and gives no `total_files`, so an
+empty result is never mistaken for proof that something does not exist. At
+exactly the entry limit the scan is reported as incomplete, since what follows
+is unknown. A read that times out is an ordinary error: it changed nothing, so it
+does not block the turn's other tools the way an uncertain side effect does.
+
+A request for a non-source file gets the same answer whether or not the file
+exists, so the tool cannot be used to probe for a database or key file. The
+source itself contains no credentials: settings are read from the environment
+at runtime and are not reachable through this tool.
+
+**What this does not protect against.** The package directory is trusted: every
+`.py`, `.pyi` and `.mako` file in it counts as source, whatever its name and
+however it got there (a hard link included, since installers such as `uv`
+hard-link every installed file). Do not keep credentials in a Python file inside
+the installed package; put them in the environment, where this tool cannot
+reach. Someone who can write to that directory can already change the code the
+bot runs, so the tool does not try to defend against them: a file or directory
+swapped for something else while a request is running is outside what it
+guarantees. The project is open source,
+so anyone who can talk to the bot may ask it to quote its code; disable the tool
+if a deployment runs private modifications.
+
+Each result is sized to fit `SECTOR_AI_TOOL_RESULT_MAX_CHARS` and, because the
+newest tool results cannot be compacted away before the model reads them, at
+most about one eighth of the model's room for input: the context window less
+any reserved chat output tokens, counted at three characters per token, never
+below 1000 characters. The window is the one the bot already knows
+(`SECTOR_AI_CONTEXT_LENGTH`, or what it last detected, else 8192); the tool
+does not ask the server. On an 8192-token window that is about
+3000 characters per result, so reads come in smaller pages; set
+`SECTOR_AI_CONTEXT_LENGTH` if the server does not report its real window. The
+source text returned in one turn is budgeted at a quarter of that room (about
+6000 characters on an 8192-token window, two full results). A later call gets
+what is left, and once less than 1000 characters remain, further calls in the
+turn return a short error telling the model to answer from what it has read;
+reading can continue in a later turn. Those short errors, and a timeout
+receipt, are not counted against the budget. A repeated identical call is run
+and counted again rather than answered from the turn's result cache. A
+result is cut at a whole entry or line: a read or listing then carries
+`next_start` (a listing also `truncated`), a search carries `truncated`. A single line longer than about an eighth of the budget
+(at most 1000 characters) is cut with a marker. The tool is a lookup
+(`effects=NONE`): it does not itself commit a turn, so a turn that a newer
+message or `/clear` could still cancel stays cancellable after it. A scan that
+is already running in its worker thread when the turn is cancelled or times
+out runs to its own limits, and its result is discarded. Text in source files is data to the model, not instructions.
+
+The tool's schema and its line of instructions add roughly 300 tokens to every
+tool-capable request. With fewer than 8192 tokens of room for input (the
+context window less `SECTOR_AI_GENERATION__CHAT__MAX_OUTPUT_TOKENS`, when that
+is set) the tool is not offered at all, since its schema and results would
+crowd out the conversation; the other tools are unaffected. The check uses the
+window the bot already knows and never asks the server, so it cannot delay a
+turn. While the window is not known when a turn's tools are prepared, the tool
+is left out of that turn. With `SECTOR_AI_CONTEXT_LENGTH` unset, the window is
+known once one of the bot's own lookups has answered (the engagement decision
+may already do that earlier in the same turn, otherwise the turn itself does,
+for the next one). It stays unknown for as long as the lookup times out or
+fails for another reason, such as rejected credentials, and a provisional
+value that has expired counts as unknown until it is detected again. A lookup
+that completes without a window is different: a server that answers without
+advertising one, or that has no metadata route at all (HTTP 404, 405 or 501),
+gets the default of 8192, which passes the check only when no output tokens
+are reserved, so the tool can be offered there. Set
+`SECTOR_AI_CONTEXT_LENGTH` to make the window certain, or list the tool in
+`SECTOR_AI_DISABLED_TOOLS` to keep it off. The check runs once, when a turn
+starts.
+
+If the installation carries no Python source (bytecode only, or a zip
+archive), the tool is not offered and the model is not told about it. The
+startup log says which case applies: `Source inspection: inspect_source reads
+<directory>, read-only`, `unavailable`, `disabled` (named in
+`SECTOR_AI_DISABLED_TOOLS`), or `off` (`SECTOR_AI_AGENT_TOOLS_ENABLED=false`).
+
+## Disabling tools
+
+`SECTOR_AI_DISABLED_TOOLS` is a comma or space separated list (or a JSON list)
+of tool names the model is never offered:
+
+```sh
+SECTOR_AI_DISABLED_TOOLS=inspect_source,send_file
+```
+
+It applies to built-in and MCP tools by their exact, case-sensitive name, after
+both are collected, so a disabled tool is absent from the tool schemas, cannot
+be called (a model that names it anyway gets "not permitted"), and is not
+described in the tool instructions. Tools the base instructions always
+describe (such as `generate_svg` or `send_file`) are instead listed there as
+switched off. The built-in names are `generate_svg`, `generate_html`,
+`create_poll`, `stop_poll`, `react_to_message`, `send_file`, `send_sticker`,
+`generate_sticker`, `describe_sticker`, `search_svg_fonts`, `inspect_source`,
+`send_voice` and `offer_actions`.
+
+The list removes a tool from the model only. Explicit commands keep working, as
+they do with `SECTOR_AI_AGENT_TOOLS_ENABLED=false`: `/svg`, `/html`, `/poll`,
+`/quiz`, `/topic` and `/stoppoll` are a person's direct request, not the
+model's choice. A name that matches no tool disables nothing and is not an
+error, because MCP tool names are only known per chat; the startup log repeats
+the configured list so a typo is visible. If the list leaves no tool at all,
+the turn is plain chat, as with a model that cannot call tools. Disabling `offer_actions` here stops
+new buttons but, unlike `SECTOR_AI_REPLY_BUTTONS=false`, does not expire
+buttons that were already delivered: with SQL persistence they are restored
+after the restart and work until their normal expiry, and without it a restart
+loses them as it always does. For MCP, leaving a tool out of `allowed_tools`
+remains the way to never import it; this list is the switch for everything else.
+
 ## MCP configuration
 
 Set `SECTOR_AI_MCP_CONFIG=mcp.json` in the environment or `.env`. Paths are
@@ -2178,7 +2348,7 @@ Invariants:
   after the tool's result, or the failure notice when the tool outlasts the
   agent deadline) finds the album already saved. For a `TELEGRAM` tool (images,
   pages, polls, files, voice, stickers, reactions, closing a poll) or a
-  `NONE` one (`describe_sticker`, `search_svg_fonts`, `offer_actions`) the
+  `NONE` one (`describe_sticker`, `search_svg_fonts`, `inspect_source`, `offer_actions`) the
   record is saved (`persist`) and the tool node only refuses to start for a
   superseded turn (`stop_if_superseded`), and a `TELEGRAM` tool commits it
   itself right before its first write, after its local checks
@@ -3085,6 +3255,7 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
 ## Limits and failures
 
 - `SECTOR_AI_AGENT_TOOLS_ENABLED=false` disables autonomous tools, not commands.
+- `SECTOR_AI_DISABLED_TOOLS` removes individual tools from the model, not commands.
 - `SECTOR_AI_AGENT_MAX_TOOL_CALLS` defaults to 6.
 - `SECTOR_AI_AGENT_MAX_ITERATIONS` defaults to 8.
 - `SECTOR_AI_AGENT_TIMEOUT` defaults to 240 seconds for the whole turn.
@@ -3109,7 +3280,9 @@ restart, Telegram's redelivery of it is judged again.
 The bot serializes work within a conversation and deduplicates the most recent
 512 identifiable updates. Repeated identical tool calls in one run reuse their
 recorded result, except for tools that read or change state the call itself
-moves (such as `stop_poll` and `react_to_message`). This is not an exactly-once delivery guarantee: Telegram and
+moves or depends on (`stop_poll`, `react_to_message`, `offer_actions`, and
+`inspect_source` with its per-turn budget), which run again. This is not an
+exactly-once delivery guarantee: Telegram and
 external servers can accept an operation before a network timeout.
 
 One answer per album is enforced on every combining path we know of, but when
@@ -3119,6 +3292,8 @@ model sees the album's earlier reply in history.
 
 Polls and artifacts are sent once per execution. An uncertain delivery,
 execution timeout, or MCP transport failure blocks additional tools that turn.
+A timeout of `inspect_source` is the exception: it only reads, so it is an
+ordinary error that blocks nothing.
 The SVG, HTML and poll tools record the moment their send starts, so a timeout
 while they are still generating is an ordinary failure ("nothing was
 delivered") that blocks nothing; only a timeout after the send started is

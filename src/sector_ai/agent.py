@@ -44,6 +44,7 @@ from .interactions import (
 from .logging_utils import log_prompt, unexpected_error_reason, user_error_text
 from .mcp_tools import MCPRegistry
 from .prompts import agent_system_prompt
+from .source import SOURCE_MIN_WINDOW
 from .stickers import sticker_record
 from .storage.hooks import bind_update, changing, persist
 from .streaming_handler import LazyReply, handle_streaming_response
@@ -613,6 +614,22 @@ async def _run_turn(
                             raise ValueError(f"Duplicate tool name: {tool.name}")
                         tools[tool.name] = tool
                 if not command:
+                    # The operator's opt-out covers built-in and MCP tools alike.
+                    # A command names its capability explicitly and keeps it.
+                    for name in getattr(context.settings, "disabled_tools", ()):
+                        tools.pop(name, None)
+                    if "inspect_source" in tools:
+                        # With little room for input its schema and results
+                        # would crowd out the conversation, so it is not offered
+                        # there, nor while the window is not yet known: the
+                        # turn's own lookup may find a small one. This asks
+                        # nothing of the server, so it cannot delay a turn.
+                        window = context.settled_context_budget()
+                        if window is None or context.chat_input_room(window) < SOURCE_MIN_WINDOW:
+                            del tools["inspect_source"]
+                # With every tool disabled this is plain chat: an empty tool
+                # list is not bound, and no tool instructions are sent.
+                if not command and tools:
                     try:
                         schemas = [tool.schema for tool in sorted(tools.values(), key=lambda item: item.name)]
                         bound_model = context.generation_request(model, "chat", workload="agent", tool_schemas=schemas)
@@ -740,6 +757,8 @@ async def _run_turn(
                     content=agent_system_prompt(
                         speech=bool(getattr(context.settings, "speech_base_url", "").strip()),
                         describe=image_mode(context.settings) != "off",
+                        source="inspect_source" in tools,
+                        disabled=getattr(context.settings, "disabled_tools", ()),
                     )
                 ),
             )
@@ -956,6 +975,10 @@ async def _run_turn(
                                 "status": "error",
                                 "error": "Tool timed out before sending anything; nothing was delivered.",
                             }
+                        elif call["name"] == "inspect_source":
+                            # It only reads files, so a timeout cannot have left
+                            # anything half done; other tools need not be blocked.
+                            result = {"status": "error", "error": "Reading the source timed out; nothing was changed."}
                         else:
                             result = {
                                 "status": "execution_uncertain",
