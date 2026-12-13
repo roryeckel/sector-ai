@@ -1417,13 +1417,14 @@ that a person still has to apply. The tool is on by default; add
 
 One tool takes an `action`:
 
-- `list` (optional `path`): the source files at or under a directory, with line
-  counts.
+- `list` (optional `path`, `start`): the source files at or under a directory,
+  with line counts. A listing too long for one result gives `next_start`, the
+  file number to pass as `start` for the next page.
 - `search` (`query`, optional `path`): lines containing a literal,
   case-insensitive string of 1–200 characters. It is not a regular expression.
   At most 50 matches are returned, each cut to 240 characters.
-- `read` (`path`, optional `start_line`, `max_lines`): numbered lines of one
-  file, 200 by default and at most 400. `next_start_line` says where to
+- `read` (`path`, optional `start`, `max_lines`): numbered lines of one file
+  from line `start`, 200 by default and at most 400. `next_start` says where to
   continue.
 
 Paths are shown as `sector_ai/agent.py`. `agent.py` and `src/sector_ai/agent.py`
@@ -1447,14 +1448,16 @@ else is refused or skipped, so a file that should not be there stays unreadable:
   resolves to a different name than the one requested (a Windows short name, a
   different letter case);
 - Windows device names (`NUL`, `CON`, `COM1`…), refused before the file system
-  is consulted;
+  is consulted, and names with control characters or undecodable bytes;
 - files larger than 2 MB, and anything that is not a regular file.
 
-A file is opened read-only without following a link, and the opened file
-itself is checked, so a link put in place of a checked name is not read. One
-list or search looks at no more than 10,000 directory entries, 2,000 source
-files, 8 directory levels and 32 MB in total; a result cut by one of these
-says so. A read that times out is an ordinary error: it changed nothing, so it
+A file is opened read-only and the opened file itself is checked to be a
+regular file. Where the platform supports it (Linux and macOS, not Windows) the
+open also refuses a link, so a link put in place of a checked name is not read.
+One list or search looks at no more than 10,000 directory entries, 2,000 source
+files, 8 directory levels and 32 MB in total, and stops opening files and
+directories once a limit is reached; a result cut by one of these says so
+(`truncated`, with a note) and gives no `total_files`. A read that times out is an ordinary error: it changed nothing, so it
 does not block the turn's other tools the way an uncertain side effect does.
 
 A request for a non-source file gets the same answer whether or not the file
@@ -1468,16 +1471,29 @@ however it got there (a hard link included, since installers such as `uv`
 hard-link every installed file). Do not keep credentials in a Python file inside
 the installed package; put them in the environment, where this tool cannot
 reach. Someone who can write to that directory can already change the code the
-bot runs, so the tool does not try to defend against them. The project is open source,
+bot runs, so the tool does not try to defend against them: a file or directory
+swapped for something else while a request is running is outside what it
+guarantees. The project is open source,
 so anyone who can talk to the bot may ask it to quote its code; disable the tool
 if a deployment runs private modifications.
 
-Each result is sized to fit `SECTOR_AI_TOOL_RESULT_MAX_CHARS`: a long listing,
-search or read is cut at a whole entry or line and says so (`truncated`,
-`next_start_line`). A single line longer than about an eighth of the budget
+Each result is sized to fit `SECTOR_AI_TOOL_RESULT_MAX_CHARS` and, because the
+newest tool results cannot be compacted away before the model reads them, at
+most about one eighth of the model's context window (counted at three
+characters per token, never below 1000 characters). On an 8192-token window
+that is about 3000 characters per result, so reads come in smaller pages; set
+`SECTOR_AI_CONTEXT_LENGTH` if the server does not report its real window. A
+long listing, search or read is cut at a whole entry or line and says so
+(`truncated`, `next_start`). A single line longer than about an eighth of the budget
 (at most 1000 characters) is cut with a marker. The tool is a lookup
 (`effects=NONE`): it never commits a turn, and a newer message or `/clear` still
 cancels it. Text in source files is data to the model, not instructions.
+
+The tool's schema and its line of instructions add roughly 300 tokens to every
+tool-capable request. If a request would not fit the context window with them,
+the tool is left out for that turn (other tools stay, and the log says so)
+before the bot refuses with "Conversation and enabled tools exceed the model's
+context window". On a very small window, disabling it saves the tokens outright.
 
 If the installation carries no Python source (bytecode only, or a zip
 archive), the tool is not offered and the model is not told about it. The

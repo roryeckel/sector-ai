@@ -22,6 +22,13 @@ LIMIT = 16000
 SECRET = "hunter2-do-not-leak"
 
 
+@pytest.fixture(autouse=True)
+def _default_environment(monkeypatch):
+    # These tests assert defaults; a developer's exported settings must not decide them.
+    for name in ("SECTOR_AI_DISABLED_TOOLS", "SECTOR_AI_AGENT_TOOLS_ENABLED", "SECTOR_AI_TOOL_RESULT_MAX_CHARS"):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def tree(tmp_path):
     """A package directory that also holds everything the tool must never show."""
@@ -84,6 +91,7 @@ def test_list_shows_only_source_files(tree):
             {"path": "sector_ai/storage/script.py.mako", "lines": 1},
             {"path": "sector_ai/storage/store.py", "lines": 2},
         ],
+        "total_files": 4,
     }
     assert SECRET not in json.dumps(result)
 
@@ -96,21 +104,37 @@ def test_list_can_be_scoped_to_a_directory_or_file(tree):
     assert run(tree, action="list", path="agent.py")["files"] == [{"path": "sector_ai/agent.py", "lines": 9}]
 
 
+def test_a_long_listing_is_paged(tree):
+    first = source.inspect_source(tree, {"action": "list"}, limit=230)
+    assert [entry["path"] for entry in first["files"]] == ["sector_ai/__init__.py", "sector_ai/agent.py"]
+    assert (first["start"], first["next_start"], first["total_files"], first["truncated"]) == (1, 3, 4, True)
+
+    rest = source.inspect_source(tree, {"action": "list", "start": first["next_start"]}, limit=LIMIT)
+    # The files directly in the package are reachable too, not only subdirectories.
+    assert [entry["path"] for entry in rest["files"]] == [
+        "sector_ai/storage/script.py.mako",
+        "sector_ai/storage/store.py",
+    ]
+    assert rest["start"] == 3 and "next_start" not in rest and "truncated" not in rest
+    assert run(tree, action="list", start=5)["error"] == "There are only 4 files here."
+    assert "start must be" in run(tree, action="list", start=0)["error"]
+
+
 def test_read_returns_numbered_lines_and_pages(tree):
-    result = run(tree, action="read", path="sector_ai/agent.py", start_line=4, max_lines=2)
+    result = run(tree, action="read", path="sector_ai/agent.py", start=4, max_lines=2)
 
     assert result == {
         "status": "success",
         "path": "sector_ai/agent.py",
-        "start_line": 4,
-        "end_line": 5,
+        "start": 4,
+        "end": 5,
         "total_lines": 9,
         "content": "4: def run_agent():\n5:     return 'Hello'",
-        "next_start_line": 6,
+        "next_start": 6,
     }
-    rest = run(tree, action="read", path="agent.py", start_line=6)
-    assert rest["end_line"] == 9
-    assert "next_start_line" not in rest
+    rest = run(tree, action="read", path="agent.py", start=6)
+    assert rest["end"] == 9
+    assert "next_start" not in rest
 
 
 @pytest.mark.parametrize("path", ["src/sector_ai/agent.py", "sector_ai\\agent.py", "./agent.py", " agent.py "])
@@ -235,7 +259,22 @@ def test_letter_case_is_exact_even_where_the_file_system_ignores_it(tree):
             assert SECRET not in json.dumps(result)
 
 
-@pytest.mark.parametrize("name", ["NUL", "nul.py", "CON.py", "com1.py", "LPT9.py", "aux", "storage/PRN.py"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "NUL",
+        "nul.py",
+        "CON.py",
+        "com1.py",
+        "LPT9.py",
+        "aux",
+        "storage/PRN.py",
+        "COM\u00b9.py",
+        "LPT\u00b2.py",
+        "NUL .py",
+    ]
+    + ["CON  .py"],
+)
 def test_windows_device_names_are_refused_before_touching_the_file_system(tree, name, monkeypatch):
     def touched(*args, **kwargs):
         raise AssertionError("the file system was consulted")
@@ -247,6 +286,14 @@ def test_windows_device_names_are_refused_before_touching_the_file_system(tree, 
         monkeypatch.setattr(source.os, "open", touched)
 
     assert run(tree, action="read", path=name) == {"status": "error", "error": source.OUT_OF_SCOPE}
+
+
+def test_names_that_cannot_be_written_into_a_result_are_invisible():
+    # What a non-UTF-8 file name on Linux decodes to, and control characters.
+    assert not source._visible_name("bad\udcff.py", directory=False)
+    assert not source._visible_name("bad\udcff", directory=True)
+    assert not source._visible_name("tab\t.py", directory=False)
+    assert source._visible_name("caf\u00e9.py", directory=False)
 
 
 def test_a_link_put_in_place_after_the_check_is_not_followed(tree):
@@ -290,9 +337,9 @@ def test_only_real_line_breaks_number_lines(tree):
         ({}, "action must be"),
         ({"action": "read"}, "read needs the path"),
         ({"action": "read", "path": "storage"}, "directory"),
-        ({"action": "read", "path": "agent.py", "start_line": 0}, "start_line"),
-        ({"action": "read", "path": "agent.py", "start_line": True}, "start_line"),
-        ({"action": "read", "path": "agent.py", "start_line": 99}, "only 9 lines"),
+        ({"action": "read", "path": "agent.py", "start": 0}, "start"),
+        ({"action": "read", "path": "agent.py", "start": True}, "start"),
+        ({"action": "read", "path": "agent.py", "start": 99}, "only 9 lines"),
         ({"action": "read", "path": "agent.py", "max_lines": 401}, "max_lines"),
         ({"action": "read", "path": "a" * 301}, "at most 300"),
         ({"action": "read", "path": 7}, "read needs the path"),
@@ -367,13 +414,13 @@ def test_read_fits_the_result_limit_and_says_where_to_continue(tree):
     result = source.inspect_source(tree, {"action": "read", "path": "big.py", "max_lines": 400}, limit=2000)
 
     assert len(json.dumps(result, ensure_ascii=False)) <= 2000
-    assert result["start_line"] == 1
-    assert result["next_start_line"] == result["end_line"] + 1 < 400
-    assert result["content"].count("\n") == result["end_line"] - 1
+    assert result["start"] == 1
+    assert result["next_start"] == result["end"] + 1 < 400
+    assert result["content"].count("\n") == result["end"] - 1
     following = source.inspect_source(
-        tree, {"action": "read", "path": "big.py", "start_line": result["next_start_line"]}, limit=2000
+        tree, {"action": "read", "path": "big.py", "start": result["next_start"]}, limit=2000
     )
-    assert following["content"].startswith(f"{result['next_start_line']}: value_{result['end_line']} ")
+    assert following["content"].startswith(f"{result['next_start']}: value_{result['end']} ")
 
 
 def test_long_lines_are_cut_so_the_file_stays_readable(tree):
@@ -383,13 +430,13 @@ def test_long_lines_are_cut_so_the_file_stays_readable(tree):
 
     assert len(json.dumps(result, ensure_ascii=False)) <= 1024
     assert "…[line cut]" in result["content"]
-    assert result["end_line"] >= 1
+    assert result["end"] >= 1
 
 
 def test_a_limit_too_small_for_one_line_is_an_error(tree):
     result = source.inspect_source(tree, {"action": "read", "path": "agent.py"}, limit=50)
 
-    assert result == {"status": "error", "error": "The tool result limit is too small to show a line of this file."}
+    assert result == {"status": "error", "error": source.TOO_SMALL}
     assert source.inspect_source(tree, {"action": "list"}, limit=10)["status"] == "error"
     assert source.inspect_source(tree, {"action": "search", "query": "run"}, limit=10)["status"] == "error"
 
@@ -403,6 +450,7 @@ def test_list_and_search_truncate_inside_the_limit(tree):
     assert listing["truncated"] is True
     assert listing["total_files"] == 124
     assert 0 < len(listing["files"]) < 124
+    assert listing["next_start"] == len(listing["files"]) + 1
 
     found = run(tree, action="search", query="needle")
     assert len(found["matches"]) == source.MAX_SEARCH_MATCHES
@@ -476,6 +524,64 @@ def test_walk_limits_bound_the_work(tree, monkeypatch):
         assert capped["note"] == source.SCAN_CUT
         # One named file is not subject to the scan total.
         assert run(tree, action="read", path="agent.py")["total_lines"] == 9
+
+
+def test_scan_limits_stop_the_work_itself(tree, monkeypatch):
+    for name in ("b", "c", "d"):
+        (tree / name).mkdir()
+        (tree / name / "module.py").write_text("needle = 1\n", encoding="utf-8")
+    scanned, opened = [], []
+    real_scandir, real_open = os.scandir, os.open
+    monkeypatch.setattr(source.os, "scandir", lambda path: scanned.append(path) or real_scandir(path))
+    monkeypatch.setattr(source.os, "open", lambda path, flags: opened.append(path) or real_open(path, flags))
+
+    with monkeypatch.context() as patch:
+        # The budget is spent in the first directory: no other directory is opened.
+        patch.setattr(source, "MAX_ENTRIES", 3)
+        assert run(tree, action="search", query="needle")["note"] == source.SCAN_CUT
+        assert scanned == [tree]
+    scanned.clear()
+    opened.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(source, "MAX_FILES", 1)
+        result = run(tree, action="list")
+        assert len(result["files"]) == 1 and result["note"] == source.SCAN_CUT
+        assert len(opened) == 1
+    scanned.clear()
+    opened.clear()
+    with monkeypatch.context() as patch:
+        # What was read counts, so the total holds even for a file that grew.
+        patch.setattr(source, "MAX_SCAN_BYTES", 20)
+        result = run(tree, action="list")
+        assert result["files"] == [{"path": "sector_ai/__init__.py", "lines": 1}]
+        assert result["note"] == source.SCAN_CUT and "total_files" not in result
+        assert len(opened) == 2 and scanned == [tree]
+
+
+async def test_a_result_takes_a_bounded_share_of_the_context_window(make_context, make_settings, make_update):
+    context = make_context(settings=make_settings(context_length=8192))
+    tool = next(
+        item
+        for item in builtin_tools(make_update(text="hi"), context, context.bot_llm)
+        if item.name == "inspect_source"
+    )
+
+    assert await source.result_limit(context) == 8192 * 3 // 8
+    read = await tool.invoke({"action": "read", "path": "sector_ai/prompts.py"})
+    # A default read no longer fills a small window, and still says where to continue.
+    assert len(json.dumps(read, ensure_ascii=False)) <= 3072
+    assert read["next_start"] == read["end"] + 1
+
+    large = make_context(settings=make_settings(context_length=200000))
+    assert await source.result_limit(large) == 16000 - source.RESULT_MARGIN
+    tiny = make_context(settings=make_settings(context_length=1024))
+    assert await source.result_limit(tiny) == source.MIN_RESULT_CHARS
+
+    async def unknown():
+        raise RuntimeError("no server")
+
+    large.get_context_budget = unknown
+    assert await source.result_limit(large) == 16000 - source.RESULT_MARGIN
 
 
 def test_a_vanished_root_degrades_to_an_error(tmp_path):
@@ -623,7 +729,7 @@ async def test_the_agent_can_inspect_its_source_by_default(agent_context, make_u
     await run_agent(update, context, force=True)
 
     assert "inspect_source" in offered(context)
-    assert "inspect_source reads this bot's own source code" in tool_prompt(context)
+    assert "inspect_source reads your own source code" in tool_prompt(context)
     receipt = json.loads(next(m for m in context.chat_message_history if isinstance(m, ToolMessage)).content)
     assert receipt["status"] == "success"
     assert receipt["matches"][0]["path"] == "sector_ai/capabilities.py"
@@ -631,6 +737,55 @@ async def test_the_agent_can_inspect_its_source_by_default(agent_context, make_u
     # The token estimate reads the same instruction the model was sent.
     counted = await context._current_context_messages()
     assert any("inspect_source reads" in (message.content or "") for message in counted)
+
+
+async def test_a_small_context_window_gives_up_source_inspection_instead_of_failing(
+    agent_context, make_update, monkeypatch
+):
+    context = agent_context(AIMessage(content="Hello."))
+
+    async def exceeds(messages, window, *, include_tools=False):
+        # The window fits everything except the source tool's schema and note.
+        return any(
+            schema["function"]["name"] == "inspect_source" for schema in context.conversation_data["tool_schemas"]
+        )
+
+    monkeypatch.setattr(context, "chat_prompt_exceeds", exceeds)
+    update = make_update(text="Hi")
+
+    await run_agent(update, context, force=True)
+
+    assert update.message.texts("reply_text") == ["Hello."]
+    names = offered(context)
+    assert "inspect_source" not in names and "generate_svg" in names
+    assert "inspect_source" not in tool_prompt(context)
+    counted = await context._current_context_messages()
+    assert not any("inspect_source" in (message.content or "") for message in counted)
+
+
+async def test_a_window_too_small_without_the_source_tool_still_refuses(agent_context, make_update, monkeypatch):
+    context = agent_context()
+    monkeypatch.setattr(context, "chat_prompt_exceeds", AsyncMock(return_value=True))
+    update = make_update(text="Hi")
+
+    await run_agent(update, context, force=True)
+
+    assert "exceed the model's context window" in update.message.texts("reply_text")[-1]
+    assert context.bot_llm.received == []
+
+
+async def test_the_last_tool_is_not_given_up(agent_context, make_update, monkeypatch):
+    # With nothing else enabled, dropping it would not leave a tool turn to send.
+    spec = AgentTool("inspect_source", "Read", {"type": "object"}, AsyncMock(), 1, effects=NONE)
+    monkeypatch.setattr("sector_ai.agent.builtin_tools", lambda *args, **kwargs: [spec])
+    context = agent_context()
+    monkeypatch.setattr(context, "chat_prompt_exceeds", AsyncMock(return_value=True))
+    update = make_update(text="Hi")
+
+    await run_agent(update, context, force=True)
+
+    assert "exceed the model's context window" in update.message.texts("reply_text")[-1]
+    assert [schema["function"]["name"] for schema in context.conversation_data["tool_schemas"]] == ["inspect_source"]
 
 
 async def test_disabled_tools_opt_out_of_source_inspection(agent_context, make_update):
