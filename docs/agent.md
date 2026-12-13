@@ -102,8 +102,10 @@ names one message in the chat, whichever topic's turn reacts to it. Telegram
 puts a reaction on any item of an album onto the album's first message, so two
 items never hold two reactions and a record per item could name one that
 another item's call replaced. A record is therefore kept only for a message
-known not to be an album item: the message in hand, one in a loaded history,
-or one the bot sent itself. An album item (a late one stored alone is marked
+known not to be an album item: the message in hand, one in a loaded history
+(an edit or reaction event that merely names it does not count), or one the
+bot sent itself in any topic. A stored record for a message that no longer
+qualifies is not trusted, but it is still dropped and saved before the call. An album item (a late one stored alone is marked
 `album_item`) and a message the bot cannot place get none, so their reaction
 is always unknown: a set never reports what it replaced, a clear names no
 emoji, and a clear with an `emoji` is refused. A confirmed
@@ -112,8 +114,13 @@ set writes the record; a clear, or any outcome that leaves the result unknown
 an unexpected error, a failed retry after a lost first attempt), forgets it,
 also when another topic's turn recorded a reaction on the same message while
 the call was in flight; a definite refusal of the only attempt keeps
-it. Only Telegram's `True` is reported as delivered; an unexpected error or an
-answer that is neither `True` nor `False` is `delivery_uncertain`. The tool
+it, unless another call changed the record since this one forgot it (each
+change to a message's record is numbered in memory, and a record is put back
+only while this call's own forgetting is still the latest). A set or a first
+attempt is reported as delivered only on Telegram's `True`: an explicit `False`
+is `delivery_failed`, and an unexpected error or an answer that is neither is
+`delivery_uncertain`. The one other `delivered` receipt is the retried clear
+answered "not modified", described below. The tool
 marks the moment its Telegram call starts, so a timeout before then (while the
 old record is being saved) is an ordinary failure that blocks nothing. An existing record is dropped and saved before Telegram is called, so a
 crash during the call leaves it unknown rather than naming a reaction that was
@@ -153,6 +160,7 @@ Telegram again.
 
 Refusals are explained to the model for both actions: reactions disabled, an
 emoji the chat does not allow, a message that was deleted or does not exist,
+a chat the bot can no longer find,
 missing rights, flood control (with the wait Telegram asks for), and a bot that
 was removed or blocked each get their own
 wording, and any other refusal passes on Telegram's short reason. Removal uses

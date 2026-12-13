@@ -219,18 +219,24 @@ def tracks_reaction(context, update, message_id: int) -> bool:
         if candidate is not None and getattr(candidate, "message_id", None) == message_id:
             return not isinstance(getattr(candidate, "media_group_id", None), str)
     topics = context.chat_data.get("topics")
-    histories = [context.chat_data.get("message_history")]
+    conversations = [context.chat_data]
     if isinstance(topics, dict):
-        histories.extend(data.get("message_history") for data in topics.values() if isinstance(data, dict))
-    for history in histories:
-        for item in history or ():
+        conversations.extend(data for data in topics.values() if isinstance(data, dict))
+    for data in conversations:
+        for item in data.get("message_history") or ():
             extra = item.additional_kwargs
             album = extra.get("album_message_ids") or ()
             if message_id in album:
                 return False
-            if (extra.get("telegram") or {}).get("message_id") == message_id:
+            metadata = extra.get("telegram") or {}
+            if metadata.get("kind") == "chat_event":
+                # An edit or reaction event names a message without saying
+                # whether it is an album item, so it proves nothing here.
+                continue
+            if metadata.get("message_id") == message_id:
                 return not (album or extra.get("album_item"))
-    return message_id in own_message_ids(context)
+    # Sent by the bot in any topic: a message ID names one message in the chat.
+    return any(message_id in (data.get("sent_message_ids") or ()) for data in conversations)
 
 
 def own_reaction(context, message_id: int) -> str | None:
@@ -250,6 +256,7 @@ def own_reaction(context, message_id: int) -> str | None:
 
 def _remember_own_reaction(context, message_id: int, emoji: str | None) -> None:
     """Record the bot's reaction on a message, or forget it (None: cleared or unknown)."""
+    _mark_reaction_change(context, message_id)
     records = context.chat_data.get("own_reactions")
     if not isinstance(records, dict):
         if emoji is None:
@@ -261,6 +268,27 @@ def _remember_own_reaction(context, message_id: int, emoji: str | None) -> None:
     records[message_id] = emoji
     while len(records) > MAX_OWN_REACTIONS:
         del records[next(iter(records))]
+
+
+def _mark_reaction_change(context, message_id: int) -> int:
+    """Note that the record for a message was written or forgotten, and return that change's number.
+
+    Topics take turns separately, so two calls can work on one message at
+    once. A call that wants to put an earlier record back does so only while
+    its own forgetting is still the latest change (:func:`_latest_reaction_change`):
+    otherwise another call has since learned something newer. In memory only.
+    """
+    marks = context.chat_data.setdefault("own_reaction_changes", {})
+    number = context.chat_data["own_reaction_change_count"] = context.chat_data.get("own_reaction_change_count", 0) + 1
+    marks.pop(message_id, None)
+    marks[message_id] = number
+    while len(marks) > MAX_OWN_REACTIONS:
+        del marks[next(iter(marks))]
+    return number
+
+
+def _latest_reaction_change(context, message_id: int) -> int | None:
+    return context.chat_data.get("own_reaction_changes", {}).get(message_id)
 
 
 def _nothing_to_clear(error: Exception) -> bool:
@@ -293,7 +321,9 @@ def _rejection_reason(error: Exception, action: str) -> str:
         return "Telegram says reactions are disabled."
     if "reaction_invalid" in text:
         return "Telegram says this reaction is not allowed in this chat; the chat may restrict which emoji can be used."
-    if "not found" in text or "message_id_invalid" in text:
+    if "chat not found" in text:
+        return "Telegram could not find this chat; the bot may no longer have access to it."
+    if "message to react not found" in text or "message not found" in text or "message_id_invalid" in text:
         return "Telegram could not find that message; it may have been deleted, or the message_id is wrong."
     if "not enough rights" in text or "admin_required" in text or "write_forbidden" in text:
         return "Telegram says this bot does not have permission to react in this chat."
@@ -301,27 +331,32 @@ def _rejection_reason(error: Exception, action: str) -> str:
     return f"Telegram rejected {doing}: {detail}" if detail else f"Telegram rejected {doing}."
 
 
-async def _commit_with_record_forgotten(context, message_id: int, previous: str | None) -> None:
+async def _commit_with_record_forgotten(context, message_id: int, stored: str | None) -> int:
     """Commit the turn for a reaction change, with the old record durably forgotten first.
 
     Until Telegram answers, what the bot has on the message is unknown, and a
     crash during the call must not leave a saved record naming a reaction that
-    was replaced or removed. So the record is dropped and saved before the
-    call. A turn stopped before its commit never calls Telegram, so the record
-    comes back.
+    was replaced or removed. So any stored record is dropped and saved before
+    the call, also one the caller does not trust (an untracked message). A
+    turn stopped before its commit never calls Telegram, so the record comes
+    back, unless another call changed it meanwhile. Returns the number of this
+    call's own change (:func:`_mark_reaction_change`).
     """
-    if previous is None:
+    if stored is None:
         await commit_durably(context)
-        return
+        return _mark_reaction_change(context, message_id)
     _remember_own_reaction(context, message_id, None)
+    mark = _latest_reaction_change(context, message_id)
     try:
         await persist(context)
         # A visible effect: from here the turn is no longer cancelled (a /clear
         # or a newer message before it stops it here).
         await commit_durably(context)
     except BaseException:
-        _remember_own_reaction(context, message_id, previous)
+        if _latest_reaction_change(context, message_id) == mark:
+            _remember_own_reaction(context, message_id, stored)
         raise
+    return mark
 
 
 async def deliver_reaction(
@@ -346,14 +381,14 @@ async def deliver_reaction(
     chat_id = context._chat_id
     if type(chat_id) is not int:
         return {"status": "error", "error": "No Telegram chat is bound to this reaction.", "target": target}
-    previous = own_reaction(context, message_id) if tracked else None
-    await _commit_with_record_forgotten(context, message_id, previous)
-    # Nothing is kept for an untracked message, whatever was recorded before.
-    _remember_own_reaction(context, message_id, None)
+    stored = own_reaction(context, message_id)
+    # A record for an untracked message is not trusted, only forgotten.
+    previous = stored if tracked else None
+    mark = await _commit_with_record_forgotten(context, message_id, stored)
     # From here a timeout may mean Telegram already changed the reaction;
     # before, nothing was sent.
     context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
-    result = await _change_reaction(context, chat_id, message_id, emoji, target, action, previous, tracked)
+    result = await _change_reaction(context, chat_id, message_id, emoji, target, action, previous, tracked, mark)
     # The outcome is known now (a cancellation skips this on purpose).
     context.conversation_data.pop("side_effect_started", None)
     return result
@@ -368,6 +403,7 @@ async def _change_reaction(
     action: str,
     previous: str | None,
     tracked: bool,
+    mark: int,
 ) -> dict:
     """Make the Telegram call for :func:`deliver_reaction` and keep the bot's record true to its outcome.
 
@@ -375,7 +411,8 @@ async def _change_reaction(
     forgotten, also when another topic's turn recorded a reaction on the same
     message while this call was in flight: this call's answer is the later
     one. A definite refusal of the only attempt changed nothing, so it puts
-    the earlier record back unless a newer one is there.
+    the earlier record back, unless another call changed the record since this
+    one forgot it (``mark``).
     """
     clear = action == "clear"
     reaction = {"message_id": message_id}
@@ -511,7 +548,7 @@ async def _change_reaction(
         if retried:
             return unknown_after(reason)
         # A definite refusal of the only attempt changed nothing.
-        if previous is not None and own_reaction(context, message_id) is None:
+        if previous is not None and _latest_reaction_change(context, message_id) == mark:
             _remember_own_reaction(context, message_id, previous)
         return _receipt(failed, {**reaction, "status": failed, "error": reason}, target, action=action)
     except NetworkError as error:

@@ -524,6 +524,8 @@ async def test_a_new_reaction_replaces_the_earlier_one_and_says_so(make_context,
         (BadRequest("REACTION_INVALID"), "not allowed in this chat"),
         (BadRequest("Message to react not found"), "may have been deleted"),
         (BadRequest("MESSAGE_ID_INVALID"), "may have been deleted"),
+        (BadRequest("Chat not found"), "could not find this chat"),
+        (BadRequest("Sticker set not found"), "Sticker set not found"),
         (BadRequest("Not enough rights to react"), "does not have permission"),
         (BadRequest("Message can't be reacted"), "Message can't be reacted"),
         (Forbidden("bot was kicked from the supergroup chat"), "removed or blocked"),
@@ -571,7 +573,7 @@ async def test_clear_retries_a_network_failure_once(make_context, make_update):
     assert context.bot.set_message_reaction.await_count == 2
 
 
-async def test_a_retried_clear_that_finds_the_reaction_gone_reports_it_removed(make_context, make_update):
+async def test_a_retried_clear_that_finds_the_reaction_gone_names_no_emoji(make_context, make_update):
     context = make_context()
     tool = reaction_tool(make_update(text="undo", message_id=77), context)
     await tool.invoke({"emoji": "👍"})
@@ -1172,3 +1174,157 @@ async def test_an_uncertain_removal_blocks_the_rest_of_the_batch(make_context, m
     assert receipts[0]["status"] == "delivery_uncertain"
     assert "blocked after an uncertain side effect" in receipts[1]["error"]
     assert context.bot.set_message_reaction.await_count == 2
+
+
+async def test_a_stale_record_for_a_message_it_can_no_longer_place_is_saved_as_forgotten(
+    make_context, make_update, monkeypatch
+):
+    # The message left history, so its record is not trusted, but a crash
+    # during the call must not leave it saved either: once the message can be
+    # placed again, "clear the 👍" would remove the 🔥 set here.
+    context = make_context()
+    context.chat_data["own_reactions"] = {55: "👍"}
+    tool = reaction_tool(make_update(text="react", message_id=200), context)
+    seen = []
+
+    async def save(target):
+        seen.append(("save", own_reaction(target, 55)))
+
+    async def react(**kwargs):
+        seen.append(("telegram", own_reaction(context, 55)))
+        return True
+
+    monkeypatch.setattr("sector_ai.reactions.persist", save)
+    context.bot.set_message_reaction = AsyncMock(side_effect=react)
+
+    result = await tool.invoke({"emoji": "🔥", "message_id": 55})
+
+    assert seen == [("save", None), ("telegram", None)]
+    assert "replaced" not in result["reaction"]
+    assert own_reaction(context, 55) is None
+
+
+async def test_an_edit_event_does_not_make_an_album_item_a_plain_message(make_context, make_update):
+    from langchain_core.messages import HumanMessage
+
+    # The album's own entry was compacted away; only the note of a later edit
+    # of one item is left, and it does not say the item belongs to an album.
+    context = make_context()
+    context.chat_message_history.append(
+        HumanMessage(
+            content="[telegram event] edited",
+            additional_kwargs={"telegram": {"kind": "chat_event", "message_id": 101}},
+        )
+    )
+    tool = reaction_tool(make_update(text="react", message_id=200), context)
+
+    await tool.invoke({"emoji": "👍", "message_id": 101})
+
+    assert own_reaction(context, 101) is None
+
+
+async def test_a_message_the_bot_sent_in_another_topic_is_still_its_own(make_context, make_update):
+    from sector_ai.sector_context import SectorContext
+
+    # A generated file has no history entry with its message ID; it is known
+    # only from the sending topic's list of sent messages.
+    root = make_context()
+    topic = SectorContext(root.application, chat_id=1)
+    topic.bind_topic(22)
+    topic.remember_sent(SimpleNamespace(message_id=55))
+
+    await reaction_tool(make_update(text="react", message_id=77), root).invoke({"emoji": "👍", "message_id": 55})
+    guarded = await reaction_tool(make_update(text="undo", message_id=78), root).invoke(
+        {"action": "clear", "emoji": "👍", "message_id": 55}
+    )
+
+    assert guarded["status"] == "delivered"
+    assert guarded["reaction"] == {"emoji": "👍", "message_id": 55, "status": "cleared"}
+
+
+async def test_a_turn_stopped_before_its_call_does_not_undo_another_topics_reaction(
+    make_context, make_update, monkeypatch
+):
+    from langchain_core.messages import HumanMessage
+
+    from sector_ai.debounce import Superseded
+    from sector_ai.sector_context import SectorContext
+
+    # While this turn's forgotten record is being saved, another topic sets 🔥
+    # and is confirmed. This turn is then stopped without calling Telegram: it
+    # must not put its 👍 back over the newer 🔥.
+    root = make_context()
+    root.chat_message_history.append(
+        HumanMessage(content="user: hello", additional_kwargs={"telegram": {"message_id": 55}})
+    )
+    topic = SectorContext(root.application, chat_id=1)
+    topic.bind_topic(22)
+    await reaction_tool(make_update(text="react", message_id=77), root).invoke({"emoji": "👍", "message_id": 55})
+    stopping = True
+
+    async def save(target):
+        nonlocal stopping
+        if stopping:
+            stopping = False
+            await reaction_tool(make_update(text="react", message_id=78), topic).invoke(
+                {"emoji": "🔥", "message_id": 55}
+            )
+
+    async def commit(target):
+        if target is root:
+            raise Superseded()
+
+    monkeypatch.setattr("sector_ai.reactions.persist", save)
+    monkeypatch.setattr("sector_ai.reactions.commit_durably", commit)
+
+    with pytest.raises(Superseded):
+        await reaction_tool(make_update(text="undo", message_id=79), root).invoke({"action": "clear", "message_id": 55})
+
+    assert own_reaction(root, 55) == "🔥"
+
+
+async def test_a_refusal_does_not_restore_a_record_another_topic_invalidated(make_context, make_update):
+    from langchain_core.messages import HumanMessage
+
+    from sector_ai.sector_context import SectorContext
+
+    # This call's set is refused, which by itself changed nothing. But while it
+    # was in flight another topic's clear succeeded, so the 👍 is gone: the
+    # refusal must not put the record back.
+    root = make_context()
+    root.chat_message_history.append(
+        HumanMessage(content="user: hello", additional_kwargs={"telegram": {"message_id": 55}})
+    )
+    topic = SectorContext(root.application, chat_id=1)
+    topic.bind_topic(22)
+    await reaction_tool(make_update(text="react", message_id=77), root).invoke({"emoji": "👍", "message_id": 55})
+    calls = 0
+
+    async def react(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await reaction_tool(make_update(text="undo", message_id=78), topic).invoke(
+                {"action": "clear", "message_id": 55}
+            )
+            raise BadRequest("REACTION_INVALID")
+        return True
+
+    root.bot.set_message_reaction = AsyncMock(side_effect=react)
+
+    result = await reaction_tool(make_update(text="react", message_id=79), root).invoke(
+        {"emoji": "🔥", "message_id": 55}
+    )
+
+    assert result["status"] == "delivery_failed"
+    assert own_reaction(root, 55) is None
+
+
+async def test_reaction_change_marks_are_bounded(make_context, make_update):
+    context = make_context()
+    tool = reaction_tool(make_update(text="react", message_id=77), context)
+
+    for message_id in range(1, MAX_OWN_REACTIONS + 20):
+        await tool.invoke({"emoji": "👍", "message_id": message_id})
+
+    assert len(context.chat_data["own_reaction_changes"]) == MAX_OWN_REACTIONS
