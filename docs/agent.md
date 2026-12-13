@@ -3182,7 +3182,9 @@ restart, Telegram's redelivery of it is judged again.
 
 The bot serializes work within a conversation and deduplicates the most recent
 512 identifiable updates. Repeated identical tool calls in one run reuse their
-recorded result. This is not an exactly-once delivery guarantee: Telegram and
+recorded result, except for tools whose result depends on changing state
+(`stop_poll`, `offer_actions`, `inspect_source` and its per-turn budget), which
+run again. This is not an exactly-once delivery guarantee: Telegram and
 external servers can accept an operation before a network timeout.
 
 One answer per album is enforced on every combining path we know of, but when
