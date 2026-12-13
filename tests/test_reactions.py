@@ -1052,42 +1052,6 @@ async def test_an_album_item_in_hand_is_not_recorded_and_a_stored_one_is_marked(
     assert "album_item" not in context.make_user_message(plain.message).additional_kwargs
 
 
-async def test_a_clear_that_finishes_after_another_topics_set_leaves_no_record(make_context, make_update):
-    from langchain_core.messages import HumanMessage
-
-    from sector_ai.sector_context import SectorContext
-
-    # Two topics' turns can change one message's reaction at once. The clear's
-    # answer is the later one, so the 🔥 recorded meanwhile must not survive it.
-    root = make_context()
-    root.chat_message_history.append(
-        HumanMessage(content="user: hello", additional_kwargs={"telegram": {"message_id": 55}})
-    )
-    topic = SectorContext(root.application, chat_id=1)
-    topic.bind_topic(22)
-    calls = 0
-
-    async def react(**kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            # While the clear is in flight, the other topic sets and is confirmed.
-            await reaction_tool(make_update(text="react", message_id=78), topic).invoke(
-                {"emoji": "🔥", "message_id": 55}
-            )
-            assert own_reaction(root, 55) == "🔥"
-        return True
-
-    root.bot.set_message_reaction = AsyncMock(side_effect=react)
-
-    result = await reaction_tool(make_update(text="undo", message_id=79), root).invoke(
-        {"action": "clear", "message_id": 55}
-    )
-
-    assert result["reaction"]["status"] == "cleared"
-    assert own_reaction(root, 55) is None
-
-
 async def test_a_timeout_before_the_telegram_call_sent_nothing(make_context, make_update):
     # The agent reads this marker: a timeout while the old record is still
     # being saved is an ordinary failure, not an uncertain side effect.
@@ -1245,94 +1209,6 @@ async def test_a_message_the_bot_sent_in_another_topic_is_still_its_own(make_con
     assert "your own message 55" in guarded["note"]
 
 
-async def test_a_turn_stopped_before_its_call_does_not_undo_another_topics_reaction(
-    make_context, make_update, monkeypatch
-):
-    from langchain_core.messages import HumanMessage
-
-    from sector_ai.debounce import Superseded
-    from sector_ai.sector_context import SectorContext
-
-    # While this turn's forgotten record is being saved, another topic sets 🔥
-    # and is confirmed. This turn is then stopped without calling Telegram: it
-    # must not put its 👍 back over the newer 🔥.
-    root = make_context()
-    root.chat_message_history.append(
-        HumanMessage(content="user: hello", additional_kwargs={"telegram": {"message_id": 55}})
-    )
-    topic = SectorContext(root.application, chat_id=1)
-    topic.bind_topic(22)
-    await reaction_tool(make_update(text="react", message_id=77), root).invoke({"emoji": "👍", "message_id": 55})
-    stopping = True
-
-    async def save(target):
-        nonlocal stopping
-        if stopping:
-            stopping = False
-            await reaction_tool(make_update(text="react", message_id=78), topic).invoke(
-                {"emoji": "🔥", "message_id": 55}
-            )
-
-    async def commit(target):
-        if target is root:
-            raise Superseded()
-
-    monkeypatch.setattr("sector_ai.reactions.persist", save)
-    monkeypatch.setattr("sector_ai.reactions.commit_durably", commit)
-
-    with pytest.raises(Superseded):
-        await reaction_tool(make_update(text="undo", message_id=79), root).invoke({"action": "clear", "message_id": 55})
-
-    assert own_reaction(root, 55) == "🔥"
-
-
-async def test_a_refusal_does_not_restore_a_record_another_topic_invalidated(make_context, make_update):
-    from langchain_core.messages import HumanMessage
-
-    from sector_ai.sector_context import SectorContext
-
-    # This call's set is refused, which by itself changed nothing. But while it
-    # was in flight another topic's clear succeeded, so the 👍 is gone: the
-    # refusal must not put the record back.
-    root = make_context()
-    root.chat_message_history.append(
-        HumanMessage(content="user: hello", additional_kwargs={"telegram": {"message_id": 55}})
-    )
-    topic = SectorContext(root.application, chat_id=1)
-    topic.bind_topic(22)
-    await reaction_tool(make_update(text="react", message_id=77), root).invoke({"emoji": "👍", "message_id": 55})
-    calls = 0
-
-    async def react(**kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            await reaction_tool(make_update(text="undo", message_id=78), topic).invoke(
-                {"action": "clear", "message_id": 55}
-            )
-            raise BadRequest("REACTION_INVALID")
-        return True
-
-    root.bot.set_message_reaction = AsyncMock(side_effect=react)
-
-    result = await reaction_tool(make_update(text="react", message_id=79), root).invoke(
-        {"emoji": "🔥", "message_id": 55}
-    )
-
-    assert result["status"] == "delivery_failed"
-    assert own_reaction(root, 55) is None
-
-
-async def test_reaction_change_marks_are_bounded(make_context, make_update):
-    context = make_context()
-    tool = reaction_tool(make_update(text="react", message_id=77), context)
-
-    for message_id in range(1, MAX_OWN_REACTIONS + 20):
-        await tool.invoke({"emoji": "👍", "message_id": message_id})
-
-    assert len(context.chat_data["own_reaction_changes"]) == MAX_OWN_REACTIONS
-
-
 def _two_topics(make_context):
     from langchain_core.messages import HumanMessage
 
@@ -1345,66 +1221,6 @@ def _two_topics(make_context):
     topic = SectorContext(root.application, chat_id=1)
     topic.bind_topic(22)
     return root, topic
-
-
-async def test_a_clear_of_one_emoji_is_not_retried_over_another_topics_new_reaction(
-    make_context, make_update, monkeypatch
-):
-    # The clear of 👍 gets no answer. While it waits to retry, another topic
-    # sets 🔥 and is confirmed: a retry would now remove the 🔥.
-    root, topic = _two_topics(make_context)
-    await reaction_tool(make_update(text="react", message_id=77), root).invoke({"emoji": "👍", "message_id": 55})
-    sent = []
-
-    async def react(**kwargs):
-        sent.append([item.emoji for item in kwargs["reaction"]])
-        if sent == [[]]:
-            raise NetworkError("lost")
-        return True
-
-    async def backoff(delay):
-        await reaction_tool(make_update(text="react", message_id=78), topic).invoke({"emoji": "🔥", "message_id": 55})
-
-    root.bot.set_message_reaction = AsyncMock(side_effect=react)
-    monkeypatch.setattr("sector_ai.reactions.asyncio.sleep", backoff)
-
-    result = await reaction_tool(make_update(text="undo", message_id=79), root).invoke(
-        {"action": "clear", "emoji": "👍", "message_id": 55}
-    )
-
-    assert sent == [[], ["🔥"]]
-    assert result["status"] == "delivery_uncertain"
-    assert "changed by another conversation" in result["reaction"]["error"]
-    # Which of the two requests Telegram applied last is not known.
-    assert own_reaction(root, 55) is None
-
-
-async def test_a_clear_of_one_emoji_is_not_sent_once_the_reaction_changed(make_context, make_update, monkeypatch):
-    root, topic = _two_topics(make_context)
-    await reaction_tool(make_update(text="react", message_id=77), root).invoke({"emoji": "👍", "message_id": 55})
-    first = True
-
-    async def save(target):
-        nonlocal first
-        if first:
-            first = False
-            await reaction_tool(make_update(text="react", message_id=78), topic).invoke(
-                {"emoji": "🔥", "message_id": 55}
-            )
-
-    monkeypatch.setattr("sector_ai.reactions.persist", save)
-    root.bot.set_message_reaction.reset_mock()
-
-    result = await reaction_tool(make_update(text="undo", message_id=79), root).invoke(
-        {"action": "clear", "emoji": "👍", "message_id": 55}
-    )
-
-    assert result["status"] == "error"
-    assert "Nothing was removed" in result["error"]
-    # Only the other topic's set reached Telegram, and its record stands.
-    assert root.bot.set_message_reaction.await_count == 1
-    assert own_reaction(root, 55) == "🔥"
-    assert "side_effect_started" not in root.conversation_data
 
 
 async def test_a_refusal_keeps_a_record_for_a_message_it_cannot_place_right_now(make_context, make_update):
@@ -1430,50 +1246,157 @@ async def test_a_refusal_keeps_a_record_for_a_message_it_cannot_place_right_now(
     assert cleared["reaction"] == {"emoji": "👍", "message_id": 55, "status": "cleared"}
 
 
-@pytest.mark.parametrize("action", ["set", "clear"])
-async def test_a_call_names_no_earlier_emoji_once_the_reaction_changed_under_it(
-    make_context, make_update, monkeypatch, action
+class _HeldTelegram:
+    """A Telegram whose answers the test releases one by one, recording the order requests arrive in."""
+
+    def __init__(self, answers=None):
+        self.requests = []
+        self.gates = []
+        self.answers = list(answers or [])
+
+    async def call(self, **kwargs):
+        index = len(self.requests)
+        self.requests.append((kwargs["message_id"], [item.emoji for item in kwargs["reaction"]]))
+        gate = asyncio.Event()
+        self.gates.append(gate)
+        await gate.wait()
+        answer = self.answers[index] if index < len(self.answers) else True
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    async def arrived(self, count):
+        while len(self.requests) < count:
+            await asyncio.sleep(0)
+
+
+async def _settle():
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+
+async def test_a_delayed_answer_cannot_record_a_reaction_another_topic_already_replaced(make_context, make_update):
+    # Topic A sets 👍 and Telegram applies it but delays the answer. Topic B
+    # sets 🔥 on the same message. Were both in flight at once, B's 🔥 could be
+    # applied and confirmed first and A's late answer would then record 👍:
+    # "clear the 👍" would remove the 🔥. So B's request waits for A's answer.
+    root, topic = _two_topics(make_context)
+    telegram = _HeldTelegram()
+    root.bot.set_message_reaction = AsyncMock(side_effect=telegram.call)
+    first = asyncio.create_task(
+        reaction_tool(make_update(text="react", message_id=77), root).invoke({"emoji": "👍", "message_id": 55})
+    )
+    await telegram.arrived(1)
+    second = asyncio.create_task(
+        reaction_tool(make_update(text="react", message_id=78), topic).invoke({"emoji": "🔥", "message_id": 55})
+    )
+    await _settle()
+
+    # B has not reached Telegram while A's answer is outstanding.
+    assert telegram.requests == [(55, ["👍"])]
+    assert not second.done()
+
+    telegram.gates[0].set()
+    await telegram.arrived(2)
+    telegram.gates[1].set()
+    results = await asyncio.gather(first, second)
+
+    assert telegram.requests == [(55, ["👍"]), (55, ["🔥"])]
+    assert [result["status"] for result in results] == ["delivered", "delivered"]
+    # The later call saw the earlier one's reaction and replaced it.
+    assert results[1]["reaction"]["replaced"] == "👍"
+    assert own_reaction(root, 55) == "🔥"
+    root.bot.set_message_reaction = AsyncMock(return_value=True)
+    guarded = await reaction_tool(make_update(text="undo", message_id=79), root).invoke(
+        {"action": "clear", "emoji": "👍", "message_id": 55}
+    )
+    assert guarded["status"] == "error"
+    assert "is 🔥, not 👍" in guarded["error"]
+    root.bot.set_message_reaction.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("first_answer", "first_status", "replaced"),
+    [
+        pytest.param(True, "delivered", None, id="a clear's answer"),
+        pytest.param(BadRequest("REACTION_INVALID"), "delivery_failed", "👍", id="a refusal putting the record back"),
+        pytest.param(NetworkError("lost"), "delivery_uncertain", None, id="an uncertain outcome"),
+    ],
+)
+async def test_no_answer_that_touches_the_record_overlaps_another_topics_set(
+    make_context, make_update, monkeypatch, first_answer, first_status, replaced
 ):
-    # This call read 👍. While that record was being saved as forgotten,
-    # another topic set 🔥. The call still goes ahead, but must not say it
-    # removed or replaced the 👍, and the 🔥 record is saved as forgotten too.
+    # The same order matters for every answer that forgets or restores the
+    # record: handled after another topic's confirmed 🔥, a clear would forget
+    # it and a refusal would put 👍 back over it.
     root, topic = _two_topics(make_context)
     await reaction_tool(make_update(text="react", message_id=77), root).invoke({"emoji": "👍", "message_id": 55})
-    saves = []
+    # A lost answer is retried once; BadRequest is a NetworkError too, but a refusal is not retried.
+    answers = [first_answer, first_answer] if type(first_answer) is NetworkError else [first_answer]
+    telegram = _HeldTelegram(answers)
+    root.bot.set_message_reaction = AsyncMock(side_effect=telegram.call)
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr("sector_ai.reactions.asyncio.sleep", lambda delay: real_sleep(0))
+    arguments = {"action": "clear", "message_id": 55} if first_answer is True else {"emoji": "🎉", "message_id": 55}
+    first = asyncio.create_task(reaction_tool(make_update(text="go", message_id=78), root).invoke(arguments))
+    await telegram.arrived(1)
+    second = asyncio.create_task(
+        reaction_tool(make_update(text="react", message_id=79), topic).invoke({"emoji": "🔥", "message_id": 55})
+    )
+    await _settle()
+    assert len(telegram.requests) == 1
 
-    async def save(target):
-        saves.append(own_reaction(root, 55))
-        if len(saves) == 1:
-            await reaction_tool(make_update(text="react", message_id=78), topic).invoke(
-                {"emoji": "🔥", "message_id": 55}
-            )
+    for index in range(len(answers)):
+        await telegram.arrived(index + 1)
+        telegram.gates[index].set()
+    await telegram.arrived(len(answers) + 1)
+    assert telegram.requests[-1] == (55, ["🔥"])
+    telegram.gates[-1].set()
+    results = await asyncio.gather(first, second)
 
-    monkeypatch.setattr("sector_ai.reactions.persist", save)
-    arguments = {"action": "clear", "message_id": 55} if action == "clear" else {"emoji": "🎉", "message_id": 55}
-
-    result = await reaction_tool(make_update(text="go", message_id=79), root).invoke(arguments)
-
-    assert result["status"] == "delivered"
-    assert saves == [None, None]
-    assert "👍" not in str(result) and "🔥" not in str(result)
-    if action == "clear":
-        assert result["reaction"] == {"message_id": 55, "status": "cleared"}
-        assert own_reaction(root, 55) is None
-    else:
-        assert "replaced" not in result["reaction"]
-        assert own_reaction(root, 55) == "🎉"
+    assert [result["status"] for result in results] == [first_status, "delivered"]
+    # What the first call learned was settled before the second read it.
+    assert results[1]["reaction"].get("replaced") == replaced
+    assert own_reaction(root, 55) == "🔥"
 
 
-async def test_a_clear_is_not_retried_over_a_reaction_set_through_another_item_of_the_album(
-    make_context, make_update, monkeypatch
-):
+async def test_the_emoji_of_a_clear_is_checked_after_the_call_ahead_of_it(make_context, make_update):
+    # "Clear the 👍" arrives while another topic is replacing the 👍 with 🔥.
+    # Checked against the record before that call finished, it would pass and
+    # then remove the 🔥.
+    root, topic = _two_topics(make_context)
+    await reaction_tool(make_update(text="react", message_id=77), root).invoke({"emoji": "👍", "message_id": 55})
+    telegram = _HeldTelegram()
+    root.bot.set_message_reaction = AsyncMock(side_effect=telegram.call)
+    setting = asyncio.create_task(
+        reaction_tool(make_update(text="react", message_id=78), topic).invoke({"emoji": "🔥", "message_id": 55})
+    )
+    await telegram.arrived(1)
+    clearing = asyncio.create_task(
+        reaction_tool(make_update(text="undo", message_id=79), root).invoke(
+            {"action": "clear", "emoji": "👍", "message_id": 55}
+        )
+    )
+    await _settle()
+    assert not clearing.done()
+
+    telegram.gates[0].set()
+    cleared = await clearing
+    await setting
+
+    assert cleared["status"] == "error"
+    assert "is 🔥, not 👍" in cleared["error"]
+    assert telegram.requests == [(55, ["🔥"])]
+    assert own_reaction(root, 55) == "🔥"
+
+
+async def test_changes_through_two_items_of_one_album_do_not_overlap(make_context, make_update):
     from langchain_core.messages import HumanMessage
 
     from sector_ai.sector_context import SectorContext
 
-    # The items of an album share one reaction. A clear through 101 gets no
-    # answer; during the wait another topic sets 🔥 through 102. Retrying the
-    # clear would remove that 🔥.
+    # The items of an album share one reaction, so the lock is the chat's, not
+    # one message's: a clear through 101 and a set through 102 take turns.
     root = make_context()
     root.chat_message_history.append(
         HumanMessage(
@@ -1483,55 +1406,86 @@ async def test_a_clear_is_not_retried_over_a_reaction_set_through_another_item_o
     )
     topic = SectorContext(root.application, chat_id=1)
     topic.bind_topic(22)
-    sent = []
-
-    async def react(**kwargs):
-        sent.append((kwargs["message_id"], [item.emoji for item in kwargs["reaction"]]))
-        if len(sent) == 1:
-            raise NetworkError("lost")
-        return True
-
-    async def backoff(delay):
-        await reaction_tool(make_update(text="react", message_id=78), topic).invoke({"emoji": "🔥", "message_id": 102})
-
-    root.bot.set_message_reaction = AsyncMock(side_effect=react)
-    monkeypatch.setattr("sector_ai.reactions.asyncio.sleep", backoff)
-
-    result = await reaction_tool(make_update(text="undo", message_id=79), root).invoke(
-        {"action": "clear", "message_id": 101}
+    telegram = _HeldTelegram()
+    root.bot.set_message_reaction = AsyncMock(side_effect=telegram.call)
+    clearing = asyncio.create_task(
+        reaction_tool(make_update(text="undo", message_id=78), root).invoke({"action": "clear", "message_id": 101})
     )
+    await telegram.arrived(1)
+    setting = asyncio.create_task(
+        reaction_tool(make_update(text="react", message_id=79), topic).invoke({"emoji": "🔥", "message_id": 102})
+    )
+    await _settle()
+    assert telegram.requests == [(101, [])]
 
-    assert sent == [(101, []), (102, ["🔥"])]
-    assert result["status"] == "delivery_uncertain"
+    telegram.gates[0].set()
+    await telegram.arrived(2)
+    telegram.gates[1].set()
+    await asyncio.gather(clearing, setting)
+
+    assert telegram.requests == [(101, []), (102, ["🔥"])]
 
 
-async def test_a_record_written_during_the_commit_is_forgotten_and_saved_before_the_call(
-    make_context, make_update, monkeypatch
-):
-    from sector_ai import debounce
+@pytest.mark.parametrize("ending", ["cancelled", "stopped before its commit", "failed"])
+async def test_a_call_that_ends_badly_lets_the_next_one_through(make_context, make_update, monkeypatch, ending):
+    from sector_ai.debounce import Superseded
 
-    # Nothing was recorded when this clear started, so nothing was saved; but
-    # its commit can wait on a save, and another topic set 🔥 meanwhile.
     root, topic = _two_topics(make_context)
-    saves = []
+    await reaction_tool(make_update(text="react", message_id=77), root).invoke({"emoji": "👍", "message_id": 55})
+    tool = reaction_tool(make_update(text="go", message_id=78), root)
+    if ending == "cancelled":
+        telegram = _HeldTelegram()
+        root.bot.set_message_reaction = AsyncMock(side_effect=telegram.call)
+        running = asyncio.create_task(tool.invoke({"action": "clear", "message_id": 55}))
+        await telegram.arrived(1)
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+    elif ending == "stopped before its commit":
 
-    async def commit(target):
-        if target is root:
-            await reaction_tool(make_update(text="react", message_id=78), topic).invoke(
-                {"emoji": "🔥", "message_id": 55}
-            )
-        await debounce.commit_durably(target)
+        async def stopped(target):
+            raise Superseded()
 
-    async def save(target):
-        saves.append(own_reaction(root, 55))
+        monkeypatch.setattr("sector_ai.reactions.commit_durably", stopped)
+        with pytest.raises(Superseded):
+            await tool.invoke({"action": "clear", "message_id": 55})
+        monkeypatch.undo()
+    else:
+        root.bot.set_message_reaction = AsyncMock(side_effect=RuntimeError("boom"))
+        assert (await tool.invoke({"action": "clear", "message_id": 55}))["status"] == "delivery_uncertain"
+    root.bot.set_message_reaction = AsyncMock(return_value=True)
 
-    monkeypatch.setattr("sector_ai.reactions.commit_durably", commit)
-    monkeypatch.setattr("sector_ai.reactions.persist", save)
-
-    result = await reaction_tool(make_update(text="undo", message_id=79), root).invoke(
-        {"action": "clear", "message_id": 55}
+    result = await asyncio.wait_for(
+        reaction_tool(make_update(text="react", message_id=79), topic).invoke({"emoji": "🔥", "message_id": 55}), 2
     )
 
-    assert result["reaction"] == {"message_id": 55, "status": "cleared"}
-    assert saves == [None]
-    assert own_reaction(root, 55) is None
+    assert result["status"] == "delivered"
+    assert own_reaction(root, 55) == "🔥"
+
+
+async def test_a_call_that_times_out_waiting_its_turn_sent_nothing(make_context, make_update):
+    # The agent reads this marker: a call still waiting behind another topic's
+    # has sent nothing, so its timeout is an ordinary failure.
+    root, topic = _two_topics(make_context)
+    await reaction_tool(make_update(text="react", message_id=77), root).invoke({"emoji": "👍", "message_id": 55})
+    telegram = _HeldTelegram()
+    root.bot.set_message_reaction = AsyncMock(side_effect=telegram.call)
+    ahead = asyncio.create_task(
+        reaction_tool(make_update(text="react", message_id=78), topic).invoke({"emoji": "🔥", "message_id": 55})
+    )
+    await telegram.arrived(1)
+    root.conversation_data["active_tool_call_id"] = "call-1"
+
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.05):
+            await reaction_tool(make_update(text="undo", message_id=79), root).invoke(
+                {"action": "clear", "message_id": 55}
+            )
+
+    assert telegram.requests == [(55, ["🔥"])]
+    assert "side_effect_started" not in root.conversation_data
+    assert "interrupted_delivery" not in root.conversation_data
+    # Its record is untouched: the call ahead decides it.
+    telegram.gates[0].set()
+    await ahead
+    assert own_reaction(root, 55) == "🔥"

@@ -111,20 +111,23 @@ is always unknown: a set never reports what it replaced, a clear names no
 emoji, and a clear with an `emoji` is refused. A confirmed
 set writes the record; a clear, or any outcome that leaves the result unknown
 (a network failure, an interruption, an answer that is not Telegram's `True`,
-an unexpected error, a failed retry after a lost first attempt), forgets it,
-also when another topic's turn recorded a reaction on the same message while
-the call was in flight; a definite refusal of the only attempt keeps
-it, unless another call changed the record since this one forgot it (each
-change to a message's record is numbered in memory, and a record is put back
-only while this call's own forgetting is still the latest; a record that was
-not trusted for the call is put back the same way). The same check guards the
-calls themselves. If the record changed while a call was being prepared, a
-clear limited to one emoji is not sent; any other call goes ahead but names no
-earlier emoji, after the newer record is forgotten and saved too. No call is
-retried after a lost attempt if another topic's turn changed the message's
-reaction during the wait; that one is `delivery_uncertain`. The items of an
-album in a loaded history count as one message for these checks, since they
-share one reaction. A set or a first
+an unexpected error, a failed retry after a lost first attempt), forgets it; a
+definite refusal of the only attempt puts the stored record back, also one that
+was not trusted for the call.
+
+Reaction changes in one chat run one at a time, under a lock held from reading
+the record to recording Telegram's answer. Topics take their turns separately,
+so without it two calls could change one message's reaction at once, and their
+answers need not arrive in the order Telegram applied them: the earlier call's
+late answer would record a reaction the later call had already replaced, and a
+clear limited to that emoji would then remove the other one. With the lock the
+record is always written by the call Telegram answered last, and the emoji of
+a limited clear is checked only after the call ahead of it has finished. The
+lock is the chat's rather than one message's because the items of an album
+share one reaction. A call still waiting its turn has sent nothing, so a
+timeout there is an ordinary failure.
+
+A set or a first
 attempt is reported as delivered only on Telegram's `True`: an explicit `False`
 is `delivery_failed`, and an unexpected error or an answer that is neither is
 `delivery_uncertain`. The one other `delivered` receipt is the retried clear
