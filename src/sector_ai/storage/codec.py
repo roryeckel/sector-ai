@@ -115,7 +115,7 @@ def decode_chat(text):
 
 def encode_topic(data):
     result = {key: data[key] for key in TOPIC_FIELDS if key in data}
-    for key in ("message_edits", "reaction_count_state"):
+    for key in ("message_edits", "reaction_count_state", "own_reactions"):
         if key in data:
             result[key] = list(data[key].items())
     # The live deferred event references the mutable poll registry entry.
@@ -129,7 +129,7 @@ def encode_topic(data):
 
 def decode_topic(text, polls):
     data = unpack(text)
-    for key in ("message_edits", "reaction_count_state"):
+    for key in ("message_edits", "reaction_count_state", "own_reactions"):
         if key in data:
             data[key] = dict(data[key])
     if "processed_updates" in data:

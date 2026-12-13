@@ -11,7 +11,7 @@ The model may select `generate_svg`, `generate_html`, `create_poll`, `stop_poll`
 `send_voice`, or `offer_actions`
 without a slash command. The generation capabilities produce **and deliver** their outputs; `stop_poll` closes an open
 poll this bot posted in the conversation (the newest open one, or a specific poll message ID) and reports the final
-totals; `react_to_message` sets one standard Telegram reaction and never sends text; `send_file` delivers generated
+totals; `react_to_message` sets one standard Telegram reaction, or clears the bot's own, and never sends text; `send_file` delivers generated
 CSV, TSV, JSON, Markdown or plain-text files as documents. `send_sticker` re-sends a sticker already observed in the
 conversation by its message ID; `generate_sticker` creates and delivers a static sticker image; `describe_sticker`
 downloads and describes one sticker only when its artwork matters; `send_voice` speaks its text through the separate
@@ -84,8 +84,53 @@ before the reaction runs. A reaction receipt records the emoji, target message I
 the target's sender and text excerpt, and whether Telegram confirmed it, so the
 model can describe the action instead of guessing which bubble it landed on. A
 network failure is retried once because re-setting the same reaction is
-idempotent; an unresolved reaction is never reported as successful. Reaction
-changes made by users are recorded as context events only where Telegram
+idempotent; an unresolved reaction is never reported as successful.
+
+The same tool removes the bot's reaction: `action` is `set` (the default, so
+existing calls are unchanged) or `clear`. `emoji` is required for `set`.
+Telegram's `setMessageReaction` replaces the bot's whole reaction on a message,
+and a bot holds at most one, so `clear` sends an empty reaction list and removes
+whichever reaction the bot has there; it cannot touch anyone else's. Setting a
+different emoji replaces the earlier one without a clear, and the receipt then
+names the emoji it `replaced` when that is known.
+
+Telegram never reports a bot's own reactions and has no call to read them, so
+each conversation keeps its own record (`own_reactions`: message ID to emoji,
+the newest 512, saved with the topic and kept across `/clear` because the
+reaction itself is still on the message). A confirmed set writes it; a clear,
+or any outcome that leaves the result unknown (a network failure, an
+interruption, an unconfirmed call, a refusal that follows a lost first attempt),
+forgets it; a definite refusal of the only attempt keeps it.
+A missing record therefore means "unknown", never "no reaction". It is used
+in two places:
+
+- A clear with no `emoji` always asks Telegram, whatever the record says. The
+  receipt has `status: delivered`, `action: clear` and reaction status
+  `cleared`, and names the removed emoji when the record knew it. Otherwise it
+  says that any reaction of the bot's was removed and that Telegram does not say
+  whether one was there, so the model does not invent an emoji.
+- A clear with an `emoji` removes the reaction only if the record says that
+  emoji is the bot's reaction on the message. When the record names another
+  emoji or has none, nothing is sent and the error says so and tells the model
+  to call again without `emoji`. Removing "the 👍" never silently removes a
+  different reaction.
+
+Clearing a reaction that is not there is not a failure. Telegram normally
+accepts it like any other removal. If it instead answers that the message was
+not modified, the receipt has `status: success` and reaction status `not_set`
+and says nothing changed in the chat, so the model can say so rather than
+claim a removal. A clear is retried once after a network failure, like a set;
+if the retry finds the recorded reaction already gone, the first attempt had
+landed and the receipt reports it removed.
+
+Refusals are explained to the model for both actions: reactions disabled, an
+emoji the chat does not allow, a message that was deleted or does not exist,
+missing rights, and a bot that was removed or blocked each get their own
+wording, and any other refusal passes on Telegram's short reason. Removal uses
+the same Telegram call as setting on every chat type, so there is no chat where
+it works differently; the bot-wide request budget applies to both.
+
+Reaction changes made by users are recorded as context events only where Telegram
 delivers them: in groups and channels where the bot is an administrator, and
 never for reactions set by bots.
 
@@ -3049,9 +3094,10 @@ before generation, uses installed fonts with explicit generic fallbacks, and
 skips font loading for artwork without text. `search_svg_fonts` is an optional
 read-only lookup: it exposes local family names and styles, never file paths
 or remote fonts. The inventory is cached until the bot restarts.
-Reactions are also sent once per execution. Re-setting the same reaction is
-idempotent, so a network failure is retried once; a reaction that cannot be
-confirmed is reported as uncertain rather than delivered.
+Reactions are also sent once per execution. Re-setting the same reaction, or
+removing one already gone, is idempotent, so a network failure is retried once;
+a reaction or removal that cannot be confirmed is reported as uncertain rather
+than delivered.
 
 Generated HTML pages are sent under a safe model-suggested `.html` filename
 (falling back to `Website.html`), without a caption and without
