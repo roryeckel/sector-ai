@@ -1242,6 +1242,40 @@ async def test_disabled_tools_cover_any_tool_and_ignore_unknown_names(agent_cont
     assert "not available to you: generate_svg, send_file." in tool_prompt(context)
 
 
+async def test_disabled_tools_cover_react_to_message_and_its_clear_action(agent_context, make_update):
+    # The opt-out goes by tool name, so it covers every action of the tool.
+    response = tool_call("react_to_message", action="clear")
+    response.tool_calls.extend(tool_call("react_to_message", identifier="call-2", emoji="👍").tool_calls)
+    context = agent_context(response, AIMessage(content="Okay."), disabled_tools=["react_to_message"])
+    update = make_update(text="remove your reaction", message_id=7)
+
+    await run_agent(update, context, force=True)
+
+    names = offered(context)
+    assert "react_to_message" not in names and "inspect_source" in names
+    assert "not available to you: react_to_message." in tool_prompt(context)
+    receipts = [json.loads(m.content) for m in context.chat_message_history if isinstance(m, ToolMessage)]
+    assert [receipt["status"] for receipt in receipts] == ["error", "error"]
+    context.bot.set_message_reaction.assert_not_awaited()
+
+
+async def test_source_inspection_reads_the_reaction_tool_as_shipped(make_context, make_settings, make_update):
+    context = make_context(settings=make_settings(context_length=200000))
+    tool = next(
+        item
+        for item in builtin_tools(make_update(text="hi"), context, context.bot_llm)
+        if item.name == "inspect_source"
+    )
+
+    found = await tool.invoke({"action": "search", "query": '"enum": ["set", "clear"]', "path": "reactions.py"})
+
+    assert [match["path"] for match in found["matches"]] == ["sector_ai/reactions.py"]
+    read = await tool.invoke(
+        {"action": "read", "path": "sector_ai/reactions.py", "start": found["matches"][0]["line"], "max_lines": 1}
+    )
+    assert '"enum": ["set", "clear"]' in read["content"]
+
+
 async def test_disabling_every_tool_falls_back_to_plain_chat(agent_context, make_update, monkeypatch):
     spec = AgentTool("only", "Only", {"type": "object"}, AsyncMock(return_value={"status": "success"}), 1)
     monkeypatch.setattr("sector_ai.agent.builtin_tools", lambda *args, **kwargs: [spec])

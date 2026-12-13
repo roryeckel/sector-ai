@@ -13,7 +13,7 @@ without a slash command. `inspect_source` reads the bot's own source code and ch
 [Source inspection](#source-inspection). Any of them can be removed with
 [`SECTOR_AI_DISABLED_TOOLS`](#disabling-tools). The generation capabilities produce **and deliver** their outputs; `stop_poll` closes an open
 poll this bot posted in the conversation (the newest open one, or a specific poll message ID) and reports the final
-totals; `react_to_message` sets one standard Telegram reaction and never sends text; `send_file` delivers generated
+totals; `react_to_message` sets one standard Telegram reaction, or clears the bot's own, and never sends text; `send_file` delivers generated
 CSV, TSV, JSON, Markdown or plain-text files as documents. `send_sticker` re-sends a sticker already observed in the
 conversation by its message ID; `generate_sticker` creates and delivers a static sticker image; `describe_sticker`
 downloads and describes one sticker only when its artwork matters; `send_voice` speaks its text through the separate
@@ -86,8 +86,105 @@ before the reaction runs. A reaction receipt records the emoji, target message I
 the target's sender and text excerpt, and whether Telegram confirmed it, so the
 model can describe the action instead of guessing which bubble it landed on. A
 network failure is retried once because re-setting the same reaction is
-idempotent; an unresolved reaction is never reported as successful. Reaction
-changes made by users are recorded as context events only where Telegram
+idempotent; an unresolved reaction is never reported as successful.
+
+The same tool removes the bot's reaction: `action` is `set` (the default, so
+existing calls are unchanged) or `clear`. `emoji` is required for `set`.
+Telegram's `setMessageReaction` replaces the bot's whole reaction on a message,
+and a bot holds at most one, so `clear` sends an empty reaction list and removes
+whichever reaction the bot has there; it cannot touch anyone else's. Setting a
+different emoji replaces the earlier one without a clear, and the receipt then
+names the emoji it `replaced` when that is known.
+
+Telegram never reports a bot's own reactions and has no call to read them, so
+each chat keeps its own record (`own_reactions`: message ID to emoji, the
+newest 512, saved with the chat and kept across `/clear` because the reaction
+itself is still on the message). It is the chat's, not a topic's: a message ID
+names one message in the chat, whichever topic's turn reacts to it. Telegram
+puts a reaction on any item of an album onto the album's first message, so two
+items never hold two reactions and a record per item could name one that
+another item's call replaced. A record is therefore kept only for a message
+known not to be an album item: the message in hand, one in a loaded history
+(an edit or reaction event that merely names it does not count), or one the
+bot sent itself in any topic. A stored record for a message that no longer
+qualifies is not trusted, but it is still dropped and saved before the call. An album item (a late one stored alone is marked
+`album_item`) and a message the bot cannot place get none, so their reaction
+is always unknown: a set never reports what it replaced, a clear names no
+emoji, and a clear with an `emoji` is refused. A confirmed
+set writes the record; a clear, or any outcome that leaves the result unknown
+(a network failure, an interruption, an answer that is not Telegram's `True`,
+an unexpected error, a failed retry after a lost first attempt), forgets it; a
+definite refusal of the only attempt puts the stored record back, also one that
+was not trusted for the call.
+
+Reaction changes in one chat run one at a time, under a lock held from reading
+the record to recording Telegram's answer. Topics take their turns separately,
+so without it two calls could change one message's reaction at once, and their
+answers need not arrive in the order Telegram applied them: the earlier call's
+late answer would record a reaction the later call had already replaced, and a
+clear limited to that emoji would then remove the other one. With the lock the
+record is always written by the call Telegram answered last, and the emoji of
+a limited clear is checked only after the call ahead of it has finished. The
+lock is the chat's rather than one message's because the items of an album
+share one reaction. A call still waiting its turn has sent nothing, so a
+timeout there is an ordinary failure. The lock orders the calls this process
+makes and the answers it gets; it cannot make Telegram's clear conditional. A
+request that timed out here may still be applied by Telegram later, after
+another call's confirmed change. That call's outcome is uncertain and its
+record forgotten, but the later record is then wrong until the next change.
+
+A set or a first
+attempt is reported as delivered only on Telegram's `True`: an explicit `False`
+is `delivery_failed`, and an unexpected error or an answer that is neither is
+`delivery_uncertain`. The one other `delivered` receipt is the retried clear
+answered "not modified", described below. The tool
+marks the moment its Telegram call starts, so a timeout before then (while the
+old record is being saved) is an ordinary failure that blocks nothing. An existing record is dropped and saved before Telegram is called, so a
+crash during the call leaves it unknown rather than naming a reaction that was
+replaced. A stored record is validated when it is loaded and saved: only
+positive message IDs with a standard reaction emoji are kept. A missing record
+therefore means "unknown", never "no reaction". It is used in two places:
+
+- A clear with no `emoji` always asks Telegram, whatever the record says. The
+  receipt has `status: delivered`, `action: clear` and reaction status
+  `cleared`, and names the removed emoji when the record knew it. Otherwise it
+  says the bot has no reaction there now and that Telegram does not say
+  whether one was there, so the model does not invent an emoji.
+- A clear with an `emoji` removes the reaction only if the record says that
+  emoji is the bot's reaction on the message. When the record names another
+  emoji or has none, nothing is sent and the error says so and tells the model
+  to call again without `emoji`. Removing "the 👍" never silently removes a
+  different reaction.
+
+Clearing a reaction that is not there is not a failure. Telegram normally
+accepts it like any other removal, without saying whether anything was there.
+If it instead answers that the message was not modified, the receipt has
+`status: success` and reaction status `not_set` and says nothing changed in
+the chat, so the model can say so rather than claim a removal.
+
+A clear is retried once after a network failure, like a set. Once the first
+attempt's answer is lost it may have taken effect, so what the retry says is
+read with that in mind. A retry that succeeds reports the reaction gone, not
+that this call removed it. A retry answered "not modified" confirms only that
+no reaction is there now (`status: delivered`, reaction status `not_set`), and
+names no emoji. A retry that is refused or fails, for a set or a clear, is
+`delivery_uncertain`, never a definite failure, so it blocks further tools that
+turn like any other uncertain side effect.
+
+`react_to_message` is not served from the per-turn result cache: each call
+changes what the next one finds, so an identical set after a clear reaches
+Telegram again.
+
+Refusals are explained to the model for both actions: reactions disabled, an
+emoji the chat does not allow, a message that was deleted or does not exist,
+a chat the bot can no longer find,
+missing rights, flood control (with the wait Telegram asks for), and a bot that
+was removed or blocked each get their own
+wording, and any other refusal passes on Telegram's short reason. Removal uses
+the same Telegram call as setting on every chat type, so there is no chat where
+it works differently; the bot-wide request budget applies to both.
+
+Reaction changes made by users are recorded as context events only where Telegram
 delivers them: in groups and channels where the bot is an administrator, and
 never for reactions set by bots.
 
@@ -3182,9 +3279,10 @@ restart, Telegram's redelivery of it is judged again.
 
 The bot serializes work within a conversation and deduplicates the most recent
 512 identifiable updates. Repeated identical tool calls in one run reuse their
-recorded result, except for tools whose result depends on changing state
-(`stop_poll`, `offer_actions`, `inspect_source` and its per-turn budget), which
-run again. This is not an exactly-once delivery guarantee: Telegram and
+recorded result, except for tools that read or change state the call itself
+moves or depends on (`stop_poll`, `react_to_message`, `offer_actions`, and
+`inspect_source` with its per-turn budget), which run again. This is not an
+exactly-once delivery guarantee: Telegram and
 external servers can accept an operation before a network timeout.
 
 One answer per album is enforced on every combining path we know of, but when
@@ -3224,9 +3322,10 @@ before generation, uses installed fonts with explicit generic fallbacks, and
 skips font loading for artwork without text. `search_svg_fonts` is an optional
 read-only lookup: it exposes local family names and styles, never file paths
 or remote fonts. The inventory is cached until the bot restarts.
-Reactions are also sent once per execution. Re-setting the same reaction is
-idempotent, so a network failure is retried once; a reaction that cannot be
-confirmed is reported as uncertain rather than delivered.
+Reactions are also sent once per execution. Re-setting the same reaction, or
+removing one already gone, is idempotent, so a network failure is retried once;
+a reaction or removal that cannot be confirmed is reported as uncertain rather
+than delivered.
 
 Generated HTML pages are sent under a safe model-suggested `.html` filename
 (falling back to `Website.html`), without a caption and without
