@@ -2,14 +2,17 @@
 
 import asyncio
 import logging
+import math
 
 from langchain_core.messages import AIMessage
 from telegram import ReactionTypeEmoji
 from telegram.constants import ReactionEmoji
-from telegram.error import BadRequest, Forbidden, NetworkError
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter
 
 from .chat_metadata import actor_metadata, message_excerpt, transcript_excerpt
 from .debounce import commit_durably
+from .retry import retry_after_seconds
+from .storage.hooks import persist
 from .tools import TELEGRAM, AgentTool
 
 logger = logging.getLogger(__name__)
@@ -17,8 +20,9 @@ logger = logging.getLogger(__name__)
 #: Telegram's fixed set of non-custom reaction emoji. Sorted so the tool schema
 #: and the cached tool prefix stay stable across processes.
 ALLOWED_REACTIONS = tuple(sorted(item.value for item in ReactionEmoji))
+_ALLOWED_REACTION_SET = frozenset(ALLOWED_REACTIONS)
 
-#: How many of its own reactions one conversation remembers, oldest dropped first.
+#: How many of its own reactions one chat remembers, oldest dropped first.
 MAX_OWN_REACTIONS = 512
 
 
@@ -171,35 +175,87 @@ def _message_label(target: dict, message_id: int) -> str:
     return label + (f' ("{excerpt[:120]}")' if excerpt else "")
 
 
+def clean_own_reactions(value) -> dict[int, str]:
+    """The bot's recorded reactions from stored or in-memory data, with anything malformed dropped.
+
+    Accepts the live mapping or the stored list of pairs. Only positive message
+    IDs and Telegram's standard reaction emoji are kept, newest last and at
+    most ``MAX_OWN_REACTIONS``: a stored body is never trusted to put other
+    text into a receipt, or to grow without bound.
+    """
+    try:
+        pairs = list(value.items()) if isinstance(value, dict) else list(value)
+    except TypeError:
+        return {}
+    records = {}
+    for pair in pairs:
+        if not isinstance(pair, list | tuple) or len(pair) != 2:
+            continue
+        message_id, emoji = pair
+        if type(message_id) is not int or message_id < 1 or not isinstance(emoji, str):
+            continue
+        if emoji not in _ALLOWED_REACTION_SET:
+            continue
+        records.pop(message_id, None)
+        records[message_id] = emoji
+    for message_id in list(records)[:-MAX_OWN_REACTIONS]:
+        del records[message_id]
+    return records
+
+
+def reaction_key(context, message_id: int) -> int:
+    """The message a reaction on ``message_id`` really lands on, as far as the bot can tell.
+
+    Telegram puts a reaction on any item of an album onto the album's first
+    message, so all of an album's items share one reaction. While the album is
+    in a retained history its items share one record, under its lowest ID.
+    """
+    topics = context.chat_data.get("topics")
+    histories = [context.chat_data.get("message_history")]
+    if isinstance(topics, dict):
+        histories.extend(data.get("message_history") for data in topics.values() if isinstance(data, dict))
+    for history in histories:
+        for item in history or ():
+            album = [member for member in item.additional_kwargs.get("album_message_ids") or () if type(member) is int]
+            if message_id in album:
+                return min(album)
+    return message_id
+
+
 def own_reaction(context, message_id: int) -> str | None:
     """The reaction this bot last confirmed on a message, while it is still remembered.
 
     Telegram never reports a bot's own reactions, so this record is the only
     way to know one. It is absent for reactions set before it was kept, evicted
-    from it, or left uncertain: absent means unknown, never "no reaction".
+    from it, or left uncertain: absent means unknown, never "no reaction". It is
+    kept per chat, not per topic: a message ID names one message in the chat,
+    whichever topic's turn reacts to it.
     """
-    records = context.conversation_data.get("own_reactions")
-    emoji = records.get(message_id) if isinstance(records, dict) else None
-    return emoji if isinstance(emoji, str) else None
+    records = context.chat_data.get("own_reactions")
+    emoji = records.get(reaction_key(context, message_id)) if isinstance(records, dict) else None
+    return emoji if isinstance(emoji, str) and emoji in _ALLOWED_REACTION_SET else None
 
 
 def _remember_own_reaction(context, message_id: int, emoji: str | None) -> None:
     """Record the bot's reaction on a message, or forget it (None: cleared or unknown)."""
-    records = context.conversation_data.get("own_reactions")
+    records = context.chat_data.get("own_reactions")
     if not isinstance(records, dict):
         if emoji is None:
             return
-        records = context.conversation_data["own_reactions"] = {}
-    records.pop(message_id, None)
+        records = context.chat_data["own_reactions"] = {}
+    key = reaction_key(context, message_id)
+    records.pop(key, None)
     if emoji is None:
         return
-    records[message_id] = emoji
+    records[key] = emoji
     while len(records) > MAX_OWN_REACTIONS:
         del records[next(iter(records))]
 
 
-def _nothing_to_clear(error: BadRequest) -> bool:
+def _nothing_to_clear(error: Exception) -> bool:
     """Whether Telegram refused a removal only because no reaction was there."""
+    if not isinstance(error, BadRequest):
+        return False
     text = str(error).casefold()
     return "not modified" in text or "not_modified" in text or "reaction_empty" in text
 
@@ -211,6 +267,11 @@ def _rejection_reason(error: Exception, action: str) -> str:
     the known cases, so an unfamiliar refusal is still explained.
     """
     doing = "removing the reaction" if action == "clear" else "the reaction"
+    if isinstance(error, RetryAfter):
+        return (
+            f"Telegram is rate limiting this bot and refused {doing}; "
+            f"it asks to wait about {max(math.ceil(retry_after_seconds(error)), 1)} seconds before trying again."
+        )
     if isinstance(error, Forbidden):
         return (
             f"Telegram does not let this bot act in this chat, so {doing} was refused; "
@@ -227,6 +288,29 @@ def _rejection_reason(error: Exception, action: str) -> str:
         return "Telegram says this bot does not have permission to react in this chat."
     detail = " ".join(str(error).split())[:160]
     return f"Telegram rejected {doing}: {detail}" if detail else f"Telegram rejected {doing}."
+
+
+async def _commit_with_record_forgotten(context, message_id: int, previous: str | None) -> None:
+    """Commit the turn for a reaction change, with the old record durably forgotten first.
+
+    Until Telegram answers, what the bot has on the message is unknown, and a
+    crash during the call must not leave a saved record naming a reaction that
+    was replaced or removed. So the record is dropped and saved before the
+    call. A turn stopped before its commit never calls Telegram, so the record
+    comes back.
+    """
+    if previous is None:
+        await commit_durably(context)
+        return
+    _remember_own_reaction(context, message_id, None)
+    try:
+        await persist(context)
+        # A visible effect: from here the turn is no longer cancelled (a /clear
+        # or a newer message before it stops it here).
+        await commit_durably(context)
+    except BaseException:
+        _remember_own_reaction(context, message_id, previous)
+        raise
 
 
 async def deliver_reaction(
@@ -248,16 +332,21 @@ async def deliver_reaction(
     if type(chat_id) is not int:
         return {"status": "error", "error": "No Telegram chat is bound to this reaction.", "target": target}
     previous = own_reaction(context, message_id)
-    # A visible effect: from here the turn is no longer cancelled (a /clear or a
-    # newer message before it stops it here).
-    await commit_durably(context)
-    # Until Telegram answers, what the bot has on this message is unknown. A
-    # definite refusal below restores the record; an uncertain outcome leaves it
-    # forgotten rather than wrong.
-    _remember_own_reaction(context, message_id, None)
+    await _commit_with_record_forgotten(context, message_id, previous)
     payload = [] if clear else [ReactionTypeEmoji(emoji)]
-    failed = "delivery_failed"
+    failed, uncertain = "delivery_failed", "delivery_uncertain"
+    again = "retry" if clear else "resend"
+    # Set once the first attempt's answer is lost: it may have taken effect,
+    # so nothing the retry says afterwards can be a definite failure.
     retried = False
+
+    def unknown_after(reason: str) -> dict:
+        error = (
+            f"The first attempt got no answer and the retry failed ({reason}), so it is not known whether "
+            f"your reaction on this message changed; do not automatically {again}."
+        )
+        return _receipt(uncertain, {**reaction, "status": uncertain, "error": error}, target, action=action)
+
     try:
         try:
             confirmed = await context.bot.set_message_reaction(chat_id=chat_id, message_id=message_id, reaction=payload)
@@ -270,10 +359,12 @@ async def deliver_reaction(
             await asyncio.sleep(0.5)
             confirmed = await context.bot.set_message_reaction(chat_id=chat_id, message_id=message_id, reaction=payload)
         if confirmed is False:
-            error = (
+            reason = (
                 "Telegram did not confirm removing the reaction." if clear else "Telegram did not confirm the reaction."
             )
-            return _receipt(failed, {**reaction, "status": failed, "error": error}, target, action=action)
+            if retried:
+                return unknown_after(reason)
+            return _receipt(failed, {**reaction, "status": failed, "error": reason}, target, action=action)
         label = _message_label(target, message_id)
         own = target.get("own_message") is True
         logger.info(
@@ -284,12 +375,16 @@ async def deliver_reaction(
         )
         if clear:
             removed = emoji or previous
-            if removed:
+            if removed and not retried:
                 reaction = {"emoji": removed, "message_id": message_id}
                 what = f"Your {removed} reaction was removed from {label}."
+            elif removed:
+                # The lost first attempt may be what removed it; either way it is gone.
+                reaction = {"emoji": removed, "message_id": message_id}
+                what = f"Your {removed} reaction is no longer on {label}."
             else:
                 what = (
-                    f"Any reaction of yours was removed from {label}. Telegram does not say whether one was there, "
+                    f"You have no reaction on {label} now. Telegram does not say whether one was there, "
                     "so do not name an emoji you cannot see in an earlier receipt."
                 )
             return _receipt(
@@ -314,7 +409,6 @@ async def deliver_reaction(
             ),
         )
     except asyncio.CancelledError:
-        uncertain = "delivery_uncertain"
         error = (
             "Removing the reaction was interrupted; do not automatically retry."
             if clear
@@ -326,58 +420,55 @@ async def deliver_reaction(
             "result": result,
         }
         raise
-    except BadRequest as error:
+    except (BadRequest, Forbidden, RetryAfter) as error:
+        label = _message_label(target, message_id)
+        if clear and _nothing_to_clear(error) and retried:
+            # Telegram confirms the end state, not what led to it: the lost
+            # first attempt may have removed a reaction, or none was there.
+            return _receipt(
+                "delivered",
+                {"message_id": message_id, "status": "not_set"},
+                target,
+                note=(
+                    f"You have no reaction on {label} now. The first attempt got no answer, so it is not known "
+                    "whether this call removed one: do not say which emoji was removed or that nothing was. "
+                    "Do not claim a reaction of yours is still there. You may finish without another message."
+                ),
+                action=action,
+            )
         if clear and _nothing_to_clear(error):
-            if retried and previous:
-                # The first attempt reached Telegram after all: its answer was
-                # lost, and the retry found the reaction already gone.
-                return _receipt(
-                    "delivered",
-                    {"emoji": previous, "message_id": message_id, "status": "cleared"},
-                    target,
-                    note=(
-                        f"Your {previous} reaction was removed from {_message_label(target, message_id)}. "
-                        "Do not claim it is still there. You may finish without another message."
-                    ),
-                    action=action,
-                )
             # Not a failure and not a delivery: the chat looks as it did.
             return _receipt(
                 "success",
                 {"message_id": message_id, "status": "not_set"},
                 target,
                 note=(
-                    f"You had no reaction on {_message_label(target, message_id)}, so nothing changed in the chat. "
+                    f"You had no reaction on {label}, so nothing changed in the chat. "
                     "Say so if the user asked you to remove one; do not claim you removed a reaction."
                 ),
                 action=action,
             )
         logger.warning("Telegram reaction failed: %s", error)
-        if not retried:
-            # After a lost first attempt, this refusal says nothing about it.
-            _remember_own_reaction(context, message_id, previous)
         reason = _rejection_reason(error, action)
+        if retried:
+            return unknown_after(reason)
+        # A definite refusal of the only attempt changed nothing.
+        _remember_own_reaction(context, message_id, previous)
         return _receipt(failed, {**reaction, "status": failed, "error": reason}, target, action=action)
     except NetworkError as error:
         logger.warning("Telegram reaction delivery was uncertain: %s", error)
-        uncertain = "delivery_uncertain"
         reason = (
             "Removing the reaction is uncertain; do not automatically retry."
             if clear
             else "Reaction delivery is uncertain; do not automatically resend."
         )
         return _receipt(uncertain, {**reaction, "status": uncertain, "error": reason}, target, action=action)
-    except Forbidden as error:
-        logger.warning("Telegram reaction failed: %s", error)
-        if not retried:
-            # After a lost first attempt, this refusal says nothing about it.
-            _remember_own_reaction(context, message_id, previous)
-        reason = _rejection_reason(error, action)
-        return _receipt(failed, {**reaction, "status": failed, "error": reason}, target, action=action)
     except Exception as error:
         # Not known to be a refusal, so the record stays forgotten.
         logger.warning("Telegram reaction failed: %s", error)
         reason = "Could not remove the reaction." if clear else "Could not set the reaction."
+        if retried:
+            return unknown_after(reason)
         return _receipt(failed, {**reaction, "status": failed, "error": reason}, target, action=action)
 
 
@@ -385,17 +476,19 @@ def reaction_tool(update, context) -> AgentTool:
     """The reaction-only native tool; speaking remains the normal text path."""
 
     async def invoke(arguments):
-        action = arguments.get("action") or "set"
+        # Only a missing key takes a default: an explicit null is not "set",
+        # and not "any emoji" on a clear.
+        action = arguments.get("action", "set")
         if action not in ("set", "clear"):
             return {"status": "error", "error": "Unknown action. Use set to react or clear to remove your reaction."}
-        given = arguments.get("emoji")
-        emoji = canonical_reaction(given)
-        if emoji is None and (action == "set" or given is not None):
+        named = "emoji" in arguments
+        emoji = canonical_reaction(arguments.get("emoji"))
+        if emoji is None and (action == "set" or named):
             error = (
                 "Unsupported reaction emoji. Use one of Telegram's standard reaction emoji, "
                 "such as 👍, ❤, 🔥, 🎉, or 😂."
             )
-            if given is None:
+            if not named:
                 error = "emoji is required to set a reaction. To remove your reaction instead, use action clear."
             elif action == "clear":
                 error += " Or omit emoji to remove whichever reaction you have on the message."
@@ -439,7 +532,8 @@ def reaction_tool(update, context) -> AgentTool:
             "reaction per message, so setting another emoji replaces your earlier one; there is no need to clear first. "
             "action clear removes your own reaction from the message; it cannot remove anyone else's. Omit emoji to "
             "remove whichever reaction you have there, or pass emoji to remove it only if that is the one you set. "
-            "Clearing when you have no reaction there changes nothing and the receipt says so. "
+            "Clearing is safe when you have no reaction there: nothing changes, though Telegram does not always say "
+            "whether one was there, so rely on the receipt for what was removed. "
             "Reacting to your own message is allowed when you mean to; check the target first so it is deliberate. "
             "This tool only changes the reaction; if you also want to say "
             "something, include that text in the same response as this tool call. "
@@ -487,4 +581,7 @@ def reaction_tool(update, context) -> AgentTool:
         invoke=invoke,
         timeout=context.settings.tool_timeout,
         effects=TELEGRAM,
+        # Each call changes what the next one finds: a second identical set
+        # after a clear must reach Telegram, not replay the first receipt.
+        cacheable=False,
     )

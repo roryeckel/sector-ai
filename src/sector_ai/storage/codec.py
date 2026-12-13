@@ -7,6 +7,7 @@ from langchain_core.messages import messages_from_dict
 
 from ..artifacts import ARTIFACT_SOURCE, ArtifactSource
 from ..chat_metadata import CODE_ARTIFACT_KIND
+from ..reactions import clean_own_reactions
 from ..tools import ARTIFACT_SOURCE_KEYS
 
 CHAT_FIELDS = ("chat_metadata", "chat_labels_seen", "bot_membership", "chat_event_sequence", "svg_size")
@@ -102,6 +103,11 @@ def encode_chat(data):
     result = {key: data[key] for key in CHAT_FIELDS if key in data}
     # JSON objects stringify int keys; order also matters for bounded eviction.
     result["message_routes"] = list(data.get("message_routes", {}).items())
+    # The bot's own reactions, which Telegram never reports back. Validated both
+    # ways: a stored body must not put arbitrary text into a receipt.
+    own_reactions = clean_own_reactions(data.get("own_reactions") or ())
+    if own_reactions:
+        result["own_reactions"] = list(own_reactions.items())
     result["shared_chat_events"] = [encode_message(item) for item in data.get("shared_chat_events", ())]
     return pack(result)
 
@@ -109,13 +115,15 @@ def encode_chat(data):
 def decode_chat(text):
     data = unpack(text)
     data["message_routes"] = dict(data["message_routes"])
+    if "own_reactions" in data:
+        data["own_reactions"] = clean_own_reactions(data["own_reactions"])
     data["shared_chat_events"] = [decode_message(item) for item in data["shared_chat_events"]]
     return data
 
 
 def encode_topic(data):
     result = {key: data[key] for key in TOPIC_FIELDS if key in data}
-    for key in ("message_edits", "reaction_count_state", "own_reactions"):
+    for key in ("message_edits", "reaction_count_state"):
         if key in data:
             result[key] = list(data[key].items())
     # The live deferred event references the mutable poll registry entry.
@@ -129,7 +137,7 @@ def encode_topic(data):
 
 def decode_topic(text, polls):
     data = unpack(text)
-    for key in ("message_edits", "reaction_count_state", "own_reactions"):
+    for key in ("message_edits", "reaction_count_state"):
         if key in data:
             data[key] = dict(data[key])
     if "processed_updates" in data:
