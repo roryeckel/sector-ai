@@ -289,15 +289,32 @@ def _mark_reaction_change(context, message_id: int) -> int:
     """
     marks = context.chat_data.setdefault("own_reaction_changes", {})
     number = context.chat_data["own_reaction_change_count"] = context.chat_data.get("own_reaction_change_count", 0) + 1
-    marks.pop(message_id, None)
-    marks[message_id] = number
+    key = _reaction_holder(context, message_id)
+    marks.pop(key, None)
+    marks[key] = number
     while len(marks) > MAX_OWN_REACTIONS:
         del marks[next(iter(marks))]
     return number
 
 
 def _latest_reaction_change(context, message_id: int) -> int | None:
-    return context.chat_data.get("own_reaction_changes", {}).get(message_id)
+    return context.chat_data.get("own_reaction_changes", {}).get(_reaction_holder(context, message_id))
+
+
+def _reaction_holder(context, message_id: int) -> int:
+    """One ID for every message known to share a reaction with this one.
+
+    The items of an album share one reaction, so a change through any of them
+    is a change for all. No emoji is recorded for them, but two calls on one
+    album must still notice each other. Known only while the album's entry is
+    in a loaded history; otherwise the message stands for itself.
+    """
+    for data in _conversations(context):
+        for item in data.get("message_history") or ():
+            album = [member for member in item.additional_kwargs.get("album_message_ids") or () if type(member) is int]
+            if message_id in album:
+                return min(album)
+    return message_id
 
 
 def _nothing_to_clear(error: Exception) -> bool:
@@ -394,6 +411,28 @@ async def deliver_reaction(
     # A record for an untracked message is not trusted, only forgotten.
     previous = stored if tracked else None
     mark = await _commit_with_record_forgotten(context, message_id, stored)
+    while _latest_reaction_change(context, message_id) != mark:
+        # Another topic's turn changed this message's reaction while the old
+        # record was being saved, so what this call read is out of date.
+        if action == "clear" and emoji is not None:
+            return {
+                "status": "error",
+                "action": "clear",
+                "error": (
+                    f"Your reaction on message {message_id} changed while this was being prepared, so it may no "
+                    f"longer be {emoji}. Nothing was removed."
+                ),
+                "target": target,
+            }
+        # This call still goes ahead, but names no earlier emoji, and whatever
+        # was recorded meanwhile is forgotten and saved first, like the record
+        # it started with. Nothing is awaited between the last check and the call.
+        previous = None
+        stored = own_reaction(context, message_id)
+        _remember_own_reaction(context, message_id, None)
+        mark = _latest_reaction_change(context, message_id)
+        if stored is not None:
+            await persist(context)
     # From here a timeout may mean Telegram already changed the reaction;
     # before, nothing was sent.
     context.conversation_data["side_effect_started"] = {"call_id": context.conversation_data.get("active_tool_call_id")}
@@ -425,9 +464,8 @@ async def _change_reaction(
     one. A definite refusal of the only attempt changed nothing, so it puts
     the stored record back (``stored``, also one not trusted for this call),
     unless another call changed the record since this one forgot it
-    (``mark``). The same check runs before a clear limited to one emoji is
-    sent, and before any retry: what another call learned meanwhile is newer
-    than what this one was asked to do.
+    (``mark``). The same check runs before any retry: what another call
+    learned meanwhile is newer than what this one was asked to do.
     """
     clear = action == "clear"
     reaction = {"message_id": message_id}
@@ -450,18 +488,6 @@ async def _change_reaction(
             f"your reaction on this message changed; do not automatically {again}."
         )
 
-    if clear and emoji is not None and _latest_reaction_change(context, message_id) != mark:
-        # The emoji was checked before the old record was saved as forgotten;
-        # another topic's turn changed the reaction during that save.
-        return {
-            "status": "error",
-            "action": "clear",
-            "error": (
-                f"Your reaction on message {message_id} changed while this was being prepared, so it may no "
-                f"longer be {emoji}. Nothing was removed."
-            ),
-            "target": target,
-        }
     try:
         try:
             confirmed = await context.bot.set_message_reaction(chat_id=chat_id, message_id=message_id, reaction=payload)

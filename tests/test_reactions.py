@@ -1428,3 +1428,78 @@ async def test_a_refusal_keeps_a_record_for_a_message_it_cannot_place_right_now(
         {"action": "clear", "emoji": "👍", "target": "reply_to"}
     )
     assert cleared["reaction"] == {"emoji": "👍", "message_id": 55, "status": "cleared"}
+
+
+@pytest.mark.parametrize("action", ["set", "clear"])
+async def test_a_call_names_no_earlier_emoji_once_the_reaction_changed_under_it(
+    make_context, make_update, monkeypatch, action
+):
+    # This call read 👍. While that record was being saved as forgotten,
+    # another topic set 🔥. The call still goes ahead, but must not say it
+    # removed or replaced the 👍, and the 🔥 record is saved as forgotten too.
+    root, topic = _two_topics(make_context)
+    await reaction_tool(make_update(text="react", message_id=77), root).invoke({"emoji": "👍", "message_id": 55})
+    saves = []
+
+    async def save(target):
+        saves.append(own_reaction(root, 55))
+        if len(saves) == 1:
+            await reaction_tool(make_update(text="react", message_id=78), topic).invoke(
+                {"emoji": "🔥", "message_id": 55}
+            )
+
+    monkeypatch.setattr("sector_ai.reactions.persist", save)
+    arguments = {"action": "clear", "message_id": 55} if action == "clear" else {"emoji": "🎉", "message_id": 55}
+
+    result = await reaction_tool(make_update(text="go", message_id=79), root).invoke(arguments)
+
+    assert result["status"] == "delivered"
+    assert saves == [None, None]
+    assert "👍" not in str(result) and "🔥" not in str(result)
+    if action == "clear":
+        assert result["reaction"] == {"message_id": 55, "status": "cleared"}
+        assert own_reaction(root, 55) is None
+    else:
+        assert "replaced" not in result["reaction"]
+        assert own_reaction(root, 55) == "🎉"
+
+
+async def test_a_clear_is_not_retried_over_a_reaction_set_through_another_item_of_the_album(
+    make_context, make_update, monkeypatch
+):
+    from langchain_core.messages import HumanMessage
+
+    from sector_ai.sector_context import SectorContext
+
+    # The items of an album share one reaction. A clear through 101 gets no
+    # answer; during the wait another topic sets 🔥 through 102. Retrying the
+    # clear would remove that 🔥.
+    root = make_context()
+    root.chat_message_history.append(
+        HumanMessage(
+            content="user: album",
+            additional_kwargs={"telegram": {"message_id": 101}, "album_message_ids": [101, 102]},
+        )
+    )
+    topic = SectorContext(root.application, chat_id=1)
+    topic.bind_topic(22)
+    sent = []
+
+    async def react(**kwargs):
+        sent.append((kwargs["message_id"], [item.emoji for item in kwargs["reaction"]]))
+        if len(sent) == 1:
+            raise NetworkError("lost")
+        return True
+
+    async def backoff(delay):
+        await reaction_tool(make_update(text="react", message_id=78), topic).invoke({"emoji": "🔥", "message_id": 102})
+
+    root.bot.set_message_reaction = AsyncMock(side_effect=react)
+    monkeypatch.setattr("sector_ai.reactions.asyncio.sleep", backoff)
+
+    result = await reaction_tool(make_update(text="undo", message_id=79), root).invoke(
+        {"action": "clear", "message_id": 101}
+    )
+
+    assert sent == [(101, []), (102, ["🔥"])]
+    assert result["status"] == "delivery_uncertain"

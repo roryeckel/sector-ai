@@ -118,10 +118,13 @@ it, unless another call changed the record since this one forgot it (each
 change to a message's record is numbered in memory, and a record is put back
 only while this call's own forgetting is still the latest; a record that was
 not trusted for the call is put back the same way). The same check guards the
-calls themselves: a clear limited to one emoji is not sent if the record changed
-while it was being prepared, and no call is retried after a lost attempt if
-another topic's turn changed the message's reaction during the wait; that one
-is `delivery_uncertain`. A set or a first
+calls themselves. If the record changed while a call was being prepared, a
+clear limited to one emoji is not sent; any other call goes ahead but names no
+earlier emoji, after the newer record is forgotten and saved too. No call is
+retried after a lost attempt if another topic's turn changed the message's
+reaction during the wait; that one is `delivery_uncertain`. The items of an
+album in a loaded history count as one message for these checks, since they
+share one reaction. A set or a first
 attempt is reported as delivered only on Telegram's `True`: an explicit `False`
 is `delivery_failed`, and an unexpected error or an answer that is neither is
 `delivery_uncertain`. The one other `delivered` receipt is the retried clear
