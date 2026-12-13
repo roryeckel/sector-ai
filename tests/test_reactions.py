@@ -1266,8 +1266,11 @@ class _HeldTelegram:
         return answer
 
     async def arrived(self, count):
-        while len(self.requests) < count:
-            await asyncio.sleep(0)
+        # Bounded, so a call that wrongly never reaches Telegram fails here
+        # at once instead of hanging the test.
+        async with asyncio.timeout(2):
+            while len(self.requests) < count:
+                await asyncio.sleep(0)
 
 
 async def _settle():
@@ -1381,7 +1384,8 @@ async def test_the_emoji_of_a_clear_is_checked_after_the_call_ahead_of_it(make_c
     assert not clearing.done()
 
     telegram.gates[0].set()
-    cleared = await clearing
+    # Bounded: a clear that wrongly reached Telegram would wait on its answer.
+    cleared = await asyncio.wait_for(clearing, 2)
     await setting
 
     assert cleared["status"] == "error"

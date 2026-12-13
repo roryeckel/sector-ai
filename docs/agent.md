@@ -125,7 +125,11 @@ record is always written by the call Telegram answered last, and the emoji of
 a limited clear is checked only after the call ahead of it has finished. The
 lock is the chat's rather than one message's because the items of an album
 share one reaction. A call still waiting its turn has sent nothing, so a
-timeout there is an ordinary failure.
+timeout there is an ordinary failure. The lock orders the calls this process
+makes and the answers it gets; it cannot make Telegram's clear conditional. A
+request that timed out here may still be applied by Telegram later, after
+another call's confirmed change. That call's outcome is uncertain and its
+record forgotten, but the later record is then wrong until the next change.
 
 A set or a first
 attempt is reported as delivered only on Telegram's `True`: an explicit `False`
