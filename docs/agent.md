@@ -1497,7 +1497,11 @@ below 1000 characters. The window is the one the bot already knows
 (`SECTOR_AI_CONTEXT_LENGTH`, or what it last detected, else 8192); the tool
 does not ask the server. On an 8192-token window that is about
 3000 characters per result, so reads come in smaller pages; set
-`SECTOR_AI_CONTEXT_LENGTH` if the server does not report its real window. A
+`SECTOR_AI_CONTEXT_LENGTH` if the server does not report its real window. All
+source results of one turn together take at most a quarter of that room (about
+6000 characters on an 8192-token window, two full results); once it is used,
+further calls in the turn return an error telling the model to answer from
+what it has read, and reading can continue in a later turn. A
 result is cut at a whole entry or line: a read or listing then carries
 `next_start` (a listing also `truncated`), a search carries `truncated`. A single line longer than about an eighth of the budget
 (at most 1000 characters) is cut with a marker. The tool is a lookup

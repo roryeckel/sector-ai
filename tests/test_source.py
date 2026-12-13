@@ -726,18 +726,20 @@ async def test_reading_source_never_asks_the_model_server(make_context, make_set
     monkeypatch.setattr(httpx.Client, "send", reached)
     monkeypatch.setattr(context, "get_context_length", reached)
     monkeypatch.setattr(context, "get_context_budget", reached)
-    tool = next(
-        item
-        for item in builtin_tools(make_update(text="hi"), context, context.bot_llm)
-        if item.name == "inspect_source"
-    )
 
-    read = await tool.invoke({"action": "read", "path": "sector_ai/prompts.py"})
+    def tool():
+        return next(
+            item
+            for item in builtin_tools(make_update(text="hi"), context, context.bot_llm)
+            if item.name == "inspect_source"
+        )
+
+    read = await tool().invoke({"action": "read", "path": "sector_ai/prompts.py"})
     # A default read does not fill a small window, and says where to continue.
     assert len(json.dumps(read, ensure_ascii=False)) <= 3072
     assert read["next_start"] == read["end"] + 1
-    assert (await tool.invoke({"action": "list"}))["status"] == "success"
-    assert (await tool.invoke({"action": "search", "query": "def run_agent"}))["status"] == "success"
+    assert (await tool().invoke({"action": "list"}))["status"] == "success"
+    assert (await tool().invoke({"action": "search", "query": "def run_agent"}))["status"] == "success"
 
 
 def test_a_vanished_root_degrades_to_an_error(tmp_path):
@@ -1106,6 +1108,78 @@ async def test_source_inspection_is_not_offered_on_a_small_context_window(window
     assert ("inspect_source" in tool_prompt(context)) is expected
     counted = await context._current_context_messages()
     assert any("inspect_source" in (message.content or "") for message in counted) is expected
+
+
+async def test_source_results_of_one_turn_share_a_budget(make_context, make_settings, make_update):
+    context = make_context(settings=make_settings(context_length=8192))
+    assert source.turn_limit(context) == 8192 * 3 // 4
+
+    def tool():
+        return next(
+            item
+            for item in builtin_tools(make_update(text="hi"), context, context.bot_llm)
+            if item.name == "inspect_source"
+        )
+
+    turn = tool()
+    results = [
+        await turn.invoke({"action": "read", "path": path})
+        for path in ("agent.py", "sector_context.py", "capabilities.py", "tools.py", "prompts.py")
+    ]
+
+    statuses = [result["status"] for result in results]
+    assert statuses == ["success", "success", "error", "error", "error"]
+    assert results[2] == {"status": "error", "error": source.TURN_SPENT}
+    total = sum(len(json.dumps(result, ensure_ascii=False)) for result in results)
+    assert total <= source.turn_limit(context) + 3 * len(json.dumps(results[2]))
+    # Small results leave room for more calls, and what is left shrinks a later read.
+    turn = tool()
+    for _ in range(4):
+        assert (await turn.invoke({"action": "search", "query": "def inspect_source_tool"}))["status"] == "success"
+    first = await turn.invoke({"action": "read", "path": "agent.py"})
+    second = await turn.invoke({"action": "read", "path": "agent.py", "start": first["next_start"]})
+    assert second["status"] == "success"
+    assert len(json.dumps(second, ensure_ascii=False)) < len(json.dumps(first, ensure_ascii=False)) - 500
+    # The next turn starts afresh.
+    assert (await tool().invoke({"action": "read", "path": "agent.py"}))["status"] == "success"
+
+    # A large window is not held to the small one's numbers.
+    large = make_context(settings=make_settings(context_length=200000))
+    assert source.turn_limit(large) == 200000 * 3 // 4
+    tiny = make_context(settings=make_settings(context_length=1024))
+    assert source.turn_limit(tiny) == source.MIN_RESULT_CHARS
+
+
+class RepeatingModel(ToolModel):
+    """Answers every call after the scripted ones with the last response."""
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        if len(self.responses) == 1:
+            self.responses.append(self.responses[0])
+        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+
+async def test_several_reads_in_one_response_still_get_an_answer(make_context, make_settings, make_update):
+    response = tool_call("inspect_source", action="read", path="agent.py")
+    for number, path in enumerate(("sector_context.py", "capabilities.py", "tools.py", "prompts.py"), 2):
+        response.tool_calls.extend(
+            tool_call("inspect_source", identifier=f"call-{number}", action="read", path=path).tool_calls
+        )
+    # The reads fill enough of the window that the bot also counts tokens and
+    # summarizes with the model; every such call gets the same text here.
+    context = make_context(
+        model=RepeatingModel(responses=[response, AIMessage(content="Here is what I found.")]),
+        settings=make_settings(context_length=8192, streaming_interval_sec=999, streaming_chunk_size=999999),
+    )
+    update = make_update(text="How do you work?")
+
+    await run_agent(update, context, force=True)
+
+    # Five reads at the smallest window that offers the tool: the turn still
+    # answers instead of refusing for lack of room.
+    assert update.message.texts("reply_text") == ["Here is what I found."]
+    receipts = [json.loads(m.content) for m in context.chat_message_history if isinstance(m, ToolMessage)]
+    assert [receipt["status"] for receipt in receipts] == ["success", "success", "error", "error", "error"]
 
 
 async def test_disabled_tools_opt_out_of_source_inspection(agent_context, make_update):

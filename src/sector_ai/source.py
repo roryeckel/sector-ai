@@ -55,6 +55,8 @@ RESULT_MARGIN = 64
 #: One result takes at most this fraction of the model's context window,
 #: counting source code at about three characters per token.
 WINDOW_SHARE = 8
+#: All results of one turn together take at most this fraction of it.
+TURN_SHARE = 4
 CHARS_PER_TOKEN = 3
 MIN_RESULT_CHARS = 1000
 #: With fewer input tokens than this (the context window less the reserved
@@ -472,11 +474,35 @@ def result_limit(context) -> int:
     return max(MIN_RESULT_CHARS, min(limit, room * CHARS_PER_TOKEN // WINDOW_SHARE))
 
 
+def turn_limit(context) -> int:
+    """Characters all source results of one turn may take together."""
+    room = context.chat_input_room(context.known_context_budget())
+    return max(result_limit(context), room * CHARS_PER_TOKEN // TURN_SHARE)
+
+
+TURN_SPENT = (
+    "This turn has already read as much source as fits the context window. Answer from what you have read; "
+    "more can be read in a later turn."
+)
+
+
 def inspect_source_tool(context, root: Path) -> AgentTool:
     """Let the model read the bot's own source; it cannot change anything."""
 
+    # The tools are built once per turn, so this counts the turn's source results.
+    # A batch of tool calls and its results cannot be compacted apart, so together
+    # they must leave room for the conversation and the answer.
+    used = 0
+
     async def invoke(arguments):
-        return await asyncio.to_thread(inspect_source, root, arguments, limit=result_limit(context))
+        nonlocal used
+        remaining = turn_limit(context) - used
+        if used and remaining < MIN_RESULT_CHARS:
+            return {"status": "error", "error": TURN_SPENT}
+        limit = min(result_limit(context), max(remaining, MIN_RESULT_CHARS))
+        result = await asyncio.to_thread(inspect_source, root, arguments, limit=limit)
+        used += _size(result)
+        return result
 
     # Kept short: every chat request carries this schema.
     return AgentTool(
