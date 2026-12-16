@@ -13,6 +13,7 @@ from telegram import Update
 import sector_ai.agent as agent_module
 import sector_ai.autoreply as autoreply_module
 import sector_ai.debounce as debounce_module
+import sector_ai.media as media_module
 from sector_ai.__main__ import handle_message
 from sector_ai.admin import clear_cmd, system_prompt_cmd, usage_cmd
 from sector_ai.agent import run_agent
@@ -6096,7 +6097,7 @@ def failing_save(monkeypatch, message_id, *, hold=False, also=()):
     return loading, release
 
 
-#: How a failed attachment's marker names it (``agent._load_failure``): the error is logged under the reference.
+#: How a failed attachment's marker names it (``media.load_failure``): the error is logged under the reference.
 FAILED_TO_LOAD = "could not be loaded (unexpected error, reference "
 
 
@@ -6370,7 +6371,7 @@ async def test_a_failed_album_item_is_a_marker_in_its_place(
         async def unreadable(messages, settings):
             raise RuntimeError("cannot read this file")
 
-        monkeypatch.setattr(agent_module, "load_documents", unreadable)
+        monkeypatch.setattr(media_module, "load_documents", unreadable)
         photo = topic_photo(10, 110, "a", "@testbot compare", album="group")
         document = post(
             make_update,
@@ -6481,21 +6482,21 @@ async def test_the_relevance_decision_sees_a_failed_attachment_as_failed(
             monkeypatch.setattr(update.message.photo[0], "get_file", broken)
             marker += "download failed)"
         else:
-            monkeypatch.setattr(agent_module, "load_photos", broken)
+            monkeypatch.setattr(media_module, "load_photos", broken)
             marker += "unexpected error, reference "
     elif failed == "a-gif-loader":
         update, handle = post(make_update, 10, None, caption=caption, animation=make_animation()), handle_animation
-        monkeypatch.setattr(agent_module, "load_animations", broken)
+        monkeypatch.setattr(media_module, "load_animations", broken)
         marker = "could not be loaded (unexpected error, reference "
     elif failed == "a-file-loader":
         file = make_document(file_name="notes.txt")
         update, handle = post(make_update, 10, None, caption=caption, document=file), handle_document
-        monkeypatch.setattr(agent_module, "load_documents", broken)
+        monkeypatch.setattr(media_module, "load_documents", broken)
         marker = "[document: notes.txt: could not be read (unexpected error, reference "
     else:
         song = make_voice(kind="audio", file_unique_id="song", mime_type="audio/mpeg", file_name="song.mp3")
         update, handle = post(make_update, 10, None, caption=caption, audio=song), handle_audio
-        monkeypatch.setattr(agent_module, "load_audios", broken)
+        monkeypatch.setattr(media_module, "load_audios", broken)
         marker = "transcription unavailable (unexpected error, reference "
     await bind_update(ctx, update)
     await handle(update, handler(ctx))
@@ -6518,7 +6519,6 @@ async def test_an_edit_whose_new_attachment_fails_to_load_still_restarts_the_ans
     restarted reads both: one answer, no error replied. A stopped store stops
     the edit as before (a guard): it is raised, and nothing is answered.
     """
-    import sector_ai.chat_events as chat_events_module
     from sector_ai.errors import StoreStopped
 
     ctx = await boot(*(["Answer"] * 10))
@@ -6548,7 +6548,7 @@ async def test_an_edit_whose_new_attachment_fails_to_load_still_restarts_the_ans
     async def failing(*args, **kwargs):
         raise error
 
-    monkeypatch.setattr(chat_events_module, loader, failing)
+    monkeypatch.setattr(media_module, loader, failing)
     tasks.append(asyncio.create_task(handle_edited_message(edit, handler(ctx))))
     await until(lambda: restarts_of(ctx))  # Its answer, restarted by the edit.
     since = len(ctx.bot_llm.received)
@@ -6589,7 +6589,8 @@ async def test_chat_persistence_stopping_while_an_attachment_loads_still_stops_t
         file = make_document(file_name="notes.txt")
         update, handle = post(make_update, 10, None, caption="@testbot what is this?", document=file), handle_document
     else:
-        monkeypatch.setattr(agent_module, "load_photos" if raised_by == "a-loader" else "_load_turn_media", stopped)
+        module, name = (media_module, "load_photos") if raised_by == "a-loader" else (agent_module, "_load_turn_media")
+        monkeypatch.setattr(module, name, stopped)
         update, handle = topic_photo(10, 110, "a", "@testbot what is this?"), handle_photo
     await bind_update(ctx, update)
     with pytest.raises(StoreStopped):

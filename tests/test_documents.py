@@ -1192,7 +1192,7 @@ async def test_an_edit_during_extraction_is_not_stored_with_the_old_text(
         await asyncio.sleep(0.01)
         return result
 
-    monkeypatch.setattr("sector_ai.agent.load_documents", slow_load)
+    monkeypatch.setattr("sector_ai.media.load_documents", slow_load)
     update = make_update(text=None, document=doc, message_id=7)
 
     await run_agent(update, context, documents=[update.message], force=True, debounce=True)

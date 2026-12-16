@@ -16,6 +16,8 @@ An image record holds:
 * ``description``/``described_by`` - text from the optional vision model.
 * ``status`` - ``unavailable``, ``failed`` or ``detached``; ``error`` explains
   a failure in a few words.
+* ``source``, ``measured_size`` - what it was loaded from (``photo_source``)
+  and, once downloaded, its size in bytes; no marker shows either.
 
 Photos are only detached at compaction, or when more than
 ``image_max_attached`` would otherwise be sent. Both happen rarely, so the
@@ -28,6 +30,7 @@ import logging
 import math
 from bisect import bisect_right
 from contextlib import ExitStack
+from itertools import zip_longest
 from time import time
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -115,61 +118,107 @@ def photo_records(messages, max_side: int) -> list[dict]:
     return records
 
 
+def photo_rendition(message, max_side: int, identifier: str | None = None):
+    """The rendition of a message's photo to load, or the one ``identifier`` names if the photo has it.
+
+    An earlier record's rendition was chosen under the ``image_max_side`` of
+    its time: any rendition of the message's photo identifies the same picture.
+    """
+    sizes = message_photos(message)
+    if identifier:
+        for size in sizes or ():
+            if getattr(size, "file_unique_id", None) == identifier:
+                return size
+    return select_photo_size(sizes, max_side)
+
+
+def photo_source(size) -> dict:
+    """What ``load_photos`` takes from a photo's rendition: JSON-safe, kept in its record as ``source``."""
+    return {"id": image_record(size).get("id"), "size": _int(getattr(size, "file_size", None)) or None}
+
+
+def photo_inputs(source: dict, settings, measured: int | None = None) -> dict:
+    """A ``photo_source`` as it takes effect: the rendition, and its size limit by its outcome.
+
+    The size is ``measured``, the one an earlier load downloaded, else the
+    declared one. An album's limit depends on the other photos:
+    ``load_photos`` judges it for every batch (``awaits_room``).
+    """
+    size = source["size"] if measured is None else measured
+    return {"id": source["id"], "too_large": (size or 0) > MAX_PHOTO_BYTES}
+
+
+#: A photo these failures left out may fit once the album around it changed.
+_ALBUM_LIMIT_ERRORS = frozenset({"album larger than 20 MB", "too large"})
+
+
+def awaits_room(record: dict) -> bool:
+    """Whether a photo was left out by its album's size limit, which its siblings decide, not by a failure of its own."""
+    return record.get("error") in _ALBUM_LIMIT_ERRORS
+
+
 def _decoded_size(encoded: str) -> int:
     """Size of our base64-encoded bytes without making another copy."""
     return len(encoded) // 4 * 3 - encoded.count("=", -2)
 
 
-async def load_photos(messages, settings, *, previous=(), retained=()) -> list[dict]:
+async def load_photos(messages, settings, *, kept=(), retained=()) -> list[dict]:
     """Download the chosen rendition of every photo, recording failures in place.
 
     The whole call is bounded by ``gifs.MEDIA_LOAD_TIMEOUT``, so a stalled download
     cannot hold the conversation lock indefinitely; unfinished records are
     marked failed, never left looking attached. One record is produced per
     message that has a photo, even when the bound cuts the batch short, so an
-    album keeps its shape. ``retained`` contains siblings outside this batch
+    album keeps its shape. ``kept``: per message, the record an earlier load
+    left for it that still holds (``media.load_items``), if any: its bytes, or
+    its own failure, are used as they are, also when the bound ends the batch
+    before its turn. ``retained`` contains siblings outside this batch
     whose attached bytes already count toward the album limit.
     """
     mode = image_mode(settings)
-    sizes = []
-    for message in messages or []:
-        size = select_photo_size(message_photos(message), settings.image_max_side)
+    batch = []
+    for message, old in zip_longest(messages or [], kept):
+        size = photo_rendition(message, settings.image_max_side, old.get("id") if old else None)
         if size is None:
             continue
-        sizes.append(size)
-    records = [image_record(size) for size in sizes]
-    # An edit may replace one member during an album download. Budget the
-    # current order from scratch, reusing the unchanged renditions.
-    reusable = {record["id"]: record for record in previous if record.get("id")}
+        record = {**image_record(size), "source": photo_source(size)}
+        if old and "measured_size" in old:
+            record["measured_size"] = old["measured_size"]
+        batch.append((record, size, None if old is None or awaits_room(old) else old))
+    # An edit may replace one member during an album download. The album's
+    # limit is judged from scratch, in the current order.
     total = sum(_decoded_size(data) for sibling in retained for data in record_data(sibling))
+
+    def reuse(record, old) -> int:
+        """Take over what an earlier load left, if the album still has room for it; the bytes that adds."""
+        encoded = old.get("data")
+        if encoded and total + _decoded_size(encoded) > MAX_ALBUM_BYTES:
+            record.update(status="failed", error="too large")
+            return 0
+        record.update(old)
+        return _decoded_size(encoded) if encoded else 0
+
     try:
         async with asyncio.timeout(gifs.MEDIA_LOAD_TIMEOUT):
-            for record, size in zip(records, sizes, strict=True):
+            for record, size, old in batch:
                 try:
                     if mode == "off":
                         record["status"] = "unavailable"
                         continue
-                    declared = _int(getattr(size, "file_size", None))
-                    if declared > MAX_PHOTO_BYTES:
-                        record.update(status="failed", error="larger than 10 MB")
+                    if old is not None:
+                        total += reuse(record, old)
                         continue
-                    if total + declared > MAX_ALBUM_BYTES:
-                        record.update(status="failed", error="album larger than 20 MB")
-                        continue
-                    old = reusable.get(record.get("id"), {})
-                    encoded = old.get("data")
-                    if encoded:
-                        byte_count = _decoded_size(encoded)
-                        if total + byte_count > MAX_ALBUM_BYTES:
-                            record.update(status="failed", error="too large")
-                        else:
-                            record["data"] = encoded
-                            total += byte_count
-                        continue
-                    # A download that failed is not tried twice. One the batch's
-                    # time bound cut short, or never reached, is tried now.
-                    if old.get("error") in {"download failed", "empty download"}:
-                        record.update(status="failed", error=old["error"])
+                    measured = record.get("measured_size")
+                    if measured is None:
+                        declared = _int(getattr(size, "file_size", None))
+                        if declared > MAX_PHOTO_BYTES:
+                            record.update(status="failed", error="larger than 10 MB")
+                            continue
+                        if total + declared > MAX_ALBUM_BYTES:
+                            record.update(status="failed", error="album larger than 20 MB")
+                            continue
+                    elif measured > MAX_PHOTO_BYTES or total + measured > MAX_ALBUM_BYTES:
+                        record.update(status="failed", error="too large")
                         continue
                     try:
                         file = await size.get_file(read_timeout=30, connect_timeout=30)
@@ -180,6 +229,8 @@ async def load_photos(messages, settings, *, previous=(), retained=()) -> list[d
                         logger.warning("Could not download a photo: %s", error)
                         record.update(status="failed", error="download failed")
                         continue
+                    # Downloaded, so measured: its size for every version since (``photo_inputs``).
+                    record["measured_size"] = len(data)
                     if not data:
                         record.update(status="failed", error="empty download")
                         continue
@@ -195,13 +246,17 @@ async def load_photos(messages, settings, *, previous=(), retained=()) -> list[d
                     record.update(status="failed", error=unexpected_error_reason(error))
     except TimeoutError:
         logger.warning("Photo loading hit its %.0fs overall bound", gifs.MEDIA_LOAD_TIMEOUT)
-    for record in records:
-        # An unfinished record (the bound hit mid-download) must not render as
-        # an ordinary attachment.
-        if not record.get("data") and "status" not in record:
-            record["status"] = "failed"
-            record.setdefault("error", "media load timed out")
-    return records
+    for record, _, old in batch:
+        if record.get("data") or "status" in record:
+            continue
+        if old is not None:
+            # Never reached, but loaded before: nothing of it was left to do.
+            total += reuse(record, old)
+        else:
+            # An unfinished record (the bound hit mid-download) must not render
+            # as an ordinary attachment.
+            record.update(status="failed", error="media load timed out")
+    return [record for record, _, _ in batch]
 
 
 def message_images(message) -> list[dict]:

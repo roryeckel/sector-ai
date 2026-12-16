@@ -21,17 +21,15 @@ from telegram.error import NetworkError, TelegramError
 from . import debounce as debounce_turns
 from .arrival import ARRIVAL
 from .artifacts import ARTIFACT_SOURCE, reply_artifact
-from .audio import audio_inputs, audio_record, load_audios
 from .autoreply import should_respond
 from .capabilities import builtin_tools
 from .chat_events import accept_queued_edits, flush_deferred_poll_events
 from .chat_metadata import is_message_edit, message_metadata, utc_now
-from .documents import document_inputs, document_record, load_documents
 from .engagement import album_addresses_bot
 from .errors import StoreStopped, UserFacingError
 from .generation import closing_stream
-from .gifs import animation_inputs, animation_record, load_animations, message_animation
-from .images import describe_pending_images, image_mode, load_photos, photo_records, remember_ingested_album
+from .gifs import message_animation
+from .images import describe_pending_images, image_mode, remember_ingested_album
 from .interactions import (
     clear_pending_actions,
     interaction_answered_instruction,
@@ -41,8 +39,9 @@ from .interactions import (
     reset_reply_delivery,
     take_attach_to_delivered,
 )
-from .logging_utils import log_prompt, unexpected_error_reason, user_error_text
+from .logging_utils import log_prompt, user_error_text
 from .mcp_tools import MCPRegistry
+from .media import failed_record, load_failure, load_items, media_version
 from .prompts import agent_system_prompt
 from .source import SOURCE_MIN_WINDOW
 from .stickers import sticker_record
@@ -441,7 +440,7 @@ async def _run_turn(
                     # (its caption kept), and goes on like any message (rules
                     # 3, 5, 7). The model sees the marker; no error reply.
                     images, audio_records, document_records = _failed_turn_media(
-                        context.settings, edits, media, album=in_album, reason=_load_failure(error)
+                        context.settings, edits, media, album=in_album, reason=load_failure(error)
                     )
                 # Read after the last download. An edit may have moved the
                 # album's only caption to a different photo while it waited.
@@ -1298,218 +1297,65 @@ def _addressed_ids(message, context, username) -> set[int]:
     }
 
 
-def _media_kind(message, settings) -> tuple[str | None, dict | None]:
-    """What a message's attachment loads as, with its metadata-only record: photo, gif, audio, document, or none."""
-    photos = photo_records([message], settings.image_max_side)
-    if photos:
-        return "photo", photos[0]
-    if record := animation_record(message):
-        return "gif", record
-    if record := audio_record(message):
-        return "audio", record
-    if record := document_record(message):
-        return "document", record
-    return None, None
-
-
-#: A batch-wide load bound ran out before the item's loading ended: not a failure of the item itself.
-_BATCH_TIMEOUTS = frozenset({"document load timed out", "media load timed out"})
-#: Per kind, what its loader takes from a message, each as it takes effect.
-_LOAD_INPUTS = {"gif": animation_inputs, "audio": audio_inputs, "document": document_inputs}
-
-
-def _media_version(kind, message, record, settings) -> dict:
-    """An item's version: its metadata-only record, and what its loader takes from it (``inputs``).
-
-    Two versions with the same inputs load alike (the kind's ``*_inputs``:
-    never a handle such as ``file_id``, which Telegram may refresh, nor an
-    absent field against its default; a GIF's preview counts). A photo's are
-    its record: ``load_photos(previous=)`` reuses by rendition.
-    """
-    inputs = _LOAD_INPUTS.get(kind)
-    return {"record": record, "inputs": inputs(message, settings) if inputs else record}
-
-
-def _effective_inputs(kind, message, settings, version, loaded: dict) -> dict:
-    """``version``'s inputs, its size the one ``loaded`` measured, if it did.
-
-    ``loaded`` is the record a load of the same item left. Only a load that
-    downloaded the bytes measured them (``measured_size``); every version of
-    the item holds those bytes, so that size decides each limit's outcome,
-    whatever a version declares. An item never measured is judged by the
-    size its version declares, or none. The kept key and the new one are
-    both taken so.
-    """
-    inputs = _LOAD_INPUTS.get(kind)
-    return inputs(message, settings, measured=loaded.get("measured_size")) if inputs else version["inputs"]
-
-
-def _reused(kept: tuple, version: dict) -> dict:
-    """A kept record for an item's current version: what its load set, over the current metadata.
-
-    The inputs are the same, but metadata the loader does not take (a
-    refreshed ``file_id``, a MIME type now stated) is the current version's.
-    What the load set is the load's: every field it added or changed, and a
-    ``size`` it measured (``measured_size``), even where the current version
-    states none or the same. A size it only had declared is metadata.
-    """
-    _, record, metadata = kept
-    measured = "measured_size" in record
-    added = {
-        key: value
-        for key, value in record.items()
-        if (key == "size" and measured) or key not in metadata or metadata[key] != value
-    }
-    return {**version["record"], **added}
-
-
-def _attempted(record) -> bool:
-    """Whether an item's loading was done for it: it loaded, or failed itself.
-
-    Not one never tried, or cut short by its batch's time bound: that is
-    loaded again on the next pass, while one that ended is never loaded twice.
-    """
-    return record.get("status") != "pending" and record.get("error") not in _BATCH_TIMEOUTS
-
-
-def _load_failure(error: Exception) -> str:
-    """Why an attachment could not be loaded, as its marker says: the error is logged under a reference."""
-    return unexpected_error_reason(error)
-
-
-def _failed_records(messages, settings, reason: str) -> list[dict]:
-    """``messages``' records, each of its own kind and marked as failed to load: its marker stands in for the media.
-
-    Each kind's own failure marker renders it (a photo or GIF "could not be
-    loaded", a document "could not be read", audio "transcription
-    unavailable"), one record per message, in order.
-    """
-    records = [record for message in messages if (record := _media_kind(message, settings)[1]) is not None]
-    return [{**record, "status": "failed", "error": reason} for record in records]
-
-
 def _failed_turn_media(settings, edits, messages, *, album, reason):
     """What ``_load_turn_media`` returns when it raised: every item that loads, marked as failed, in its place."""
-    kinds = {}
-    images = []
-    for original in messages:
-        message = edits.get(getattr(original, "message_id", None), original)
-        kind, record = _media_kind(message, settings)
-        if kind is not None:
-            failed = {**record, "status": "failed", "error": reason}
-            kinds.setdefault(kind, []).append(failed)
-            if kind in ("photo", "gif"):
-                images.append(failed)
-        elif album:
-            # A video keeps its slot in a photo album; nothing of it loads.
-            images.append({"type": "non_image"})
+    versions = [
+        media_version(edits.get(getattr(original, "message_id", None), original), settings) for original in messages
+    ]
+    return _turn_media([version and (version.kind, failed_record(version, reason)) for version in versions], album)
+
+
+def _turn_media(loaded, album):
+    """A turn's images, audio records and document records, each in message order (None for a kind it has none of).
+
+    ``loaded``: per message, its attachment's kind and record, or None if nothing of it loads.
+    """
+    images, kinds = [], {}
+    for item in loaded:
+        if item is None:
+            if album:
+                # A video keeps its slot in a photo album; nothing of it loads.
+                images.append({"type": "non_image"})
+        elif item[0] in ("photo", "gif"):
+            images.append(item[1])
+        else:
+            kinds.setdefault(item[0], []).append(item[1])
     return images, kinds.get("audio"), kinds.get("document")
 
 
 async def _load_turn_media(settings, edits, messages, *, album=False):
     """Load one coherent version of the attachments, respecting album-wide limits.
 
-    Each loader records an item whose loading raises as failed to load, its
-    marker in place of its media, and goes on with the next item. A loader
-    that raises anyway fails only its own kind: those items are recorded so,
-    and the rest of an album keeps what loaded (``_failed_records``). A
-    stopped store stops the turn, as anywhere. When an edit that arrived
-    meanwhile changed a kind already loaded, only its changed items load
-    again: every other item keeps the record it loaded, so nothing is
-    downloaded, extracted or transcribed twice for it (photos reuse theirs
-    through ``load_photos(previous=)``, budgeted again as one batch). An item
-    is unchanged while what its loader takes from it is (``_media_version``);
-    only a record whose loading was attempted and ended is kept (``_attempted``).
-    A kind whose last pass left an item to load (one not kept) loads again
-    with any other kind that does, its kept items still reused.
+    When an edit that arrived meanwhile changed one, the album loads again as
+    edited, each message starting from the record it already has: only what
+    the edit changed, what a time bound left unfinished, and what a loader
+    that raised left broken is loaded (``media.load_items``, as for an edit
+    of a stored message). So nothing is downloaded, extracted or transcribed
+    twice for an item left as it was. Edits that change no attachment, only a
+    caption, get one left unfinished a single further try: the chat waits
+    meanwhile. A stopped store stops the turn.
     """
-    loaded = {}
-    previous = {}
-    #: Each kind's last pass, by message ID: the inputs it loaded, its record, and its metadata then.
-    kept = {}
+    items = [None] * len(messages)
+    loaded, last, retried = None, (), False
     while True:
-        batches = {}
-        versions = {}
-        member_kinds = []
-        for original in messages:
-            message = edits.get(getattr(original, "message_id", None), original)
-            kind, record = _media_kind(message, settings)
-            member_kinds.append(kind)
-            if kind is not None:
-                batches.setdefault(kind, []).append(message)
-                versions.setdefault(kind, []).append(_media_version(kind, message, record, settings))
-
         # A caption-only edit keeps the bytes already loaded. If Telegram
         # replaced the attachment, dispatch the new kind just like a fresh upload.
-        if versions == previous:
-            break
-        for removed in previous.keys() - versions.keys():
-            del loaded[removed]
-            kept.pop(removed, None)
-        for kind, batch in batches.items():
-            settled = all(
-                type(identifier := getattr(message, "message_id", None)) is not int or identifier in kept.get(kind, {})
-                for message in batch
-            )
-            if versions[kind] == previous.get(kind) and settled:
-                continue
-            last = kept.get(kind, {}) if kind != "photo" else {}
-            reused = [
-                type(identifier := getattr(message, "message_id", None)) is int
-                and identifier in last
-                and last[identifier][0] == _effective_inputs(kind, message, settings, version, last[identifier][1])
-                for message, version in zip(batch, versions[kind], strict=True)
-            ]
-            fresh = [message for message, reuse in zip(batch, reused, strict=True) if not reuse]
-            whole_kind_failed = False
-            try:
-                if kind == "photo":
-                    if kind in loaded:
-                        records = await load_photos(batch, settings, previous=loaded[kind])
-                    else:
-                        records = await load_photos(batch, settings)
-                elif not fresh:
-                    records = []
-                elif kind == "gif":
-                    records = await load_animations(fresh, settings, image_mode(settings))
-                elif kind == "audio":
-                    records = await load_audios(fresh, settings)
-                else:
-                    records = await load_documents(fresh, settings)
-            except StoreStopped:
-                raise
-            except Exception as error:
-                records = _failed_records(fresh, settings, _load_failure(error))
-                whole_kind_failed = True
-            records = iter(records)
-            loaded[kind] = [
-                _reused(last[message.message_id], version) if reuse else next(records)
-                for message, version, reuse in zip(batch, versions[kind], reused, strict=True)
-            ]
-            kept[kind] = {
-                message.message_id: (
-                    _effective_inputs(kind, message, settings, version, record),
-                    record,
-                    version["record"],
-                )
-                for message, version, record, reuse in zip(batch, versions[kind], loaded[kind], reused, strict=True)
-                if type(getattr(message, "message_id", None)) is int
-                and (reuse or (not whole_kind_failed and _attempted(record)))
-            }
-        previous = versions
+        current = [edits.get(getattr(original, "message_id", None), original) for original in messages]
+        versions = [media_version(message, settings) for message in current]
+        if versions == loaded:
+            edited = any(message is not seen for message, seen in zip(current, last, strict=True))
+            if retried or not edited or all(item is None or item.ended for item in items):
+                break
+            retried = True
+        items = await load_items(
+            current, settings, [item.record if item is not None and not item.broken else None for item in items]
+        )
+        loaded, last = versions, current
         if not edits:
             break
-    # Keep using one budgeted photo batch, but store its results in Telegram
-    # member order. An edited-away photo must not shift the next member's bytes.
-    by_kind = {kind: iter(loaded[kind]) for kind in ("photo", "gif") if kind in loaded}
-    images = []
-    for kind in member_kinds:
-        if kind in by_kind:
-            images.append(next(by_kind[kind]))
-        elif album and kind not in ("document", "audio"):
-            # A video keeps its slot in a photo album; a file is no picture.
-            images.append({"type": "non_image"})
-    return images, loaded.get("audio"), loaded.get("document")
+    return _turn_media(
+        [item and (version.kind, item.record) for version, item in zip(loaded, items, strict=True)], album
+    )
 
 
 class _WithMessage:

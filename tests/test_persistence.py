@@ -421,7 +421,7 @@ async def test_cancelled_photo_remains_retryable_after_waiting_reaction(boot, to
 
     reaction = reaction_count_update(message_id=25, reactions=[("👍", 1)])
     with monkeypatch.context() as patch:
-        patch.setattr("sector_ai.agent.load_photos", download)
+        patch.setattr("sector_ai.media.load_photos", download)
         async with ctx.conversation_lock:
             storing = asyncio.create_task(handle_photo(original, SectorContext(ctx.application, chat_id=1)))
             reacting = asyncio.create_task(handle_message_reaction(reaction, SectorContext(ctx.application, chat_id=1)))
@@ -457,7 +457,7 @@ async def test_photo_replaced_during_download_commits_matching_bytes_and_receipt
         await release.wait()
         return await load_photos(messages, settings, **kwargs)
 
-    monkeypatch.setattr("sector_ai.agent.load_photos", download)
+    monkeypatch.setattr("sector_ai.media.load_photos", download)
     storing = asyncio.create_task(handle_photo(original, ctx))
     await asyncio.wait_for(started.wait(), 5)
     first = topic_photo(25, 102, "B", "corrected", edited=True)
@@ -675,7 +675,7 @@ async def test_queued_photo_replaced_by_document_extracts_latest_file_once(
         await release.wait()
         return await load_photos(messages, settings, **kwargs)
 
-    monkeypatch.setattr("sector_ai.agent.load_photos", download)
+    monkeypatch.setattr("sector_ai.media.load_photos", download)
     async with ctx.conversation_lock:
         storing = asyncio.create_task(handle_photo(original, ctx))
         await asyncio.sleep(0)
