@@ -378,11 +378,22 @@ def attached_count(history) -> int:
     return sum(len(record_data(image)) for message in history for image in message_images(message))
 
 
+def described_record(image: dict) -> dict | None:
+    """The record holding a picture's description: its own, or the one kept while its new frames await theirs."""
+    return image if image.get("description") else image.get("described")
+
+
+def without_pixels(image: dict, **state) -> dict:
+    """A record whose pixels are let go, marked with ``state`` unless described, now or before it was loaded again."""
+    described = described_record(image)
+    if described is not None and described is not image:
+        return described
+    kept = {key: value for key, value in image.items() if key not in {"data", "frames", "still", "still_reason"}}
+    return kept if described else {**kept, **state}
+
+
 def _detached(image: dict) -> dict:
-    result = {key: value for key, value in image.items() if key not in {"data", "frames", "still", "still_reason"}}
-    if not result.get("description"):
-        result["status"] = "detached"
-    return result
+    return without_pixels(image, status="detached")
 
 
 def _pending(message) -> bool:
@@ -671,10 +682,7 @@ async def describe_pending_images(context) -> int:
                 image = await _describe(context, image, caption)
                 described += 1
             elif _undescribed(image):
-                image = {
-                    key: value for key, value in image.items() if key not in {"data", "frames", "still", "still_reason"}
-                }
-                image["status"] = "skipped"
+                image = without_pixels(image, status="skipped")
             updated.append(image)
         changed = True
         history = context.chat_message_history
@@ -693,7 +701,11 @@ async def _describe(context, image: dict, caption: str) -> dict:
     from .usage import record_usage
 
     settings = context.settings
-    base = {key: value for key, value in image.items() if key not in {"data", "frames", "still", "still_reason"}}
+    base = {
+        key: value
+        for key, value in image.items()
+        if key not in {"data", "frames", "still", "still_reason", "described"}
+    }
     # ``still`` covers both a thumbnail fallback and a sampled frame reduced to
     # one by the request cap. Only the former is not a real sample.
     trimmed_sample = is_trimmed_sample(image)
@@ -745,7 +757,8 @@ async def _describe(context, image: dict, caption: str) -> dict:
             raise RuntimeError("empty description")
     except Exception as error:
         logger.warning("Could not describe a photo: %s", error)
-        return {**base, "status": "failed", "error": "description failed"}
+        # The same file's earlier description, if it had one, is worth more than a failure.
+        return described_record(image) or {**base, "status": "failed", "error": "description failed"}
     finally:
         context._request_model_name = previous
     return {**base, "description": text[:DESCRIPTION_MAX_CHARS], "described_by": settings.vision_model}

@@ -11,6 +11,7 @@ import base64
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from langchain_core.messages import HumanMessage
 
 import sector_ai.agent as agent_module
 import sector_ai.gifs as gifs_module
@@ -548,11 +549,74 @@ async def test_a_still_does_not_replace_the_frames_sampled_before(boot, make_upd
     assert record["frames"] == ["QUJD", "REVG"] and not record.get("still")
 
 
-async def test_a_kept_gif_remembers_the_size_measured_since(boot, make_update, make_animation):
+def test_a_description_of_a_still_comes_back_as_one():
+    """What says that a description saw no motion returns with it."""
+    from sector_ai.images import without_pixels
+
+    before = {"type": "gif", "id": "a", "description": "A cat.", "still": True, "still_reason": "download failed"}
+
+    assert without_pixels({"type": "gif", "id": "a", "frames": ["QUJD"], "described": before}) == before
+
+
+@pytest.mark.parametrize("outcome", ["described", "failed", "skipped", "detached"])
+async def test_a_gifs_description_stays_until_another_replaces_it(
+    boot, make_update, make_animation, fake_model, monkeypatch, outcome
+):
+    """The same GIF sampled again for a correction keeps its description until its new frames are described."""
+    import sector_ai.images as images_module
+
+    settings = (await boot()).settings
+    settings.default_model_vision, settings.vision_model = False, "eyes"
+    monkeypatch.setattr(gifs_module, "find_ffmpeg", lambda settings: "ffmpeg")
+    monkeypatch.setattr(gifs_module, "extract_frames", lambda data, duration, **kwargs: ["QUJD", "REVG"])
+    original, corrected = make_animation(duration=3), make_animation(duration=4)
+    ctx = await edit_stored(
+        boot,
+        sent(make_update, 10, "first", animation=original),
+        handle_animation,
+        sent(make_update, 10, "second", edit=1, animation=original),
+    )
+    monkeypatch.setattr(ctx, "create_model", lambda name: fake_model("A cat."))
+    await images_module.describe_pending_images(ctx)
+    (before,) = entry_of(ctx).additional_kwargs["images"]
+    assert before["description"] == "A cat."
+
+    await handle_edited_message(sent(make_update, 10, "third", edit=2, animation=corrected), handler(ctx))
+    # A caption edit meanwhile loads nothing, and loses nothing either.
+    await handle_edited_message(sent(make_update, 10, "fourth", edit=3, animation=corrected), handler(ctx))
+    (pending,) = entry_of(ctx).additional_kwargs["images"]
+    assert pending["frames"] == ["QUJD", "REVG"] and "description" not in pending
+
+    if outcome == "detached":
+        assert images_module._detached(pending) == before
+        return
+    if outcome == "skipped":
+        monkeypatch.setattr(images_module, "DESCRIBE_MAX_PER_TURN", 1)
+        ctx.chat_message_history.append(
+            HumanMessage("newer", additional_kwargs={"images": [{"type": "gif", "id": "n", "frames": ["QUJD"]}]})
+        )
+
+    def model(name):
+        if outcome == "failed":
+            raise RuntimeError("the vision model is down")
+        return fake_model("A dog.")
+
+    monkeypatch.setattr(ctx, "create_model", model)
+    await images_module.describe_pending_images(ctx)
+
+    (after,) = ctx.chat_message_history[0].additional_kwargs["images"]
+    if outcome == "described":
+        assert (after["description"], after["duration"], "described" in after) == ("A dog.", 4, False)
+    else:
+        assert after == before
+
+
+async def test_a_kept_gif_remembers_the_size_measured_since(boot, make_update, make_animation, monkeypatch):
     """A GIF found over its limit by a load that gave nothing better is not downloaded again for its next preview."""
     settings = (await boot()).settings
     settings.default_model_vision = True
     settings.gif_max_bytes = 4
+    monkeypatch.setattr(gifs_module, "find_ffmpeg", lambda settings: "ffmpeg")  # Nothing is downloaded without one.
 
     def version(thumb, size, **fields):
         gif = make_animation(file_size=size, data=b"over the limit", **fields)

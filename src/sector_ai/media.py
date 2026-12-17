@@ -29,6 +29,7 @@ from .errors import StoreStopped
 from .gifs import animation_inputs, animation_record, animation_source, load_animations, record_data
 from .images import (
     awaits_room,
+    described_record,
     image_mode,
     image_record,
     load_photos,
@@ -211,6 +212,9 @@ def _settled(record: dict, stored: dict | None, version: Version, settings, *, b
     if same and _usable(stored) and (nothing or (record.get("still") and stored.get("sampled_frames"))):
         size = record.get("measured_size")
         return Item(stored if size is None else {**stored, "measured_size": size}, replaced=False)
+    if same and record_data(record) and (described := described_record(stored)):
+        # Its description stands until its new frames are described, which may fail (``images.without_pixels``).
+        record = {**record, "described": described}
     return Item(record, not _unchanged(stored, version, settings), broken)
 
 

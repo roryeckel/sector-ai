@@ -2213,7 +2213,10 @@ Invariants:
     the endpoint rejects, a name that reads as no format, a feature turned off
     since, a still in place of sampled frames): the record it had then stays
     whole if it was usable (`_settled`), name and format included, so its text
-    is never shown as another format's. The next edit tries the correction
+    is never shown as another format's. A described GIF sampled again keeps its
+    earlier record beside the new frames (`described`) until those are
+    described; if that fails, is skipped, or the frames are released first,
+    the earlier record is back. The next edit tries the correction
     again; until one succeeds, an unchanged snapshot counts as `changed`.
   - A photo's other limit, its album's, depends on its siblings:
     `load_photos(kept=)` judges it again for every batch, in order, taking
