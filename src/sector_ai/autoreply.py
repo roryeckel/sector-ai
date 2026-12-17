@@ -44,9 +44,10 @@ async def should_respond(update: Update, context: SectorContext) -> bool | str:
     of its messages can, not only the newest (a captionless document after a
     question about it). A late album item, or a batch holding one, can be if
     its album can, as history holds it (rule 6: a captionless late video is
-    judged with its album's captions). Never by a late item of an album whose
-    answer has started (``debounce.album_mention_spent``): it is context only,
-    its own caption or attachment included.
+    judged with its album's captions). Never by an item of an album whose
+    answer has started, the album's own turn included
+    (``debounce.album_mention_spent``): it is context only, its own caption or
+    attachment included.
     """
     message = update.effective_message
     from .debounce import album_mention_spent, batch_members

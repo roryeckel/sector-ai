@@ -170,6 +170,17 @@ class Turn:
     #: with its whole album (rule 6). Persisted with its straggler window
     #: (``album_expiries[group]["message_ids"]``) for after a restart.
     album_item_ids: set[int] = field(default_factory=set, repr=False)
+    #: An album's own turn: the version each of those items was saved in, as
+    #: edited since, by message ID (``edit_text_and_digest``). An item's turn
+    #: may have finished (decided against) while another item's answer is still
+    #: unsent: a snapshot repeating that version is still no edit
+    #: (``chat_events._stored_version``). Persisted as the window's ``digests``.
+    album_item_digests: dict[int, str] = field(default_factory=dict, repr=False)
+    #: A late item stored as context only, its album answered before it came:
+    #: that album (its own turn or, after a restart, its window). It answers
+    #: nothing of the album (no ``album_group``), but what it saves is an item
+    #: of it, covered by that answer (``record_album_items``).
+    context_album: object | None = field(default=None, repr=False)
     #: An album's own turn that saved nothing (saving it failed): the
     #: clear_epoch in which a late item of it saved its message instead
     #: (``agent._run_turn``). The album is in history through that item: it
@@ -429,6 +440,15 @@ async def retry_put_off(context, after: int) -> None:
             await take_over_put_off(context, item)
 
 
+def album_key(context, group) -> tuple:
+    """What the bot's records of an album in flight are kept under (``flushed_album_turns``): its chat, group and topic.
+
+    Each topic is a conversation of its own, so a group ID seen in two topics
+    is two albums.
+    """
+    return getattr(context, "_chat_id", None), group, getattr(context, "_message_thread_id", 0)
+
+
 def try_commit(context) -> bool:
     """Claim the turn's first visible effect; False once a newer message took over.
 
@@ -474,7 +494,6 @@ def _album_windows(context, turn: Turn) -> list[dict]:
     album still holds the group (no newer album of it flushed since).
     """
     epoch = context.conversation_data.get("clear_epoch", 0)
-    chat = getattr(context, "_chat_id", None)
     flushed = getattr(context, "bot_data", {}).get("flushed_album_turns", {})
     expiries = context.conversation_data.get("album_expiries", {})
     windows: list[dict] = []
@@ -484,7 +503,7 @@ def _album_windows(context, turn: Turn) -> list[dict]:
         if item.album_window is not None:
             window = item.album_window
         else:
-            current = flushed.get((chat, item.album_group))
+            current = flushed.get(album_key(context, item.album_group))
             if current is not None and current is not (item.album_turn or item):
                 continue
             window = expiries.get(item.album_group)
@@ -717,11 +736,12 @@ def album_answer_started(context, album) -> bool:
 
 
 def album_mention_spent(context, turn: Turn) -> bool:
-    """Whether ``turn`` is a late album item (or an edit restart of one) whose album's answer has started (rule 6).
+    """Whether ``turn``'s own message is an album's whose answer has started (rule 6).
 
-    The late-item rule (docs/agent.md, Albums): every item of such an album
-    counts only as context, for every purpose; this is its check for a late
-    item, as ``spent_ids`` is for every item.
+    A late item of the album, its own turn, or an edit restart of either. The
+    late-item rule (docs/agent.md, Albums): every item of such an album counts
+    only as context, for every purpose; this is its check for the message a
+    turn is about, as ``spent_ids`` is for every item.
     Its own mention or reply is a caption of that album, which that answer
     covered, so it addresses nothing (``agent.decide``), is no reason to
     combine (``take_over``: only a same-sender burst still combines it), is
@@ -734,7 +754,7 @@ def album_mention_spent(context, turn: Turn) -> bool:
     Its album's captions are context only too (``engagement.album_addresses_bot``,
     ``album_decidable``).
     """
-    return turn.late_album_item and album_answer_started(context, _album_of(turn))
+    return turn.album_group is not None and album_answer_started(context, _album_of(turn))
 
 
 def answered_albums(context, items) -> list[tuple[object, set[int]]]:
@@ -766,27 +786,110 @@ def spent_ids(context, items) -> set[int]:
     return set().union(*(identifiers for _, identifiers in answered_albums(context, items)))
 
 
-def record_album_items(context, turn: Turn, identifiers) -> None:
-    """``identifiers``, items of ``turn``'s album that it saved, join what is known of the album (rule 6).
+def answered_in_batch(context, turn: Turn, epoch: int) -> tuple[list[int], list[int]]:
+    """The items of already answered albums that ``turn``'s batch reaches, and its batch's other messages (rule 6).
 
-    An album's own turn records its items, a late item its own: in memory on
-    the album's own turn (``Turn.album_item_ids``) and in its persisted
-    straggler window (``album_expiries[group]["message_ids"]``), the window
-    being the album's only while no newer album of the group flushed since. A
-    late item known only by its window (after a restart) records there.
+    For the answer's own prompt (``prompts.answered_album_instruction``),
+    under the lock and before the turn commits, so an album this answer is the
+    first to cover is never among them. Whatever route led to this answer, it
+    then answers only the rest: an album's request is never acted on twice.
     """
-    album = _album_of(turn)
-    saved = {identifier for identifier in identifiers if type(identifier) is int}
-    if album is None or not saved:
+    batch = (turn, *survivors(turn, epoch))
+    spent = spent_ids(context, batch)
+    if not spent:
+        return [], []
+    held = {
+        identifier
+        for item in batch
+        if item.ingests and item.saved_epoch is not None
+        for identifier in item.message_ids - item.retired_ids
+    }
+    return sorted(spent), sorted(held - spent)
+
+
+def _items_of(message) -> list:
+    return message.album_messages if isinstance(message, AlbumMessage) else [message]
+
+
+def record_album_items(context, turn: Turn, message) -> None:
+    """The items of an album that ``turn`` saved (``message``) join what is known of the album (rule 6).
+
+    An album's own turn records its items, a late item its own, one stored as
+    context only included (``Turn.context_album``): in memory on the album's
+    own turn (``Turn.album_item_ids``) and in its persisted straggler window
+    (``album_expiries[group]["message_ids"]``), the window being the album's
+    only while no newer album of the group flushed since. A late item known
+    only by its window (after a restart) records there. Each item's version
+    is kept with it (``album_item_digests``, the window's ``digests``).
+    """
+    from .chat_metadata import edit_text_and_digest
+
+    album = turn.context_album if turn.context_album is not None else _album_of(turn)
+    digests = {
+        item.message_id: edit_text_and_digest(item)[1]
+        for item in _items_of(message)
+        if type(getattr(item, "message_id", None)) is int
+    }
+    if album is None or not digests:
         return
     window = album
     if isinstance(album, Turn):
-        album.album_item_ids |= saved
-        key = (getattr(context, "_chat_id", None), turn.album_group)
-        current = getattr(context, "bot_data", {}).get("flushed_album_turns", {}).get(key)
-        window = context.conversation_data.get("album_expiries", {}).get(turn.album_group) if current is album else None
+        album.album_item_ids |= digests.keys()
+        album.album_item_digests.update(digests)
+        group = turn.album_group or album.album_group
+        current = getattr(context, "bot_data", {}).get("flushed_album_turns", {}).get(album_key(context, group))
+        window = context.conversation_data.get("album_expiries", {}).get(group) if current is album else None
     if isinstance(window, dict):
-        window["message_ids"] = sorted(album_items(window) | saved)
+        window["message_ids"] = sorted(album_items(window) | digests.keys())
+        for identifier, digest in digests.items():
+            _keep_album_version(window, identifier, digest)
+
+
+def _keep_album_version(album, message_id: int, digest: str) -> None:
+    if isinstance(album, Turn):
+        album.album_item_digests[message_id] = digest
+    else:
+        # Saved as JSON, which keeps only string keys.
+        album.setdefault("digests", {})[str(message_id)] = digest
+
+
+def _album_version(album, message_id: int) -> str | None:
+    """The saved version of an item of ``album`` (``_album_of``), as a digest; an older window holds none."""
+    if isinstance(album, Turn):
+        return album.album_item_digests.get(message_id)
+    digests = album.get("digests") if isinstance(album, dict) else None
+    digest = digests.get(str(message_id)) if isinstance(digests, dict) else None
+    return digest if isinstance(digest, str) else None
+
+
+def _albums_of_group(context, group: str) -> list:
+    """Every record this conversation has of an album of ``group``: turns holding an item of it, its own turn, its window."""
+    albums = [
+        _album_of(item)
+        for turn in context.conversation_data.get(TURNS, [])
+        for item in (turn, *_lineage(turn))
+        if item.album_group == group
+    ]
+    albums.append(getattr(context, "bot_data", {}).get("flushed_album_turns", {}).get(album_key(context, group)))
+    albums.append(context.conversation_data.get("album_expiries", {}).get(group))
+    return albums
+
+
+def saved_album_version(context, group: str, message_id: int) -> str | None:
+    """The digest of the version of an album item the conversation holds, whether or not its turn has finished."""
+    for album in _albums_of_group(context, group):
+        if (digest := _album_version(album, message_id)) is not None:
+            return digest
+    return None
+
+
+def update_album_version(context, group: str, message) -> None:
+    """An album item was edited: its saved version is the edited one now (``saved_album_version``)."""
+    from .chat_metadata import edit_text_and_digest
+
+    for album in _albums_of_group(context, group):
+        if _album_version(album, message.message_id) is not None:
+            _keep_album_version(album, message.message_id, edit_text_and_digest(message)[1])
 
 
 def album_restart_after(context, turn: Turn, epoch: int) -> Turn | None:
@@ -1007,6 +1110,27 @@ async def addressed_to_bot(update, context) -> bool:
     """A reply to the bot, or an @mention while autoreply is on."""
     username = await context.get_username() if context.chat_autoreply_mode else None
     return mentions_bot(update.effective_message, context, username)
+
+
+async def batch_addresses_bot(context, turn: "Turn", epoch: int) -> bool:
+    """Whether an earlier message of ``turn``'s batch, as edited now, mentions or replies to the bot (rules 3, 5, 7).
+
+    For a batch not owed an answer when it was combined: an edit may have
+    added a mention to any message of it since. Judged as the latest message
+    is (``addressed_to_bot``), under the autoreply mode in force now. Never by
+    a message a reset retired, or an item of an answered album (``spent_ids``).
+    """
+    batch = [item for item in survivors(turn, epoch) if item.ingests and item.saved_epoch is not None]
+    if not batch:
+        return False
+    username = await context.get_username() if context.chat_autoreply_mode else None
+    spent = spent_ids(context, (turn, *survivors(turn, epoch)))
+    return any(
+        message.message_id not in spent | item.retired_ids and mentions_bot(message, context, username)
+        for item in batch
+        if item.filed_update is not None
+        for message in _items_of(item.filed_update.effective_message)
+    )
 
 
 def mentions_bot(message, context, username: str | None) -> bool:
@@ -1645,8 +1769,8 @@ def saved_turns_for_message(context, message_id: int, *, owing: bool = True) -> 
     return found
 
 
-def late_album_items(context, album: str) -> list[Turn]:
-    """Turns of late items of album ``album`` judged as messages of their own, that saved them and may still be owed an answer.
+def album_item_turns(context, album: str) -> list[Turn]:
+    """Turns that saved items of album ``album`` (its own, or a late item's) and may still be owed an answer.
 
     Registered turns and every turn in their lineage, as ``saved_turns_for_message``.
     """
@@ -1654,8 +1778,7 @@ def late_album_items(context, album: str) -> list[Turn]:
     for turn in context.conversation_data.get(TURNS, []):
         for item in (turn, *_lineage(turn)):
             if (
-                item.late_album_item
-                and item.ingests
+                item.ingests
                 and item.album_group == album
                 and item.saved_epoch is not None
                 and item.engaged is not False

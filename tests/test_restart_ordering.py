@@ -5084,7 +5084,7 @@ async def test_an_answer_marks_answered_only_the_album_it_answers(boot, make_upd
     flushes = [asyncio.create_task(coro) for coro in held]
     held.clear()
     await asyncio.wait_for(entered.wait(), 5)
-    await until(lambda: ctx.bot_data.get("flushed_album_turns", {}).get((1, "G")) is newer)  # It holds the group.
+    await until(lambda: ctx.bot_data.get("flushed_album_turns", {}).get((1, "G", 7)) is newer)  # It holds the group.
     release.set()
     await asyncio.wait_for(asyncio.gather(answering, *flushes), 10)
     assert mention.message.shown() == ["Answer"] and not newer.answered
@@ -7536,7 +7536,7 @@ async def test_an_album_answered_through_its_late_item_keeps_its_group(boot, top
     await until(lambda: turn_for(ctx, 10).superseded)  # Its unsent answer, taken over.
     failing.set()
     await asyncio.wait_for(asyncio.gather(flush, answering, return_exceptions=True), 10)
-    kept = [group for _, group in ctx.bot_data.get("flushed_album_turns", {})]
+    kept = [group for _, group, _ in ctx.bot_data.get("flushed_album_turns", {})]
     if then == "the-late-item-fails-too":
         assert message_ids(ctx.chat_message_history) == [] and late.message.shown() == []
         assert kept == []  # Nothing of it saved: forgotten.
@@ -10705,7 +10705,7 @@ async def test_photos_sent_while_a_clear_is_queued_form_their_own_album_after_th
         for photo in (kept, late):
             tasks.append(asyncio.create_task(handle_photo(photo, handler(ctx))))
         tasks.append(asyncio.create_task(held.pop()))  # The old album, collected: it waits for the lock.
-        await until(lambda: (1, "g") in ctx.bot_data.get("flushed_albums", {}))
+        await until(lambda: (1, "g", 7) in ctx.bot_data.get("flushed_albums", {}))
         await settle_loop()
         assert not registered(ctx, 10) and not registered(ctx, 11)
     await asyncio.wait_for(asyncio.gather(*tasks), 10)
@@ -11148,7 +11148,7 @@ async def test_an_old_album_flush_leaves_a_newer_album_of_its_group_alone(boot, 
 
     monkeypatch.setattr(autoreply_module, "should_respond", decide)
     monkeypatch.setattr(agent_module, "should_respond", decide)
-    key = (1, "g")
+    key = (1, "g", 7)
     album_turns = ctx.bot_data.setdefault("flushed_album_turns", {})
     async with ctx.conversation_lock:
         tasks = [asyncio.create_task(handle_message(first, handler(ctx)))]

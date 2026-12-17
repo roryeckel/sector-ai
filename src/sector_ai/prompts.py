@@ -209,6 +209,19 @@ PROMPT_TOOL_NAMES = (
 )
 
 
+def answered_album_instruction(answered: list[int], others: list[int]) -> str:
+    """Tell an answer which messages it covers were answered before: albums' items, by message ID (rule 6)."""
+    text = (
+        "Already answered: the messages with IDs "
+        + ", ".join(map(str, answered))
+        + " are items of an album you have already answered in this conversation. They and any edit of them are "
+        "context only. Do not answer them again, and do not call a tool or repeat an action for what they ask."
+    )
+    if others:
+        text += " Reply only to the messages with IDs " + ", ".join(map(str, others)) + "."
+    return text
+
+
 def agent_system_prompt(
     *, speech: bool = False, describe: bool = False, source: bool = False, disabled: Collection[str] = ()
 ) -> str:

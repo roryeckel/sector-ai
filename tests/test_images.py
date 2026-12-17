@@ -1213,7 +1213,7 @@ async def test_a_straggler_photo_keeps_its_place_in_arrival_order(make_context, 
 
     monkeypatch.setattr("sector_ai.agent.run_agent", fake_run_agent)
     context = make_context()
-    context.bot_data["flushed_albums"] = {(1, "album-1"): asyncio.get_running_loop().time()}
+    context.bot_data["flushed_albums"] = {(1, "album-1", 0): asyncio.get_running_loop().time()}
     update = album_item(make_update, make_photo, 12, b"late")
 
     await handle_photo(update, context)
