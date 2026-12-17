@@ -15,7 +15,8 @@ A document record holds:
 * ``mime_type`` - as Telegram reported it.
 * ``size`` - as Telegram reported it, until the file is downloaded: then the
   bytes downloaded, which ``measured_size`` also holds. Only a downloaded
-  file has ``measured_size``, so a ``size`` without it is a declaration.
+  file has ``measured_size`` (``0`` for an empty one, its ``size`` then as
+  reported), so a ``size`` without it is a declaration.
 * ``format`` - ``pdf``, ``docx`` or ``text``; absent when unsupported.
 * ``status`` - ``pending`` (metadata only), ``extracted``, ``failed`` or
   ``unsupported``; ``error`` explains a failure in a few words.
@@ -51,6 +52,7 @@ import unicodedata
 import xml.parsers.expat as expat
 import zipfile
 from io import BytesIO
+from itertools import zip_longest
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -330,24 +332,28 @@ def document_record(message) -> dict | None:
     return record
 
 
-def document_inputs(message, settings, measured=None) -> dict | None:
-    """What ``load_documents`` takes from a message's document, each as it takes effect.
+def document_source(record: dict) -> dict:
+    """What ``load_documents`` takes from a document, by its record: any record of it states this, so none keeps a copy.
 
-    Two versions with the same inputs are read alike: the same file,
-    classified as the same format (``_classify``: its name's extension, else
-    its MIME type, so another name or MIME type classified alike is the same
-    read), on the same side of the size limit. Its size is ``measured``, the
-    one an earlier load downloaded (the same bytes, whatever a version
+    The file, the format it is classified as (``_classify``: its name's
+    extension, else its MIME type, so another name or MIME type classified
+    alike is the same read), and the size the limit judges.
+    """
+    return {key: record.get(key) for key in ("id", "format", "size")}
+
+
+def document_inputs(source: dict, settings, measured: int | None = None) -> dict:
+    """A ``document_source`` as it takes effect: two with the same inputs are read alike.
+
+    The size limit counts by its outcome. The size is ``measured``, the one
+    an earlier load downloaded (the same bytes, whatever a version
     declares), else the declared one.
     """
-    record = document_record(message)
-    if record is None:
-        return None
-    declared = measured or record.get("size") or 0
+    size = source["size"] if measured is None else measured
     return {
-        "id": record.get("id"),
-        "format": record.get("format"),
-        "too_large": bool(declared) and declared > int(settings.document_max_bytes),
+        "id": source["id"],
+        "format": source["format"],
+        "too_large": (size or 0) > int(settings.document_max_bytes),
     }
 
 
@@ -1330,8 +1336,12 @@ async def _load_one(record: dict, message, settings) -> None:
         record.update(status="failed", error="document missing")
         return
     limit = int(settings.document_max_bytes)
+    measured = record.get("measured_size")
+    if measured is not None and measured > limit:
+        record.update(status="failed", error="too large")
+        return
     declared = record.get("size") or 0
-    if declared and declared > limit:
+    if measured is None and declared > limit:
         record.update(status="failed", error=f"larger than {_megabytes(limit)}")
         return
     try:
@@ -1342,12 +1352,13 @@ async def _load_one(record: dict, message, settings) -> None:
         logger.warning("Could not download a document: %s", error)
         record.update(status="failed", error="download failed")
         return
+    # Downloaded, so measured, also when it is empty or too large: its size
+    # for every version since (``document_inputs``).
+    record["measured_size"] = len(data)
     if not data:
         record.update(status="failed", error="empty download")
         return
-    # Downloaded, so measured, also when it is too large: its size for every
-    # version since (``document_inputs``).
-    record["size"] = record["measured_size"] = len(data)
+    record["size"] = len(data)
     if len(data) > limit:
         record.update(status="failed", error="too large")
         return
@@ -1385,21 +1396,26 @@ async def _load_one(record: dict, message, settings) -> None:
         record["truncated"] = True
 
 
-async def load_documents(messages, settings) -> list[dict]:
+async def load_documents(messages, settings, *, measured=()) -> list[dict]:
     """Download and extract every supported document, recording failures in place.
 
     The whole call is bounded by ``DOCUMENT_LOAD_TIMEOUT``, so a stalled
     download cannot hold the conversation lock indefinitely; unfinished
     records are marked failed, never left looking pending. One record is
     produced per message that has a document, and an unsupported file is
-    recorded without any download.
+    recorded without any download. ``measured``: per message, the size an
+    earlier load of the same file downloaded, if one did; it decides the size
+    limit, whatever the message declares.
     """
     records = []
     targets = []
-    for message in messages or []:
+    for message, known in zip_longest(messages or [], measured):
         record = document_record(message)
         if record is None:
             continue
+        if known is not None:
+            record["measured_size"] = known
+            record["size"] = known or record.get("size")
         records.append(record)
         if record.get("status") != "unsupported":
             targets.append((record, message))

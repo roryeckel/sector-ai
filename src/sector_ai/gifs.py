@@ -17,7 +17,8 @@ A GIF record lives in the same ``additional_kwargs["images"]`` list as photos::
 model received evenly spaced samples, not the animation's full frame count.
 ``still`` marks a thumbnail-only fallback and ``status``/``error`` report a
 failure. ``measured_size`` is the animation's size in bytes once it was
-downloaded (absent otherwise); no marker shows it. Frames are JPEG, so every
+downloaded (absent otherwise), and ``source`` what it was loaded from
+(``animation_source``); no marker shows either. Frames are JPEG, so every
 existing image block and token estimate applies unchanged.
 """
 
@@ -27,6 +28,7 @@ import logging
 import shutil
 import subprocess
 import tempfile
+from itertools import zip_longest
 from pathlib import Path
 
 from .errors import StoreStopped
@@ -108,32 +110,43 @@ def animation_record(message) -> dict | None:
     return record
 
 
-def animation_inputs(message, settings, measured=None) -> dict | None:
-    """What ``load_animations`` takes from a message's GIF, each as it takes effect.
+def animation_source(message) -> dict | None:
+    """What ``load_animations`` takes from a message's GIF: JSON-safe, kept in its record as ``source``.
 
-    Two versions with the same inputs are sampled alike: the same animation,
-    size and duration (absent ones are left out of the record, as ``0`` is),
-    the same preview (its thumbnail is the frame shown when sampling is off or
-    fails), on the same side of the size limit. Its size is ``measured``, the
-    one an earlier load downloaded (the same bytes, whatever a version
-    declares), else the declared one.
+    The animation, its size and duration (absent ones ``None``, as ``0`` is),
+    its preview (its thumbnail is the frame shown when sampling is off or
+    fails), and the size in bytes the limit judges.
     """
     record = animation_record(message)
     if record is None:
         return None
     animation = message_animation(message)
     thumbnail = getattr(animation, "thumbnail", None)
-    declared = _positive_int(measured) or _positive_int(getattr(animation, "file_size", None))
+    identifier = getattr(thumbnail, "file_unique_id", None)
     return {
         **{key: record.get(key) for key in ("id", "width", "height", "duration")},
         "thumbnail": None
         if thumbnail is None
-        else (
-            getattr(thumbnail, "file_unique_id", None),
+        else [
+            identifier if isinstance(identifier, str) else None,
             _positive_int(getattr(thumbnail, "width", None)),
             _positive_int(getattr(thumbnail, "height", None)),
-        ),
-        "too_large": bool(declared) and declared > int(settings.gif_max_bytes),
+        ],
+        "size": _positive_int(getattr(animation, "file_size", None)) or None,
+    }
+
+
+def animation_inputs(source: dict, settings, measured: int | None = None) -> dict:
+    """An ``animation_source`` as it takes effect: two with the same inputs are sampled alike.
+
+    The size limit counts by its outcome. The size is ``measured``, the one
+    an earlier load downloaded (the same bytes, whatever a version
+    declares), else the declared one.
+    """
+    size = source["size"] if measured is None else measured
+    return {
+        **{key: source[key] for key in ("id", "width", "height", "duration", "thumbnail")},
+        "too_large": (size or 0) > int(settings.gif_max_bytes),
     }
 
 
@@ -231,20 +244,26 @@ async def _still(animation, record: dict, reason: str | None) -> dict:
     return record
 
 
-async def load_animations(messages, settings, mode: str) -> list[dict]:
+async def load_animations(messages, settings, mode: str, *, measured=()) -> list[dict]:
     """Download and sample every GIF in ``messages``, recording failures in place.
 
     The whole call is bounded by ``MEDIA_LOAD_TIMEOUT``, so a stalled download
     cannot hold the conversation lock indefinitely; unfinished records are
     marked failed, never left looking attached. One record is produced per
     message that has a GIF, even when the bound cuts the batch short.
+    ``measured``: per message, the size an earlier load of the same animation
+    downloaded, if one did; it decides the size limit, whatever the message
+    declares.
     """
     targets = []
     records = []
-    for message in messages or []:
+    for message, known in zip_longest(messages or [], measured):
         record = animation_record(message)
         if record is None:
             continue
+        record["source"] = animation_source(message)
+        if known is not None:
+            record["measured_size"] = known
         targets.append(message)
         records.append(record)
     ffmpeg = find_ffmpeg(settings) if mode != "off" else None
@@ -257,8 +276,11 @@ async def load_animations(messages, settings, mode: str) -> list[dict]:
                         continue
                     animation = message_animation(message)
                     limit = int(settings.gif_max_bytes)
-                    declared = _positive_int(getattr(animation, "file_size", None))
-                    if declared and declared > limit:
+                    size = record.get("measured_size")
+                    if size is not None and size > limit:
+                        await _still(animation, record, "too large")
+                        continue
+                    if size is None and _positive_int(getattr(animation, "file_size", None)) > limit:
                         await _still(animation, record, f"larger than {max(1, limit // (1024 * 1024))} MB")
                         continue
                     if int(settings.gif_max_frames) <= 0:
@@ -275,11 +297,12 @@ async def load_animations(messages, settings, mode: str) -> list[dict]:
                         logger.warning("Could not download a GIF: %s", error)
                         await _still(animation, record, "download failed")
                         continue
+                    # Downloaded, so measured, also when it is empty: its size
+                    # for every version since (``animation_inputs``).
+                    record["measured_size"] = len(data)
                     if not data:
                         await _still(animation, record, "empty download")
                         continue
-                    # Downloaded, so measured: its size for every version since (``animation_inputs``).
-                    record["measured_size"] = len(data)
                     if len(data) > limit:
                         await _still(animation, record, "too large")
                         continue

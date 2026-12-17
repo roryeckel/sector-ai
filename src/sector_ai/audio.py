@@ -24,6 +24,7 @@ import logging
 import re
 import subprocess
 import tempfile
+from itertools import zip_longest
 from pathlib import Path
 
 import httpx2
@@ -356,30 +357,44 @@ def _upload_name(record: dict) -> tuple[str, str]:
     )
 
 
-def audio_inputs(message, settings, measured=None) -> dict | None:
-    """What ``load_audios`` takes from a message's audio, each as it takes effect.
+def audio_source(message) -> dict | None:
+    """What ``load_audios`` takes from a message's audio: JSON-safe, kept in its record as ``source``.
 
-    Two versions with the same inputs are transcribed alike: the same file and
-    kind, uploaded under the same name and MIME type (``_upload_name``, so an
-    absent MIME type is the default it falls back to), on the same side of
-    each limit. Nothing else, a refreshed ``file_id`` say, changes the result.
-    Its size is ``measured``, the one an earlier load downloaded, else the
-    declared one (an audio record keeps no measured size, so in practice the
-    declared one).
+    The file and its kind, the name and MIME type it is uploaded under
+    (``_upload_name``, so an absent MIME type is the default it falls back
+    to), and what the limits judge. The name counts as the multipart encoder
+    sends it (``"`` as ``%22``): two names sent alike are one upload.
     """
     record = audio_record(message)
     if record is None:
         return None
     media, _ = message_voice(message)
-    limit_duration = float(getattr(settings, "transcription_max_duration", 0) or 0)
-    limit_bytes = int(getattr(settings, "transcription_max_bytes", 0) or 0)
-    declared = measured if type(measured) is int else getattr(media, "file_size", None)
+    size = getattr(media, "file_size", None)
+    name, mime = _upload_name(record)
+    encoded = name.replace("\\", "\\\\").replace('"', "%22")
     return {
         "type": record["type"],
         "id": record.get("id"),
-        "upload": _upload_name(record),
-        "too_long": bool(limit_duration) and (record.get("duration") or 0) > limit_duration,
-        "too_large": type(declared) is int and bool(limit_bytes) and declared > limit_bytes,
+        "upload": [encoded, mime],
+        "duration": record.get("duration"),
+        "size": size if type(size) is int else None,
+    }
+
+
+def audio_inputs(source: dict, settings, measured: int | None = None) -> dict:
+    """An ``audio_source`` as it takes effect: two with the same inputs are transcribed alike.
+
+    Each limit counts by its outcome. The size is ``measured``, the one an
+    earlier load downloaded (the same bytes, whatever a version declares),
+    else the declared one.
+    """
+    limit_duration = float(getattr(settings, "transcription_max_duration", 0) or 0)
+    limit_bytes = int(getattr(settings, "transcription_max_bytes", 0) or 0)
+    size = source["size"] if measured is None else measured
+    return {
+        **{key: source[key] for key in ("type", "id", "upload")},
+        "too_long": bool(limit_duration) and (source["duration"] or 0) > limit_duration,
+        "too_large": bool(limit_bytes) and (size or 0) > limit_bytes,
     }
 
 
@@ -394,17 +409,24 @@ async def _download(media) -> bytes | None:
         return None
 
 
-async def load_audios(messages, settings) -> list[dict]:
+async def load_audios(messages, settings, *, measured=()) -> list[dict]:
     """Download and transcribe every voice/audio message, recording failures in place.
 
     A message is never dropped: a disabled configuration, a cap or a failed
     request all leave a record whose marker says transcription is unavailable.
+    ``measured``: per message, the size an earlier load of the same file
+    downloaded, if one did; it decides the size limit. A record keeps what it
+    was loaded from (``source``) and the size downloaded (``measured_size``)
+    for ``media.load_items``; no marker shows either.
     """
     records = []
-    for message in messages or []:
+    for message, known in zip_longest(messages or [], measured):
         record = audio_record(message)
         if record is None:
             continue
+        record["source"] = audio_source(message)
+        if known is not None:
+            record["measured_size"] = known
         records.append(record)
         try:
             await _transcribe_record(record, message, settings)
@@ -418,7 +440,7 @@ async def load_audios(messages, settings) -> list[dict]:
                 "Transcribed %s (%s, %s) via %s: %s",
                 record.get("type"),
                 duration_text(record.get("duration")),
-                _size_text(record.pop("size_bytes", None)),
+                _size_text(record.get("measured_size")),
                 record.get("transcribed_by"),
                 record.get("transcript"),
             )
@@ -427,7 +449,7 @@ async def load_audios(messages, settings) -> list[dict]:
                 "%s not transcribed (%s, %s): %s",
                 record.get("type").capitalize(),
                 duration_text(record.get("duration")),
-                _size_text(record.pop("size_bytes", None)),
+                _size_text(record.get("measured_size")),
                 record.get("error"),
             )
     return records
@@ -470,8 +492,12 @@ async def _transcribe_record(record: dict, message, settings) -> None:
         record.update(status="failed", error=f"longer than {duration_text(limit_duration)}")
         return
     limit_bytes = int(getattr(settings, "transcription_max_bytes", 0) or 0)
+    measured = record.get("measured_size")
+    if measured is not None and limit_bytes and measured > limit_bytes:
+        record.update(status="failed", error="too large")
+        return
     declared = getattr(media, "file_size", None)
-    if type(declared) is int and limit_bytes and declared > limit_bytes:
+    if measured is None and type(declared) is int and limit_bytes and declared > limit_bytes:
         record.update(status="failed", error=f"larger than {max(1, limit_bytes // (1024 * 1024))} MB")
         return
     if media is None:
@@ -486,13 +512,14 @@ async def _transcribe_record(record: dict, message, settings) -> None:
             if data is None:
                 record.update(status="failed", error="download failed")
                 return
+            # Downloaded, so measured: its size for every version since (``audio_inputs``).
+            record["measured_size"] = len(data)
             if not data:
                 record.update(status="failed", error="empty download")
                 return
             if limit_bytes and len(data) > limit_bytes:
                 record.update(status="failed", error="too large")
                 return
-            record["size_bytes"] = len(data)
             text = await _transcribe_with_fallback(record, data, settings, limit_bytes)
     except TranscriptionError as error:
         record.update(status="failed", error=str(error))

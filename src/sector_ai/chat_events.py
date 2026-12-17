@@ -8,7 +8,7 @@ from hashlib import sha256
 from langchain_core.messages import HumanMessage
 from telegram.ext import filters
 
-from .audio import audio_record, load_audios, message_audio_records
+from .audio import audio_record, message_audio_records
 from .chat_metadata import (
     actor_metadata,
     chat_metadata,
@@ -42,11 +42,10 @@ from .debounce import (
     unstored_turn_for_message,
     wait_for_earlier,
 )
-from .documents import document_record, load_documents, message_document_records
-from .errors import StoreStopped
-from .gifs import animation_record, load_animations
+from .documents import document_record, message_document_records
 from .history import conversation_event, in_place
-from .images import album_group, image_mode, load_photos, message_photos, photo_records
+from .images import album_group, message_photos
+from .media import load_items, loads_as, media_version, unloaded_record
 from .poll_tracking import (
     MAX_POLL_OPTIONS,
     correct_option_ids,
@@ -213,98 +212,114 @@ def _edit_status(update, context, version, *, waiting=None):
         at, sequence = version["at"], version["sequence"]
         if at < previous["at"] or (at == previous["at"] and sequence < previous["sequence"]):
             return "ignored"
-        if receipt_matches(previous, message):
+        held = _held_record(context, message.message_id, waiting)
+        if receipt_matches(previous, message) and loads_as(held, message, context.settings):
             # The same content, whatever its timestamp, changes nothing: a later
             # snapshot of it only advances the recorded version (rules 3, 5).
+            # The receipt tells the text and the file; the record, how the file
+            # was loaded (a MIME type or a GIF's preview corrected is a change).
             return "advance" if (at, sequence) > (previous["at"], previous["sequence"]) else "ignored"
     if (
         waiting is None
         and not version["text"]
         and not message_photos(message)
         and not _in_history(context, message.message_id)
+        and message.message_id not in context.conversation_data.get("ingested_messages", ())
     ):
         # A textless edit of something never stored (a live location, a
         # sticker, an inline keyboard) changes nothing the transcript holds.
-        # A stored message that lost its caption still counts.
+        # A stored message that lost its caption still counts, also once the
+        # history cap or compaction dropped its entry.
         return "ignored"
     return "changed"
 
 
-async def _loaded(load, messages, settings, *args, **kwargs) -> list[dict]:
-    """``load`` (a media loader) on an edit's new attachment; if it raises, a failure marker in its place.
+def _held_record(context, message_id: int, waiting) -> dict | None:
+    """The record an edit's attachment is compared with: the message's own, as stored, or as queued for its turn.
 
-    As at ingestion (``agent._failed_records``): the edit is applied with its
-    caption, the error logged under the reference its marker names, and an
-    answer it restarts goes on. A stopped store stops the edit, as anywhere.
+    None if history no longer holds the message, or does not say which
+    record of its album's entry is this item's.
     """
-    try:
-        return await load(messages, settings, *args, **kwargs)
-    except StoreStopped:
-        raise
-    except Exception as error:
-        from .agent import _failed_records, _load_failure
+    if waiting is not None:
+        queued = waiting.edits.get(message_id)
+        return unloaded_record(queued, context.settings) if queued is not None else None
+    for entry in context.chat_message_history:
+        kwargs = entry.additional_kwargs
+        telegram = kwargs.get("telegram", {})
+        album_ids = kwargs.get("album_message_ids") or []
+        if telegram.get("kind") == "chat_event" or message_id not in (album_ids or [telegram.get("message_id")]):
+            continue
+        lists = _album_lists(entry)
+        if not album_ids:
+            return next((record for records in lists.values() for record in records), None)
+        slots = _album_slots(entry, album_ids)
+        if slots is None:
+            return None
+        position = album_ids.index(message_id)
+        return lists[slots[position]][slots[:position].count(slots[position])]
+    return None
 
-        return _failed_records(messages, settings, _load_failure(error))
+
+async def _edited_item(message, settings, stored, kinds, *, retained=()):
+    """``message``'s attachment as edited, from its stored record where that still holds; None if not of ``kinds``.
+
+    The reuse a loading turn makes (``media.load_items``). If loading it
+    raises, a failure marker stands in its place, as at ingestion: the edit
+    is applied with its caption, and an answer it restarts goes on. A stopped
+    store stops the edit, as anywhere.
+    """
+    version = media_version(message, settings)
+    if version is None or version.kind not in kinds:
+        return None
+    (item,) = await load_items([message], settings, [stored], retained=retained, hold_renditions=True)
+    return item
 
 
 async def _edited_images(message, settings, images, album_ids):
-    """Replace just the edited image, preserving sibling slots and their byte budget."""
+    """Just the edited image replaced, sibling slots and their byte budget kept; and whether it was replaced."""
     if album_ids and len(images) != len(album_ids):
-        return images  # This older album entry has no reliable per-member positions.
+        return images, False  # This older album entry has no reliable per-member positions.
     position = album_ids.index(message.message_id) if message.message_id in album_ids else 0
-    old = images[position] if position < len(images) else {}
-    photos = photo_records([message], settings.image_max_side)
-    fresh = photos[0] if photos else animation_record(message)
-    # The stored rendition was chosen under the image_max_side of its time, so
-    # any rendition of the edited photo identifies the same picture.
-    renditions = {getattr(size, "file_unique_id", None) for size in message_photos(message) or ()} if photos else set()
-    if fresh is None:
-        # Only albums need a slot when an edit removes the image; a late item
-        # of one, stored on its own, only if it holds one (a video: a file or
-        # an audio file is no picture, ``SectorContext.make_user_message``).
-        holds_slot = album_group(message) and not (document_record(message) or audio_record(message))
-        updated = [{"type": "non_image"}] if album_ids or holds_slot else []
-    elif (
-        old
-        and fresh.get("type") == old.get("type")
-        and (fresh.get("id") == old.get("id") or (old.get("id") and old.get("id") in renditions))
-    ):
-        return images  # Caption-only edits must not reattach evicted pixels.
-    elif photos:
-        siblings = images[:position] + images[position + 1 :]
-        updated = await _loaded(load_photos, [message], settings, retained=siblings)
-    else:
-        updated = await _loaded(load_animations, [message], settings, image_mode(settings))
-    return [*images[:position], *updated, *images[position + 1 :]]
+    siblings = images[:position] + images[position + 1 :]
+    old = images[position] if position < len(images) else None
+    # A record kept as it is keeps its state too: a caption-only edit must
+    # not reattach evicted pixels.
+    item = await _edited_item(message, settings, old, ("photo", "gif"), retained=siblings)
+    if item is not None:
+        return [*images[:position], item.record, *images[position + 1 :]], item.replaced
+    # Only albums need a slot when an edit removes the image; a late item
+    # of one, stored on its own, only if it holds one (a video: a file or
+    # an audio file is no picture, ``SectorContext.make_user_message``).
+    holds_slot = album_group(message) and not (document_record(message) or audio_record(message))
+    updated = [{"type": "non_image"}] if album_ids or holds_slot else []
+    result = [*images[:position], *updated, *images[position + 1 :]]
+    return result, result != images
 
 
-async def _edited_records(message, settings, stored, fresh, load, album_ids=()):
-    """Reuse the same file's text on a caption edit; otherwise load only the new attachment.
+async def _edited_records(message, settings, stored, kind, album_ids=()):
+    """The same file's text kept on a caption edit, only a changed attachment loaded; and whether it was replaced.
 
-    ``album_ids``: the items whose records ``stored`` holds, in item order
-    (every item of an album of files, or those of its kind: ``album_media``):
-    only the edited item's record changes; every other item keeps its own.
+    ``kind``: the records' own, ``document`` or ``audio``. ``album_ids``: the
+    items whose records ``stored`` holds, in item order (every item of an
+    album of files, or those of its kind: ``album_media``): only the edited
+    item's record changes; every other item keeps its own.
     """
-    if album_ids:
-        if len(stored) != len(album_ids) or message.message_id not in album_ids:
-            # No per-item positions (an entry stored before items' places
-            # were kept): a file this edit brought in is kept beside what is there.
-            if fresh is None or any(record.get("id") == fresh.get("id") for record in stored):
-                return stored
-            return [*stored, *await _loaded(load, [message], settings)]
-        position = album_ids.index(message.message_id)
-        kept = await _edited_records(message, settings, stored[position : position + 1], fresh, load)
-        if not kept:
-            return stored  # A file item cannot lose its file; keep its slot.
-        return [*stored[:position], *kept, *stored[position + 1 :]]
-    if fresh is None:
-        return []
-    if stored and stored[0].get("type") == fresh["type"]:
-        old_id = stored[0].get("id")
-        if old_id == fresh.get("id") or (not old_id and fresh["type"] in {"voice", "audio"}):
-            # Older audio records may carry a transcript without a file identity.
-            return stored
-    return await _loaded(load, [message], settings)
+    if not album_ids:
+        item = await _edited_item(message, settings, stored[0] if stored else None, (kind,))
+        return ([], bool(stored)) if item is None else ([item.record], item.replaced)
+    if len(stored) != len(album_ids) or message.message_id not in album_ids:
+        # No per-item positions (an entry stored before items' places
+        # were kept): a file this edit brought in is kept beside what is there.
+        version = media_version(message, settings)
+        if version is not None and any(record.get("id") == version.record.get("id") for record in stored):
+            return stored, False
+        item = await _edited_item(message, settings, None, (kind,))
+        return (stored, False) if item is None else ([*stored, item.record], True)
+    position = album_ids.index(message.message_id)
+    item = await _edited_item(message, settings, stored[position], (kind,))
+    if item is None:
+        return stored, False  # A file item cannot lose its file; keep its slot.
+    return [*stored[:position], item.record, *stored[position + 1 :]], item.replaced
 
 
 _ALBUM_LISTS = ("images", "documents", "audio")
@@ -335,7 +350,7 @@ def _album_slots(entry, album_ids) -> list[str] | None:
 
 
 async def _edited_album_item(message, settings, entry, album_ids, slots):
-    """An album's records with only ``message``'s item changed, wherever its record is; and its slots.
+    """An album's records with only ``message``'s item changed, wherever its record is; its slots; the lists replaced in.
 
     Its record is replaced in its own list, at its own place, whatever the
     other items are. An edit that changed what the item is (a file replaced
@@ -348,32 +363,17 @@ async def _edited_album_item(message, settings, entry, album_ids, slots):
     if old == new:
         same = [identifier for identifier, slot in zip(album_ids, slots, strict=True) if slot == new]
         if new == "images":
-            lists["images"] = await _edited_images(message, settings, lists["images"], same)
-        elif new == "documents":
-            lists["documents"] = await _edited_records(
-                message, settings, lists["documents"], document_record(message), load_documents, same
-            )
+            lists[new], replaced = await _edited_images(message, settings, lists[new], same)
         else:
-            lists["audio"] = await _edited_records(
-                message, settings, lists["audio"], audio_record(message), load_audios, same
-            )
-        return lists, slots
+            kind = "document" if new == "documents" else "audio"
+            lists[new], replaced = await _edited_records(message, settings, lists[new], kind, same)
+        return lists, slots, {new} if replaced else set()
     del lists[old][slots[:position].count(old)]
     updated = [*slots[:position], new, *slots[position + 1 :]]
-    if new == "images":
-        if photo_records([message], settings.image_max_side):
-            fresh = await _loaded(load_photos, [message], settings, retained=lists["images"])
-        elif animation_record(message):
-            fresh = await _loaded(load_animations, [message], settings, image_mode(settings))
-        else:
-            fresh = [{"type": "non_image"}]
-    elif new == "documents":
-        fresh = await _loaded(load_documents, [message], settings) or [document_record(message)]
-    else:
-        fresh = await _loaded(load_audios, [message], settings) or [audio_record(message)]
+    (item,) = await load_items([message], settings, retained=lists["images"] if new == "images" else ())
     index = updated[:position].count(new)
-    lists[new][index:index] = fresh[:1]
-    return lists, updated
+    lists[new].insert(index, item.record if item is not None else {"type": "non_image"})
+    return lists, updated, {old, new}
 
 
 def _in_history(context, message_id: int) -> bool:
@@ -772,21 +772,20 @@ async def _apply_edit(update, context, version) -> bool:
         # An album keeps one record per item: only this item's changes.
         slots = _album_slots(item, album_ids) if album_ids and message_id in album_ids else None
         if slots is not None:
-            lists, edited_slots = await _edited_album_item(message, context.settings, item, album_ids, slots)
+            lists, edited_slots, replaced = await _edited_album_item(message, context.settings, item, album_ids, slots)
             images, documents, audios = lists["images"], lists["documents"], lists["audio"]
         else:
             # An entry without items' places (or not an album).
             edited_slots = None
-            images = await _edited_images(message, context.settings, stored_images, album_ids)
-            documents = await _edited_records(
-                message, context.settings, stored_documents, document_record(message), load_documents, album_ids
+            images, new_image = await _edited_images(message, context.settings, stored_images, album_ids)
+            documents, new_document = await _edited_records(
+                message, context.settings, stored_documents, "document", album_ids
             )
-            audios = await _edited_records(
-                message, context.settings, stored_audios, audio_record(message), load_audios, album_ids
-            )
-        if images != stored_images:
+            audios, _ = await _edited_records(message, context.settings, stored_audios, "audio", album_ids)
+            replaced = {name for name, new in (("images", new_image), ("documents", new_document)) if new}
+        if "images" in replaced:
             event["photo_replaced"] = True
-        if documents != stored_documents:
+        if "documents" in replaced:
             event["document_replaced"] = True
         if original.get("message_id") != message_id:
             # Another item of an album: the entry holds every caption, so only

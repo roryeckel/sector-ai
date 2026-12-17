@@ -366,7 +366,8 @@ shows are picked up by the next dated update instead.
 Message and channel-post edits are intercepted before command or photo
 dispatch. Live-location updates, which Telegram sends as a stream of edits, are
 not edits of anything said and are ignored, as is any textless edit of a message
-that was never stored. A caption edit keeps the photos already stored with the
+that was never stored (one the history cap or compaction has since dropped was).
+A caption edit keeps the photos already stored with the
 message; a photo the edit replaced is downloaded again and the event says so. An
 edit of any item of an album matches the album's entry, which holds every
 item's caption: the edit replaces that item's caption there, and the event
@@ -927,9 +928,15 @@ loads only what it changed: every other item keeps what it loaded, so no
 item is downloaded, read or transcribed twice in one turn. An item changed
 only if what is loaded from it did (its file, a GIF's preview, how a file
 is read), never because Telegram gave the same file a new handle or now
-states the MIME type it was read as anyway. One the album's time limit cut
+states the MIME type it was read as anyway. Once a file was downloaded its
+size is known, and no size an edit declares changes its outcome. An edit of a
+message already stored follows the same rule: correcting a file's name, its
+MIME type or its size loads it again if it would now be read differently, and
+a caption edit loads nothing. Two items of an album that swap files are two
+changes. One the album's time limit cut
 short, or never reached, photos included, loads again when the album does,
-even if only another kind of item in it changed.
+even if only another kind of item in it changed, once for caption edits
+that arrive meanwhile, and with any edit after it was stored.
 
 Album items arrive as separate updates. The first one starts a
 `SECTOR_AI_ALBUM_WAIT` timer that restarts with each new item, and the album is
@@ -1330,9 +1337,10 @@ bot never replies to. That matches how photos are handled, but parsing costs
 more than a photo resize; the caps, and for PDFs the child process limits,
 bound the cost per file. Like GIF markers,
 document markers survive caption edits (the extracted text is kept, only the
-caption changes) and are visible to engagement decisions; after ingestion the
+caption changes, and the name if the file was renamed too) and are visible to engagement decisions; after ingestion the
 decision sees the extracted text, before it a `contents not extracted yet`
-marker. An edit that replaces the file itself re-extracts it under the same
+marker. An edit that replaces the file itself, or renames it so that it is read
+as another format (`file.bin` to `file.txt`), re-extracts it under the same
 caps (an edit that arrives while a re-extraction runs is picked up too, until
 the file stops changing), an edit that turns the document into any other
 media drops its text, and an edit that turns a retained photo or other media
@@ -2146,53 +2154,92 @@ Invariants:
   `_load_turn_media` raises (not `StoreStopped`) and saves the message with
   `_failed_turn_media`, each item a failed record in its place. Inside
   `_load_turn_media` a loader that raises fails only its own kind's items
-  (`_failed_records`), and each loader (`load_photos`, `load_animations`,
+  (`media.failed_record`), and each loader (`load_photos`, `load_animations`,
   `load_documents`, `load_audios`) records an item whose loading raises as
   failed and goes on with the next, so the others keep what they loaded;
   `StoreStopped` passes through all of these, and through each loader's own
   download catch (a photo's, a GIF's or its preview's, a file's, an audio
   file's, and the transcription's), stopping the turn as anywhere: it is
   never a failed download.
-  When an edit queued meanwhile changed a kind already loaded,
-  `_load_turn_media` loads that kind again, but only its changed items: an
-  item's version (`_media_version`) is its metadata-only record and what its
-  loader takes from it, each as it takes effect (`audio.audio_inputs`: kind,
-  file, upload name and MIME type after `_upload_name`'s defaults, each
-  limit's outcome; `documents.document_inputs`: file, `_classify`'s format,
-  the size limit's outcome; `gifs.animation_inputs`: file, size, duration,
-  thumbnail identity and size, the size limit's outcome). Each limit's
-  outcome is of the item's effective size (`_effective_inputs`, taken the
-  same way for the kept key and the new version's). A size is measured only
-  if the loader downloaded the bytes: the GIF and file loaders then record
-  `measured_size`, before their size check, and only then; a declared
-  `size` is never taken for it. An item an earlier load measured is judged
-  by that size, whatever any version declares (the same file holds the same
-  bytes); one never measured, by the size its current version declares, or
-  none. An audio record keeps no measured size, so its declared size alone
-  counts. Each item whose inputs are the ones loaded before, by message ID,
-  keeps that record (`kept`), so neither a refreshed `file_id`, an absent
-  field against its default, nor a size stated or withdrawn after the load
-  measured it loads it again; a declared size withdrawn before anything was
-  measured does when that changes a limit's outcome (a file declared over its
-  limit is then tried). The kept record is the current metadata with what its load
-  set over it (`_reused`): every field the load added or changed, and a
-  `size` it measured, whatever the current version states; every other
-  field, a size only declared included, is the current version's (the new
-  `file_id`, a MIME type now stated). `measured_size` is carried with the
-  record; no marker or prompt shows it. Only a record whose loading ended for the item itself is kept
-  (`_attempted`): never one its batch's time bound cut short or never reached
-  (`document load timed out`, `media load timed out`), nor one of a loader
-  that raised, which load again; a kind left with such an item loads again
-  with any kind that does, its versions unchanged. So a file, a GIF or an
-  audio file whose inputs do not change is downloaded, extracted, sampled or
-  transcribed at most once per turn (a GIF's new thumbnail is a change, and
-  loads it again); photos reuse theirs through `load_photos(previous=)` on every
-  pass after the first, a lone photo's included, budgeted again as one batch,
-  which never reuses a `media load timed out` record (a failed download is
-  not tried twice).
-  `_load_failure` (`logging_utils.unexpected_error_reason`) logs the error under a reference
+  Loaded media is reused by one rule, `media.load_items`, for a turn that
+  loads again because an edit was queued meanwhile (`_load_turn_media`, its
+  photos included) and for an edit of a stored message
+  (`chat_events._edited_item`). It takes each message with the record that
+  message already has, and loads only what that record does not hold:
+  - A record is compared with its own message as edited, never with another
+    item's, so a file that moved to another album item is loaded there, and a
+    failed copy of a photo says nothing of the copy that loaded.
+  - What is compared is what the kind's loader takes from a message, its
+    *source*: a photo's rendition and size (`images.photo_source`); a GIF's
+    file, dimensions, duration, thumbnail and size (`gifs.animation_source`);
+    an audio file's kind, file, upload name and MIME type after
+    `_upload_name`'s defaults, duration and size (`audio.audio_source`, the
+    name as the multipart encoder sends it); a
+    document's file, `_classify`'s format and size
+    (`documents.document_source`). Loaders keep it in the record as `source`;
+    a document's record states all of it already. It is JSON-safe, so a
+    stored record compares as a fresh one does.
+  - Sources are compared as they take effect under the settings in force
+    (`photo_inputs`, `animation_inputs`, `audio_inputs`, `document_inputs`),
+    both sides alike: each limit by its outcome, so a size stated or a limit
+    lowered since changes nothing by itself. A refreshed `file_id` or an
+    absent field against its default is no part of a source. A GIF's
+    thumbnail, and the dimensions stated (its thumbnail's, for a GIF sent as a
+    file), count unless its own frames were sampled (`sampled_frames`): its
+    preview was never shown then. Of an item never loaded because its feature
+    is off (`unavailable`), only the file counts.
+  - A size is measured only if the loader downloaded the bytes: every loader
+    then records `measured_size`, before its size check (`0` for an empty
+    download), and only then. From then on it decides the limits, whatever a
+    version declares, also when the same file is loaded again for another
+    reason (a corrected format, a GIF's new preview): the loader is given
+    it (`measured=`), so a GIF measured over its limit loads only its new
+    preview. One never measured is judged by the size its current version
+    declares, or none.
+  - A stored photo stays the rendition its record was made from, loaded or
+    failed, whatever `image_max_side` selects since (`hold_renditions`); while
+    a turn loads, the current version's own choice counts.
+  - Only a record whose loading ended for the item itself is reused
+    (`_attempted`): never one its batch's time bound cut short or never
+    reached (`document load timed out`, `media load timed out`), nor, while
+    its turn loads, one whose loader raised (`Item.broken`). Those load
+    again with the next edit (`Item.ended`); while a turn loads, edits that
+    change captions alone get them one further try in all, as the chat waits
+    meanwhile. A failure of the item's own (a failed download) is not tried twice.
+  - A reused record is the current metadata with everything else the record
+    holds (`_METADATA` names the metadata): what its load set, a size it
+    measured, and its state since, so a detached photo stays detached.
+  - Loading the same file again may get nothing better (a corrected MIME type
+    the endpoint rejects, a name that reads as no format, a feature turned off
+    since, a still in place of sampled frames): the record it had then stays
+    whole if it was usable (`_settled`), name and format included, so its text
+    is never shown as another format's. A described GIF sampled again keeps its
+    earlier record beside the new frames (`described`) until those are
+    described; if that fails, is skipped, or the frames are released first,
+    the earlier record is back. The next edit tries the correction
+    again; until one succeeds, an unchanged snapshot counts as `changed`.
+  - A photo's other limit, its album's, depends on its siblings:
+    `load_photos(kept=)` judges it again for every batch, in order, taking
+    the kept photos' bytes as they are, also when the time bound ends the
+    batch before their turn; one left out for want of room (`awaits_room`)
+    is tried if there is room now.
+  - A record saved before sources were kept (no `source`, documents aside) is
+    kept untouched while its file, sent as the same thing, is the same, so an
+    upgrade loads nothing. 2.4.0 kept the size it downloaded of a document it
+    read as its `size` alone: that counts as measured (`_known_size`).
+  - `Item.replaced` says whether the attachment itself changed, so a
+    correction says `photo_replaced` or `document_replaced` only then, not
+    when an unfinished item was merely tried again.
+  - Limits: an edit of a stored message loads its own item only. A sibling
+    photo left out for want of room is not tried again when that edit makes
+    room, nor when an edit changes nothing but its declared size below the
+    10 MB limit; its next edit tries it.
+
+  `source` and `measured_size` are carried with the record; no marker or
+  prompt shows them.
+  `media.load_failure` (`logging_utils.unexpected_error_reason`) logs the error under a reference
   (`logging_utils.log_error_reference`) that the marker names. An edit's new
-  attachment loads through `chat_events._loaded`, which falls back the same
+  attachment loads through `media.load_items` too, which falls back the same
   way, so the edit is applied and the answer it restarted goes on. A message that
   left without saving (`_never_saved`: saving it failed or was cancelled, or
   it was a duplicate) counts for nothing in the restart cap, like a retired
@@ -2685,7 +2732,8 @@ version history holds), taken to come before every edit of it: its first
 snapshot repeating that version is `advance`, as any later one is, and
 spends no restart. `_edit_status` returns `ignored` for a processed update, an update older by
 `(at, sequence)`, one with the same digest and no newer `(at, sequence)`, or a
-textless edit of something never stored; `advance` for the same digest with a
+textless edit of something never stored (neither in history nor among
+`ingested_messages`); `advance` for the same digest with a
 newer `(at, sequence)`, whatever its `at` against a `v2:` receipt (Telegram may stamp a repeated snapshot
 a second later): accept the key and move the receipt, leave history and turns
 alone, and spend no restart; otherwise `changed`. An `advance` still committing for a stored live
@@ -2695,7 +2743,15 @@ holding its own place, before deciding whether to cancel the answer. It looks on
 the turn it would restart and on every turn that one took over
 (`pending_watermarks_through`): a newer message may have taken the snapshot's
 turn over since, and the edit must not cancel the newer message's answer
-before the snapshot shows whether the edit is stale. Receipts never
+before the snapshot shows whether the edit is stale. A receipt tells the text
+and the file, not how the file loads, so a version it matches is still
+`changed` if its attachment would load otherwise (a MIME type or a GIF's
+preview corrected): `_edit_status` compares it, by the reuse rule
+(`media.loads_as`), with the message's own record in history (`_held_record`,
+an album item's by its place), or with the version queued for a turn that
+has not stored it. Nothing copies what the record knows (the rendition it
+holds, the size it measured) into the receipt, where it could go stale. Once
+history no longer holds the message, the receipt alone decides. Receipts never
 hold the edited text. `at` is compared first, so `update_id` only orders snapshots
 from the same second, and Telegram picking a random `update_id` after a week
 without updates cannot reorder edits. Receipts and processed keys keep 512 per
@@ -2872,6 +2928,7 @@ When changing this code, run the matching tests in `tests/test_persistence.py`:
     `test_the_size_its_load_measured_decides_whatever_an_edit_declares`, a
     file declared too large and never downloaded read once an edit withdraws
     the size, `test_an_edit_that_withdraws_a_size_never_measured_reads_the_file`,
+    the reuse rule's other cases, each path alike, in `tests/test_media.py`,
     and taking a message that never saved over charging no restart,
     `test_taking_over_a_message_that_never_saved_charges_no_restart`.
   - Rule 6 (an album is one message with all its captions, never a command):
