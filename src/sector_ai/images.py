@@ -782,10 +782,12 @@ def remember_ingested_album(context, message):
     answered album is context. An existing window is updated in place: a late
     item admitted with it (``Turn.album_window``) keeps seeing what is saved.
     """
+    from .debounce import album_key
+
     group = getattr(message, "media_group_id", None)
     if not isinstance(group, str) or not context.bot_data.get("chat_store"):
         return
-    key = (context._chat_id, group)
+    key = album_key(context, group)
     flushed_at = context.bot_data.get("flushed_albums", {}).get(key)
     if flushed_at is not None:
         remaining = flushed_at + ALBUM_STRAGGLER_WINDOW - asyncio.get_running_loop().time()
@@ -915,8 +917,7 @@ async def handle_album_item(update, context) -> None:
     if context.is_processed(update) or context.has_ingested_album_member(getattr(message, "message_id", None)):
         return
     loop = asyncio.get_running_loop()
-    chat = getattr(getattr(update, "effective_chat", None), "id", None)
-    key = (chat, group)
+    key = debounce.album_key(context, group)
     pending = context.bot_data.setdefault("pending_albums", {})
     album = pending.get(key)
     if album is not None and debounce.retired(album["turn"], context):
@@ -1035,6 +1036,9 @@ async def handle_album_item(update, context) -> None:
             debounce=True,
             topic_bound=True,
             context_only_if=still_context,
+            # Saved as context, it is an item of that album all the same: a
+            # mention edited into it later was covered by the album's answer.
+            context_album=album_turn if album_turn is not None else window,
         )
         return
 

@@ -42,7 +42,7 @@ from .interactions import (
 from .logging_utils import log_prompt, user_error_text
 from .mcp_tools import MCPRegistry
 from .media import failed_record, load_failure, load_items, media_version
-from .prompts import agent_system_prompt
+from .prompts import agent_system_prompt, answered_album_instruction
 from .source import SOURCE_MIN_WINDOW
 from .stickers import sticker_record
 from .storage.hooks import bind_update, changing, persist
@@ -117,6 +117,7 @@ async def run_agent(
     interaction=None,
     topic_bound=False,
     context_only_if=None,
+    context_album=None,
 ) -> None:
     """Run one turn. ``photos`` lists the messages whose photos belong to it (an album).
 
@@ -132,7 +133,9 @@ async def run_agent(
     (with ``engage=False``) is checked under the lock with the current
     clear_epoch: once it is false, the message is not context only but new
     conversation, and decides for itself (a late photo of an album a /clear
-    has since put before its line).
+    has since put before its line). ``context_album``: that album, which the
+    message is recorded as an item of while it is context
+    (``debounce.Turn.context_album``).
     """
     if is_message_edit(update) and not edited:
         from .chat_events import handle_message_edit
@@ -176,6 +179,7 @@ async def run_agent(
             # takes over below does (``images._take_over_while_collecting``).
             took_over_already = turn.ingests and bool(turn.replaced) and engage is not False
             turn.engaged = True if force or took_over_already else engage
+            turn.context_album = context_album
             if turn.ingests:
                 # Only its caller asking owns an answer. An edit restart keeps
                 # what it copied: engagement passed along to it is not owned.
@@ -297,7 +301,7 @@ async def _run_turn(
         if turn is not None and context_only_if is not None and not context_only_if(epoch):
             # A late photo of an album that is now before a /clear's line, or
             # that saved nothing: new conversation, judged for itself (rule 1).
-            engage = turn.engaged = None
+            engage = turn.engaged = turn.context_album = None
         if turn is not None and not turn.ingests:
             if debounce_turns.retired(turn, context):
                 # A reset retired all it answers (it restarted an answer to
@@ -517,10 +521,9 @@ async def _run_turn(
                 accept_queued_edits(context, turn, album_updates)
                 if turn is not None:
                     turn.saved_epoch = epoch
-                    if turn.album_group is not None:
-                        # Its album's items that it saved: what a late item of
-                        # the album is judged with, after a restart too (rule 6).
-                        debounce_turns.record_album_items(context, turn, debounce_turns.judged_ids(message))
+                    # Its album's items that it saved: what a late item of
+                    # the album is judged with, after a restart too (rule 6).
+                    debounce_turns.record_album_items(context, turn, message)
                     if turn.album_turn is not None and turn.album_turn.saved_epoch is None:
                         # A late item of an album whose own turn saved nothing:
                         # the album is in history through it, and keeps its
@@ -556,6 +559,12 @@ async def _run_turn(
                         # answer passed along, asked for or owed to a mention
                         # is not one.
                         debounce_turns.record_decision(turn, update.effective_message, epoch)
+            if result and turn is not None and not turn.command:
+                # Whatever led here, an album answered already is context for
+                # this answer too: it is never acted on twice (rule 6).
+                answered, others = debounce_turns.answered_in_batch(context, turn, epoch)
+                if answered:
+                    context.conversation_data["turn_system_suffix"] = answered_album_instruction(answered, others)
             if result and reply_target is not None:
                 # Only an answering turn may give the reply target priority in
                 # the image cap; a silent turn must not evict its own incoming
@@ -582,8 +591,13 @@ async def _run_turn(
             # whether it was addressed. Respect autoreply=off for mentions.
             spent = turn is not None and debounce_turns.album_mention_spent(context, turn)
             if not spent and await debounce_turns.addressed_to_bot(update, context):
-                # Not a late album item's own mention once its album's answer
-                # started: that answer covered it (rule 6).
+                # Not an album item's own mention once its album's answer
+                # started (a late item's, or an edit restart's of the album):
+                # that answer covered it (rule 6).
+                return True
+            if turn is not None and await debounce_turns.batch_addresses_bot(context, turn, epoch):
+                # A mention an edit added to an earlier message of a batch
+                # combined without one (a burst being decided).
                 return True
             if turn is not None and await album_addresses_bot(update, context):
                 # A late album item judged as a message of its own, or a batch

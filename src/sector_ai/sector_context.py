@@ -60,6 +60,7 @@ from .debounce import (
 )
 from .debounce import message_text as debounce_message_text
 from .documents import document_record, document_summary
+from .engagement import whole_corrections
 from .errors import UserFacingError
 from .generation import GenerationRequest
 from .gifs import animation_record, is_gif, record_data
@@ -2529,7 +2530,10 @@ class SectorContext(CallbackContext):
         budget = await self.get_context_budget()
         trace_id = uuid4().hex[:12]
         started = monotonic()
-        summary, chunk_number = await self._compact_chunks(evicted, budget, max_chars, trace_id)
+        # A correction folded in after its message left is all the summary
+        # gets of the edited text, so it is folded in whole.
+        folded = whole_corrections(evicted, history)
+        summary, chunk_number = await self._compact_chunks(folded, budget, max_chars, trace_id)
 
         # The prompt prefix changes here anyway, so this is where older photos
         # are detached without costing an extra cache miss.
@@ -3059,9 +3063,13 @@ class SectorContext(CallbackContext):
             logger.info("More than %s images attached; detached %s older ones", cap, detached)
 
     def _prompt_projection(self, messages: list) -> list:
-        """Render history as the model receives it, with photos attached in native mode."""
+        """Render history as the model receives it, with photos attached in native mode.
+
+        A correction whose message is not among ``messages`` any more is shown
+        whole: nothing else holds the rest of its text (``whole_corrections``).
+        """
         native = image_mode(self.settings) == "native"
-        rendered = [render_prompt_message(message) for message in messages]
+        rendered = [render_prompt_message(message) for message in whole_corrections(messages)]
         return [attach_images(message) for message in rendered] if native else rendered
 
     def message_exists(self, new_message: ChatMessage) -> bool:

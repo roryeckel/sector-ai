@@ -28,6 +28,12 @@ BATCH_ALBUM_PREFIX = (
 ANSWERED_ALBUM_PREFIX = (
     "Items of an album already answered (album {number}; context only, not part of this decision):\n"
 )
+#: The batch's latest message, when it is itself an item of an answered album
+#: (``debounce.album_mention_spent``): the batch is decided on its others.
+ANSWERED_LATEST_PREFIX = (
+    "Latest incoming message of the batch, an item of an album already answered "
+    "(context only; decide about the batch's other messages):\n"
+)
 #: What a stored media record keeps only to show it: the decision is text only.
 _PIXELS = {"data", "frames"}
 
@@ -319,14 +325,15 @@ def _album_item_history(history, items: set, own: set, taken: list) -> list:
 def album_entries(context, message, batch: list) -> list[tuple[str, object]]:
     """Late album items' albums, as history holds them now: their other items' entries, captions as edited (rule 6).
 
-    An album is one message, so a decision about a late item of it judged as
-    a message of its own (or about a batch holding one) is a decision about
-    the album: its other items are part of what is decided about, whatever the
-    optional recent history keeps. They are every item of it that saved, its
-    own and each late item before this one (``debounce.album_items``: its own
-    turn's record, else the IDs persisted with its straggler window, after a
-    restart), and, for an edit restart, the album item whose edit restarted
-    it, in its own album (the one holding it). Each is shown as history holds
+    An album is one message, so a decision about any item of it (a late one
+    judged as a message of its own, the album's own turn, or a batch holding
+    either) is a decision about the album: its other items are part of what is
+    decided about, whatever the optional recent history keeps. They are every
+    item of it that saved, its own and each late item before this one
+    (``debounce.album_items``: its own turn's record, else the IDs persisted
+    with its straggler window, after a restart), and, for an edit restart
+    (however many led to it), the album item whose edit restarted it, in its
+    own album (the one holding it). Each is shown as history holds
     it now (``_album_item_history``: its entry, or once the cap dropped that,
     its latest correction). ``batch``'s entries, and ``message``'s own, are
     left out.
@@ -352,15 +359,18 @@ def _album_groups(context, message, batch: list) -> list[tuple[str, list, object
     epoch = context.conversation_data.get("clear_epoch", 0)
     lineage = [turn, *survivors(turn, epoch)]
 
-    def late(item) -> bool:
-        # Only a late item that saved its message is in the batch's input and
+    def holds_album(item) -> bool:
+        # Only an item that saved its message is in the batch's input and
         # brings its album in; one whose saving failed counts for nothing (rule 5).
-        return item.late_album_item and item.saved_epoch is not None
+        return item.album_group is not None and item.saved_epoch is not None
 
-    if not any(late(item) for item in lineage):
+    if not any(holds_album(item) for item in lineage):
         return []
     own = set(judged_ids(message))
-    held = set().union(*(item.message_ids for item in lineage[1:]))
+    # The batch's own messages: what its turns saved. An edit restart among
+    # them saved none of its own: what it holds beyond the turn it restarted
+    # is an album item an edit reached, which is the album's (below).
+    held = set().union(*(item.message_ids for item in lineage[1:] if item.ingests))
     albums = []  # [album, whether it is the latest message's own, its items]
 
     def album_of(item, latest: bool) -> set:
@@ -372,18 +382,20 @@ def _album_groups(context, message, batch: list) -> list[tuple[str, list, object
         found[2] |= album_items(identity)
         return found[2]
 
-    if late(turn):
+    if holds_album(turn):
         album_of(turn, True)
     for item in lineage[1:]:
-        if late(item):
+        if holds_album(item):
             album_of(item, False)
-    if not turn.ingests:
+    if reached := {
+        identifier for item in lineage if not item.ingests for identifier in item.message_ids - item.retired_ids
+    }:
         # An edit restart: the album item whose edit restarted it (reached
         # through its album) is in the album whose own turn holds it, whichever
         # that is. Only one no album is known to hold is the latest's own
         # album's, or the batch's only album's, else one album of their own.
         fallback = next((entry for entry in albums if entry[1]), None) or (albums[0] if len(albums) == 1 else None)
-        for identifier in turn.message_ids - turn.retired_ids - held - own:
+        for identifier in sorted(reached - held - own):
             home = next((entry for entry in albums if identifier in entry[2]), None) or fallback
             if home is None:
                 home = fallback = [None, False, set()]
@@ -450,11 +462,42 @@ def _whole_correction(entry):
     return entry.model_copy(update={"content": EVENT_PREFIX + json.dumps(whole, ensure_ascii=False)})
 
 
+def whole_corrections(messages: list, history=None) -> list:
+    """``messages`` with the latest correction of each message ``history`` no longer holds, whole (rules 5, 6).
+
+    An edit event shows an excerpt of the edited text: the message's own
+    entry, as edited, holds all of it. Once that entry is gone (the history
+    cap, compaction) the correction is all that is left of the message, so it
+    is shown whole. ``history`` defaults to ``messages``. One that fits its
+    excerpt stays as it is, as does every entry of a message still there, and
+    a correction a later one in ``history`` replaced.
+    """
+    history = messages if history is None else history
+    latest = {}
+    for item in history:
+        if _edit_event(item) is not None:
+            latest[(item.additional_kwargs.get("telegram") or {}).get("message_id")] = item
+    if not latest:
+        return messages
+    for item in history:
+        kwargs = item.additional_kwargs
+        telegram = kwargs.get("telegram") or {}
+        if item.type == "human" and telegram.get("kind") != "chat_event":
+            for identifier in (telegram.get("message_id"), *(kwargs.get("album_message_ids") or ())):
+                latest.pop(identifier, None)
+    cut = {
+        id(item)
+        for item in latest.values()
+        if (event := _edit_event(item)).get("new_excerpt") not in (None, _correction_text(item, event))
+    }
+    return [_whole_correction(item) if id(item) in cut else item for item in messages] if cut else messages
+
+
 async def album_addresses_bot(update, context) -> bool:
-    """Whether a caption of a late album item's album, as history holds it now, mentions or replies to the bot (rules 6, 7).
+    """Whether a caption of an album the batch holds an item of, as history holds it now, mentions or replies to the bot (rules 6, 7).
 
     An album is one message: a late item judged as a message of its own (or a
-    batch holding one) is addressed if any caption of its album is, whichever
+    batch holding an item) is addressed if any caption of its album is, whichever
     item carries it, whether written so or edited since, before the late item
     arrived or after, and whoever's message took it over (``album_entries``).
     Judged as an ordinary mention is (``debounce.mentions_bot``): under the
@@ -517,6 +560,9 @@ def batch_entries(context, message) -> list:
     message the turn saved, as edited (``Turn.filed_update``). ``message``'s
     own items are left out, as is a message its turn never saved (its saving
     failed): it is in no input (rule 5), so the decision is never asked about it.
+    An edit restart among them adds none: the turn it restarted is in the batch
+    too, and an album item its edit reached is shown with its album
+    (``album_entries``).
     """
     from .debounce import AlbumMessage, batch_members, judged_ids
 
@@ -529,7 +575,7 @@ def batch_entries(context, message) -> list:
     entries = []
     for member in batch_members(context):
         identifiers = (member.message_ids - member.retired_ids) - own
-        if not identifiers or (member.ingests and member.saved_epoch is None):
+        if not identifiers or not member.ingests or member.saved_epoch is None:
             continue
         stored = next(
             (
@@ -589,7 +635,7 @@ async def engagement_messages(update, context, instructions: str):
     remaining = budget - estimate([*messages, *tail])
     if remaining < 64:
         raise ValueError("The engagement instructions and metadata do not fit the context budget.")
-    from .debounce import AlbumMessage, judged_ids
+    from .debounce import AlbumMessage, album_mention_spent, judged_ids
 
     audios, documents = stored_records(context, update.effective_message)
     # Its pictures as stored: a failed one is decided about as failed.
@@ -606,7 +652,11 @@ async def engagement_messages(update, context, instructions: str):
         incoming = ""
     batch = batch_entries(context, update.effective_message)
     albums = album_entries(context, update.effective_message, batch)
-    prefix = BATCH_LATEST_PREFIX if batch else LATEST_PREFIX
+    turn = getattr(context, "_turn", None)
+    if batch and turn is not None and album_mention_spent(context, turn):
+        prefix = ANSWERED_LATEST_PREFIX
+    else:
+        prefix = BATCH_LATEST_PREFIX if batch else LATEST_PREFIX
     latest = latest_message(latest, incoming, max(48, remaining // 2), estimate, prefix)
     remaining -= estimate([latest])
     # The batch's earlier messages, and its late album items' albums, are part

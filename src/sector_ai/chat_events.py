@@ -24,10 +24,10 @@ from .chat_metadata import (
 from .debounce import (
     AlbumMessage,
     addressed_to_bot,
+    album_item_turns,
     before_a_queued_clear,
     chain_restarts,
     count_edit,
-    late_album_items,
     leave,
     mark_stored,
     pending_watermarks_through,
@@ -35,11 +35,13 @@ from .debounce import (
     replies_to_bot,
     restart_of,
     retry_released,
+    saved_album_version,
     saved_turns_for_message,
     supersede,
     take_over_again,
     turn_for_message,
     unstored_turn_for_message,
+    update_album_version,
     wait_for_earlier,
 )
 from .documents import document_record, message_document_records
@@ -181,21 +183,27 @@ def edit_changes_message(update, context, *, waiting=None) -> bool:
     return _edit_status(update, context, _edit_version(update), waiting=waiting) == "changed"
 
 
-def _stored_version(context, message_id: int) -> dict | None:
-    """A receipt of the version of ``message_id`` that an unanswered turn saved, for a message with none yet.
+def _stored_version(context, message) -> dict | None:
+    """A receipt of the saved version of ``message``, for a message with none yet: an unanswered turn's, or an album item's.
 
     No edit of it was recorded since (each records a receipt), so the turn
     holds the version history holds (``Turn.filed_update``). It comes before
     every edit of the message: its first snapshot repeating it is unchanged,
-    as any later one is, and spends no restart (rules 3, 5).
+    as any later one is, and spends no restart (rules 3, 5). An album item's
+    own turn may have finished (decided against) while another item's answer
+    is unsent, which an edit of any item restarts: its version is kept with
+    the album (``debounce.saved_album_version``).
     """
+    message_id = message.message_id
     for holder in saved_turns_for_message(context, message_id, owing=False):
         saved = getattr(holder.filed_update, "effective_message", None)
         items = saved.album_messages if isinstance(saved, AlbumMessage) else [saved]
         for item in items:
             if getattr(item, "message_id", None) == message_id:
                 return {"at": "", "sequence": -1, "digest": edit_text_and_digest(item)[1]}
-    return None
+    group = _album_in_conversation(context, message)
+    digest = saved_album_version(context, group, message_id) if group is not None else None
+    return {"at": "", "sequence": -1, "digest": digest} if digest is not None else None
 
 
 def _edit_status(update, context, version, *, waiting=None):
@@ -207,7 +215,7 @@ def _edit_status(update, context, version, *, waiting=None):
     if previous is None:
         previous = context.conversation_data.get("message_edits", {}).get(message.message_id)
     if previous is None and waiting is None:
-        previous = _stored_version(context, message.message_id)
+        previous = _stored_version(context, message)
     if previous:
         at, sequence = version["at"], version["sequence"]
         if at < previous["at"] or (at == previous["at"] and sequence < previous["sequence"]):
@@ -697,11 +705,13 @@ async def _apply_bound_edit(update, context, version, place, *, replacement=None
                     (holder.addressed_ids.add if addressed else holder.addressed_ids.discard)(message_id)
             if applied and album is not None:
                 # An album is one message (rule 6): an edit of any item of it
-                # in the conversation is an edit of a late item of it judged as
-                # a message of its own, for every unanswered turn holding one.
-                # A decision on that item judged the album: it is stale, and
-                # the bot decides again on the album as edited.
-                for holder in late_album_items(context, album):
+                # in the conversation is an edit of the album, for every
+                # unanswered turn holding its own turn or a late item of it
+                # judged as a message of its own. A decision on either judged
+                # the album: it is stale, and the bot decides again on the
+                # album as edited.
+                update_album_version(context, album, update.effective_message)
+                for holder in album_item_turns(context, album):
                     if message_id not in holder.message_ids:
                         for identifier in holder.message_ids:
                             count_edit(holder, identifier)
