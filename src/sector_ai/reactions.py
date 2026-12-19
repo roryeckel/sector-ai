@@ -96,7 +96,7 @@ def target_details(context, update, message_id: int) -> dict:
         sender = actor_metadata(getattr(candidate, "from_user", None))
         if not sender:
             sender = actor_metadata(getattr(candidate, "sender_chat", None))
-        return _target(sender, message_excerpt(candidate, 200))
+        return _target(sender, message_excerpt(candidate, 200, excluded_ids=context.draft_message_ids()))
     for item in reversed(context.chat_message_history):
         metadata = item.additional_kwargs.get("telegram") or {}
         if metadata.get("message_id") != message_id:

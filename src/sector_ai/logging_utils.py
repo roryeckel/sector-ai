@@ -20,7 +20,10 @@ import json
 import logging
 import re
 import secrets as secrets_module
+import threading
+import warnings
 from collections.abc import Iterable
+from contextlib import contextmanager
 from urllib.parse import quote, unquote, urlsplit
 
 from .settings import Settings
@@ -309,6 +312,60 @@ class TokenRedactingFormatter(logging.Formatter):
         return _redact_log(text, self._secrets | _REGISTERED_SECRETS)
 
 
+# Pydantic serializes malformed provider chunks with a UserWarning whose
+# message can quote raw tool arguments. Keep that payload-bearing diagnostic
+# out of stderr while preserving other warnings.
+_SERIALIZATION_WARNING_MESSAGE = r"Pydantic serializer warnings:"
+# Distinct pattern so the scoped filter never deduplicates/removes the
+# persistent one installed by configure_logging.
+_SERIALIZATION_WARNING_SCOPE_MESSAGE = r"Pydantic serializer warnings:.*"
+_SERIALIZATION_WARNING_MODULE = r"pydantic(\..*)?"
+_WARNING_FILTER_LOCK = threading.Lock()
+_QUIET_SERIALIZATION_ACTIVE = 0
+_QUIET_SERIALIZATION_ENTRY = None
+
+
+@contextmanager
+def quiet_serialization_warnings():
+    """Suppress payload-bearing Pydantic serializer warnings in this scope.
+
+    ``warnings.catch_warnings`` replaces the whole process-global filter list,
+    so overlapping async streams restore each other's stale snapshots. Keep
+    one shared filter entry with a reference count instead; the last active
+    scope removes only that entry, preserving every other warning policy.
+    """
+    global _QUIET_SERIALIZATION_ACTIVE, _QUIET_SERIALIZATION_ENTRY
+    with _WARNING_FILTER_LOCK:
+        if _QUIET_SERIALIZATION_ACTIVE == 0:
+            # Insert directly instead of warnings.filterwarnings(): that
+            # helper deduplicates identical filters, which would remove a
+            # pre-existing equivalent policy installed by an embedding host.
+            entry = (
+                "ignore",
+                re.compile(_SERIALIZATION_WARNING_SCOPE_MESSAGE, re.IGNORECASE),
+                UserWarning,
+                re.compile(_SERIALIZATION_WARNING_MODULE),
+                0,
+            )
+            warnings.filters.insert(0, entry)
+            warnings._filters_mutated()
+            _QUIET_SERIALIZATION_ENTRY = entry
+        _QUIET_SERIALIZATION_ACTIVE += 1
+    try:
+        yield
+    finally:
+        with _WARNING_FILTER_LOCK:
+            _QUIET_SERIALIZATION_ACTIVE -= 1
+            if _QUIET_SERIALIZATION_ACTIVE == 0:
+                owned = _QUIET_SERIALIZATION_ENTRY
+                for index, entry in enumerate(warnings.filters):
+                    if entry is owned:
+                        del warnings.filters[index]
+                        break
+                _QUIET_SERIALIZATION_ENTRY = None
+                warnings._filters_mutated()
+
+
 def configure_logging(settings: Settings) -> None:
     """Install the redacting formatter on the root handler(s).
 
@@ -320,7 +377,29 @@ def configure_logging(settings: Settings) -> None:
 
     root = logging.getLogger()
     root.setLevel(settings.log_level)
+    # python-telegram-bot logs complete Bot API payloads and every incoming
+    # update at DEBUG. Approval cards contain unapproved skill drafts, and
+    # replies or updates can quote them, so never let the library's payload
+    # loggers run below INFO even when the application log level is DEBUG.
+    telegram_logger = logging.getLogger("telegram")
+    if telegram_logger.getEffectiveLevel() < logging.INFO:
+        telegram_logger.setLevel(logging.INFO)
+    # A child logger with an explicit DEBUG level does not inherit the parent's
+    # INFO cap, so raise existing telegram.* loggers below INFO too.
+    for name, logger_obj in list(logging.root.manager.loggerDict.items()):
+        if (
+            isinstance(logger_obj, logging.Logger)
+            and name.startswith("telegram.")
+            and logger_obj.getEffectiveLevel() < logging.INFO
+        ):
+            logger_obj.setLevel(logging.INFO)
 
+    warnings.filterwarnings(
+        "ignore",
+        message=_SERIALIZATION_WARNING_MESSAGE,
+        category=UserWarning,
+        module=_SERIALIZATION_WARNING_MODULE,
+    )
     register_secrets(settings)
     formatter = TokenRedactingFormatter(
         LOG_FORMAT,

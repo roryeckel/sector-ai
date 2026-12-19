@@ -2061,7 +2061,7 @@ def test_migration_cli_uses_dotenv_or_environment_without_leaking_credentials(mo
     (tmp_path / ".env").write_text("SECTOR_AI_DATABASE_URL=sqlite:///chat.db\n")
     main(["--if-configured"])
     with sqlite3.connect("file:chat.db?mode=ro", uri=True) as conn:
-        assert conn.execute("select version_num from alembic_version").fetchone() == ("0002_owner",)
+        assert conn.execute("select version_num from alembic_version").fetchone() == ("0003_skills",)
     main([])
     # The bot's settings accept the name in any case, with the last spelling winning.
     (tmp_path / ".env").write_text("SECTOR_AI_DATABASE_URL=sqlite:///old.db\nsector_ai_database_url=sqlite:///new.db\n")

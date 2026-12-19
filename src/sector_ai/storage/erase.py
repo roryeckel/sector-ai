@@ -44,6 +44,27 @@ async def erase_chat(url, chat_id, bot_id=None):
                 if bot_id is not None:
                     where = sa.and_(where, table.c.bot_id == bot_id)
                 counts[table.name] = (await conn.execute(table.delete().where(where))).rowcount
+            # A private chat's ID is its user's ID and a group's is negative, so
+            # scope_id selects either that person's personal skills or that group's.
+            skill_where = sa.and_(
+                schema.skills.c.scope_id == chat_id,
+                schema.skills.c.scope_kind.in_(("user", "group")),
+            )
+            if bot_id is not None:
+                skill_where = sa.and_(skill_where, schema.skills.c.bot_id == bot_id)
+            counts[schema.skills.name] = (await conn.execute(schema.skills.delete().where(skill_where))).rowcount
+            draft_where = sa.or_(
+                schema.skill_drafts.c.chat_id == chat_id,
+                sa.and_(
+                    schema.skill_drafts.c.scope_id == chat_id,
+                    schema.skill_drafts.c.scope_kind.in_(("user", "group")),
+                ),
+            )
+            if bot_id is not None:
+                draft_where = sa.and_(draft_where, schema.skill_drafts.c.bot_id == bot_id)
+            counts[schema.skill_drafts.name] = (
+                await conn.execute(schema.skill_drafts.delete().where(draft_where))
+            ).rowcount
             bindings = schema.bindings
             query = sa.select(bindings.c.id, bindings.c.body)
             if bot_id is not None:

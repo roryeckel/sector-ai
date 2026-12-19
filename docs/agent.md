@@ -209,7 +209,10 @@ only requests whose backend reported cache use, and says "no cache data" when
 none did.
 
 With `SECTOR_AI_LOG_LEVEL=DEBUG`, context diagnostics distinguish token counting,
-compaction requests, and reply streaming. Compaction traces include estimated
+compaction requests, and reply streaming. python-telegram-bot's own DEBUG loggers
+are kept at `INFO` or above because they log complete Bot API payloads and
+incoming updates, which can contain approval cards or replies quoting them; the
+application's other DEBUG logs remain enabled. Compaction traces include estimated
 input size, timing, output character count before truncation, finish reason,
 and provider-reported token usage (including reasoning tokens when available).
 Reply traces report time to first chunk and first visible text separately from
@@ -308,6 +311,407 @@ delivers no text attaches nothing. If formatting is rejected, the plain retry
 is delivered first and the model-requested keyboard is attached afterwards; if
 the markup edit fails, the reply remains delivered and the button state is
 discarded.
+
+## Skills
+
+A skill is a named instruction bundle: a lowercase slug, a one-line
+description, and a plain-text body. Skills are guidance for the existing agent,
+not executable code. They cannot add tools, bypass `SECTOR_AI_DISABLED_TOOLS`,
+change MCP allowlists, grant permissions or alter admin controls. A skill's
+body is always treated as user-authored guidance below system instructions and
+the current request.
+
+### Scope, storage and permissions
+
+- **Personal** skills use scope kind `user` and the private chat's user ID. They
+  are available only in that user's private chat; personal skills are never
+  offered in groups. Every access path requires an integer effective user ID
+  equal to the private chat ID, so a private-scoped update naming another sender
+  gets no scope, tools or catalog. The user owns them. Business and guest
+  updates (`business_message`, edited business messages, `guest_message`, and
+  messages carrying business/guest markers), and channel direct-message topic
+  updates (`is_direct_messages` chats or messages carrying
+  `direct_messages_topic`) are rejected by a gate registered before every other
+  handler and again at the top of `run_agent`; they are never bound, ingested
+  or allowed to address ordinary chats that share a numeric ID. A configured bot admin running a command in a business context is
+  not exempt.
+- **Group** skills use scope kind `group` and the group chat ID. All members and
+  all forum topics of the group share them. Group admins (Telegram status
+  `creator` or `administrator`) and configured bot admins manage them; any
+  member can list and use them. Anonymous group admins are recognized from
+  Telegram's anonymous-admin marker (or its reserved GroupAnonymousBot identity
+  on a card click) and attributed to the group ID. Other admin
+  checks call `getChatMember`, cache the answer for 60 seconds for tool
+  availability, and check live again on confirmation; a Telegram error counts
+  as unauthorized. Telegram may require the bot to be a group administrator to
+  look up other admins; when it cannot, configured bot admins can still manage
+  the group's skills. Channels are not a skill scope, and a channel's direct-message inbox topics
+  are rejected as unsupported conversations because each topic belongs to a
+  different correspondent.
+- Active rows live in `sector_skills`, keyed by bot, scope kind, scope ID and name,
+  with an immutable random incarnation ID per creation, description, body, an
+  incrementing revision, creator/editor IDs and timestamps. They are not stored
+  in chat or topic payloads, so `/clear` keeps them, all topics see an edit, and
+  a write is a small compare-and-set transaction under the same chat-store lock
+  and ownership fence as other writes. A stale draft must match both
+  incarnation and revision: deleting and recreating a skill starts a new
+  incarnation at revision 1, so old approvals cannot overwrite or delete the
+  replacement. Reads query the database each turn, so another process or an
+  edit takes effect without a stale cache. Skills require SQL persistence;
+  without it the commands say so and no model skill tools or catalog are
+  offered.
+- Limits are configurable: `SECTOR_AI_SKILLS_MAX_PER_SCOPE` (20),
+  `SECTOR_AI_SKILL_DESCRIPTION_MAX_CHARS` (240) and
+  `SECTOR_AI_SKILL_BODY_MAX_CHARS` (3000). Names allow lowercase letters,
+  numbers and single hyphens, up to 48 characters; `list`, `show`, `new`, `edit`,
+  `delete`, `help` and `use` are reserved. Description and body reject C0/C1
+  controls (except newline/tab in the body), Unicode format characters
+  (direction marks, zero-width characters, joiners, BOM, soft hyphen, tag
+  characters), line/paragraph separators and other default-ignorable code
+  points (except the emoji presentation selector U+FE0F), so nothing invisible
+  can hide in a full-preview card. Ordinary emoji remain allowed.
+
+### Commands and explicit invocation
+
+`/skill` lists, `/skill show <name>` displays the full definition, and
+`/skill new <name> | <description>` / `/skill edit <name> | <description>` parse
+the description from the first line and the body from the following lines.
+Both validate the definition and post a create or update approval card without
+changing any active skill (only a pending draft is stored); `/skill delete
+<name>` posts a deletion approval card. No active skill changes until an
+authorized manager confirms the card through the same callback path used by
+model drafts. Management commands are serialized
+conversation controls and persist their update receipt before replying or
+posting the card, so a redelivery cannot create or delete twice.
+
+`/skill <name> [request]` (or `/skill use <name> [request]`) runs an ordinary
+agent turn with `force=True`; the `/skill` command text is stripped like
+`/chat`, and an optional request remains in the user message. At the start of
+the turn, under the conversation lock, the scope's skills are read once into an
+immutable snapshot. An explicit invocation selects its skill from that snapshot
+and pins its revision. After the user message is ingested, the activation block
+and its metadata are appended to that same user-message entry as clear
+lower-trust context. The entry is identified by its Telegram message ID and
+metadata kind, never by its sender-derived message name, so a username such as
+`telegram_event` cannot defeat the attachment. Keeping request and activation in
+one entry means history trimming or the message cap can never preserve the
+skill while dropping the request it was meant to apply to. The activation is not a system message, does
+not persist as a setting, and is not stored outside the transcript. `/clear`
+removes it with history; compaction treats it like any other context. The skill
+still works when tools are disabled or the model cannot call tools.
+
+### Model catalog and loading
+
+The same turn snapshot feeds the catalog, `use_skill`, and proposal baselines;
+`prepare_node` does not reread skills, so concurrent edits from another topic
+cannot produce a turn with mismatched revisions. `use_skill(name)` is a
+read-only lookup (`effects=NONE`) over that snapshot; its tool result contains
+the description, revision, incarnation and body with the same lower-trust
+framing. The model receives a catalog of names, descriptions and revisions as a
+trailing system message clearly labeled as untrusted metadata, so the stable
+prompt prefix stays cacheable and only descriptions (not bodies) are visible
+before a use.
+
+Request construction, token counting and compaction share
+`SectorContext.add_agent_system_prompt`, which inserts the agent guidance and
+the catalog; a changed catalog therefore changes the counting fingerprint and
+is included in compaction pressure and exact counts. Before binding tools,
+`prepare_node` budgets the catalog deterministically against the residual room
+left after the mandatory conversation prompt, base tool schemas, the guidance
+notes that retaining the skill tools adds, and the schema room for the optional
+skill tools themselves. That limit is
+`min(0.9 * window, generation_input_budget("chat", window))`; the catalog
+receives at most 1024 estimated tokens and at most 25% of the residual. If the
+full catalog exceeds that, descriptions are truncated to plain prefixes and the
+longest per-skill length that fits is found by monotonic binary search (measured
+with the conservative local estimator; a short note says descriptions are
+shortened, omitted when no description is present); if even the names-only
+catalog does not fit, both skill tools are removed so ordinary chat keeps room.
+When the initial sizing would drop the skill tools/catalog, one automatic
+compaction attempt is made before dropping them, so a turn about to be
+compacted does not lose skills sized against the pre-compaction history. If no
+skills exist yet, the manager-only proposal tool is kept only when at least 128
+residual tokens remain. The base projection for this budget uses structured
+tool history whenever a skill tool could be retained, even if all ordinary
+tools are disabled. Immediately before the first model request,
+after restored reply media and pending image descriptions are in the prompt, a
+final fit check again: if it still exceeds the budget while skill tools are
+offered, those tools and the catalog are removed, the model is rebound to the
+remaining tools (or plain chat), and the prompt is rebuilt and rechecked. If it
+still exceeds the budget, safe history trimming is retried under the reduced
+overhead regardless of whether skill tools were offered (and in the plain-chat
+path too), before an oversized-prompt error is raised. This preserves an answer
+that the same request without skills, or after trimming unrelated older
+history, could have produced. The exact budgeted string is stored
+in `skill_catalog_prompt` and is the one used for requests, counting and
+compaction. The presence of a pinned
+catalog key (even an empty one) prevents active-turn counting from reading newer
+rows than the turn snapshot. After turn cleanup that key is gone while the last
+tool schemas remain, so a standalone `/tokens` or pre-turn count rebuilds the
+current scope's catalog for those skill tool schemas. Documented limit:
+standalone counting still derives skill-tool availability and guidance flags
+from the last agent turn's schemas, not from a new availability calculation,
+and budgets reconstructed descriptions against the whole usable input limit
+rather than active residual room. If the first skill is created after a turn
+that had no skill schemas (or the last skill is deleted while those schemas
+remain), or dense descriptions truncate differently under residual budgeting,
+the standalone count can differ from the next agent request until that request
+runs; active turns always use their own freshly built tools, residual budget
+and pinned snapshot. If `use_skill` is disabled
+while `propose_skill_change` remains available to a manager, the catalog is
+kept for management but explicitly says no lookup tool is available and does
+not instruct the model to call one. If the complete tool result would exceed
+`SECTOR_AI_TOOL_RESULT_MAX_CHARS`, `use_skill` returns an explicit error
+instead of a truncated skill. A loaded skill is not reapplied automatically on
+later turns; the catalog remains available and the model may load it again when
+relevant.
+
+### Model-proposed changes and approval cards
+
+`propose_skill_change` is offered only to a sender who can manage the current
+scope (rechecked live when it is called). It validates the definition, checks
+the scope limit and requires update/delete targets to exist. Its baseline is the
+target's revision and incarnation from the model's turn snapshot, never a freshly
+read row: if another topic changed or removed the skill after that snapshot, or
+a create target already exists in it, the tool refuses before any card is made.
+The confirmation later compares against that same baseline again.
+
+The tool posts a separate card showing the complete scope, name, description and
+body in plain text, with no truncation: if the complete preview would exceed
+Telegram's 4096-character limit, the proposal is refused. Model- and
+command-proposed content is never written to active `sector_skills` by the tool
+or command handler; after the card's confirmed message ID it is stored only as
+a pending draft in `sector_skill_drafts`. A
+proposal-bearing assistant response keeps only allowlisted tool-call blocks
+with validated action/name values before that message is appended to history
+or persisted: canonical `tool_calls` and v1 structured `tool_call`/`tool_call_chunk`
+content blocks are rebuilt from explicitly permitted fields only (arbitrary
+extra fields are dropped), while visible prose, text blocks,
+reasoning/thinking blocks, other content blocks, raw provider kwargs (except
+the bot's own `telegram` envelope) and the entire `response_metadata` are
+dropped. Companion tool calls in the same proposal-bearing response are
+suppressed (not executed or retained), so their arguments cannot repeat the
+draft or stage draft-derived buttons; this also applies when the proposal is
+present only as an invalid structured block (no executable proposal call),
+which suppresses the entire batch. The `Agent Result` log replaces visible
+response text with a placeholder whenever a `propose_skill_change` call is
+present, including malformed calls in `invalid_tool_calls`, so prose or inline
+reasoning cannot leak the draft through logs. An interrupted or
+unsupported-tool stream replaces partial draft prose with a fixed omitted
+notice before saving, and a proposal-bearing response cannot attach follow-up
+buttons or supply their stored reply excerpt. Every delivered (including
+multipart or partially delivered) Telegram message from a proposal response is
+registered for reply/excerpt exclusion before validation or completion
+branches can exit, including on agent-deadline cancellation/timeout, with the
+exclusion list persisted before the frame unwinds. Retained history and prompt logs keep only a validated
+action and slug. The full arguments travel only through transient graph state
+to the tool.
+Schema-validation failures for a proposal return a value-free receipt instead of
+jsonschema's offending-value message, and an unexpected exception from the
+proposal tool likewise returns a fixed receipt and logs only the exception
+type, so malformed arguments or drafted content cannot leak through a rejection
+either. The tool's receipt says the card was posted and
+that nothing has been applied. The pending draft is stored only after
+Telegram returns the sent card's message ID; a rejected, uncertain, timed-out
+or ID-less delivery leaves no confirmable draft.
+
+Pending drafts are persisted in `sector_skill_drafts` (distinct from active
+`sector_skills`, which are never changed until confirmation) and cached in a
+bounded in-memory `SkillProposalRegistry` keyed by an opaque random token;
+callback data is `skill:<token>:confirm` or `skill:<token>:cancel`, never
+content. Drafts survive a restart and can be loaded from SQL by token; they
+expire after `SECTOR_AI_SKILL_PROPOSAL_TTL_SEC`, are evicted at
+`SECTOR_AI_SKILL_PROPOSAL_MAX` (oldest first within the same conversation,
+falling back to other conversations only when the global cap still needs
+room), are discarded by `/clear` for their chat/topic, and are deleted when
+confirmed or cancelled. While SQL storage is available it is authoritative for
+draft existence and expiry: a stale in-memory registry entry whose row was
+pruned, cleared or erased is discarded instead of being confirmed from memory. A card requires a
+confirmed integer message ID and an accessible message; a callback is bound to
+that message ID, its chat, forum topic and the conversation's
+`interaction_generation`.
+Callbacks are registered before the `/models` fallback.
+
+A skill callback first takes its place in the conversation's arrival order,
+before authorization, acknowledgement or other slow work. A `/clear` that
+arrived before the click has already applied, so the old generation expires the
+card; a `/clear` that arrives after the click waits for the callback's place.
+A personal draft needs the private-chat owner; a group draft needs a current
+group admin or configured bot admin. The click's preflight check gives a clear
+alert to an unauthorized caller and leaves the draft unconsumed; an authorized
+click is acknowledged early, without waiting for earlier turns or the
+conversation lock.
+
+The authoritative decision for both Confirm and Cancel then runs inside the
+callback's registered place and the conversation lock, in arrival order. It
+looks up the token again, rechecks generation and expiry against the registry
+clock, and rechecks group membership live; only then does it claim the token.
+An earlier Cancel therefore wins over a later Confirm even when the later
+clicker's membership lookup finishes first, and a click whose admin was demoted
+or whose draft expired while it waited for the lock does not mutate or consume
+the draft for an authorized manager. Cancelling claims and deletes the draft;
+confirming claims/deletes the draft and applies its compare-and-set change in
+one SQL transaction, so a database failure rolls back the claim and leaves the
+draft intact, while a business refusal (already exists, limit, conflict,
+missing baseline) still consumes the spent draft. The `skill_changed` event
+recording runs before the place is marked stored, so `/clear` cannot complete
+between the check and the mutation. Create requires the name still
+absent; update/delete require the current incarnation and revision to equal the
+draft's baseline. A conflict, limit or already-existing name changes nothing and
+edits the card to say not saved. On success the card is edited to the saved
+revision (or deleted) and its keyboard is cleared. The observed event records
+scope, actor, action, name and revision (for a deletion, the revision that was
+removed), never the body. Anonymous-admin attribution is centralized through
+`skill_actor_id`: both commands and confirmation callbacks record the group's
+negative ID rather than the reserved anonymous-bot identity. The model cannot
+create a confirmation callback or press it through reply buttons; after
+confirmation, saving is performed only by the callback handler, whether the
+card came from `propose_skill_change` or `/skill new`, `/skill edit` or
+`/skill delete`.
+
+Skill mutation audit logs contain scope, name and revision, not the body.
+Pending draft descriptions and bodies are stored only in
+`sector_skill_drafts` (never active `sector_skills`) and are kept out of
+retained history, `sector_messages` and prompt logs as described above, and the Telegram library's
+DEBUG payload loggers are kept at `INFO` or above even when the application log
+level is `DEBUG`. Replies to, pins of, reactions to and edits of an approval
+card, a `/skill new`/`/skill edit` command draft, or a proposal-bearing
+assistant message do not copy the draft back: approval cards and draft commands
+are recognized structurally, and proposal-bearing assistant messages are
+remembered by a chat-wide durable list of numeric message IDs only (never their
+text, never evicted). Editing a draft command records the edit event with its
+text omitted rather than storing the draft (and its edit receipt hashes the
+omission marker rather than the draft text), including malformed commands and
+ordinary messages edited into a draft command before the prefix is removed.
+Structurally recognized draft commands and draft album captions register their
+message IDs before `run_agent` awaits media loading, immediately after binding
+in `handle_album_item` (before collection, flush, or a late-item join), and
+again in `make_user_message`, so a later edit removing the prefix (even during
+media loading or collection) is still excluded and a quote arriving before the
+album flushes cannot copy the draft. Structurally recognized draft edits
+(`handle_edited_message` and `handle_message_edit`) register immediately after
+binding, before waiting for resets or the conversation lock, so a cross-topic
+quote arriving while the edit waits cannot copy the draft. Approval-card IDs
+are registered when posted and again before a callback edits the card away
+from its recognizable text. Proposal-bearing assistant messages are rebuilt
+from explicit allowed fields (`content` with allowlisted tool-call blocks and
+sanitized `tool_calls`) rather than mutating the provider object; provider
+top-level extras (`reasoning_content`, `provider_specific_fields`, etc.) and
+`usage_metadata` (recorded separately from the stream) are not retained on
+them. Model-supplied proposal call IDs, which may contain arbitrary text or be
+malformed objects, are replaced with generated internal IDs used consistently
+for retained calls, structured content blocks and tool-result receipts. If a
+proposal response's content was a list with tool-call blocks, retained
+structured blocks are reconstructed solely from those sanitized canonical
+proposal calls (never from provider blocks, even ones sharing an ID or naming
+another tool); unmatched or ambiguous provider blocks cannot contribute names,
+IDs or arguments. The only `response_metadata` kept on the rebuilt message is
+the validated `output_version="v1"` discriminator when structured content was
+retained, so Ollama v1 histories remain usable on later turns.
+
+Legacy OpenAI `function_call` payloads (`additional_kwargs["function_call"]`
+and both raw list-valued `content` and v1 normalized `function_call` content
+blocks) naming `propose_skill_change` are recognized during incremental and
+aggregate inspection through one dictionary/attribute accessor covering direct
+and nested `function.name` shapes, even though they are not executable, so
+proposal-bearing prose around them is still omitted even when LangChain
+normalization would drop or wrap the raw block. Proposal call names are also
+matched against concatenated chunk fragments, and unindexed legacy
+`function_call`/`function_call_chunk`, modern `tool_call_chunk` blocks and raw
+`additional_kwargs["tool_calls"]` entries whose name fragments concatenate to a
+proposal tool name are classified conservatively as proposal-bearing (fragments
+are grouped by stable call ID first and then across ambiguous interleaved
+fragments while preserving repeated fragments in order), making detection
+independent of chunk boundaries. Provisional intermediate matches are
+reconciled against the completed response only when every final call name
+positively resolves to a registered tool identity and every recorded
+proposal-looking fragment belongs to that resolved identity (a name that is
+merely a substring of a registered identity keeps the provisional proposal
+evidence), and explicitly registered tool identities (including MCP tools
+whose names contain `propose_skill_change`, even while streamed as
+prefix/middle/suffix fragments that later resolve to the registered identity)
+are not misclassified unless independent proposal evidence is present.
+Malformed tool-call finish reasons such as `malformed_function_call`,
+`tool_use_failed`, `tool_use_error` or `invalid_tool_arguments` mark the
+response proposal-uncertain in both agent and plain-chat streams even when no
+canonical calls survive.
+Proposal uncertainty is classified before an unsupported-tools error triggers
+fallback, so its partial prose is still omitted, while ordinary unsupported-tool
+wording such as "tool calling is not supported" is not itself treated as a
+proposal/parser marker.
+
+Model-stream failures have their provider exception text and cause chain
+replaced with a fixed safe error before delivery logging, so validation errors
+that quote raw tool arguments cannot leak through logs or tracebacks. When the
+failure is a provider parsing/validation/response-shape error (pydantic
+validation, output parser/JSON errors, `ValueError`/`TypeError`/`KeyError`/
+`AttributeError` or parser exception classes anywhere in the exception graph,
+provider metadata recursively carrying `reason`/`tool_use_failed`/explicit
+failure codes (`tool_call_failed`, `function_call_failed`,
+`invalid_function_call`, `malformed_function_call`, `function_call_error`) and
+human-readable wording such as "malformed function call", "function call
+failed" or "tool call arguments are not valid JSON" or explicit `propose_skill_change` / "failed to call a function"
+wording in attributes,
+exception `args`, `__cause__`/`__context__` chains, non-dict mapping bodies
+(`Mapping` implementations such as `MappingProxyType`/`UserDict`) and SDK
+response/object bodies with their `__dict__` or common payload attributes,
+serialized JSON upstream payloads and nested detail arrays, or error bodies
+containing a `failed_generation` key anywhere at bounded depth), one shared
+cumulative
+traversal/character budget covers the whole exception graph; byte payloads are
+decoded only within the remaining budget, and exhausted inspection bounds are
+treated conservatively as parse-uncertain, including OpenAI and Ollama streamed
+parsing errors. Malformed tool-call data
+may then have prevented proposal detection: any partial response is treated as
+proposal-uncertain, its delivered message IDs are registered for draft
+exclusion durably, and its prose is omitted from retained history, SQL and logs
+instead of being saved. Ordinary transport/connection/HTTP failures are still
+sanitized for logging but keep saving delivered partial text. Payload-bearing
+Pydantic serializer warnings (`Pydantic serializer warnings:`) are narrowly
+suppressed around model-stream iteration via a ref-counted shared scope filter
+inserted directly and removed by identity on the last exit (so overlapping
+async streams cannot restore stale warning policies and a pre-existing
+identical host filter is preserved), plus in logging setup, so
+dictionary-valued tool arguments cannot expose drafts on stderr. `unsupported_tools()`
+checks the HTTP status before recursively inspecting bounded attributes,
+mappings, object bodies, exception arguments and cause/context chains under a
+shared cumulative item/character budget, so huge, numerous or invalid UTF-8
+arguments are never stringified or decoded wholesale.
+Proposal detection is tracked per streamed chunk and per intermediate aggregate
+as well as on the final aggregate, so repeated or fragmented streamed tool-name
+deltas cannot evade sanitization. Incomplete proposal-name prefixes are tracked
+as provisional evidence while a stream is incomplete, so an interrupted or
+unsupported stream cannot leak prose just because the full proposal name never
+arrived; a completed response withdraws provisional evidence only when every
+call resolves to a registered tool identity and every fragment belongs to that
+identity. Malformed finish reasons under normalized/finish/done/stop/raw finish
+keys, including enum values, are treated as proposal-uncertain. The plain-chat
+fallback (`stream_chat`) applies the same result-log suppression, markup guard,
+draft-message registration and omitted-text persistence.
+Tracked-ID matching for external replies is scoped to the originating chat so
+a different chat's ordinary message with the same numeric ID keeps its quote. An edit queued while ingestion is still running replaces the queued
+draft text or caption with the omission marker (preserving sibling album
+captions); a restored replied-to media message, assistant tool-response reply
+metadata and the autoreply engagement context use the same sanitized text and
+never reimport a draft caption or command. Previously staged reply buttons are
+never attached to a proposal-bearing response, and ordinary bot-sent code
+(including anonymous group administrators' preformatted messages) is not
+mistaken for a skill draft. For an album caption draft edit, only the edited
+caption is replaced with an omitted marker; unrelated sibling captions remain
+intact. An unauthorized
+admin-command attempt logs only the Telegram-validated bot-command entity
+token (never trailing message text), update ID, chat ID and actor ID; it never
+serializes the Telegram update, so a replied-to approval card cannot leak
+through the warning log. Replying to an approval
+card does not copy its text or a selected quote into the automatic `reply_to`
+metadata, and pin events and reaction receipts do not copy it either:
+`message_excerpt` excludes approval cards centrally. The card is recognized
+structurally as a bot-sent approval message, even after its proposal expired, was
+cleared or the bot restarted. Once a skill
+is actually loaded or invoked, its instructions are part of conversation context
+and tool results, so they can appear in prompt logs when
+`SECTOR_AI_LOG_PROMPTS=true`, just like other tool output; they are visible to
+the chat's members and are not a place for secrets.
 
 ## Time, metadata, events, and engagement
 
@@ -1119,7 +1523,12 @@ redelivered album item is stored once.
 Image tokens are estimated as `ceil(w/p) * ceil(h/p) + 4` with
 `p = SECTOR_AI_IMAGE_PATCH_PX`, so compaction triggers on time. The exact
 `/tokens` count uses the counting probe, because the text-only
-`/responses/input_tokens` projection would drop images. Photos are not dropped
+`/responses/input_tokens` projection would drop images. A prompt
+estimated over the full context window (including the initial count in manual
+`/compact`) uses the conservative local estimate instead, so counting never
+sends an oversized inference probe; an estimate between 90% and 100% still goes
+through `prompt_exceeds`' exact-count confirmation instead of being rejected on
+the local estimate alone. Photos are not dropped
 on a schedule: compaction detaches all but the newest photo message and
 `SECTOR_AI_IMAGE_HISTORY_LIMIT` earlier photos, at a point where the prompt
 prefix changes anyway. `SECTOR_AI_IMAGE_MAX_ATTACHED` is a safety cap for
@@ -1670,7 +2079,12 @@ describe (such as `generate_svg` or `send_file`) are instead listed there as
 switched off. The built-in names are `generate_svg`, `generate_html`,
 `create_poll`, `stop_poll`, `react_to_message`, `send_file`, `send_sticker`,
 `generate_sticker`, `describe_sticker`, `search_svg_fonts`, `inspect_source`,
-`send_voice` and `offer_actions`.
+`send_voice`, `offer_actions`, `use_skill` and `propose_skill_change`.
+Disabling `use_skill` removes model loading (explicit `/skill` invocations
+continue to work); the catalog remains only if `propose_skill_change` is still
+offered to a manager. Disabling `propose_skill_change` leaves conversation
+authoring unavailable, while `/skill new`, `/skill edit` and `/skill delete`
+continue to work.
 
 The list removes a tool from the model only. Explicit commands keep working, as
 they do with `SECTOR_AI_AGENT_TOOLS_ENABLED=false`: `/svg`, `/html`, `/poll`,
@@ -2372,8 +2786,32 @@ Invariants:
   the item it was stored under). The history cap and compaction
   keep every entry a turn not done yet holds, its own and its batch's
   (`debounce.pending_input_ids`; `SectorContext._enforce_history_cap`,
-  `compact`), so the decision and the answer read the batch as stored,
-  extracted text included. A turn waiting for the lock is tried again by the edit
+  `compact`, `_trim_to_budget`), so the decision and the answer read the batch
+  as stored, extracted text included. Content commands (`/skill`, `/chat`, and
+  the other `force=True` turns) ingest their update message without taking part
+  in debounce takeover; `Turn.command_input_ids` protects that entry through
+  the same three paths until the command answer finishes. While a turn is
+  live, its active `reply_target` message ID is also protected (matched through
+  `_holds_input`, including album-member IDs), so a restored reply photo cannot
+  be summarized, capped or trimmed away after `ensure_reply_target`; if an
+  irreducible image request still cannot fit, the normal context-window error
+  is returned instead of calling the model without the image. Last-resort
+  budget trimming never removes a pending/protected input: it drops whole
+  unprotected groups oldest-first while preserving the current turn's protected
+  suffix and any earlier replied-to media entry independently and in
+  chronological order, so unrelated history between an old photo and the
+  current question can still be removed. Its retained-cost estimate uses the
+  same `plain_history` projection as the real no-tools request, and if the
+  rendered verification still exceeds the limit it keeps removing the next
+  eligible complete group before deciding the history cannot fit. Trimming
+  counts tool schemas only when `tool_schemas` is non-empty, matching the real
+  request, and summary shrinking/minimum-retained checks render the protected
+  groups directly rather than subtracting independently rounded estimates. If the protected
+  suffix still cannot fit, trimming rolls back and lets the optional
+  skill-tool/catalog fallback in `model_node` try; if that fallback removes
+  skills, the plain-chat path also retries trimming once for restored media, and
+  the reduced-schema path retries trimming under the lower overhead before
+  rejecting the request. A turn waiting for the lock is tried again by the edit
   handler as soon as an edit reaches it (`_queue_unstored_edit`, then
   `take_over_again`, which runs `Turn.retake`: `run_agent`'s takeover, on the
   message as edited now, with the handler's context), since an answer still

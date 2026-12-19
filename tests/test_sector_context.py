@@ -941,6 +941,22 @@ async def test_an_estimate_just_over_the_line_is_confirmed_by_an_exact_count(mak
     assert context.count_context_tokens.await_count == 1
 
 
+async def test_near_window_estimate_still_uses_the_exact_count_probe(
+    make_context, make_settings, fake_model, monkeypatch
+):
+    usage = {"input_tokens": 2500, "output_tokens": 1, "total_tokens": 2501}
+    context = make_context(
+        model=fake_model("", usage_metadata=usage),
+        settings=make_settings(context_length=4096),
+    )
+    monkeypatch.setattr(context, "_estimate_token_count", lambda messages, include_tools=False: 3803)
+    # 3803 is between 90% (3686) and the full window: the probe must still
+    # confirm that the real prompt fits rather than treating it as oversized.
+    assert await context.prompt_exceeds(3803, 4096) is False
+    assert len(context.bot_llm.received) == 1
+    assert context.token_count_is_exact is True
+
+
 async def test_a_transient_context_length_failure_is_not_cached(make_context, make_settings):
     settings = make_settings(llm_provider="openai")
     context = make_context("unused", settings=settings)

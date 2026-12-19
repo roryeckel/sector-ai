@@ -647,9 +647,11 @@ async def engagement_messages(update, context, instructions: str):
     latest = context.make_user_message(message, album=album, images=images, audios=audios, documents=documents)
     if latest is None:
         raise ValueError("There is no incoming message to decide about.")
-    incoming = update.effective_message.text or getattr(update.effective_message, "caption", None) or ""
-    if not isinstance(incoming, str):
-        incoming = ""
+    # Use the already-sanitized stored body as the latest text, never
+    # Telegram's raw copy of a draft caption/command.
+    from .sector_context import SectorContext
+
+    incoming = SectorContext.entry_text(latest)
     batch = batch_entries(context, update.effective_message)
     albums = album_entries(context, update.effective_message, batch)
     turn = getattr(context, "_turn", None)

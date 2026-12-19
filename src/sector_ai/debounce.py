@@ -75,6 +75,10 @@ class Superseded(asyncio.CancelledError):
 class Turn:
     message_ids: set[int]
     sender_id: int | None
+    #: The ingested user entry a content command (``/skill``, ``/chat``, ...)
+    #: must keep in context while its answer runs. Command turns never take
+    #: part in takeover, so their input is protected separately.
+    command_input_ids: set[int] = field(default_factory=set, repr=False)
     sequence: int = 0
     restarts: int = 0
     #: The restarts it was registered with (an edit restart's): what its
@@ -1005,11 +1009,33 @@ def pending_input_ids(context) -> set[int]:
     epoch = context.conversation_data.get("clear_epoch", 0)
     identifiers: set[int] = set()
     for turn in context.conversation_data.get(TURNS, []):
-        if turn.command or turn.done:
+        if turn.done:
+            continue
+        identifiers |= turn.command_input_ids - turn.retired_ids
+        if turn.command:
             continue
         for item in (turn, *survivors(turn, epoch)):
             identifiers |= item.message_ids - item.retired_ids
+    identifier = active_reply_target_id(context)
+    if identifier is not None:
+        identifiers.add(identifier)
     return identifiers
+
+
+def active_reply_target_id(context) -> int | None:
+    """The message ID of the live turn's replied-to media, if any.
+
+    Restoring or refreshing that entry makes it essential input for the current
+    answer, including when it is an album member matched via
+    ``album_message_ids``. Compaction and trimming protect it independently of
+    unrelated history between it and the current request.
+    """
+    current = getattr(context, "_turn", None)
+    if current is None or current.done or current.superseded:
+        return None
+    reply = context.conversation_data.get("reply_target")
+    identifier = getattr(reply, "message_id", None)
+    return identifier if type(identifier) is int else None
 
 
 def holds_place(context, update) -> bool:

@@ -335,6 +335,8 @@ async def handle_streaming_response(
     *,
     allow_empty: bool = False,
     defer_markup: bool = False,
+    result_log_filter=None,
+    allow_markup=None,
 ) -> str:
     reply = LazyReply.wrap(context, response_message)
     if reply.markup_factory is None and reply.allow_buttons:
@@ -519,7 +521,7 @@ async def handle_streaming_response(
                 logger.error("%s could not deliver every message part", log_prefix)
                 return False
             delivered_parts.append(text)
-        if attach:
+        if attach and (allow_markup is None or allow_markup()):
             await reply.attach_markup(_clean_model_text(response))
         return True
 
@@ -638,7 +640,8 @@ async def handle_streaming_response(
                 await reply.notify("The model returned an empty response.")
             logger.warning("%s returned no text", log_prefix)
 
-        logger.info(f"{log_prefix} Result: {visible}")
+        logged_visible = result_log_filter(visible) if result_log_filter is not None else visible
+        logger.info(f"{log_prefix} Result: {logged_visible}")
         return visible
 
     except NetworkError as e:

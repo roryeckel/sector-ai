@@ -48,3 +48,48 @@ owners = sa.Table(
     sa.Column("bot_id", sa.BigInteger, primary_key=True),
     sa.Column("owner", sa.String(32), nullable=False),
 )
+# User and group skills live outside the chat/topic payloads: /clear must not
+# remove them, forum topics in one group share them, and edits are atomic.
+skills = sa.Table(
+    "sector_skills",
+    metadata,
+    sa.Column("bot_id", sa.BigInteger, primary_key=True),
+    sa.Column("scope_kind", sa.String(8), primary_key=True),
+    sa.Column("scope_id", sa.BigInteger, primary_key=True),
+    sa.Column("name", sa.String(64), primary_key=True),
+    # A new random value on every create: a stale draft from a deleted skill
+    # cannot match a later recreation that happens to start at revision 1.
+    sa.Column("incarnation", sa.String(32), nullable=False),
+    sa.Column("description", sa.String(500), nullable=False),
+    sa.Column("body", sa.Text, nullable=False),
+    sa.Column("revision", sa.Integer, nullable=False),
+    sa.Column("created_by", sa.BigInteger, nullable=False),
+    sa.Column("updated_by", sa.BigInteger, nullable=False),
+    sa.Column("created_at", sa.String(32), nullable=False),
+    sa.Column("updated_at", sa.String(32), nullable=False),
+)
+
+# Pending approval drafts live apart from active skills; only an authorized
+# confirmation moves a draft into sector_skills.
+skill_drafts = sa.Table(
+    "sector_skill_drafts",
+    metadata,
+    sa.Column("bot_id", sa.BigInteger, primary_key=True),
+    sa.Column("token", sa.String(32), primary_key=True),
+    sa.Column("chat_id", sa.BigInteger, nullable=False),
+    sa.Column("message_thread_id", sa.BigInteger, nullable=False),
+    sa.Column("generation", sa.Integer, nullable=False),
+    sa.Column("scope_kind", sa.String(8), nullable=False),
+    sa.Column("scope_id", sa.BigInteger, nullable=False),
+    sa.Column("action", sa.String(8), nullable=False),
+    sa.Column("name", sa.String(64), nullable=False),
+    sa.Column("description", sa.String(500), nullable=False),
+    sa.Column("body", sa.Text, nullable=True),
+    sa.Column("base_revision", sa.Integer, nullable=True),
+    sa.Column("base_incarnation", sa.String(32), nullable=True),
+    sa.Column("proposer_user_id", sa.BigInteger, nullable=True),
+    sa.Column("message_id", sa.BigInteger, nullable=True),
+    sa.Column("source", sa.String(16), nullable=False),
+    sa.Column("created_at", sa.String(40), nullable=False),
+    sa.Column("expires_at", sa.Float, nullable=False),
+)

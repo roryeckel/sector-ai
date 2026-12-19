@@ -345,6 +345,36 @@ def test_configure_logging_redacts_real_records(isolated_root):
     assert "HTTP Request: POST" in output
 
 
+def test_configure_logging_suppresses_telegram_payload_debug_records(isolated_root):
+    settings = Settings(telegram_bot_token=TOKEN, log_level="DEBUG", _env_file=None)
+    telegram_logger = logging.getLogger("telegram")
+    saved_level = telegram_logger.level
+    try:
+        telegram_logger.setLevel(logging.NOTSET)
+        stream = io.StringIO()
+        isolated_root.addHandler(logging.StreamHandler(stream))
+
+        configure_logging(settings)
+        assert isolated_root.level == logging.DEBUG
+        assert telegram_logger.getEffectiveLevel() >= logging.INFO
+        logging.getLogger("telegram.Bot").debug(
+            "Calling Bot API endpoint `%s` with parameters `%s`",
+            "sendMessage",
+            {"text": "TELEGRAM-PAYLOAD-SECRET-DRAFT"},
+        )
+        logging.getLogger("telegram.ext.Application").debug(
+            "Processing update %s", {"message": {"text": "INCOMING-CARD-SECRET-DRAFT"}}
+        )
+        logging.getLogger("sector_ai.test").debug("ordinary application debug")
+
+        output = stream.getvalue()
+        assert "TELEGRAM-PAYLOAD-SECRET-DRAFT" not in output
+        assert "INCOMING-CARD-SECRET-DRAFT" not in output
+        assert "ordinary application debug" in output
+    finally:
+        telegram_logger.setLevel(saved_level)
+
+
 def test_only_user_facing_errors_are_shown_verbatim():
     from sector_ai.errors import UserFacingError
     from sector_ai.logging_utils import user_error_text
@@ -354,3 +384,22 @@ def test_only_user_facing_errors_are_shown_verbatim():
     assert shown.startswith("Something went wrong (reference ")
     assert "10.0.0.5" not in shown
     assert user_error_text(UserFacingError("Conversation exceeds the window.")) == ("Conversation exceeds the window.")
+
+
+def test_configure_logging_raises_explicit_child_telegram_logger_levels(isolated_root):
+    settings = Settings(telegram_bot_token=TOKEN, log_level="DEBUG", _env_file=None)
+    telegram_logger = logging.getLogger("telegram")
+    child = logging.getLogger("telegram.ext.ChildPayload")
+    saved = (telegram_logger.level, child.level)
+    try:
+        telegram_logger.setLevel(logging.NOTSET)
+        child.setLevel(logging.DEBUG)
+        stream = io.StringIO()
+        isolated_root.addHandler(logging.StreamHandler(stream))
+        configure_logging(settings)
+        assert child.getEffectiveLevel() >= logging.INFO
+        child.debug("PAYLOAD-CHILD-SECRET-%s", "DRAFT")
+        assert "PAYLOAD-CHILD-SECRET" not in stream.getvalue()
+    finally:
+        telegram_logger.setLevel(saved[0])
+        child.setLevel(saved[1])

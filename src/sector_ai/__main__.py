@@ -11,6 +11,7 @@ from telegram import Update
 from telegram.error import TelegramError
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     ChatMemberHandler,
     CommandHandler,
@@ -19,6 +20,7 @@ from telegram.ext import (
     MessageReactionHandler,
     PollAnswerHandler,
     PollHandler,
+    TypeHandler,
     filters,
 )
 
@@ -55,6 +57,7 @@ from .chat_events import (
     handle_poll_answer,
     handle_poll_result,
 )
+from .chat_metadata import is_unsupported_conversation
 from .coding import code_cmd, html_cmd, svg_cmd
 from .decision import decide_cmd
 from .documents import handle_document
@@ -70,6 +73,7 @@ from .poll import poll_cmd, quiz_cmd, stop_poll_cmd
 from .rate_limit import OutboundRateLimiter
 from .sector_context import SectorContext
 from .settings import LLM_PROVIDERS, LOG_LEVELS, Settings
+from .skills import handle_skill_callback, skill_cmd
 from .source import source_root
 from .speech import speak_cmd, speech_enabled
 from .stickers import handle_sticker
@@ -147,6 +151,19 @@ async def start_cmd(update: Update, context: SectorContext) -> None:
 @scoped_control
 async def help_cmd(update: Update, context: SectorContext) -> None:
     await _send_help(update, context)
+
+
+async def drop_unsupported_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Stop business/guest updates before any handler binds or ingests them."""
+    logger.info("Ignoring unsupported business or guest update %s", getattr(update, "update_id", None))
+    raise ApplicationHandlerStop
+
+
+class UnsupportedConversationGate(TypeHandler):
+    """Matches only business/guest updates, so ordinary updates pay no extra callback."""
+
+    def check_update(self, update: object) -> bool:
+        return isinstance(update, Update) and is_unsupported_conversation(update)
 
 
 # Message handler for non-command messages
@@ -417,10 +434,12 @@ def main(argv: list[str] | None = None) -> None:
     # conversation's lock never stalls update fetching for every other chat.
     # Each turn still holds the per-conversation lock; controls, commands and
     # events take it too.
+    application.add_handler(UnsupportedConversationGate(Update, drop_unsupported_conversation, block=True))
     application.add_handler(MessageHandler(MESSAGE_EDIT_FILTER, handle_edited_message, block=False))
     application.add_handler(CommandHandler("start", start_cmd, block=False))
     application.add_handler(CommandHandler("help", help_cmd, block=False))
     application.add_handler(CommandHandler("chat", chat_cmd, block=False))
+    application.add_handler(CommandHandler("skill", skill_cmd, block=False))
     application.add_handler(CommandHandler("summarize", summarize_cmd, block=False))
     application.add_handler(CommandHandler("poll", poll_cmd, block=False))
     application.add_handler(CommandHandler("quiz", quiz_cmd, block=False))
@@ -440,6 +459,7 @@ def main(argv: list[str] | None = None) -> None:
     # Interaction callbacks are claimed by their own prefix; the /models picker
     # keeps every other callback. Order matters: PTB stops at the first match.
     application.add_handler(CallbackQueryHandler(handle_interaction_callback, pattern=r"^sector:", block=False))
+    application.add_handler(CallbackQueryHandler(handle_skill_callback, pattern=r"^skill:", block=False))
     application.add_handler(CallbackQueryHandler(model_callback, block=False))
     application.add_handler(CommandHandler("tokens", tokens_cmd, block=False))
     application.add_handler(CommandHandler("usage", usage_cmd, block=False))

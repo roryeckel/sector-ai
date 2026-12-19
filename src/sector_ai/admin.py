@@ -37,8 +37,19 @@ def admin_only(func):
             return await func(update, context, *args, **kwargs)
 
         user = getattr(update, "effective_user", None)
-        identifier = getattr(user, "username", None) or getattr(user, "id", None) or "unknown"
-        logger.warning("Unauthorized access attempt by user: %s in update %s", identifier, update)
+        actor_id = getattr(user, "id", None)
+        message = getattr(update, "effective_message", None)
+        command = _command_token(message)
+        chat = getattr(update, "effective_chat", None)
+        # Never log the Update itself: a replied-to message can contain an
+        # unapproved skill draft or other private content.
+        logger.warning(
+            "Unauthorized access attempt: command=%s update_id=%s chat_id=%s actor_id=%s",
+            command,
+            getattr(update, "update_id", None),
+            getattr(chat, "id", None),
+            actor_id,
+        )
         text = "You are not authorized to use this command."
         if update.message is not None:
             await update.message.reply_text(text)
@@ -53,11 +64,30 @@ def admin_only(func):
     return wrapper
 
 
+def _command_token(message) -> str | None:
+    """The validated Telegram bot-command entity, never raw message text."""
+    text = getattr(message, "text", None)
+    if not isinstance(text, str):
+        return None
+    for entity in getattr(message, "entities", None) or ():
+        if getattr(entity, "type", None) != "bot_command" or getattr(entity, "offset", None) != 0:
+            continue
+        length = getattr(entity, "length", None)
+        if type(length) is int and 0 < length <= len(text):
+            token = text[:length]
+            if token.startswith("/"):
+                return token[:64]
+    return None
+
+
 @clearing_control
 async def clear_cmd(update: Update, context: SectorContext, *, pending_before_clear) -> None:
     if not context.accept_update(update):
         return
     context.clear_history(pending_before_clear=pending_before_clear)
+    from .skills import discard_topic_drafts
+
+    await discard_topic_drafts(context)
     # Follow the configured default rather than saving today's text into the topic.
     context.conversation_data.pop("system_prompt", None)
     await persist(context)

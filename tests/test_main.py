@@ -26,6 +26,7 @@ EXPECTED_COMMANDS = {
     "start",
     "help",
     "chat",
+    "skill",
     "summarize",
     "poll",
     "quiz",
@@ -398,10 +399,11 @@ def test_main_registers_every_command(tmp_path, monkeypatch):
     assert public_commands == {command.command for command in USER_COMMANDS}
     assert any(isinstance(handler, CallbackQueryHandler) for handler in application.handlers)
     callback_handlers = [handler for handler in application.handlers if isinstance(handler, CallbackQueryHandler)]
-    # Interaction callbacks are claimed by their prefix; the /models picker must
-    # remain the fallback for every other callback.
+    # Interaction and skill callbacks are claimed by their prefixes; the /models
+    # picker must remain the fallback for every other callback.
     assert callback_handlers[0].callback is entrypoint.handle_interaction_callback
-    assert callback_handlers[1].callback is entrypoint.model_callback
+    assert callback_handlers[1].callback is entrypoint.handle_skill_callback
+    assert callback_handlers[2].callback is entrypoint.model_callback
     # Edits, text, photos, videos (album items only), animations, documents
     # (GIF documents route through the document handler), chat events,
     # voice/audio, stickers.
@@ -412,11 +414,14 @@ def test_main_registers_every_command(tmp_path, monkeypatch):
     assert any(handler.callback is entrypoint.handle_document for handler in application.handlers)
     assert any(handler.callback is entrypoint.handle_audio for handler in application.handlers)
     assert any(handler.callback is entrypoint.handle_sticker for handler in application.handlers)
-    assert application.handlers[0].callback is entrypoint.handle_edited_message
+    assert isinstance(application.handlers[0], entrypoint.UnsupportedConversationGate)
+    assert application.handlers[0].callback is entrypoint.drop_unsupported_conversation
+    assert application.handlers[1].callback is entrypoint.handle_edited_message
     # Every handler runs concurrently: a newer message can supersede an
     # unanswered turn, and one waiting on a conversation lock (a command, an
     # event, a poll vote) never stalls update fetching for every other chat.
-    assert [handler for handler in application.handlers if handler.block] == []
+    assert application.handlers[0].block is True
+    assert [handler for handler in application.handlers[1:] if handler.block] == []
     assert any(isinstance(handler, PollHandler) for handler in application.handlers)
     assert any(
         isinstance(handler, PollAnswerHandler) and handler.callback is entrypoint.handle_poll_answer
@@ -697,3 +702,69 @@ async def test_error_handler_does_not_reply_under_service_messages(make_context,
     await entrypoint.error_handler(update, context)
 
     assert update.message.shown() == []
+
+
+async def test_unsupported_conversation_gate_blocks_later_handler_groups():
+    from telegram import Update
+    from telegram.ext import Application, MessageHandler, filters
+
+    application = Application.builder().token("123:abc").build()
+    application._initialized = True  # Dispatch only; no Bot API calls are needed.
+    sentinel = AsyncMock()
+    application.add_handler(
+        entrypoint.UnsupportedConversationGate(Update, entrypoint.drop_unsupported_conversation, block=True)
+    )
+    application.add_handler(MessageHandler(filters.ALL, sentinel), group=1)
+
+    business = Update.de_json(
+        {
+            "update_id": 1,
+            "business_message": {
+                "message_id": 5,
+                "date": 1795348800,
+                "text": "hello",
+                "business_connection_id": "bc1",
+                "chat": {"id": 99, "type": "private"},
+                "from": {"id": 99, "is_bot": False, "first_name": "Alice"},
+            },
+        },
+        application.bot,
+    )
+    await application.process_update(business)
+    sentinel.assert_not_awaited()
+
+    direct_messages = Update.de_json(
+        {
+            "update_id": 3,
+            "message": {
+                "message_id": 7,
+                "date": 1795348800,
+                "text": "hello from a channel inbox",
+                "chat": {"id": -100777, "type": "supergroup", "is_direct_messages": True},
+                "from": {"id": 42, "is_bot": False, "first_name": "Alice"},
+                "direct_messages_topic": {
+                    "topic_id": 77,
+                    "user": {"id": 42, "is_bot": False, "first_name": "Alice"},
+                },
+            },
+        },
+        application.bot,
+    )
+    await application.process_update(direct_messages)
+    sentinel.assert_not_awaited()
+
+    normal = Update.de_json(
+        {
+            "update_id": 2,
+            "message": {
+                "message_id": 6,
+                "date": 1795348800,
+                "text": "hello",
+                "chat": {"id": 99, "type": "private"},
+                "from": {"id": 99, "is_bot": False, "first_name": "Alice"},
+            },
+        },
+        application.bot,
+    )
+    await application.process_update(normal)
+    sentinel.assert_awaited_once()

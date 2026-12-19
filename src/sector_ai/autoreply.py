@@ -50,7 +50,8 @@ async def should_respond(update: Update, context: SectorContext) -> bool | str:
     attachment included.
     """
     message = update.effective_message
-    from .debounce import album_mention_spent, batch_members
+    from .chat_metadata import DRAFT_TEXT_OMITTED, is_unapproved_skill_draft
+    from .debounce import AlbumMessage, album_mention_spent, batch_members
     from .engagement import album_decidable
 
     turn = getattr(context, "_turn", None)
@@ -63,6 +64,18 @@ async def should_respond(update: Update, context: SectorContext) -> bool | str:
     text = message.text or getattr(message, "caption", None) or ""
     if not isinstance(text, str):
         text = ""
+    excluded_ids = context.draft_message_ids()
+    if isinstance(message, AlbumMessage):
+        captions = []
+        for item in message.album_messages:
+            if is_unapproved_skill_draft(item, excluded_ids):
+                captions.append(DRAFT_TEXT_OMITTED)
+            else:
+                caption = item.text or getattr(item, "caption", None) or ""
+                captions.append(caption if isinstance(caption, str) else "")
+        text = "\n".join(caption for caption in captions if caption.strip())
+    elif is_unapproved_skill_draft(message, excluded_ids):
+        text = DRAFT_TEXT_OMITTED
     if context.chat_autoreply_mode and (
         any(_decidable(item) for item in (*own, *batch)) or album_decidable(context, message)
     ):

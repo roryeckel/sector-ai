@@ -226,6 +226,14 @@ class Settings(BaseSettings):
     # Per-chat, per-user cooldown between button presses; 0 disables it.
     interaction_cooldown_sec: float = Field(default=2.0, ge=0, le=60)
 
+    # Skills are named instruction bundles persisted per user or group. Pending
+    # approval drafts are stored separately and never active until confirmed.
+    skills_max_per_scope: int = Field(default=20, ge=1, le=100)
+    skill_description_max_chars: int = Field(default=240, ge=40, le=500)
+    skill_body_max_chars: int = Field(default=3000, ge=100, le=3300)
+    skill_proposal_ttl_sec: int = Field(default=86400, ge=MIN_INTERACTION_TTL_SEC, le=172800)
+    skill_proposal_max: int = Field(default=128, ge=1, le=2000)
+
     ollama_url: str = Field(
         default="http://localhost:11434",
         validation_alias=AliasChoices("OLLAMA_URL", "SECTOR_AI_OLLAMA_URL"),

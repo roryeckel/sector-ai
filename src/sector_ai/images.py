@@ -909,6 +909,16 @@ async def handle_album_item(update, context) -> None:
     # Hydrate before looking up or creating an album: two cold updates can
     # arrive together while the first is awaiting SQL.
     await bind_update(context, update)
+
+    # A draft command/caption must be excluded from the moment the item is
+    # accepted, before collection, a flush, or a later late-item join. An edit
+    # can remove its prefix while the album waits, and an external reply can
+    # quote it before its turn ever starts.
+    from .chat_metadata import is_skill_definition_command
+
+    if is_skill_definition_command(message):
+        context.remember_draft_message(message)
+
     # The reset barrier: a photo sent while a reset is queued waits for it
     # before joining or starting an album. Nothing awaits from here until it
     # has registered (the straggler's run_agent passes the barrier at once).

@@ -30,6 +30,7 @@ USER_COMMANDS = (
     BotCommand("start", "Show what I can do"),
     BotCommand("help", "Show commands and usage"),
     BotCommand("chat", "Chat with the model"),
+    BotCommand("skill", "Use or manage skills here"),
     BotCommand("summarize", "Summarize this conversation"),
     BotCommand("poll", "Create a poll from a question"),
     BotCommand("quiz", "Create a quiz with an answer key"),
@@ -77,6 +78,7 @@ BOT_DESCRIPTION = (
 # describe the same commands.
 _COMMAND_USAGE = {
     "chat": "<message>",
+    "skill": "<name> | list | show | new | edit | delete",
     "poll": "<question>",
     "quiz": "<question>",
     "stoppoll": "[message_id]",

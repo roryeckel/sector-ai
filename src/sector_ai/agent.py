@@ -8,12 +8,13 @@ import asyncio
 import contextlib
 import json
 import logging
+from collections.abc import Mapping
 from typing import TypedDict
 from uuid import uuid4
 
 from jsonschema import ValidationError as SchemaError
 from jsonschema.validators import validator_for
-from langchain_core.messages import AIMessage, SystemMessage, ToolMessage, message_chunk_to_message
+from langchain_core.messages import AIMessage, ToolMessage, message_chunk_to_message
 from langgraph.graph import END, START, StateGraph
 from referencing import Registry
 from telegram.error import NetworkError, TelegramError
@@ -24,12 +25,18 @@ from .artifacts import ARTIFACT_SOURCE, reply_artifact
 from .autoreply import should_respond
 from .capabilities import builtin_tools
 from .chat_events import accept_queued_edits, flush_deferred_poll_events
-from .chat_metadata import is_message_edit, message_metadata, utc_now
+from .chat_metadata import (
+    is_message_edit,
+    is_skill_definition_command,
+    is_unsupported_conversation,
+    message_metadata,
+    utc_now,
+)
 from .engagement import album_addresses_bot
-from .errors import StoreStopped, UserFacingError
+from .errors import ModelResponseError, StoreStopped, UserFacingError, is_model_parse_error
 from .generation import closing_stream
 from .gifs import message_animation
-from .images import describe_pending_images, image_mode, remember_ingested_album
+from .images import describe_pending_images, remember_ingested_album
 from .interactions import (
     clear_pending_actions,
     interaction_answered_instruction,
@@ -39,10 +46,25 @@ from .interactions import (
     reset_reply_delivery,
     take_attach_to_delivered,
 )
-from .logging_utils import log_prompt, user_error_text
+from .logging_utils import log_prompt, quiet_serialization_warnings, user_error_text
 from .mcp_tools import MCPRegistry
 from .media import failed_record, load_failure, load_items, media_version
-from .prompts import agent_system_prompt, answered_album_instruction
+from .prompts import answered_album_instruction
+from .skills import (
+    SKILLS_SCOPE_UNAVAILABLE_TEXT,
+    SKILLS_UNAVAILABLE_TEXT,
+    SkillCommand,
+    attach_skill_activation,
+    budgeted_skill_catalog_prompt,
+    can_manage_skills,
+    sanitize_proposal_content,
+    sanitize_proposal_tool_call,
+    skill_activation_message,
+    skill_agent_tools,
+    skill_catalog_token_budget,
+    skill_scope_for_update,
+    skill_store,
+)
 from .source import SOURCE_MIN_WINDOW
 from .stickers import sticker_record
 from .storage.hooks import bind_update, changing, persist
@@ -57,6 +79,8 @@ UNCERTAIN_DELIVERY_NOTICE = (
     "Something I just tried may not have gone through, such as a message, reaction or poll change. "
     "Check the chat before asking again, so it is not done twice."
 )
+#: Retained in place of a partial or failed reply that echoed an unapproved draft.
+PROPOSAL_OMITTED_REPLY = "[Earlier reply omitted: it contained an unapproved skill draft.]"
 #: Seconds allowed to put buttons on text this response already sent.
 ATTACH_TIMEOUT_SEC = 15.0
 #: Tools whose delivery does not by itself answer a button press: a reaction
@@ -78,8 +102,102 @@ class AgentState(TypedDict, total=False):
 def unsupported_tools(error: Exception) -> bool:
     if isinstance(error, NotImplementedError):
         return True
-    text = str(error).lower()
-    return getattr(error, "status_code", None) in {400, 404, 422} and any(
+    if getattr(error, "status_code", None) not in {400, 404, 422}:
+        return False
+    parts: list[str] = []
+    seen = 0
+    used = 0
+    visited: set[int] = set()
+    max_items = 128
+    max_chars = 65536
+    max_depth = 8
+
+    def add(value) -> None:
+        nonlocal seen, used
+        if seen >= max_items or used >= max_chars:
+            return
+        remaining = max_chars - used
+        if isinstance(value, bytes):
+            seen += 1
+            piece = value[: min(2048, remaining)].decode("utf-8", errors="ignore")
+        elif isinstance(value, str):
+            seen += 1
+            piece = value[: min(2048, remaining)]
+        else:
+            return
+        parts.append(piece)
+        used += len(piece)
+
+    def visit(value, depth: int = 0) -> None:
+        nonlocal seen, used
+        if seen >= max_items or used >= max_chars or depth > max_depth:
+            return
+        if isinstance(value, (str, bytes)):
+            add(value)
+            return
+        if value is None or isinstance(value, (int, float, bool, complex, type)):
+            return
+        identity = id(value)
+        if identity in visited:
+            return
+        visited.add(identity)
+        seen += 1
+        if seen >= max_items:
+            return
+        if isinstance(value, BaseException):
+            for attribute in ("message", "error", "code", "type", "reason", "detail", "metadata"):
+                if seen >= max_items or used >= max_chars:
+                    return
+                try:
+                    item = getattr(value, attribute, None)
+                except Exception:
+                    continue
+                if item is not None and item is not value:
+                    visit(item, depth + 1)
+            visit(getattr(value, "body", None), depth + 1)
+            for argument in getattr(value, "args", ()):
+                if seen >= max_items or used >= max_chars:
+                    return
+                visit(argument, depth + 1)
+            visit(getattr(value, "__cause__", None), depth + 1)
+            visit(getattr(value, "__context__", None), depth + 1)
+            return
+        if isinstance(value, Mapping):
+            for item in value.values():
+                if seen >= max_items or used >= max_chars:
+                    return
+                visit(item, depth + 1)
+            return
+        if isinstance(value, (list, tuple, set, frozenset)):
+            for item in value:
+                if seen >= max_items or used >= max_chars:
+                    return
+                visit(item, depth + 1)
+            return
+        try:
+            state = vars(value)
+        except TypeError:
+            state = None
+        if isinstance(state, dict) and state:
+            for item in state.values():
+                if seen >= max_items or used >= max_chars:
+                    return
+                visit(item, depth + 1)
+            return
+        for attribute in ("message", "error", "body", "response", "details", "data", "content", "text"):
+            if seen >= max_items or used >= max_chars:
+                return
+            try:
+                item = getattr(value, attribute, None)
+            except Exception:
+                continue
+            if item is None or item is value or callable(item):
+                continue
+            visit(item, depth + 1)
+
+    visit(error)
+    text = " ".join(parts).lower()
+    return any(
         phrase in text
         for phrase in (
             "does not support tools",
@@ -118,6 +236,7 @@ async def run_agent(
     topic_bound=False,
     context_only_if=None,
     context_album=None,
+    skill_command: SkillCommand | None = None,
 ) -> None:
     """Run one turn. ``photos`` lists the messages whose photos belong to it (an album).
 
@@ -137,6 +256,9 @@ async def run_agent(
     message is recorded as an item of while it is context
     (``debounce.Turn.context_album``).
     """
+    if is_unsupported_conversation(update):
+        logger.info("Ignoring an unsupported business or guest conversation update")
+        return
     if is_message_edit(update) and not edited:
         from .chat_events import handle_message_edit
 
@@ -144,6 +266,7 @@ async def run_agent(
         return
     if not topic_bound:
         await bind_update(context, update)
+    _remember_structural_drafts(context, update, photos, album_updates)
     # A content-producing command (/chat, /summarize, /topic, an artifact
     # command) only queues on the lock; its answer is a turn of its own that
     # takes over nothing and that nothing takes over.
@@ -167,6 +290,10 @@ async def run_agent(
         # Its place in line, and its answer, which a /clear arriving before it
         # has sent anything cancels (rule 1), as a message's.
         turn = debounce_turns.register_place(update, context, answers=True)
+        # /skill, /chat and other content commands ingest their update's message
+        # even though command turns do not take part in takeover. Protect that
+        # entry from compaction/trimming until this answer finishes.
+        turn.command_input_ids = debounce_turns.message_ids(update, photos)
     with contextlib.ExitStack() as cleanup:
         if turn is not None:
             cleanup.callback(debounce_turns.leave, context, turn)
@@ -256,6 +383,7 @@ async def run_agent(
             engage=engage,
             interaction=interaction,
             context_only_if=context_only_if,
+            skill_command=skill_command,
         )
 
 
@@ -292,6 +420,7 @@ async def _run_turn(
     engage,
     interaction,
     context_only_if=None,
+    skill_command=None,
 ) -> None:
     async with _changing_turn(context, turn):
         epoch = context.conversation_data.get("clear_epoch", 0)
@@ -378,12 +507,47 @@ async def _run_turn(
             "marked_tool_call_ids",
             "turn_system_suffix",
             "interaction_source_user_id",
+            "skill_catalog_prompt",
         ):
             context.conversation_data.pop(key, None)
         if interaction is not None:
             context.conversation_data["turn_system_suffix"] = interaction_instruction(interaction)
             if interaction.source_user_id is not None:
                 context.conversation_data["interaction_source_user_id"] = interaction.source_user_id
+        # One immutable snapshot for the whole turn: explicit activation, catalog,
+        # use_skill, and proposal baselines must all name the same revision.
+        activation_scope = skill_scope_for_update(update)
+        skill_backend = skill_store(context)
+        skills_snapshot = []
+        if activation_scope is not None and skill_backend is not None:
+            skills_snapshot = await skill_backend.list(activation_scope.kind, activation_scope.id)
+        activation_skill = None
+        if skill_command is not None:
+            error_text = None
+            if activation_scope is None:
+                error_text = SKILLS_SCOPE_UNAVAILABLE_TEXT
+            elif skill_backend is None:
+                error_text = SKILLS_UNAVAILABLE_TEXT
+            else:
+                activation_skill = next((skill for skill in skills_snapshot if skill.name == skill_command.name), None)
+                if activation_skill is None:
+                    error_text = f'No skill named "{skill_command.name}" exists here. Use /skill to list them.'
+            if error_text is not None:
+                if context.accept_update(update):
+                    if turn is not None:
+                        debounce_turns.mark_stored(turn)
+                    await persist(context)
+                    previous_turn = context._turn
+                    context._turn = turn
+                    try:
+                        try:
+                            await debounce_turns.commit_durably(context)
+                        except debounce_turns.Superseded:
+                            return
+                    finally:
+                        context._turn = previous_turn
+                    await update.effective_message.reply_text(error_text)
+                return
         # A previous turn may have staged a poll-closed event it never
         # flushed; it is recorded here rather than lost.
         flush_deferred_poll_events(context)
@@ -611,11 +775,16 @@ async def _run_turn(
 
         async def prepare_node(state):
             nonlocal bound_model, placeholder, pending_message
+            turn_catalog = ""
             await indicator.enter_async_context(typing(update.effective_message))
             if not command:
                 placeholder = LazyReply(context, update.effective_message, allow_buttons=not system_prompt)
             specs = builtin_tools(update, context, model, topic=command == "topic")
-            if command or (context.settings.agent_tools_enabled and model_key not in unsupported and not system_prompt):
+            agent_tools = context.settings.agent_tools_enabled and model_key not in unsupported and not system_prompt
+            if command or agent_tools:
+                if not command and agent_tools and activation_scope is not None and skill_backend is not None:
+                    can_manage = await can_manage_skills(update, context)
+                    specs.extend(skill_agent_tools(update, context, skills_snapshot, can_manage=can_manage))
                 tools.update((tool.name, tool) for tool in specs)
                 if not command and context.settings.mcp_config:
                     registry = context.bot_data.get("mcp_registry")
@@ -640,6 +809,68 @@ async def _run_turn(
                         window = context.settled_context_budget()
                         if window is None or context.chat_input_room(window) < SOURCE_MIN_WINDOW:
                             del tools["inspect_source"]
+                offered = {name for name in ("use_skill", "propose_skill_change") if name in tools}
+                if not command and offered:
+                    # Budget against room left after the mandatory conversation
+                    # prompt, base tool schemas, and schema room for the optional
+                    # skill tools themselves.
+                    base_tools = {
+                        name: tool for name, tool in tools.items() if name not in {"use_skill", "propose_skill_change"}
+                    }
+                    base_schemas = [tool.schema for tool in sorted(base_tools.values(), key=lambda item: item.name)]
+                    optional_schemas = [
+                        tools[name].schema for name in ("use_skill", "propose_skill_change") if name in tools
+                    ]
+                    optional_estimate = context.estimate_tokens(json.dumps(optional_schemas, ensure_ascii=False))
+
+                    async def compute_room(window_value, limit_value):
+                        # Evaluate the projection a request with any retained
+                        # skill tool would use, even if base_schemas is empty.
+                        base_messages = context.get_templated_messages(tool_history=True).format_messages(
+                            **await context.get_system_template_dict()
+                        )
+                        # Include the guidance notes the retained skill tools
+                        # add, so the catalog cannot be sized against an
+                        # optimistic base prompt that later pushes the request
+                        # over budget.
+                        context.add_agent_system_prompt(base_messages, tool_names=set(tools), include_catalog=False)
+                        base_estimate = context.generation_prompt_tokens("chat", base_messages, include_tools=False)
+                        base_estimate += context.estimate_tokens(json.dumps(base_schemas, ensure_ascii=False))
+                        return int(limit_value) - base_estimate - optional_estimate
+
+                    def fit_optional(room_value, window_value):
+                        nonlocal turn_catalog
+                        if room_value <= 0:
+                            return False
+                        if skills_snapshot:
+                            catalog = budgeted_skill_catalog_prompt(
+                                skills_snapshot,
+                                can_use="use_skill" in offered,
+                                token_budget=skill_catalog_token_budget(context, window_value, room=room_value),
+                                measure=context.estimate_tokens,
+                            )
+                            if catalog is not None:
+                                turn_catalog = catalog
+                                return True
+                            return False
+                        # No skills exist yet: only the manager's proposal tool is
+                        # optional, with a small guidance reservation.
+                        return room_value >= 128
+
+                    window = await context.get_context_budget()
+                    limit = min(window * 0.9, context.generation_input_budget("chat", window))
+                    fits = fit_optional(await compute_room(window, limit), window)
+                    if not fits:
+                        # A prompt about to be compacted should not lose skills
+                        # based on the pre-compaction history. Try compaction
+                        # once before dropping the optional skill tools/catalog.
+                        await context.maybe_compact()
+                        window = await context.get_context_budget()
+                        limit = min(window * 0.9, context.generation_input_budget("chat", window))
+                        fits = fit_optional(await compute_room(window, limit), window)
+                    if not fits:
+                        tools.pop("use_skill", None)
+                        tools.pop("propose_skill_change", None)
                 # With every tool disabled this is plain chat: an empty tool
                 # list is not bound, and no tool instructions are sent.
                 if not command and tools:
@@ -656,6 +887,14 @@ async def _run_turn(
                 if bound_model is not None
                 else []
             )
+            if bound_model is not None:
+                # Presence of the key pins the catalog (even when empty), so
+                # active-turn counting never queries skills newer than its
+                # snapshot. Cleanup removes it, and standalone counting rebuilds
+                # the catalog for the current scope.
+                context.conversation_data["skill_catalog_prompt"] = turn_catalog
+            else:
+                context.conversation_data.pop("skill_catalog_prompt", None)
             if command:
                 await context.maybe_compact(for_chat=False)
                 name = {
@@ -709,6 +948,7 @@ async def _run_turn(
             if state.get("tools_blocked") or state.get("calls", 0) >= context.settings.agent_max_tool_calls:
                 bound_model = None
                 context.conversation_data["tool_schemas"] = []
+                context.conversation_data.pop("skill_catalog_prompt", None)
             if bound_model is None:
                 # Keep the existing streaming and network-retry behavior for
                 # plain chat. Tools are projected to attributed assistant text.
@@ -764,21 +1004,58 @@ async def _run_turn(
             messages = context.get_templated_messages(tool_history=True).format_messages(
                 **await context.get_system_template_dict()
             )
-            messages.insert(
-                1,
-                SystemMessage(
-                    content=agent_system_prompt(
-                        speech=bool(getattr(context.settings, "speech_base_url", "").strip()),
-                        describe=image_mode(context.settings) != "off",
-                        source="inspect_source" in tools,
-                        disabled=getattr(context.settings, "disabled_tools", ()),
-                    )
-                ),
-            )
+            # Shared with token counting and compaction so all three see the
+            # same system guidance and skill catalog.
+            context.add_agent_system_prompt(messages)
             if await context.chat_prompt_exceeds(messages, budget, include_tools=True):
-                raise UserFacingError(
-                    "Conversation and enabled tools exceed the model's context window. Reduce the tool allowlist or clear context."
-                )
+                # Restored reply media, image descriptions or other final
+                # prompt work can exceed the earlier residual estimate. Drop
+                # optional skill tools/catalog and retry the fit check before
+                # rejecting a request that plain chat could answer.
+                if tools.get("use_skill") is not None or tools.get("propose_skill_change") is not None:
+                    tools.pop("use_skill", None)
+                    tools.pop("propose_skill_change", None)
+                    context.conversation_data.pop("skill_catalog_prompt", None)
+                    remaining_schemas = [tool.schema for tool in sorted(tools.values(), key=lambda item: item.name)]
+                    context.conversation_data["tool_schemas"] = remaining_schemas
+                    if not remaining_schemas:
+                        tools.clear()
+                        bound_model = None
+                    else:
+                        try:
+                            bound_model = context.generation_request(
+                                model, "chat", workload="agent", tool_schemas=remaining_schemas
+                            )
+                        except Exception as error:
+                            if not unsupported_tools(error):
+                                raise
+                            unsupported.add(model_key)
+                            tools.clear()
+                            bound_model = None
+                            context.conversation_data["tool_schemas"] = []
+                    if bound_model is not None:
+                        messages = context.get_templated_messages(tool_history=True).format_messages(
+                            **await context.get_system_template_dict()
+                        )
+                        context.add_agent_system_prompt(messages)
+                if bound_model is None:
+                    # Restored media can push a plain fallback over budget too;
+                    # trim with the plain projection before the plain path retries.
+                    await context._trim_to_budget(context.chat_input_limit(budget))
+                    return await model_node(state)
+                if await context.chat_prompt_exceeds(messages, budget, include_tools=True):
+                    # Restored reply media, image descriptions or reduced
+                    # schemas may make safe summary/history trimming fit now
+                    # even though the original skills prompt could not.
+                    await context._trim_to_budget(context.chat_input_limit(budget))
+                    messages = context.get_templated_messages(tool_history=True).format_messages(
+                        **await context.get_system_template_dict()
+                    )
+                    context.add_agent_system_prompt(messages)
+                if await context.chat_prompt_exceeds(messages, budget, include_tools=True):
+                    raise UserFacingError(
+                        "Conversation and enabled tools exceed the model's context window. Reduce the tool allowlist or clear context."
+                    )
             messages = context.add_reply_artifact(
                 messages, artifact, "chat", limit=context.chat_input_limit(budget), include_tools=True
             )
@@ -788,50 +1065,141 @@ async def _run_turn(
             stream_error = None
             termination_error = None
 
+            known_tool_names = frozenset(tools)
+            proposal_seen = False
+            proposal_provisional = False
+            proposal_evidence: set[str] = set()
+            stream_uncertain = False
+
             async def stream():
-                nonlocal aggregate, complete, stream_error, termination_error
+                nonlocal aggregate, complete, stream_error, termination_error, proposal_seen, stream_uncertain
+                nonlocal proposal_provisional
                 try:
-                    async with closing_stream(bound_model.astream(messages)) as chunks:
-                        async for chunk in chunks:
-                            termination_error = termination_error or _tool_termination_error(chunk)
-                            aggregate = chunk if aggregate is None else aggregate + chunk
-                            yield chunk
+                    with quiet_serialization_warnings():
+                        async with closing_stream(bound_model.astream(messages)) as chunks:
+                            async for chunk in chunks:
+                                termination_error = termination_error or _tool_termination_error(chunk)
+                                if not proposal_seen:
+                                    if _response_has_tool_call(
+                                        chunk, "propose_skill_change", known_tools=known_tool_names
+                                    ):
+                                        proposal_seen = True
+                                        proposal_evidence.update(_response_call_names(chunk, known_tool_names))
+                                    elif _response_could_be_proposal(
+                                        chunk, "propose_skill_change", known_tools=known_tool_names
+                                    ):
+                                        proposal_provisional = True
+                                        proposal_evidence.update(_response_call_names(chunk, known_tool_names))
+                                aggregate = chunk if aggregate is None else aggregate + chunk
+                                if not stream_uncertain and (
+                                    _malformed_tool_finish_reason(chunk) or _malformed_tool_finish_reason(aggregate)
+                                ):
+                                    stream_uncertain = True
+                                if not proposal_seen and _chunk_has_call_data(chunk):
+                                    if _response_has_tool_call(
+                                        aggregate, "propose_skill_change", known_tools=known_tool_names
+                                    ):
+                                        proposal_seen = True
+                                        proposal_evidence.update(_response_call_names(aggregate, known_tool_names))
+                                    elif not proposal_provisional and _response_could_be_proposal(
+                                        aggregate, "propose_skill_change", known_tools=known_tool_names
+                                    ):
+                                        proposal_provisional = True
+                                        proposal_evidence.update(_response_call_names(aggregate, known_tool_names))
+                                yield chunk
+                        # Reconcile provisional intermediate fragment matches
+                        # against the completed response; only a positively
+                        # resolved registered tool identity may withdraw them.
+                        proposal_seen = _reconcile_proposal_seen(
+                            aggregate,
+                            proposal_seen or proposal_provisional,
+                            known_tools=known_tool_names,
+                            evidence_names=proposal_evidence,
+                        )
+                        proposal_provisional = False
                     complete = True
                 except Exception as error:
-                    stream_error = error
-                    if not unsupported_tools(error):
+                    if isinstance(error, (TimeoutError, NetworkError, StoreStopped, UserFacingError)):
+                        stream_error = error
                         raise
+                    uncertain = is_model_parse_error(error)
+                    if uncertain:
+                        stream_uncertain = True
+                    if unsupported_tools(error):
+                        stream_error = error
+                        return
+                    safe_error = ModelResponseError(uncertain=uncertain)
+                    stream_error = safe_error
+                    raise safe_error from None
+
+            def _result_log_text(visible_text: str) -> str:
+                # Proposal-bearing responses may echo the unapproved draft in
+                # visible prose; classify before logging it at INFO (per-chunk
+                # detection also catches repeated streamed tool-name deltas and
+                # malformed tool-call data that prevented classification).
+                if (
+                    stream_uncertain
+                    or proposal_seen
+                    or proposal_provisional
+                    or (
+                        aggregate is not None
+                        and _response_has_tool_call(aggregate, "propose_skill_change", known_tools=known_tool_names)
+                    )
+                ):
+                    return "[skill proposal response omitted from log]"
+                return visible_text
 
             # A tool-only completion is not an empty-answer error. Tool
             # arguments are never passed to Telegram's text renderer.
-            delivered_text = await handle_streaming_response(
-                context,
-                placeholder,
-                stream(),
-                "Agent",
-                allow_empty=True,
-                defer_markup=True,
-            )
+            proposal_response = False
+            try:
+                delivered_text = await handle_streaming_response(
+                    context,
+                    placeholder,
+                    stream(),
+                    "Agent",
+                    allow_empty=True,
+                    defer_markup=True,
+                    result_log_filter=_result_log_text,
+                )
+            finally:
+                # Cancellation by the agent deadline skips everything after
+                # the await; register every delivered proposal part and make
+                # the exclusion list durable before the frame unwinds.
+                proposal_response = _register_proposal_messages(
+                    context,
+                    placeholder,
+                    update,
+                    aggregate,
+                    proposal_detected=proposal_seen or proposal_provisional or stream_uncertain,
+                    known_tools=known_tool_names,
+                )
+                if proposal_response:
+                    await persist(context)
             delivered_any = delivered_any or bool(delivered_text)
             press_answered = press_answered or bool(delivered_text)
             if stream_error is not None and unsupported_tools(stream_error) and not state.get("calls"):
                 unsupported.add(model_key)
                 bound_model = None
                 context.conversation_data["tool_schemas"] = []
+                context.conversation_data.pop("skill_catalog_prompt", None)
                 if placeholder is not None and placeholder.message is not None:
                     # Text already on screen stays: keep it in history and let
                     # the plain retry post its own message instead of editing it.
                     if delivered_text and save_ai_message:
-                        context.save_assistant_message(delivered_text, placeholder.message)
+                        saved = PROPOSAL_OMITTED_REPLY if proposal_response else delivered_text
+                        context.save_assistant_message(saved, placeholder.message)
                         await persist(context)
                     placeholder = LazyReply(context, update.effective_message, allow_buttons=placeholder.allow_buttons)
                 return await model_node(state)
             if not complete:
                 # The stream failed after some text reached the chat. Keep it
                 # in history: the user saw it, and the next turn may refer to
-                # it. No incomplete tool call is retained.
+                # it. No incomplete tool call is retained, and prose beside a
+                # proposal call is replaced before persistence.
                 if delivered_text and save_ai_message:
-                    context.save_assistant_message(delivered_text, placeholder.message)
+                    saved = PROPOSAL_OMITTED_REPLY if proposal_response else delivered_text
+                    context.save_assistant_message(saved, placeholder.message)
                 return {"finished": True}
             response = message_chunk_to_message(aggregate) if aggregate is not None else AIMessage(content="")
             if response.tool_calls or response.invalid_tool_calls or getattr(aggregate, "tool_call_chunks", None):
@@ -839,19 +1207,76 @@ async def _run_turn(
                     raise ValueError(termination_error)
                 response.tool_calls = _strict_tool_calls(aggregate)
                 # Call IDs supplied by a model are not necessarily unique
-                # across turns, or even across calls in the same batch.
+                # across turns, safe strings, or even hashable.
                 used_ids = {
                     call["id"]
                     for item in context.chat_message_history
                     if isinstance(item, AIMessage)
                     for call in item.tool_calls
+                    if isinstance(call.get("id"), str)
                 }
-                for call in response.tool_calls:
-                    if not call.get("id") or call["id"] in used_ids:
-                        call["id"] = uuid4().hex
-                    used_ids.add(call["id"])
+                proposal_calls = [call for call in response.tool_calls if call.get("name") == "propose_skill_change"]
+                if proposal_response and not proposal_calls:
+                    # The broader aggregate classification saw a proposal
+                    # (for example an invalid v1 block) while no executable
+                    # proposal survived; execute no companion calls either.
+                    raise ValueError("The model returned invalid tool arguments; no tools were executed.")
+                if proposal_calls:
+                    # The model's unapproved draft text must not enter durable
+                    # history or prompt logs. Tool execution still receives the
+                    # real arguments through the transient graph state below;
+                    # retained history keeps only validated action/target values
+                    # in every representation (canonical and v1 content blocks).
+                    # Companion calls in the same response are dropped too: their
+                    # arguments could repeat the draft or stage draft-derived UI.
+                    # Model-supplied call IDs can themselves quote the draft
+                    # (or be malformed objects), so generate internal IDs and
+                    # use them consistently for retained calls, structured
+                    # content blocks and execution receipts.
+                    pending_calls = []
+                    retained_calls = []
+                    for call in proposal_calls:
+                        new_id = uuid4().hex
+                        while new_id in used_ids:
+                            new_id = uuid4().hex
+                        used_ids.add(new_id)
+                        pending_calls.append({**call, "id": new_id})
+                        retained_calls.append(sanitize_proposal_tool_call(call, call_id=new_id))
+                    response.tool_calls = retained_calls
+                    response.content = sanitize_proposal_content(response.content, proposal_calls=retained_calls)
+                    # Rebuild from explicit fields only: provider top-level
+                    # Pydantic extras (reasoning_content, provider_specific_fields,
+                    # etc.) and arbitrary usage_metadata fields could quote the
+                    # draft. Usage is recorded separately from the stream. Keep
+                    # only the validated v1 output discriminator needed to send
+                    # retained structured content back to the provider.
+                    original_metadata = getattr(response, "response_metadata", None)
+                    retained_metadata = (
+                        {"output_version": "v1"}
+                        if isinstance(original_metadata, dict)
+                        and original_metadata.get("output_version") == "v1"
+                        and isinstance(response.content, list)
+                        else {}
+                    )
+                    response = AIMessage(
+                        content=response.content,
+                        tool_calls=response.tool_calls,
+                        additional_kwargs={},
+                        response_metadata=retained_metadata,
+                    )
+                else:
+                    pending_calls = list(response.tool_calls)
+                    for call in response.tool_calls:
+                        raw_id = call.get("id")
+                        if not isinstance(raw_id, str) or not raw_id or raw_id in used_ids:
+                            call["id"] = uuid4().hex
+                        used_ids.add(call["id"])
                 response.additional_kwargs["telegram"] = {"kind": "tool_call", "at": utc_now()}
-                if delivered_text and placeholder is not None and not placeholder.failed:
+                if proposal_calls:
+                    # Buttons must not attach to (or retain an excerpt of)
+                    # prose that may quote the unapproved draft.
+                    text_reply = None
+                elif delivered_text and placeholder is not None and not placeholder.failed:
                     text_reply = (placeholder, delivered_text)
                 elif placeholder is not None and placeholder.failed:
                     # This response wrote text that did not fully arrive. Its
@@ -861,10 +1286,11 @@ async def _run_turn(
                 if placeholder is not None and placeholder.message is not None:
                     # This response's visible text already has its own Telegram
                     # message. Record its ID so later target checks can tell it
-                    # apart from user messages, then start a fresh reply object
+                    # apart from user messages and replies do not copy proposal
+                    # prose back into history, then start a fresh reply object
                     # for the next model step. Reusing the old one would edit
                     # text the user has already seen.
-                    sent = message_metadata(placeholder.message)
+                    sent = message_metadata(placeholder.message, excluded_reply_ids=context.draft_message_ids())
                     if sent.get("message_id") != getattr(update.effective_message, "message_id", None):
                         response.additional_kwargs["telegram"].update(sent)
                     response.additional_kwargs["telegram"]["sender"] = {"is_bot": True}
@@ -874,9 +1300,10 @@ async def _run_turn(
                 if turn is not None and not turn.committed:
                     unsent.append(response)
                 await persist(context)
-                return {"pending": response.tool_calls, "iterations": state.get("iterations", 0) + 1}
+                return {"pending": pending_calls, "iterations": state.get("iterations", 0) + 1}
             if delivered_text and save_ai_message:
-                context.save_assistant_message(delivered_text, placeholder.message)
+                saved = PROPOSAL_OMITTED_REPLY if proposal_response else delivered_text
+                context.save_assistant_message(saved, placeholder.message)
                 await persist(context)
             elif (
                 not state.get("delivered")
@@ -888,9 +1315,10 @@ async def _run_turn(
                 # Only when nothing reached the chat: never over delivered or
                 # partly delivered text, and never for a failed send.
                 await placeholder.notify("The model returned an empty response.")
-            if delivered_text and placeholder is not None and not placeholder.failed:
+            if delivered_text and placeholder is not None and not placeholder.failed and not proposal_response:
                 # This response has no tool calls, so it is the final answer;
-                # attach the keyboard only now, never on interim text.
+                # attach the keyboard only now, never on interim text. Never
+                # let previously staged buttons store proposal prose.
                 await placeholder.attach_markup(delivered_text)
             return {"finished": True}
 
@@ -975,7 +1403,15 @@ async def _run_turn(
                         # Never continue the turn after a failed write.
                         raise
                     except SchemaError as error:
-                        result = {"status": "error", "error": f"Invalid tool arguments: {error.message}"}
+                        if call["name"] == "propose_skill_change":
+                            # jsonschema embeds offending values in its message;
+                            # a rejected draft must not leak through the receipt.
+                            result = {
+                                "status": "error",
+                                "error": "Invalid arguments for propose_skill_change; no draft was prepared.",
+                            }
+                        else:
+                            result = {"status": "error", "error": f"Invalid tool arguments: {error.message}"}
                     except TimeoutError:
                         interrupted = context.conversation_data.pop("interrupted_delivery", None)
                         effect = context.conversation_data.pop("side_effect_started", None)
@@ -998,7 +1434,20 @@ async def _run_turn(
                                 "error": "Tool execution timed out; a side effect may have occurred. Do not automatically retry.",
                             }
                     except Exception as error:
-                        result = {"status": "error", "error": user_error_text(error)}
+                        if call["name"] == "propose_skill_change":
+                            # Do not log arbitrary exception text/tracebacks for
+                            # a draft-bearing tool: a DB or adapter error could
+                            # quote the unapproved description or body.
+                            logger.error(
+                                "Skill proposal tool failed (%s); no draft was prepared.",
+                                type(error).__name__,
+                            )
+                            result = {
+                                "status": "error",
+                                "error": "The skill proposal tool failed; no draft was prepared.",
+                            }
+                        else:
+                            result = {"status": "error", "error": user_error_text(error)}
                     if cacheable:
                         executions[signature] = result
                 if take_attach_to_delivered(context):
@@ -1098,6 +1547,12 @@ async def _run_turn(
             # before it could store its message: no error reply for it (rule 1).
             logger.info("Superseded turn could not store its message: %s", error)
             return
+        if activation_skill is not None and activation_scope is not None and (turn is None or not turn.superseded):
+            user_message_id = getattr(update.effective_message, "message_id", None)
+            if not attach_skill_activation(context, activation_skill, activation_scope, message_id=user_message_id):
+                context.chat_message_history.append(skill_activation_message(activation_skill, activation_scope))
+            context._enforce_history_cap()
+            await persist(context)
         if took_over:
             # Settled once its own input is saved, as edited.
             if debounce_turns.settle_takeover(turn, epoch):
@@ -1231,6 +1686,7 @@ async def _run_turn(
                 )
             context.conversation_data.pop("reply_target", None)
             context.conversation_data.pop("turn_system_suffix", None)
+            context.conversation_data.pop("skill_catalog_prompt", None)
             context.conversation_data.pop("interaction_source_user_id", None)
             clear_pending_actions(context)
             reset_reply_delivery(context)
@@ -1372,6 +1828,38 @@ async def _load_turn_media(settings, edits, messages, *, album=False):
     )
 
 
+def _remember_structural_drafts(context, update, photos=None, album_updates=None) -> None:
+    """Register initial draft-command/caption message IDs before any media await.
+
+    A queued edit can remove the command prefix while media is still loading;
+    the original ID must already be tracked for `_queue_unstored_edit` to keep
+    the edited version sanitized and excluded.
+    """
+    seen = set()
+
+    def add(message) -> None:
+        if message is None:
+            return
+        members = getattr(message, "album_messages", None)
+        if isinstance(members, list):
+            for member in members:
+                add(member)
+            return
+        identifier = getattr(message, "message_id", None)
+        if type(identifier) is not int or identifier in seen:
+            return
+        seen.add(identifier)
+        if is_skill_definition_command(message):
+            context.remember_draft_message(identifier)
+
+    add(getattr(update, "effective_message", None))
+    add(getattr(update, "message", None))
+    for message in photos or ():
+        add(message)
+    for item in album_updates or ():
+        add(getattr(item, "effective_message", None) or item)
+
+
 class _WithMessage:
     """An update whose message was edited before its turn stored it."""
 
@@ -1411,6 +1899,331 @@ def _discard_pending(context, records) -> None:
     context.conversation_data.pop("deferred_poll_events", None)
 
 
+def _call_names(call) -> list[str]:
+    """Resolve direct and nested ``function.name`` values from dict/object calls."""
+    if call is None:
+        return []
+    names = []
+    if isinstance(call, dict):
+        direct = call.get("name")
+        function = call.get("function")
+    else:
+        direct = getattr(call, "name", None)
+        function = getattr(call, "function", None)
+    if isinstance(direct, str) and direct:
+        names.append(direct)
+    if isinstance(function, dict):
+        nested = function.get("name")
+    else:
+        nested = getattr(function, "name", None) if function is not None else None
+    if isinstance(nested, str) and nested and nested != direct:
+        names.append(nested)
+    return names
+
+
+def _call_id(call) -> str | None:
+    if call is None:
+        return None
+    if isinstance(call, dict):
+        for key in ("id", "call_id", "tool_call_id"):
+            value = call.get(key)
+            if isinstance(value, str) and value:
+                return value
+            if isinstance(value, int) and not isinstance(value, bool):
+                return str(value)
+        return None
+    for attribute in ("id", "call_id", "tool_call_id"):
+        value = getattr(call, attribute, None)
+        if isinstance(value, str) and value:
+            return value
+        if isinstance(value, int) and not isinstance(value, bool):
+            return str(value)
+    return None
+
+
+def _named_call_matches(call, name: str, known_tools=frozenset()) -> bool:
+    """Whether a call names ``name``, excluding exact registered tool identities."""
+    for candidate in _call_names(call):
+        if candidate == name:
+            return True
+        if candidate in known_tools:
+            continue
+        if name in candidate:
+            return True
+    return False
+
+
+def _collapse_registered_repetition(value: str, known_tools) -> str:
+    """Collapse a name repeated across streamed chunks back to its registered identity."""
+    if not value or value in known_tools:
+        return value
+    for tool in known_tools:
+        if (
+            tool
+            and len(value) > len(tool)
+            and len(value) % len(tool) == 0
+            and value == tool * (len(value) // len(tool))
+        ):
+            return tool
+    return value
+
+
+def _call_entries(message) -> list[tuple[str | None, list[str]]]:
+    entries: list[tuple[str | None, list[str]]] = []
+
+    def inspect(call, *, distinct_without_id: int | None = None) -> None:
+        if call is None:
+            return
+        names = _call_names(call)
+        if names:
+            identifier = _call_id(call)
+            if identifier is None and distinct_without_id is not None:
+                identifier = f"\0call:{distinct_without_id}"
+            entries.append((identifier, names))
+
+    for index, call in enumerate(getattr(message, "tool_calls", None) or []):
+        inspect(call, distinct_without_id=index)
+    for call in getattr(message, "tool_call_chunks", None) or []:
+        inspect(call)
+    for index, call in enumerate(getattr(message, "invalid_tool_calls", None) or []):
+        inspect(call, distinct_without_id=index)
+    extra = getattr(message, "additional_kwargs", None) or {}
+    for call in extra.get("tool_calls") or []:
+        inspect(call)
+    inspect(extra.get("function_call"))
+    raw_content = getattr(message, "content", None)
+    try:
+        normalized_blocks = getattr(message, "content_blocks", None)
+    except Exception:
+        normalized_blocks = None
+    block_sources = [raw_content] if isinstance(raw_content, list) else [normalized_blocks]
+    for blocks in block_sources:
+        if not isinstance(blocks, list):
+            continue
+        for block in blocks:
+            if isinstance(block, dict):
+                block_type = block.get("type")
+            else:
+                block_type = getattr(block, "type", None)
+            if block_type in {
+                "tool_call",
+                "tool_call_chunk",
+                "invalid_tool_call",
+                "function_call",
+                "function_call_chunk",
+            }:
+                inspect(block)
+    return entries
+
+
+def _call_groups(message) -> list[list[str]]:
+    """Group call-name pieces by stable call ID, keeping unindexed pieces together."""
+    groups: list[list[str]] = []
+    indexed: dict[str, list[str]] = {}
+    unindexed: list[str] | None = None
+    for identifier, names in _call_entries(message):
+        if identifier:
+            group = indexed.get(identifier)
+            if group is None:
+                group = indexed[identifier] = []
+                groups.append(group)
+            group.extend(names)
+        else:
+            if unindexed is None:
+                unindexed = []
+                groups.append(unindexed)
+            unindexed.extend(names)
+    return [group for group in groups if group]
+
+
+def _identify_call_fragments(fragments: list[str], known_tools=frozenset()) -> str:
+    pieces = [fragment for fragment in fragments if fragment]
+    if not pieces:
+        return ""
+    if len(pieces) == 1:
+        return _collapse_registered_repetition(pieces[0], known_tools)
+    # A canonical full name may accompany fragments of the same call from
+    # another representation (or a provider may repeat it every chunk).
+    for index, candidate in enumerate(pieces):
+        rest = "".join(piece for position, piece in enumerate(pieces) if position != index)
+        if candidate and rest == candidate:
+            return _collapse_registered_repetition(candidate, known_tools)
+    joined = "".join(pieces)
+    return _collapse_registered_repetition(joined, known_tools)
+
+
+def _fragments_form_name(fragments: list[str], name: str, known_tools=frozenset()) -> bool:
+    """Whether fragments (in order) form ``name`` or an ambiguous unregistered name."""
+    if not fragments:
+        return False
+    identity = _identify_call_fragments(fragments, known_tools)
+    if identity == name:
+        return True
+    if identity in known_tools:
+        return False
+    if name in identity:
+        return True
+    reachable = {0}
+    for fragment in fragments:
+        if not fragment:
+            continue
+        next_states = set(reachable)
+        for position in reachable:
+            if name.startswith(fragment, position):
+                next_states.add(position + len(fragment))
+        reachable = next_states
+        if len(name) in reachable:
+            return True
+    return False
+
+
+def _response_call_names(message, known_tools=frozenset()) -> list[str]:
+    names: list[str] = []
+    for group in _call_groups(message):
+        identity = _identify_call_fragments(group, known_tools)
+        if identity:
+            names.append(identity)
+    return names
+
+
+def _response_all_calls_registered(message, known_tools) -> bool:
+    if message is None or not known_tools:
+        return False
+    known = set(known_tools)
+    groups = _call_groups(message)
+    return bool(groups) and all(_identify_call_fragments(group, known) in known for group in groups)
+
+
+def _reconcile_proposal_seen(message, proposal_seen: bool, known_tools=frozenset(), evidence_names=()) -> bool:
+    if message is not None and _response_has_tool_call(message, "propose_skill_change", known_tools=known_tools):
+        return True
+    if not proposal_seen:
+        return False
+    # Only withdraw provisional evidence when the completed response positively
+    # resolves all calls to registered tool identities AND every recorded
+    # proposal-looking fragment belongs to one of those resolved identities.
+    if not _response_all_calls_registered(message, known_tools):
+        return True
+    final_names = _response_call_names(message, known_tools)
+    if evidence_names:
+        for evidence in evidence_names:
+            if not evidence:
+                return True
+            collapsed = _collapse_registered_repetition(evidence, known_tools)
+            if not any(collapsed in final_name or final_name in collapsed for final_name in final_names):
+                return True
+    return False
+
+
+_MALFORMED_TOOL_FINISH_MARKERS = (
+    "malformed",
+    "tool_use_failed",
+    "tool_use_error",
+    "tool_call_failed",
+    "function_call_failed",
+    "invalid_tool_call",
+    "invalid_function_call",
+    "invalid_tool_arguments",
+    "invalid_function_arguments",
+    "tool_call_error",
+    "function_call_error",
+    "unexpected_tool_call",
+    "parse_error",
+    "json_parse",
+)
+
+
+def _malformed_tool_finish_reason(message) -> bool:
+    metadata = getattr(message, "response_metadata", None)
+    if not isinstance(metadata, dict):
+        return False
+    for key in ("normalized_finish_reason", "finish_reason", "done_reason", "stop_reason", "raw_finish_reason"):
+        reason = metadata.get(key)
+        if reason is None:
+            continue
+        value = getattr(reason, "value", reason)
+        if isinstance(value, str):
+            lowered = value.lower()
+        else:
+            lowered = str(value).lower()
+        if any(marker in lowered for marker in _MALFORMED_TOOL_FINISH_MARKERS):
+            return True
+    return False
+
+
+def _chunk_has_call_data(message) -> bool:
+    """Whether a streamed chunk carries any tool/function call shape or list content."""
+    extra = getattr(message, "additional_kwargs", None) or {}
+    return bool(
+        getattr(message, "tool_calls", None)
+        or getattr(message, "tool_call_chunks", None)
+        or getattr(message, "invalid_tool_calls", None)
+        or extra.get("tool_calls")
+        or extra.get("function_call")
+        or isinstance(getattr(message, "content", None), list)
+    )
+
+
+def _response_has_tool_call(message, name: str, known_tools=frozenset()) -> bool:
+    """Whether an aggregated response contains a (possibly invalid) tool call with ``name``."""
+    if message is None:
+        return False
+    known = set(known_tools)
+    return any(_fragments_form_name(group, name, known) for group in _call_groups(message))
+
+
+def _response_could_be_proposal(message, name: str, known_tools=frozenset()) -> bool:
+    """Whether a partial stream chunk could still resolve into the proposal tool."""
+    if message is None:
+        return False
+    known = set(known_tools)
+    for group in _call_groups(message):
+        identity = _identify_call_fragments(group, known)
+        for value in (identity, *group):
+            if not value:
+                continue
+            # A fragment can be a prefix of the proposal name (including a
+            # single streamed piece) or contain the complete name. A generic
+            # substring such as "g" in an unrelated tool name is not enough.
+            if name.startswith(value) or name in value:
+                return True
+    return False
+
+
+def _register_proposal_messages(
+    context, placeholder, update, aggregate, *, proposal_detected=False, known_tools=frozenset()
+) -> bool:
+    """Remember every delivered part when a response carries a proposal call.
+
+    Runs before validation and completion branches so interrupted streams,
+    unsupported-tool fallbacks, malformed proposals and multipart replies all
+    get their Telegram message IDs excluded from later excerpts. The caller
+    may also pass ``proposal_detected`` from per-chunk inspection, because
+    repeated streamed tool-name deltas can concatenate in the aggregate.
+    """
+    detected = proposal_detected or (
+        aggregate is not None and _response_has_tool_call(aggregate, "propose_skill_change", known_tools=known_tools)
+    )
+    if not detected:
+        return False
+    if placeholder is None:
+        return True
+    user_message_id = getattr(getattr(update, "effective_message", None), "message_id", None)
+    if hasattr(placeholder, "part_messages") or hasattr(placeholder, "message"):
+        candidates = [getattr(placeholder, "message", None)]
+        candidates.extend(getattr(placeholder, "part_messages", None) or ())
+    else:
+        candidates = [placeholder]
+    seen = set()
+    for message in candidates:
+        identifier = getattr(message, "message_id", None)
+        if type(identifier) is not int or identifier == user_message_id or identifier in seen:
+            continue
+        seen.add(identifier)
+        context.remember_draft_message(identifier)
+    return True
+
+
 def _tool_termination_error(message) -> str | None:
     metadata = getattr(message, "response_metadata", None) or {}
     successful = {
@@ -1423,9 +2236,12 @@ def _tool_termination_error(message) -> str | None:
         "completed",
         "eos_token",
     }
-    for key in ("normalized_finish_reason", "finish_reason", "done_reason"):
+    for key in ("normalized_finish_reason", "finish_reason", "done_reason", "stop_reason", "raw_finish_reason"):
         reason = metadata.get(key)
-        if reason and reason not in successful:
+        if reason is None:
+            continue
+        value = getattr(reason, "value", reason)
+        if value not in successful:
             return "Tool call completion was interrupted or filtered; no tools were executed."
     return None
 

@@ -1,6 +1,7 @@
 """Small, portable Telegram envelopes; never serialize entire Update objects."""
 
 import json
+import re
 from datetime import UTC, datetime
 from hashlib import sha256
 
@@ -38,10 +39,66 @@ TRUST_NOTE = (
 
 INPUT_SENTINEL = "\x00SECTOR_AI_INPUT\x00"
 CODE_ARTIFACT_KIND = "code_artifact"
+DRAFT_TEXT_OMITTED = "[edited skill draft omitted]"
 
 
 def utc_now() -> str:
     return utc_timestamp(datetime.now(UTC))
+
+
+def _is_direct_message_topic(message) -> bool:
+    """Whether a message belongs to a channel's direct-message inbox topic.
+
+    That inbox is represented as a supergroup, but each topic belongs to a
+    different correspondent, so it must never share group-scoped state such as
+    skills or conversation history.
+    """
+    if message is None:
+        return False
+    if getattr(message, "direct_messages_topic", None) is not None:
+        return True
+    if getattr(message, "direct_messages_topic_id", None) is not None:
+        return True
+    chat = getattr(message, "chat", None)
+    return getattr(chat, "is_direct_messages", None) is True
+
+
+def is_unsupported_conversation(update) -> bool:
+    """Business, guest and channel direct-message updates use isolated namespaces.
+
+    Telegram can redeliver previously queued updates even when polling does not
+    subscribe to these kinds, so handlers and scope resolution reject them
+    explicitly rather than trusting the chat ID alone.
+    """
+    for field in (
+        "business_message",
+        "edited_business_message",
+        "deleted_business_messages",
+        "business_connection",
+        "guest_message",
+    ):
+        if getattr(update, field, None) is not None:
+            return True
+    if getattr(getattr(update, "effective_chat", None), "is_direct_messages", None) is True:
+        return True
+    query = getattr(update, "callback_query", None)
+    messages = [
+        getattr(update, "effective_message", None),
+        getattr(update, "message", None),
+        getattr(query, "message", None) if query is not None else None,
+    ]
+    for message in messages:
+        if message is None:
+            continue
+        if _is_direct_message_topic(message):
+            return True
+        if (
+            getattr(message, "business_connection_id", None) is not None
+            or getattr(message, "guest_query_id", None) is not None
+            or getattr(message, "sender_business_bot", None) is not None
+        ):
+            return True
+    return False
 
 
 def is_message_edit(update) -> bool:
@@ -158,11 +215,71 @@ def _is_bot_code(message) -> bool:
     return getattr(getattr(message, "from_user", None), "is_bot", False) is True and _is_preformatted(message)
 
 
-def message_excerpt(message, limit: int) -> str | None:
-    """Copy ordinary Telegram text, never re-import a bot's inline code."""
-    if _is_bot_code(message):
-        return None
+def _raw_message_text(message, limit: int) -> str | None:
     return text_value(getattr(message, "text", None), limit) or text_value(getattr(message, "caption", None), limit)
+
+
+#: A /skill command that carries an unapproved definition draft.
+_SKILL_DEFINITION_COMMAND = re.compile(r"^/skill(?:@[A-Za-z0-9_]+)?\s+(?:new|edit)(?:\s|$)", re.IGNORECASE | re.DOTALL)
+
+
+def is_skill_definition_command(message) -> bool:
+    """Whether a message is a /skill new or /skill edit command carrying a draft."""
+    text = _raw_message_text(message, 10000) or ""
+    return bool(_SKILL_DEFINITION_COMMAND.match(text.lstrip()))
+
+
+def _is_skill_approval_card(message) -> bool:
+    """A bot-sent skill approval card, including expired or cleared cards.
+
+    Recognized by its exact structural text and bot sender rather than a
+    process-local ID, so any later interaction with an old card after a restart
+    still cannot copy an unapproved draft body into retained history.
+    """
+    if getattr(getattr(message, "from_user", None), "is_bot", None) is not True:
+        return False
+    text = _raw_message_text(message, 10000) or ""
+    if text.startswith(("Proposed create skill\n", "Proposed update skill\n")):
+        return (
+            "\n--- Skill instructions (verbatim) ---\n" in text
+            and "\n--- End of skill instructions ---\n" in text
+            and "Not saved yet." in text
+            and "check it before confirming." in text
+        )
+    if text.startswith('Delete skill "'):
+        return (
+            "\nCurrent description: " in text
+            and "\nRevision: " in text
+            and "Nothing changes unless the confirmation is pressed." in text
+        )
+    return False
+
+
+def is_unapproved_skill_draft(message, excluded_ids=()) -> bool:
+    """Whether a Telegram message carries, quotes or was marked as a skill draft.
+
+    Approval cards and /skill new/edit commands are recognized structurally.
+    Proposal-bearing assistant prose is identified by message ID because its
+    arbitrary text cannot be recognized structurally; those IDs are tracked in
+    the chat's durable exclusion list. Ordinary bot-sent code is not a skill
+    draft and is kept separate (anonymous group admins are bot identities).
+    """
+    if _is_skill_approval_card(message) or is_skill_definition_command(message):
+        return True
+    identifier = getattr(message, "message_id", None)
+    return type(identifier) is int and identifier in excluded_ids
+
+
+def message_excerpt(message, limit: int, *, excluded_ids=()) -> str | None:
+    """Copy ordinary Telegram text, never code or an unapproved skill draft.
+
+    Every excerpt consumer (reply targets, pin events, reaction receipts and
+    others) goes through here, so approval cards, draft commands, tracked
+    proposal prose and bot code are excluded centrally.
+    """
+    if _is_bot_code(message) or is_unapproved_skill_draft(message, excluded_ids):
+        return None
+    return _raw_message_text(message, limit)
 
 
 def transcript_excerpt(entry, limit: int) -> str | None:
@@ -288,7 +405,15 @@ def external_reply_metadata(external) -> dict:
     return result
 
 
-def reply_metadata(message) -> dict:
+def _message_chat_id(message):
+    chat_id = getattr(message, "chat_id", None)
+    if type(chat_id) is not int:
+        chat = getattr(message, "chat", None)
+        chat_id = getattr(chat, "id", None)
+    return chat_id if type(chat_id) is int else None
+
+
+def reply_metadata(message, *, excluded_reply_ids=frozenset()) -> dict:
     """The message being answered, in this chat or through ``external_reply``.
 
     One level only: the target's own reply is not expanded. A partial quote is
@@ -298,10 +423,13 @@ def reply_metadata(message) -> dict:
     quote = getattr(message, "quote", None)
     if reply is not None:
         target = message_metadata(reply, include_reply=False)
-        include_quote = not _is_bot_code(reply)
+        draft = _is_bot_code(reply) or is_unapproved_skill_draft(reply, excluded_reply_ids)
+        include_quote = not draft
         # Source comes from the retained transcript entry, not Telegram's
-        # copy. A reply must not restore code after /clear or with retention off.
-        excerpt = message_excerpt(reply, 600)
+        # copy. A reply must not restore code after /clear or with retention off,
+        # nor copy an unapproved skill draft out of a card, a /skill command or
+        # tracked proposal prose.
+        excerpt = message_excerpt(reply, 600, excluded_ids=excluded_reply_ids)
         if excerpt:
             target["excerpt"] = excerpt
         if has_photo(reply):
@@ -316,15 +444,25 @@ def reply_metadata(message) -> dict:
         if external is None:
             return {}
         target = external_reply_metadata(external)
+        external_id = target.get("message_id")
+        target_chat = target.get("chat")
+        target_chat_id = target_chat.get("id") if isinstance(target_chat, dict) else None
+        excluded_external = (
+            type(external_id) is int
+            and external_id in excluded_reply_ids
+            and type(target_chat_id) is int
+            and target_chat_id == _message_chat_id(message)
+        )
         # ExternalReplyInfo cannot tell us whether the original had a PRE
-        # entity, and Telegram may omit entities from partial quotes.
-        include_quote = not (target.get("sender", {}).get("is_bot") or _is_preformatted(quote))
+        # entity, and Telegram may omit entities from partial quotes. A quote
+        # of a tracked draft message must not restore its text either.
+        include_quote = not (target.get("sender", {}).get("is_bot") or excluded_external or _is_preformatted(quote))
     if include_quote and (quoted := text_value(getattr(quote, "text", None), 600)):
         target["quote"] = quoted
     return target
 
 
-def message_metadata(message, *, include_reply=True) -> dict:
+def message_metadata(message, *, include_reply=True, excluded_reply_ids=frozenset()) -> dict:
     result = {}
     identifier = getattr(message, "message_id", None)
     if type(identifier) is int:
@@ -346,7 +484,7 @@ def message_metadata(message, *, include_reply=True) -> dict:
     if forward:
         result["forward"] = forward
     if include_reply:
-        target = reply_metadata(message)
+        target = reply_metadata(message, excluded_reply_ids=excluded_reply_ids)
         if target:
             result["reply_to"] = target
     return result

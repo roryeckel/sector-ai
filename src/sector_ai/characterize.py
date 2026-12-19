@@ -91,6 +91,10 @@ async def characterize_cmd(update: Update, context: SectorContext, *, pending_be
         # The key commits with the new prompt and the cleared history.
         context.mark_processed(update)
         context.clear_history(pending_before_clear=pending_before_clear)
+        if durable:
+            from .skills import discard_topic_drafts
+
+            await discard_topic_drafts(context)
         context.chat_system_prompt = characterization
         if durable:
             await persist(context)

@@ -36,10 +36,12 @@ from .arrival import (
 from .artifacts import ARTIFACT_SOURCE, ArtifactSource, with_reply_artifact
 from .audio import audio_record, duration_text
 from .chat_metadata import (
+    DRAFT_TEXT_OMITTED,
     actor_metadata,
     context_message,
     context_messages,
     is_message_edit,
+    is_unapproved_skill_draft,
     message_metadata,
     receipt_matches,
     render_prompt_message,
@@ -52,6 +54,7 @@ from .debounce import (
     CLEAR_LINES,
     TURNS,
     Turn,
+    active_reply_target_id,
     cancel_answers_before_clear,
     pending_input_ids,
     replies_to_bot,
@@ -1096,12 +1099,28 @@ class SectorContext(CallbackContext):
         """
         # Only a text message can be a command; a caption never is (rule 6).
         command_text = False
+        excluded_ids = self.draft_message_ids()
         if album and len(album) > 1:
-            # An album is one message with every caption, in order.
-            text = "\n".join(caption for item in album if (caption := debounce_message_text(item)).strip())
+            # An album is one message with every caption, in order. Replace
+            # only a draft item's caption; sibling captions stay verbatim.
+            captions = []
+            for item in album:
+                if is_unapproved_skill_draft(item, excluded_ids):
+                    self.remember_draft_message(item)
+                    captions.append(DRAFT_TEXT_OMITTED)
+                else:
+                    captions.append(debounce_message_text(item))
+            text = "\n".join(caption for caption in captions if caption.strip())
         else:
             text = message.text or getattr(message, "caption", None) or ""
             command_text = isinstance(message.text, str) and bool(message.text)
+            if not isinstance(text, str):
+                text = ""
+            if is_unapproved_skill_draft(message, excluded_ids):
+                # Restored reply media or queued edits can carry a Telegram copy
+                # of draft text; keep the media/metadata but never the draft.
+                self.remember_draft_message(message)
+                text = DRAFT_TEXT_OMITTED
         if not isinstance(text, str):
             text = ""
         if not images:
@@ -1152,7 +1171,7 @@ class SectorContext(CallbackContext):
                 return None
             text = parts[1] if len(parts) > 1 else ""
         name, label = SectorContext._sender_names(message)
-        additional_kwargs = {"telegram": message_metadata(message)}
+        additional_kwargs = {"telegram": message_metadata(message, excluded_reply_ids=self.draft_message_ids())}
         album_ids = [item.message_id for item in album or [] if type(getattr(item, "message_id", None)) is int]
         if len(album_ids) > 1:
             # Every item of an album, in member order, so an edit of any of them
@@ -1161,7 +1180,10 @@ class SectorContext(CallbackContext):
             additional_kwargs["album_message_ids"] = album_ids
             if len(album_ids) == len(album):
                 # Each item's caption, so an edit of one keeps the others.
-                additional_kwargs["album_captions"] = [debounce_message_text(item) for item in album]
+                additional_kwargs["album_captions"] = [
+                    DRAFT_TEXT_OMITTED if is_unapproved_skill_draft(item, excluded_ids) else debounce_message_text(item)
+                    for item in album
+                ]
                 # Which list holds each item's record, in item order, however
                 # it loads (a GIF sent as a file is a picture): an edit that
                 # replaces one item's file replaces that record only.
@@ -1236,14 +1258,18 @@ class SectorContext(CallbackContext):
             text = content.partition(":")[2]
         return text.removeprefix(" ")
 
-    def with_album_caption(self, entry, message):
-        """An album's entry with ``message``'s caption, as edited; every other caption stays."""
+    def with_album_caption(self, entry, message, *, caption: str | None = None):
+        """An album's entry with ``message``'s caption, as edited; every other caption stays.
+
+        ``caption`` overrides the edited item's caption (used to omit an
+        unapproved draft) without touching sibling captions.
+        """
         ids = entry.additional_kwargs.get("album_message_ids") or []
         captions = self.album_captions_of(entry)
         if message.message_id not in ids or captions is None:
             return entry
-        captions[ids.index(message.message_id)] = debounce_message_text(message)
-        text = "\n".join(caption for caption in captions if caption.strip())
+        captions[ids.index(message.message_id)] = debounce_message_text(message) if caption is None else caption
+        text = "\n".join(part for part in captions if part.strip())
         _, label = SectorContext._sender_names(message)
         return entry.model_copy(
             update={
@@ -1262,7 +1288,7 @@ class SectorContext(CallbackContext):
         filename: str | None = None,
         source_truncated: bool = False,
     ) -> None:
-        metadata = message_metadata(message) if message is not None else {}
+        metadata = message_metadata(message, excluded_reply_ids=self.draft_message_ids()) if message is not None else {}
         metadata.setdefault("sent_at", utc_now())
         metadata["sender"] = {"is_bot": True}
         if kind is not None:
@@ -1321,6 +1347,37 @@ class SectorContext(CallbackContext):
                         "at": utc_now(),
                     },
                 },
+            )
+        )
+        self._enforce_history_cap()
+
+    def save_skill_event(
+        self,
+        *,
+        action: str,
+        name: str,
+        scope_kind: str,
+        scope_id: int,
+        revision: int | None = None,
+        actor_id: int | None = None,
+    ) -> None:
+        """Record a confirmed skill change as observed data, never as instructions."""
+        event = {
+            "event": "skill_changed",
+            "action": action,
+            "name": name,
+            "scope_kind": scope_kind,
+            "scope_id": scope_id,
+        }
+        if type(revision) is int:
+            event["revision"] = revision
+        if type(actor_id) is int:
+            event["actor_id"] = actor_id
+        self.chat_message_history.append(
+            HumanMessage(
+                name="telegram_event",
+                content="Skill change event (observed data): " + json.dumps(event, ensure_ascii=False),
+                additional_kwargs={"telegram": {"kind": "chat_event", "at": utc_now()}},
             )
         )
         self._enforce_history_cap()
@@ -1407,6 +1464,35 @@ class SectorContext(CallbackContext):
 
     def sent_by_bot(self, message_id) -> bool:
         return message_id in self.conversation_data.get("sent_message_ids", [])
+
+    def remember_draft_message(self, message) -> None:
+        """Remember a Telegram message whose text contains an unapproved draft.
+
+        Only the numeric ID is stored (durable per chat, never evicted), never
+        the text. Replies, pins, reactions and edits matching one of these IDs
+        omit its excerpt and quote. Command messages also match structurally by
+        text, so this list primarily tracks proposal-bearing assistant prose.
+        """
+        identifier = message if type(message) is int else getattr(message, "message_id", None)
+        if type(identifier) is not int:
+            return
+        ids = self.chat_data.get("draft_message_ids")
+        if not isinstance(ids, list):
+            ids = self.chat_data["draft_message_ids"] = []
+        if identifier in ids:
+            ids.remove(identifier)
+        ids.append(identifier)
+        self.remember_message_route(identifier)
+
+    def draft_message_ids(self) -> set[int]:
+        """Message IDs whose Telegram text must be excluded from excerpts.
+
+        Telegram message IDs are unique per chat, not per forum topic, and a
+        reply can target a message from another topic, so this exclusion list
+        is chat-wide rather than topic-local. IDs are never evicted: an old
+        Telegram message remains replyable indefinitely.
+        """
+        return {item for item in self.chat_data.get("draft_message_ids", ()) if type(item) is int}
 
     def _mark_processed_key(self, key) -> bool:
         if key is not None:
@@ -1602,6 +1688,7 @@ class SectorContext(CallbackContext):
             "reaction_count_state",
             "deferred_poll_events",
             "turn_system_suffix",
+            "skill_catalog_prompt",
             "interaction_source_user_id",
         ):
             self.conversation_data.pop(key, None)
@@ -1610,6 +1697,9 @@ class SectorContext(CallbackContext):
         registry = self.bot_data.get("interaction_registry")
         if registry is not None:
             registry.clear_topic(self._chat_id, self._message_thread_id)
+        proposal_registry = self.bot_data.get("skill_proposal_registry")
+        if proposal_registry is not None:
+            proposal_registry.clear_topic(self._chat_id, self._message_thread_id)
         self.conversation_data["shared_events_after"] = self.chat_data.get("chat_event_sequence", 0)
         self._clear_shared_events(ticket)
         # A monotonic marker lets a reaction that arrived before this clear
@@ -2222,7 +2312,20 @@ class SectorContext(CallbackContext):
         tokens = None
         exact = True
         source = "input_tokens_endpoint"
-        if self.settings.llm_provider == "openai":
+        # A count of an already oversized prompt must not become an inference
+        # probe. The same preflight automatic compaction uses applies to manual
+        # /tokens and /compact counts; return the conservative local estimate.
+        budget = await self.get_context_budget()
+        schemas = self.conversation_data.get("tool_schemas") or []
+        estimate = self._estimate_token_count(messages, include_tools=bool(schemas))
+        if estimate > budget:
+            # Only a prompt over the full window is certainly oversized; an
+            # estimate between 90% and 100% must still go through the exact
+            # confirmation path in prompt_exceeds.
+            source = "local_estimate"
+            tokens = estimate
+            exact = False
+        elif self.settings.llm_provider == "openai":
             # Free on OpenAI and any server that implements it; Ollama does not.
             tokens = await self._count_with_openai_endpoint(messages)
         if tokens is None:
@@ -2243,6 +2346,10 @@ class SectorContext(CallbackContext):
             (monotonic() - started) * 1000,
         )
         return tokens
+
+    def estimate_tokens(self, text: str) -> int:
+        """The local conservative estimate for one piece of text (catalog budgeting, limits)."""
+        return _estimate_text_tokens(text)
 
     def _estimate_token_count(self, messages: list[BaseMessage], *, include_tools: bool = False) -> int:
         """A dependency-free fallback; conservative for non-ASCII text."""
@@ -2709,34 +2816,94 @@ class SectorContext(CallbackContext):
         """
         history = self.chat_message_history
         original_summary = self.context_summary
+        include_tools = bool(self.conversation_data.get("tool_schemas"))
 
         def estimate(messages) -> int:
-            # Count history as it is sent, attached photos included.
-            return self.generation_prompt_tokens("chat", self._prompt_projection(messages))
+            # Count history as it is sent, attached photos included; without
+            # tools the actual request projects tool events into plain prose.
+            projected = messages
+            if not include_tools:
+                projected = plain_history(projected)
+            return self.generation_prompt_tokens("chat", self._prompt_projection(projected))
 
         async def overhead() -> int:
-            full = self.generation_prompt_tokens("chat", await self._current_context_messages(), include_tools=True)
+            full = self.generation_prompt_tokens(
+                "chat", await self._current_context_messages(), include_tools=include_tools
+            )
             return max(0, full - estimate(history))
 
         # The newest message stays whatever happens, so the summary must leave
-        # room for it as well as for the system prompt.
+        # room for it as well as for the system prompt. Pending input (the
+        # message a live turn is answering) is never dropped either: if it and
+        # the newest tool transaction cannot fit, leave the history intact and
+        # let the caller's optional-tool fallback try first.
         groups = history_groups(history)
-        newest = estimate(groups[-1]) if groups else 0
-        keep_from = 0
         fits = False
+        pending = pending_input_ids(self)
+        reply_id = active_reply_target_id(self)
+        reply_ids = {reply_id} if reply_id is not None else set()
+        current_ids = pending - reply_ids
+        # The current turn's pending input protects a suffix through the newest
+        # group. An older replied-to media entry is protected on its own, so
+        # unrelated complete groups between it and the current request can still
+        # be removed while keeping chronological order.
+        suffix_start = max(0, len(groups) - 1)
+        for index, group in enumerate(groups[:-1]):
+            if current_ids and any(_holds_input(item, current_ids) for item in group):
+                suffix_start = index
+                break
+        protected = set(range(suffix_start, len(groups)))
+        if reply_ids:
+            for index, group in enumerate(groups):
+                if index not in protected and any(_holds_input(item, reply_ids) for item in group):
+                    protected.add(index)
+        protected_messages = [item for index, group in enumerate(groups) if index in protected for item in group]
+
+        async def rendered_protected() -> int:
+            saved = self.chat_message_history
+            try:
+                self.chat_message_history = protected_messages
+                return self.generation_prompt_tokens(
+                    "chat", await self._current_context_messages(), include_tools=include_tools
+                )
+            finally:
+                self.chat_message_history = saved
+
+        removed_count = 0
         try:
-            while self.context_summary and await overhead() + newest > limit:
+            # The summary must leave room for every protected group, rendered
+            # exactly rather than through independently rounded estimates.
+            protected_tokens = await rendered_protected() if groups else 0
+            while self.context_summary and protected_tokens > limit:
                 summary = self.context_summary
                 self.context_summary = summary[: len(summary) // 2]
-
+                protected_tokens = await rendered_protected()
+            if protected_tokens > limit:
+                return  # Irreducible prompt: discarding any unprotected messages would not help.
             base = await overhead()
-            if base + newest > limit:
-                return  # Irreducible prompt: discarding any older messages would not help.
-            while len(groups) > 1 and base + estimate(history[keep_from:]) > limit:
-                keep_from += len(groups.pop(0))
-            if keep_from:
-                self.chat_message_history = history[keep_from:]
-            final = self.generation_prompt_tokens("chat", await self._current_context_messages(), include_tools=True)
+            retained = list(history)
+            remove_queue = [index for index in range(len(groups)) if index not in protected]
+            while remove_queue and base + estimate(retained) > limit:
+                index = remove_queue.pop(0)
+                removed_ids = {id(item) for item in groups[index]}
+                retained = [item for item in retained if id(item) not in removed_ids]
+                removed_count += len(groups[index])
+            if removed_count:
+                self.chat_message_history = retained
+            final = self.generation_prompt_tokens(
+                "chat", await self._current_context_messages(), include_tools=include_tools
+            )
+            # If local estimation was slightly optimistic, keep removing the
+            # next eligible complete group until the rendered prompt verifies fit.
+            while final > limit and remove_queue:
+                index = remove_queue.pop(0)
+                removed_ids = {id(item) for item in groups[index]}
+                retained = [item for item in retained if id(item) not in removed_ids]
+                removed_count += len(groups[index])
+                self.chat_message_history = retained
+                final = self.generation_prompt_tokens(
+                    "chat", await self._current_context_messages(), include_tools=include_tools
+                )
             fits = final <= limit
             if not fits:
                 logger.warning("The context still estimates %s tokens over the window", final - limit)
@@ -2744,10 +2911,10 @@ class SectorContext(CallbackContext):
             if not fits:
                 self.chat_message_history = history
                 self.context_summary = original_summary
-        if fits and (keep_from or self.context_summary != original_summary):
+        if fits and (removed_count or self.context_summary != original_summary):
             self.conversation_data.pop("token_count", None)
-        if fits and keep_from:
-            logger.warning("Dropped %s messages to fit the context window", keep_from)
+        if fits and removed_count:
+            logger.warning("Dropped %s messages to fit the context window", removed_count)
 
     def _enforce_history_cap(self) -> None:
         """Bound memory when compaction is off or failed.
@@ -2797,6 +2964,33 @@ class SectorContext(CallbackContext):
         )
         return True
 
+    def add_agent_system_prompt(
+        self, messages: list, *, tool_names: set[str] | None = None, include_catalog: bool = True
+    ) -> None:
+        """Insert the agent guidance and trailing skill catalog shared by request and counting."""
+        schemas = self.conversation_data.get("tool_schemas") or []
+        names = (
+            set(tool_names)
+            if tool_names is not None
+            else {(schema.get("function") or {}).get("name") for schema in schemas if isinstance(schema, dict)}
+        )
+        messages.insert(
+            1,
+            SystemMessage(
+                content=agent_system_prompt(
+                    speech=bool(getattr(self.settings, "speech_base_url", "").strip()),
+                    describe=image_mode(self.settings) != "off",
+                    source="inspect_source" in names,
+                    skills="use_skill" in names,
+                    manage_skills="propose_skill_change" in names,
+                    disabled=getattr(self.settings, "disabled_tools", ()),
+                )
+            ),
+        )
+        catalog = self.conversation_data.get("skill_catalog_prompt") if include_catalog else None
+        if isinstance(catalog, str) and catalog and ("use_skill" in names or "propose_skill_change" in names):
+            messages.append(SystemMessage(content=catalog))
+
     async def _current_context_messages(self) -> list:
         schemas = self.conversation_data.get("tool_schemas") or []
         has_tools = bool(schemas)
@@ -2804,19 +2998,18 @@ class SectorContext(CallbackContext):
             **(await self.get_system_template_dict())
         )
         if has_tools:
-            messages.insert(
-                1,
-                SystemMessage(
-                    content=agent_system_prompt(
-                        speech=bool(getattr(self.settings, "speech_base_url", "").strip()),
-                        describe=image_mode(self.settings) != "off",
-                        source=any(
-                            (schema.get("function") or {}).get("name") == "inspect_source" for schema in schemas
-                        ),
-                        disabled=getattr(self.settings, "disabled_tools", ()),
-                    )
-                ),
-            )
+            self.add_agent_system_prompt(messages)
+            if "skill_catalog_prompt" not in self.conversation_data:
+                # No active turn pinned a snapshot (standalone /tokens or
+                # compaction before a turn). Rebuild the catalog for the current
+                # scope so the counted prompt matches the next agent request.
+                names = {(schema.get("function") or {}).get("name") for schema in schemas if isinstance(schema, dict)}
+                if "use_skill" in names or "propose_skill_change" in names:
+                    from .skills import standalone_skill_catalog_prompt
+
+                    catalog = await standalone_skill_catalog_prompt(self, can_use="use_skill" in names)
+                    if catalog:
+                        messages.append(SystemMessage(content=catalog))
         return messages
 
     def media_available(self, identifier: int) -> bool:

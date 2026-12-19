@@ -10,7 +10,14 @@ from ..chat_metadata import CODE_ARTIFACT_KIND
 from ..reactions import clean_own_reactions
 from ..tools import ARTIFACT_SOURCE_KEYS
 
-CHAT_FIELDS = ("chat_metadata", "chat_labels_seen", "bot_membership", "chat_event_sequence", "svg_size")
+CHAT_FIELDS = (
+    "chat_metadata",
+    "chat_labels_seen",
+    "bot_membership",
+    "chat_event_sequence",
+    "svg_size",
+    "draft_message_ids",
+)
 TOPIC_FIELDS = (
     "system_prompt",
     "autoreply_mode",

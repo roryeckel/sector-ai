@@ -10,9 +10,11 @@ from telegram.ext import filters
 
 from .audio import audio_record, message_audio_records
 from .chat_metadata import (
+    DRAFT_TEXT_OMITTED,
     actor_metadata,
     chat_metadata,
     edit_text_and_digest,
+    is_skill_definition_command,
     message_excerpt,
     message_metadata,
     receipt_matches,
@@ -109,8 +111,9 @@ async def handle_chat_event(update, context):
     elif title:
         event = {"event": "chat_title_changed", "title": title}
     elif pinned:
-        target = message_metadata(pinned, include_reply=False)
-        excerpt = message_excerpt(pinned, 600)
+        excluded_ids = context.draft_message_ids()
+        target = message_metadata(pinned, include_reply=False, excluded_reply_ids=excluded_ids)
+        excerpt = message_excerpt(pinned, 600, excluded_ids=excluded_ids)
         if excerpt:
             target["excerpt"] = excerpt
         event = {"event": "message_pinned", "message": target}
@@ -134,7 +137,7 @@ async def handle_chat_event(update, context):
             topic["name"] = event["name"]
         if event["event"] in {"topic_closed", "topic_reopened", "topic_created"}:
             topic["closed"] = event["event"] == "topic_closed"
-    metadata = {"kind": "chat_event", **message_metadata(message)}
+    metadata = {"kind": "chat_event", **message_metadata(message, excluded_reply_ids=context.draft_message_ids())}
     context.chat_message_history.append(
         HumanMessage(
             name="telegram_event",
@@ -149,6 +152,8 @@ async def handle_chat_event(update, context):
 EVENT_PREFIX = "Telegram event (observed data): "
 #: An edit event's text when the edit left the message none.
 NO_EDITED_TEXT = "[non-text message edited]"
+#: Replaces one edited draft caption (other album captions stay).
+DRAFT_CAPTION_OMITTED = DRAFT_TEXT_OMITTED
 
 
 def observed_event(event: dict, metadata: dict, extra: dict | None = None):
@@ -162,11 +167,17 @@ def observed_event(event: dict, metadata: dict, extra: dict | None = None):
     )
 
 
-def _edit_version(update) -> dict | None:
+def _edit_version(update, context=None) -> dict | None:
     """When the edit was made, its update order and a digest of the edited content."""
     message = update.effective_message
     if type(getattr(message, "message_id", None)) is not int:
         return None
+    if context is not None and (
+        is_skill_definition_command(message) or message.message_id in context.draft_message_ids()
+    ):
+        # A draft edit receipt stores only a hash; hash the omitted marker so
+        # the digest cannot be used to confirm a guessed draft after /clear.
+        message = _DraftOmittedMessage(message, DRAFT_CAPTION_OMITTED)
     metadata = message_metadata(message)
     text, digest = edit_text_and_digest(message)
     update_id = getattr(update, "update_id", None)
@@ -180,7 +191,7 @@ def _edit_version(update) -> dict | None:
 
 def edit_changes_message(update, context, *, waiting=None) -> bool:
     """Whether this edit is new, not stale, and not a redelivery. Never awaits."""
-    return _edit_status(update, context, _edit_version(update), waiting=waiting) == "changed"
+    return _edit_status(update, context, _edit_version(update, context), waiting=waiting) == "changed"
 
 
 def _stored_version(context, message) -> dict | None:
@@ -426,6 +437,25 @@ def _album_in_conversation(context, message) -> str | None:
     return group
 
 
+class _DraftOmittedMessage:
+    """A message proxy whose draft text/caption is replaced with an omission marker.
+
+    Media, reply links, IDs and all other Telegram attributes stay delegated,
+    so an edit queued during ingestion keeps its attachment and metadata while
+    its draft caption/text never enters history, prompts or logs.
+    """
+
+    def __init__(self, message, omitted: str):
+        self._message = message
+        original_text = getattr(message, "text", None)
+        original_caption = getattr(message, "caption", None)
+        self.text = omitted if isinstance(original_text, str) and original_text else original_text
+        self.caption = omitted if isinstance(original_caption, str) and original_caption else original_caption
+
+    def __getattr__(self, name):
+        return getattr(self._message, name)
+
+
 def _queue_unstored_edit(update, context, version, waiting):
     """Let the collector store this edit with its input and commit their receipts together."""
     if update in waiting.edit_updates:
@@ -434,6 +464,10 @@ def _queue_unstored_edit(update, context, version, waiting):
     if status == "ignored":
         return
     message = update.effective_message
+    if is_skill_definition_command(message) or message.message_id in context.draft_message_ids():
+        context.remember_draft_message(message.message_id)
+        message = _DraftOmittedMessage(message, DRAFT_CAPTION_OMITTED)
+        version = {**version, "text": DRAFT_CAPTION_OMITTED}
     if status == "changed":
         waiting.edits[message.message_id] = message
         count_edit(waiting, message.message_id)
@@ -498,12 +532,24 @@ def _behind(target, place):
     return ahead
 
 
+def _remember_draft_edit(context, update) -> None:
+    """Register a structurally recognized draft edit before any reset/lock wait.
+
+    Another topic can quote the edited message while this edit waits for the
+    conversation lock; its draft must already be excluded from excerpts.
+    """
+    message = update.effective_message
+    if is_skill_definition_command(message):
+        context.remember_draft_message(message)
+
+
 async def handle_edited_message(update, context):
     """Apply an edit; if it changes a message the bot is still silently working on, restart that turn."""
     await bind_update(context, update)
+    _remember_draft_edit(context, update)
     # The reset barrier: an edit made while a reset is queued is handled
     # after it, so it can neither restart nor join a batch the reset forgets.
-    version = _edit_version(update)
+    version = _edit_version(update, context)
     if not await context.wait_for_resets(update, edit_version=version, answers=True):
         return  # A /clear sent after it arrived while it waited, forgetting it.
     if version is None:
@@ -605,7 +651,8 @@ async def _edit_in_place(update, context, version, place):
 async def handle_message_edit(update, context) -> bool:
     """Apply a passive correction without starting or restarting a turn."""
     await bind_update(context, update)
-    version = _edit_version(update)
+    _remember_draft_edit(context, update)
+    version = _edit_version(update, context)
     if not await context.wait_for_resets(update, edit_version=version, answers=True):
         return False  # A /clear sent after it arrived while it waited, forgetting it.
     if version is None:
@@ -753,7 +800,14 @@ async def _apply_edit(update, context, version) -> bool:
         context.accept_update(update)
         context.record_edit_version(message_id, version)
         return False
-    metadata = message_metadata(message)
+    was_draft_command = is_skill_definition_command(message)
+    if was_draft_command:
+        # Remember even an ordinary message edited into a draft command, so a
+        # later edit removing the prefix still cannot restore the draft text.
+        context.remember_draft_message(message_id)
+    excluded_ids = context.draft_message_ids()
+    draft_edit = was_draft_command or message_id in excluded_ids
+    metadata = message_metadata(message, excluded_reply_ids=excluded_ids)
     edited_at = version["at"]
     text = version["text"]
     event = {
@@ -801,7 +855,7 @@ async def _apply_edit(update, context, version) -> bool:
             # Another item of an album: the entry holds every caption, so only
             # this item's changes; the edit event below says what changed.
             event["album_message_id"] = original.get("message_id")
-            updated = context.with_album_caption(item, message)
+            updated = context.with_album_caption(item, message, caption=DRAFT_CAPTION_OMITTED if draft_edit else None)
             changed = {}
             if images != stored_images:
                 changed["images"] = images
@@ -815,7 +869,8 @@ async def _apply_edit(update, context, version) -> bool:
                 updated = updated.model_copy(update={"additional_kwargs": {**updated.additional_kwargs, **changed}})
             context.chat_message_history[index] = updated
             break
-        event["previous_excerpt"] = item.content[:600]
+        if not draft_edit:
+            event["previous_excerpt"] = item.content[:600]
         replacement = context.make_user_message(message, include_command=True, audios=audios, documents=documents)
         if replacement is None:
             sender = actor_metadata(getattr(message, "from_user", None))
@@ -847,7 +902,9 @@ async def _apply_edit(update, context, version) -> bool:
             # Rebuilt from this item alone: put back every other caption (an
             # entry stored before every caption was kept is upgraded).
             replacement.additional_kwargs["album_captions"] = context.album_captions_of(item)
-            replacement = context.with_album_caption(replacement, message)
+            replacement = context.with_album_caption(
+                replacement, message, caption=DRAFT_CAPTION_OMITTED if draft_edit else None
+            )
             telegram = replacement.additional_kwargs.get("telegram", {})
             if original.get("reply_to") is not None and telegram.get("reply_to") is None:
                 # The album's reply may be another item's; an edit cannot change
@@ -855,18 +912,27 @@ async def _apply_edit(update, context, version) -> bool:
                 replacement.additional_kwargs["telegram"] = {**telegram, "reply_to": original["reply_to"]}
             if item.additional_kwargs.get("replies_to_bot"):
                 replacement.additional_kwargs["replies_to_bot"] = True
+        if draft_edit and not album_ids:
+            replacement = replacement.model_copy(update={"content": DRAFT_CAPTION_OMITTED})
+        elif draft_edit and not isinstance(replacement.additional_kwargs.get("album_captions"), list):
+            # An album entry without per-item captions could not apply the
+            # single-caption override: omit the whole edited content safely.
+            replacement = replacement.model_copy(update={"content": DRAFT_CAPTION_OMITTED})
         context.chat_message_history[index] = replacement
         break
     event["original_in_recent_history"] = found
     context.accept_update(update)
-    event["new_excerpt" if found else "new_content"] = (text or NO_EDITED_TEXT)[: 600 if found else 4096]
+    if draft_edit:
+        event["draft_omitted"] = True
+    else:
+        event["new_excerpt" if found else "new_content"] = (text or NO_EDITED_TEXT)[: 600 if found else 4096]
     context.record_edit_version(message_id, version)
     # Beside the event, for an album item's correction read as its caption
     # once history dropped its entry (``engagement._album_texts``): its whole
     # text (the excerpt may end mid-word), and whether it replies to the bot
     # directly (``replies_to_bot``; the envelope's ``reply_to`` may be an
-    # external reply's origin).
-    extra = {"edited_text": text} if text else {}
+    # external reply's origin). Never copy an unapproved draft here.
+    extra = {"edited_text": text} if text and not draft_edit else {}
     if replies_to_bot(message, context.bot.id):
         extra["replies_to_bot"] = True
     context.chat_message_history.append(observed_event(event, metadata, extra or None))
