@@ -400,6 +400,48 @@ not persist as a setting, and is not stored outside the transcript. `/clear`
 removes it with history; compaction treats it like any other context. The skill
 still works when tools are disabled or the model cannot call tools.
 
+### SKILL.md import
+
+Uploading a single document named `SKILL.md` (case-insensitive) in a private
+chat or group proposes creating or updating a skill for a manager to confirm.
+The trigger is the document filename seen by the document handler; no command
+or caption is required or parsed, and captions on the upload are ignored and
+not retained. The handler intercepts the upload before album collection or
+ordinary document extraction, so its content never becomes an ordinary
+document record, prompt input, retained history, `sector_messages` row or log
+line. Scope and manager authorization (private-chat owner; group admins and
+configured bot admins, including anonymous admins) are checked before any
+download; unsupported business/guest/direct-message conversations are refused
+by the existing gates. Album uploads are refused, as are files that are not
+strict UTF-8 (an optional UTF-8 BOM is accepted), are empty, or exceed 64 KiB
+(checked against both Telegram's declared size and the measured download, with
+a bounded download timeout). Raw bytes are decoded, parsed and discarded,
+never stored.
+
+The file must start with Agent Skills YAML frontmatter between `---` lines:
+required `name` and `description`, plus the optional fields `license`,
+`compatibility`, `metadata` and `allowed-tools` defined by the Agent Skills
+specification. Only `name` and `description` are used, validated through the
+same skill validation as `/skill` (name slug and reserved words, 240-character
+default description limit, 3,000-character default body limit, control and
+invisible-character rejection); the parent-directory name match from the
+specification does not apply to an uploaded file, and the Markdown after the
+frontmatter is the body. The optional spec fields and any unknown extension
+fields are accepted but ignored and listed in an "Ignored frontmatter fields"
+line on the approval card before the manager confirms; none of them (including
+`allowed-tools`) are stored or applied. The YAML loader rejects aliases/anchors,
+duplicate fields, non-text field names and non-mapping frontmatter. If the
+parsed name already exists in the scope, the card proposes an update against
+that skill's current revision and incarnation (confirmed with the usual
+compare-and-set, so a concurrent edit conflicts); otherwise it proposes a
+create within the per-scope limit. The pending draft records source `import`
+and otherwise uses the existing approval, persistence, expiry, cap eviction,
+`/clear`, erase and draft-privacy rules. The upload message is recognized
+structurally as a draft by filename, registered in the durable draft-message ID
+list immediately after binding and before any download or reply, and an edit of
+it records only the omission marker. Parse and download failures reply with
+content-free messages and log only the exception type.
+
 ### Model catalog and loading
 
 The same turn snapshot feeds the catalog, `use_skill`, and proposal baselines;
@@ -566,8 +608,8 @@ removed), never the body. Anonymous-admin attribution is centralized through
 negative ID rather than the reserved anonymous-bot identity. The model cannot
 create a confirmation callback or press it through reply buttons; after
 confirmation, saving is performed only by the callback handler, whether the
-card came from `propose_skill_change` or `/skill new`, `/skill edit` or
-`/skill delete`.
+card came from `propose_skill_change`, an uploaded `SKILL.md` or `/skill new`,
+`/skill edit` or `/skill delete`.
 
 Skill mutation audit logs contain scope, name and revision, not the body.
 Pending draft descriptions and bodies are stored only in
@@ -575,15 +617,17 @@ Pending draft descriptions and bodies are stored only in
 retained history, `sector_messages` and prompt logs as described above, and the Telegram library's
 DEBUG payload loggers are kept at `INFO` or above even when the application log
 level is `DEBUG`. Replies to, pins of, reactions to and edits of an approval
-card, a `/skill new`/`/skill edit` command draft, or a proposal-bearing
-assistant message do not copy the draft back: approval cards and draft commands
-are recognized structurally, and proposal-bearing assistant messages are
-remembered by a chat-wide durable list of numeric message IDs only (never their
-text, never evicted). Editing a draft command records the edit event with its
-text omitted rather than storing the draft (and its edit receipt hashes the
-omission marker rather than the draft text), including malformed commands and
-ordinary messages edited into a draft command before the prefix is removed.
-Structurally recognized draft commands and draft album captions register their
+card, a `/skill new`/`/skill edit` command draft, an uploaded `SKILL.md`
+document, or a proposal-bearing assistant message do not copy the draft back:
+approval cards, draft commands and `SKILL.md` uploads are recognized
+structurally, and proposal-bearing assistant messages are remembered by a
+chat-wide durable list of numeric message IDs only (never their text, never
+evicted). Editing a draft command or `SKILL.md` upload records the edit event
+with its text omitted rather than storing the draft (and its edit receipt
+hashes the omission marker rather than the draft text), including malformed
+commands and ordinary messages edited into a draft command before the prefix
+is removed. Structurally recognized draft commands, `SKILL.md` uploads and
+draft album captions register their
 message IDs before `run_agent` awaits media loading, immediately after binding
 in `handle_album_item` (before collection, flush, or a late-item join), and
 again in `make_user_message`, so a later edit removing the prefix (even during
@@ -2083,8 +2127,8 @@ switched off. The built-in names are `generate_svg`, `generate_html`,
 Disabling `use_skill` removes model loading (explicit `/skill` invocations
 continue to work); the catalog remains only if `propose_skill_change` is still
 offered to a manager. Disabling `propose_skill_change` leaves conversation
-authoring unavailable, while `/skill new`, `/skill edit` and `/skill delete`
-continue to work.
+authoring unavailable, while `/skill new`, `/skill edit`, `/skill delete` and
+uploaded `SKILL.md` imports continue to work.
 
 The list removes a tool from the model only. Explicit commands keep working, as
 they do with `SECTOR_AI_AGENT_TOOLS_ENABLED=false`: `/svg`, `/html`, `/poll`,

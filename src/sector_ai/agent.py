@@ -27,7 +27,7 @@ from .capabilities import builtin_tools
 from .chat_events import accept_queued_edits, flush_deferred_poll_events
 from .chat_metadata import (
     is_message_edit,
-    is_skill_definition_command,
+    is_skill_draft_message,
     is_unsupported_conversation,
     message_metadata,
     utc_now,
@@ -1849,7 +1849,7 @@ def _remember_structural_drafts(context, update, photos=None, album_updates=None
         if type(identifier) is not int or identifier in seen:
             return
         seen.add(identifier)
-        if is_skill_definition_command(message):
+        if is_skill_draft_message(message):
             context.remember_draft_message(identifier)
 
     add(getattr(update, "effective_message", None))

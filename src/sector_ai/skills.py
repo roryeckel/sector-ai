@@ -13,6 +13,7 @@ draft saw.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -25,6 +26,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import uuid4
 
+import yaml
 from langchain_core.messages import HumanMessage
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 from telegram.error import BadRequest, NetworkError, TelegramError
@@ -33,6 +35,8 @@ from telegramify_markdown import split_entities
 from .admin import is_admin
 from .chat_metadata import is_skill_definition_command, is_unsupported_conversation
 from .debounce import commit_durably, leave, register_place
+from .documents import DocumentTooLarge, download_document, is_skill_import_document
+from .errors import StoreStopped
 from .history import in_place, scoped_control, usage_reply
 from .storage.hooks import bind_update, persist
 from .storage.skills import (
@@ -72,6 +76,8 @@ SKILLS_UNAVAILABLE_TEXT = (
 SKILLS_SCOPE_UNAVAILABLE_TEXT = "Skills are available in private chats and groups only."
 SKILLS_EXPIRED_TEXT = "This skill draft expired. Ask me to prepare it again."
 SKILLS_INVALID_TEXT = "This skill draft is not valid in this conversation."
+SKILL_IMPORT_MAX_BYTES = 64 * 1024
+SKILL_IMPORT_TIMEOUT_SEC = 30.0
 
 
 class SkillValidationError(ValueError):
@@ -116,6 +122,9 @@ class SkillProposal:
     expires_at: float
     message_id: int | None = None
     source: str = "model"
+    # A short, content-free note for the approval card (imported frontmatter
+    # fields that were ignored). Not persisted; only the card displays it.
+    notice: str = ""
 
 
 # --- Scope and validation -------------------------------------------------
@@ -295,6 +304,97 @@ def parse_skill_definition(text: str, settings) -> tuple[str, str, str]:
     return validate_skill_definition(name_part.strip(), description.strip(), body, settings)
 
 
+class _SkillFrontmatterLoader(yaml.SafeLoader):
+    """Bounded, strict YAML frontmatter loader for imported SKILL.md files.
+
+    The input is already size-capped. Aliases/anchors and non-text or duplicate
+    mapping keys are rejected so a small document cannot expand into a larger
+    object graph or silently override an earlier field.
+    """
+
+    def compose_node(self, parent, index):
+        event = self.peek_event()
+        if isinstance(event, yaml.events.AliasEvent) or getattr(event, "anchor", None):
+            raise yaml.YAMLError("YAML aliases and anchors are not allowed in frontmatter")
+        return super().compose_node(parent, index)
+
+    def construct_mapping(self, node, deep=False):
+        if isinstance(node, yaml.MappingNode):
+            seen = []
+            for key_node, _ in node.value:
+                key = self.construct_object(key_node, deep=deep)
+                if not isinstance(key, str):
+                    raise yaml.YAMLError("Frontmatter field names must be text")
+                if key in seen:
+                    raise yaml.YAMLError("Frontmatter has duplicate fields")
+                seen.append(key)
+        return super().construct_mapping(node, deep=deep)
+
+
+def _skill_frontmatter_field_label(key: str) -> str:
+    """A short, printable label for an ignored frontmatter field name."""
+    label = "".join(ch if (ch.isascii() and (ch.isalnum() or ch in "-_.")) else "?" for ch in key[:40])
+    return label or "?"
+
+
+def _ignored_frontmatter_notice(fields: list[str]) -> str:
+    if not fields:
+        return ""
+    labels = sorted({_skill_frontmatter_field_label(key) for key in fields})
+    shown = labels[:8]
+    text = ", ".join(shown)
+    if len(labels) > len(shown):
+        text += f", and {len(labels) - len(shown)} more"
+    return text
+
+
+def parse_skill_import(text: str, settings) -> tuple[str, str, str, str]:
+    """Parse an Agent Skills ``SKILL.md`` into a validated skill definition.
+
+    Returns ``(name, description, body, ignored_notice)``. Only the required
+    Agent Skills frontmatter fields ``name`` and ``description`` are used; the
+    spec's optional ``license``, ``compatibility``, ``metadata`` and
+    ``allowed-tools`` fields, plus any unknown extension fields, are accepted
+    but ignored and listed in ``ignored_notice`` for the approval card.
+    """
+    if not isinstance(text, str):
+        raise SkillValidationError("SKILL.md must be text.")
+    text = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    if not lines or lines[0].rstrip() != "---":
+        raise SkillValidationError("SKILL.md must start with YAML frontmatter between --- lines.")
+    closing = None
+    for index in range(1, len(lines)):
+        line = lines[index]
+        if line.rstrip() == "---" and not line[:1].isspace():
+            closing = index
+            break
+    if closing is None:
+        raise SkillValidationError("SKILL.md frontmatter is not closed with a --- line.")
+    frontmatter = "\n".join(lines[1:closing])
+    body = "\n".join(lines[closing + 1 :])
+    try:
+        metadata = yaml.load(frontmatter, Loader=_SkillFrontmatterLoader)
+    except (yaml.YAMLError, RecursionError, ValueError, TypeError, OverflowError):
+        raise SkillValidationError("SKILL.md frontmatter is not valid YAML.") from None
+    if not isinstance(metadata, dict):
+        raise SkillValidationError("SKILL.md frontmatter must be a YAML mapping of fields.")
+    if "name" not in metadata:
+        raise SkillValidationError("SKILL.md frontmatter is missing the required name field.")
+    if "description" not in metadata:
+        raise SkillValidationError("SKILL.md frontmatter is missing the required description field.")
+    if not body.strip():
+        raise SkillValidationError("SKILL.md has no instructions after the frontmatter.")
+    ignored = [key for key in metadata if key not in {"name", "description"}]
+    name, description, body = validate_skill_definition(
+        metadata["name"],
+        metadata["description"],
+        body,
+        settings,
+    )
+    return name, description, body, _ignored_frontmatter_notice(ignored)
+
+
 # --- Access control -------------------------------------------------------
 
 
@@ -394,6 +494,7 @@ def proposal_card_text(
     base_revision: int | None,
     scope_label: str,
     source: str = "model",
+    notice: str = "",
 ) -> str:
     if action == "delete":
         return (
@@ -405,13 +506,18 @@ def proposal_card_text(
         )
     verb = "Create" if action == "create" else "Update"
     revision = "new skill" if base_revision is None else f"replaces revision {base_revision}"
-    origin = "This content came from a /skill command" if source == "command" else "This is model-proposed content"
+    origin = {
+        "command": "This content came from a /skill command",
+        "import": "This content came from an uploaded SKILL.md",
+    }.get(source, "This is model-proposed content")
+    ignored = f"Ignored frontmatter fields (not stored or applied): {notice}\n" if notice else ""
     return (
         f"Proposed {verb.lower()} skill\n"
         f"Scope: {scope_label}\n"
         f"Name: {name}\n"
         f"Description: {description}\n"
-        f"Revision: {revision}\n\n"
+        f"Revision: {revision}\n"
+        f"{ignored}\n"
         "--- Skill instructions (verbatim) ---\n"
         f"{body or ''}\n"
         "--- End of skill instructions ---\n\n"
@@ -466,8 +572,9 @@ def skill_help_text(scope: SkillScope) -> str:
         "/skill new <name> | <description> — then a newline and the instructions, then confirm\n"
         "/skill edit <name> | <description> — then a newline and the new instructions, then confirm\n"
         "/skill delete <name> — remove a skill after confirmation\n"
+        "Send a SKILL.md file as a single document — propose creating or updating a skill, then confirm its card\n"
         f"{manage} can create, edit and delete skills. Anyone here can list and use them.\n"
-        "Commands and model drafts post an approval card; an authorized manager must confirm it before anything is saved.\n"
+        "Commands, SKILL.md uploads and model drafts post an approval card; an authorized manager must confirm it before anything is saved.\n"
         "Skills guide the bot using its existing tools. They are not code, cannot grant tools or permissions, "
         "and are visible to everyone in this chat, so do not put secrets in them."
     )
@@ -860,6 +967,7 @@ def build_proposal(
     base_incarnation: str | None = None,
     scope: SkillScope | None = None,
     source: str = "model",
+    notice: str = "",
 ) -> SkillProposal:
     scope = scope or skill_scope_for_update(update)
     if scope is None:
@@ -890,6 +998,7 @@ def build_proposal(
         proposer_user_id=skill_actor_id(update, scope),
         expires_at=registry.now() + registry.ttl_sec,
         source=source,
+        notice=notice,
     )
 
 
@@ -903,6 +1012,7 @@ def _card_for(proposal: SkillProposal) -> tuple[str, InlineKeyboardMarkup]:
         base_revision=proposal.base_revision,
         scope_label=scope.label,
         source=proposal.source,
+        notice=proposal.notice,
     )
     check_proposal_preview(text)
     return text, _proposal_keyboard(proposal.token, proposal.action)
@@ -1294,6 +1404,120 @@ async def skill_cmd(update, context) -> None:
     from .agent import run_agent
 
     await run_agent(update, context, force=True, skill_command=SkillCommand(name=name))
+
+
+async def _read_skill_import_document(message) -> str:
+    """Download one SKILL.md document under a strict byte bound and decode UTF-8."""
+    document = getattr(message, "document", None)
+    if document is None:
+        raise SkillValidationError("That message has no SKILL.md document.")
+    size = getattr(document, "file_size", None)
+    limit_kb = SKILL_IMPORT_MAX_BYTES // 1024
+    if type(size) is int and size > SKILL_IMPORT_MAX_BYTES:
+        raise SkillValidationError(f"SKILL.md is limited to {limit_kb} KB.")
+    try:
+        async with asyncio.timeout(SKILL_IMPORT_TIMEOUT_SEC):
+            data = await download_document(
+                document,
+                timeout=SKILL_IMPORT_TIMEOUT_SEC,
+                max_bytes=SKILL_IMPORT_MAX_BYTES,
+            )
+    except TimeoutError:
+        raise SkillValidationError("Could not download SKILL.md: the download timed out.") from None
+    except DocumentTooLarge:
+        raise SkillValidationError(f"SKILL.md is limited to {limit_kb} KB.") from None
+    except StoreStopped:
+        raise
+    except Exception as error:
+        logger.warning("Could not download an imported SKILL.md: %s", type(error).__name__)
+        raise SkillValidationError("Could not download SKILL.md.") from None
+    if len(data) > SKILL_IMPORT_MAX_BYTES:
+        raise SkillValidationError(f"SKILL.md is limited to {limit_kb} KB.")
+    if not data:
+        raise SkillValidationError("SKILL.md is empty.")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise SkillValidationError("SKILL.md must be UTF-8 text.") from None
+
+
+@scoped_control
+async def handle_skill_import(update, context) -> None:
+    """Import an uploaded SKILL.md as a pending skill draft.
+
+    The upload is intercepted before ordinary document extraction, so its
+    content never enters prompts, retained history or logs. Managers confirm
+    or discard the resulting approval card through the existing draft flow.
+    """
+    message = getattr(update, "effective_message", None)
+    if not is_skill_import_document(message):
+        return
+    if not context.accept_update(update):
+        return
+    # Exclude the upload structurally and durably before any download or reply:
+    # its caption and document must never be quoted, edited into history or
+    # re-imported from retained context.
+    context.remember_draft_message(message)
+    await persist(context)
+    scope = skill_scope_for_update(update)
+    if scope is None:
+        await message.reply_text(SKILLS_SCOPE_UNAVAILABLE_TEXT)
+        return
+    store = skill_store(context)
+    if store is None:
+        await message.reply_text(SKILLS_UNAVAILABLE_TEXT)
+        return
+    if not await can_manage_skills(update, context, force=True):
+        await message.reply_text(
+            "Only group admins and configured bot admins can manage this group's skills."
+            if scope.is_group
+            else "Only you can manage your personal skills."
+        )
+        return
+    if isinstance(getattr(message, "media_group_id", None), str) and message.media_group_id:
+        await message.reply_text("Send SKILL.md as a single document, not as part of an album.")
+        return
+    try:
+        text = await _read_skill_import_document(message)
+        name, description, body, notice = parse_skill_import(text, context.settings)
+    except SkillValidationError as error:
+        await message.reply_text(str(error))
+        return
+    record = await store.get(scope.kind, scope.id, name)
+    if record is None:
+        if len(await store.list(scope.kind, scope.id)) >= context.settings.skills_max_per_scope:
+            await message.reply_text(
+                f"This scope already has the maximum of {context.settings.skills_max_per_scope} skills. "
+                "Delete one before adding another."
+            )
+            return
+        action = "create"
+        base_revision = None
+        base_incarnation = None
+    else:
+        # Importing an existing skill name proposes an update based on the
+        # revision/incarnation this upload saw, confirmed with the usual CAS.
+        action = "update"
+        base_revision = record.revision
+        base_incarnation = record.incarnation
+    try:
+        proposal = build_proposal(
+            context,
+            update,
+            action=action,
+            name=name,
+            description=description,
+            body=body,
+            base_revision=base_revision,
+            base_incarnation=base_incarnation,
+            scope=scope,
+            source="import",
+            notice=notice,
+        )
+    except SkillValidationError as error:
+        await message.reply_text(str(error))
+        return
+    await _post_command_proposal(message, context, proposal)
 
 
 def _command_hint(action: str) -> str:

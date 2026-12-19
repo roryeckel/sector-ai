@@ -11,7 +11,14 @@ from telegram import MessageEntity
 
 from .artifacts import ARTIFACT_SOURCE
 from .audio import audio_markers, audio_record, message_audio_records
-from .documents import document_markers, document_record, document_text_blocks, has_document, message_document_records
+from .documents import (
+    document_markers,
+    document_record,
+    document_text_blocks,
+    has_document,
+    is_skill_import_document,
+    message_document_records,
+)
 from .gifs import animation_record, message_animation
 from .images import media_markers, message_images, message_photos
 from .stickers import message_sticker_records, sticker_markers, sticker_record, sticker_reply_metadata
@@ -229,6 +236,11 @@ def is_skill_definition_command(message) -> bool:
     return bool(_SKILL_DEFINITION_COMMAND.match(text.lstrip()))
 
 
+def is_skill_draft_message(message) -> bool:
+    """Whether a message is a draft-carrying command or an uploaded SKILL.md."""
+    return is_skill_definition_command(message) or is_skill_import_document(message)
+
+
 def _is_skill_approval_card(message) -> bool:
     """A bot-sent skill approval card, including expired or cleared cards.
 
@@ -258,13 +270,14 @@ def _is_skill_approval_card(message) -> bool:
 def is_unapproved_skill_draft(message, excluded_ids=()) -> bool:
     """Whether a Telegram message carries, quotes or was marked as a skill draft.
 
-    Approval cards and /skill new/edit commands are recognized structurally.
-    Proposal-bearing assistant prose is identified by message ID because its
-    arbitrary text cannot be recognized structurally; those IDs are tracked in
-    the chat's durable exclusion list. Ordinary bot-sent code is not a skill
-    draft and is kept separate (anonymous group admins are bot identities).
+    Approval cards, /skill new/edit commands and uploaded SKILL.md documents
+    are recognized structurally. Proposal-bearing assistant prose is identified
+    by message ID because its arbitrary text cannot be recognized structurally;
+    those IDs are tracked in the chat's durable exclusion list. Ordinary
+    bot-sent code is not a skill draft and is kept separate (anonymous group
+    admins are bot identities).
     """
-    if _is_skill_approval_card(message) or is_skill_definition_command(message):
+    if _is_skill_approval_card(message) or is_skill_draft_message(message):
         return True
     identifier = getattr(message, "message_id", None)
     return type(identifier) is int and identifier in excluded_ids

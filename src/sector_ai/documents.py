@@ -369,6 +369,29 @@ def has_document(message) -> bool:
     return document is not None and _identifiable(document) and message_animation(message) is None
 
 
+#: The Agent Skills convention's filename for a skill definition document.
+SKILL_DOCUMENT_FILENAME = "skill.md"
+
+
+def is_skill_import_document(message) -> bool:
+    """Whether a message carries a single document named SKILL.md (case-insensitive).
+
+    This is deliberately a filename check on Telegram document metadata, not
+    command parsing: the document handler receives every uploaded document and
+    routes this one before normal extraction. The basename is taken from either
+    path separator because Telegram preserves sender-chosen file names.
+    """
+    document = getattr(message, "document", None)
+    if document is None or not _identifiable(document) or message_animation(message) is not None:
+        return False
+    file_name = getattr(document, "file_name", None)
+    if not isinstance(file_name, str):
+        return False
+    normalized = unicodedata.normalize("NFKC", file_name).replace("\\", "/")
+    basename = normalized.rsplit("/", 1)[-1]
+    return basename.casefold() == SKILL_DOCUMENT_FILENAME
+
+
 def _normalize_text(text: str) -> str:
     """Windows and classic Mac line endings become ``\\n``; NUL bytes vanish."""
     return text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
@@ -1320,9 +1343,20 @@ def _read_text(data: bytes, settings) -> tuple[str, bool, int]:
     return _defang_markers(text), truncated, characters
 
 
-async def _download(document, *, timeout: float = 30.0) -> bytes:
+class DocumentTooLarge(ValueError):
+    """A downloaded document exceeded the caller's optional byte bound."""
+
+
+async def download_document(document, *, timeout: float = 30.0, max_bytes: int | None = None) -> bytes:
     file = await document.get_file(read_timeout=timeout, connect_timeout=timeout)
-    return bytes(await file.download_as_bytearray())
+    if max_bytes is not None:
+        server_size = getattr(file, "file_size", None)
+        if type(server_size) is int and server_size > max_bytes:
+            raise DocumentTooLarge("document exceeds the byte limit")
+    data = bytes(await file.download_as_bytearray())
+    if max_bytes is not None and len(data) > max_bytes:
+        raise DocumentTooLarge("document exceeds the byte limit")
+    return data
 
 
 def _megabytes(limit: int) -> str:
@@ -1345,7 +1379,7 @@ async def _load_one(record: dict, message, settings) -> None:
         record.update(status="failed", error=f"larger than {_megabytes(limit)}")
         return
     try:
-        data = await _download(document)
+        data = await download_document(document)
     except StoreStopped:
         raise  # A stopped store stops the turn, as anywhere; not a failed download.
     except Exception as error:
@@ -1560,14 +1594,22 @@ async def handle_document(update, context) -> None:
     from .agent import run_agent
     from .images import album_group, handle_album_item
 
-    if album_group(update.effective_message):
+    message = update.effective_message
+    if is_skill_import_document(message):
+        # A SKILL.md is a pending skill draft, never ordinary document text:
+        # intercept it before album collection or extraction can ingest it.
+        from .skills import handle_skill_import
+
+        await handle_skill_import(update, context)
+        return
+    if album_group(message):
         # Files sent together are one message with every caption (rule 6), a
         # GIF sent as a file among them included.
         await handle_album_item(update, context)
         return
-    if message_animation(update.effective_message) is not None:
+    if message_animation(message) is not None:
         from .gifs import handle_animation
 
         await handle_animation(update, context)
         return
-    await run_agent(update, context, documents=[update.effective_message], debounce=True)
+    await run_agent(update, context, documents=[message], debounce=True)

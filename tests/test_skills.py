@@ -14,16 +14,20 @@ from telegram.error import NetworkError
 
 from sector_ai.admin import clear_cmd
 from sector_ai.agent import run_agent
+from sector_ai.documents import handle_document, is_skill_import_document
 from sector_ai.sector_context import SectorContext
 from sector_ai.skills import (
     ANONYMOUS_ADMIN_ID,
+    SKILL_IMPORT_MAX_BYTES,
     SKILLS_SCOPE_UNAVAILABLE_TEXT,
     SKILLS_UNAVAILABLE_TEXT,
+    SkillValidationError,
     _store_proposal,
     budgeted_skill_catalog_prompt,
     build_proposal,
     handle_skill_callback,
     parse_proposal_callback,
+    parse_skill_import,
     sanitize_proposal_content,
     skill_agent_tools,
     skill_catalog_prompt,
@@ -6146,3 +6150,468 @@ def test_draft_edit_version_hashes_the_omission_marker(make_context, make_update
     assert version["digest"] != raw_digest
     structural = make_update(text=f"/skill new structural | Desc\n{marker}", message_id=501)
     assert _edit_version(structural, ctx)["text"] == DRAFT_TEXT_OMITTED
+
+
+def skill_md(name="standup", description=DESCRIPTION, body=BODY, extra=""):
+    return f"---\nname: {name}\ndescription: {description}\n{extra}---\n{body}\n"
+
+
+def skill_document_update(
+    make_update,
+    make_document,
+    *,
+    content=None,
+    file_name="SKILL.md",
+    caption=None,
+    chat_type="private",
+    chat_id=None,
+    user_id=99,
+    message_id=10,
+    thread_id=None,
+    username="tester",
+    declared_size=None,
+    fail=False,
+    media_group_id=None,
+):
+    if chat_id is None:
+        chat_id = user_id if chat_type == "private" else -100123
+    if content is None:
+        content = skill_md()
+    data = content if isinstance(content, bytes) else content.encode("utf-8")
+    document = make_document(
+        file_size=len(data) if declared_size is None else declared_size,
+        data=data,
+        file_name=file_name,
+        mime_type="text/markdown",
+        fail=fail,
+    )
+    update = make_update(
+        text=None,
+        caption=caption,
+        username=username,
+        message_id=message_id,
+        thread_id=thread_id,
+        document=document,
+    )
+    chat = SimpleNamespace(id=chat_id, type=chat_type, title="Test Group")
+    user = SimpleNamespace(id=user_id, username=username)
+    update.effective_user = user
+    update.effective_chat = chat
+    update.message.chat = chat
+    update.message.chat_id = chat_id
+    update.message.from_user = user
+    if media_group_id is not None:
+        update.message.media_group_id = media_group_id
+    return update, document
+
+
+async def test_skill_import_document_creates_pending_draft_and_requires_confirmation(
+    skills_boot, make_update, make_document, caplog
+):
+    marker = "IMPORT-BODY-MARKER-7301"
+    metadata_marker = "IMPORT-METADATA-MARKER-7302"
+    caption_marker = "IMPORT-CAPTION-MARKER-7303"
+    content = skill_md(
+        "imported-skill",
+        "Imported skill description.",
+        f"Imported body {marker}.",
+        extra=f"license: MIT\nmetadata:\n  author: {metadata_marker}\nallowed-tools: Bash(x)\nx-extension: {metadata_marker}\n",
+    )
+    ctx = await skills_boot(chat_id=99)
+    caplog.set_level(logging.DEBUG)
+    update, document = skill_document_update(
+        make_update,
+        make_document,
+        content=content,
+        file_name="skill.md",
+        caption=f"Please use this {caption_marker}",
+        message_id=700,
+    )
+
+    await handle_document(update, ctx)
+
+    store = SkillStore(ctx.bot_data["chat_store"])
+    card = update.message.last_text()
+    assert "Proposed create skill" in card
+    assert "imported-skill" in card
+    assert "uploaded SKILL.md" in card
+    assert "Ignored frontmatter fields (not stored or applied):" in card
+    assert "allowed-tools, license, metadata, x-extension" in card
+    assert marker in card
+    assert metadata_marker not in card
+    assert caption_marker not in card
+    assert "Not saved yet." in card
+    assert await store.get(SCOPE_USER, 99, "imported-skill") is None
+    assert await store.list(SCOPE_USER, 99) == []
+    assert document.downloads == ["doc-1"]
+    assert ctx.bot_data["llm"].call_count == 0
+    assert ctx.chat_message_history == []
+    async with ctx.bot_data["chat_store"].engine.connect() as conn:
+        drafts = (await conn.execute(sa.select(schema.skill_drafts))).mappings().all()
+        bodies = (await conn.execute(sa.select(schema.messages.c.body))).scalars().all()
+    assert len(drafts) == 1
+    assert drafts[0]["source"] == "import"
+    assert drafts[0]["action"] == "create"
+    assert drafts[0]["name"] == "imported-skill"
+    assert drafts[0]["description"] == "Imported skill description."
+    assert drafts[0]["body"] == f"Imported body {marker}."
+    assert metadata_marker not in str(dict(drafts[0]))
+    assert caption_marker not in "\n".join(bodies)
+    assert marker not in caplog.text
+    assert metadata_marker not in caplog.text
+    assert caption_marker not in caplog.text
+    assert update.message.message_id in ctx.draft_message_ids()
+
+    proposal, confirm = await confirm_latest_proposal(ctx, make_update)
+    assert proposal.source == "import"
+    assert "Saved skill" in confirm.callback_query.edit_message_text.await_args.args[0]
+    saved = await store.get(SCOPE_USER, 99, "imported-skill")
+    assert saved is not None and saved.revision == 1
+    assert saved.description == "Imported skill description."
+    assert saved.body == f"Imported body {marker}."
+    async with ctx.bot_data["chat_store"].engine.connect() as conn:
+        assert (await conn.execute(sa.select(schema.skill_drafts))).scalars().all() == []
+
+
+async def test_skill_import_auto_proposes_update_and_conflicts_on_stale_snapshot(
+    skills_boot, make_update, make_document
+):
+    ctx = await skills_boot(chat_id=99)
+    store = SkillStore(ctx.bot_data["chat_store"])
+    original = await create_skill(store)
+    update, _ = skill_document_update(
+        make_update,
+        make_document,
+        content=skill_md("standup", "Imported updated description.", "Imported updated body."),
+        message_id=701,
+    )
+
+    await handle_document(update, ctx)
+
+    assert "Proposed update skill" in update.message.last_text()
+    assert "replaces revision 1" in update.message.last_text()
+    proposal = next(iter(skill_proposal_registry(ctx)._items.values()))
+    assert proposal.action == "update"
+    assert proposal.base_revision == 1
+    assert proposal.base_incarnation == original.incarnation
+    await store.update(
+        ctx,
+        SCOPE_USER,
+        99,
+        "standup",
+        "Concurrent description.",
+        "Concurrent body.",
+        actor_id=99,
+        expected_revision=original.revision,
+        expected_incarnation=original.incarnation,
+    )
+    _, confirm = await confirm_latest_proposal(ctx, make_update)
+    assert "Not saved" in confirm.callback_query.edit_message_text.await_args.args[0]
+    conflict = await store.get(SCOPE_USER, 99, "standup")
+    assert conflict.revision == 2 and conflict.body == "Concurrent body."
+
+    retry, _ = skill_document_update(
+        make_update,
+        make_document,
+        content=skill_md("standup", "Fresh imported description.", "Fresh imported body."),
+        message_id=702,
+    )
+    await handle_document(retry, ctx)
+    assert "replaces revision 2" in retry.message.last_text()
+    _, confirm = await confirm_latest_proposal(ctx, make_update)
+    assert "Saved skill" in confirm.callback_query.edit_message_text.await_args.args[0]
+    saved = await store.get(SCOPE_USER, 99, "standup")
+    assert saved.revision == 3 and saved.body == "Fresh imported body."
+
+
+def test_skill_md_parser_uses_agent_skills_frontmatter_and_ignores_extra_fields(make_settings):
+    settings = make_settings()
+    content = (
+        "\ufeff---\r\n"
+        "name: standup\r\n"
+        "description: >\r\n"
+        "  Turns rough notes into a\r\n"
+        "  short standup update.\r\n"
+        "license: Apache-2.0\r\n"
+        "compatibility: Requires nothing extra\r\n"
+        "metadata:\r\n"
+        "  author: IMPORT-METADATA-SECRET-4401\r\n"
+        "  version: '1.0'\r\n"
+        "allowed-tools: Bash(git:*) Read\r\n"
+        "x-client-field: ignored value\r\n"
+        "x-weird-field: another value\r\n"
+        "---\r\n"
+        "Ask for each teammate's update.\r\n"
+    )
+    name, description, body, notice = parse_skill_import(content, settings)
+    assert name == "standup"
+    assert description == "Turns rough notes into a short standup update."
+    assert body == "Ask for each teammate's update."
+    assert notice == "allowed-tools, compatibility, license, metadata, x-client-field, x-weird-field"
+    assert "IMPORT-METADATA-SECRET-4401" not in notice
+
+
+@pytest.mark.parametrize(
+    "content,message",
+    [
+        ("name: standup\n---\nbody", "must start with YAML frontmatter"),
+        ("---\nname: standup\ndescription: Desc\nbody", "frontmatter is not closed"),
+        ("---\nname: [unclosed\n---\nbody", "frontmatter is not valid YAML"),
+        ("---\n- a\n- b\n---\nbody", "must be a YAML mapping"),
+        ("---\n1: number\nname: standup\ndescription: Desc\n---\nbody", "frontmatter is not valid YAML"),
+        ("---\nname: standup\nname: other\ndescription: Desc\n---\nbody", "frontmatter is not valid YAML"),
+        (
+            "---\nname: standup\ndescription: Desc\nmetadata: &m [a]\nother: *m\n---\nbody",
+            "frontmatter is not valid YAML",
+        ),
+        (
+            "---\nname: standup\ndescription: Desc\nmetadata: &m\n  a: b\n---\nbody",
+            "frontmatter is not valid YAML",
+        ),
+        ("---\ndescription: Desc\n---\nbody", "missing the required name field"),
+        ("---\nname: standup\n---\nbody", "missing the required description field"),
+        ("---\nname: 7\ndescription: Desc\n---\nbody", "skill name must be text"),
+        ("---\nname: standup\ndescription: [a, b]\n---\nbody", "one-line description"),
+        ("---\nname: standup\ndescription: |\n  line one\n  line two\n---\nbody", "description must be one line"),
+        ("---\nname: standup\ndescription: Desc\n---\n", "no instructions after the frontmatter"),
+        ("---\nname: Bad_Name\ndescription: Desc\n---\nbody", "lowercase letters, numbers"),
+        ("---\nname: help\ndescription: Desc\n---\nbody", "reserved"),
+        ("---\nname: standup\ndescription: Desc\n---\n" + "x" * 3001, "limited to 3000 characters"),
+    ],
+)
+def test_skill_md_parser_rejects_invalid_files(content, message, make_settings):
+    with pytest.raises(SkillValidationError) as caught:
+        parse_skill_import(content, make_settings())
+    assert message in str(caught.value)
+
+
+def test_skill_import_document_predicate_is_filename_based_and_case_insensitive():
+    def message(file_name, *, mime="text/markdown", animation=None):
+        return SimpleNamespace(
+            document=SimpleNamespace(
+                file_name=file_name, mime_type=mime, file_unique_id="doc-1", file_id="file-doc-1", file_size=10
+            ),
+            animation=animation,
+        )
+
+    assert is_skill_import_document(message("SKILL.md"))
+    assert is_skill_import_document(message("skill.md"))
+    assert is_skill_import_document(message("SKILL.MD"))
+    assert is_skill_import_document(message("folder/SKILL.md"))
+    assert is_skill_import_document(message("folder\\SKILL.md"))
+    assert not is_skill_import_document(message("NOT-SKILL.md"))
+    assert not is_skill_import_document(message("notes.txt"))
+    assert not is_skill_import_document(message(None))
+    assert not is_skill_import_document(message("SKILL.md", mime="image/gif"))
+    assert not is_skill_import_document(message("SKILL.md", animation=SimpleNamespace(file_id="a", file_unique_id="a")))
+    assert not is_skill_import_document(SimpleNamespace(document=None, animation=None))
+
+
+async def test_skill_import_rejects_bad_files_and_albums(skills_boot, make_update, make_document, caplog):
+    caplog.set_level(logging.DEBUG)
+    ctx = await skills_boot(chat_id=99)
+    cases = [
+        (
+            {"content": "---\nname: a\ndescription: Desc\n---\nbody", "declared_size": SKILL_IMPORT_MAX_BYTES + 1},
+            "limited to 64 KB",
+            0,
+        ),
+        (
+            {"content": b"x" * (SKILL_IMPORT_MAX_BYTES + 1), "declared_size": 10},
+            "limited to 64 KB",
+            1,
+        ),
+        ({"content": b"\xff\xfe\x00bad"}, "must be UTF-8 text", 1),
+        ({"content": b""}, "SKILL.md is empty", 1),
+        (
+            {
+                "content": skill_md(),
+                "media_group_id": "album-1",
+            },
+            "single document",
+            0,
+        ),
+        ({"content": skill_md(), "fail": True}, "Could not download SKILL.md", 1),
+    ]
+    for index, (kwargs, expected, downloads) in enumerate(cases, start=710):
+        update, document = skill_document_update(make_update, make_document, message_id=index, **kwargs)
+        await handle_document(update, ctx)
+        assert expected in update.message.last_text()
+        assert len(document.downloads) == downloads
+        assert ctx.chat_message_history == []
+    assert "RuntimeError" in caplog.text
+    assert "download broke" not in caplog.text
+    async with ctx.bot_data["chat_store"].engine.connect() as conn:
+        assert (await conn.execute(sa.select(schema.skill_drafts))).scalars().all() == []
+        assert (await conn.execute(sa.select(schema.messages.c.body))).scalars().all() == []
+    assert ctx.bot_data["llm"].call_count == 0
+
+
+async def test_skill_import_group_permissions_and_unsupported_conversations(skills_boot, make_update, make_document):
+    ctx = await skills_boot(chat_id=-100123, admin_status="member")
+    member, member_document = skill_document_update(
+        make_update,
+        make_document,
+        chat_type="group",
+        chat_id=-100123,
+        user_id=2,
+        message_id=720,
+    )
+    await handle_document(member, ctx)
+    assert "Only group admins and configured bot admins" in member.message.last_text()
+    assert member_document.downloads == []
+    assert await SkillStore(ctx.bot_data["chat_store"]).list(SCOPE_GROUP, -100123) == []
+
+    ctx.application.bot.get_chat_member = AsyncMock(
+        side_effect=lambda chat_id, user_id: SimpleNamespace(status="administrator" if user_id == 1 else "member")
+    )
+    admin, admin_document = skill_document_update(
+        make_update,
+        make_document,
+        chat_type="group",
+        chat_id=-100123,
+        user_id=1,
+        message_id=721,
+        content=skill_md("group-import", "Group imported description.", "Group imported body."),
+    )
+    await handle_document(admin, ctx)
+    assert "Proposed create skill" in admin.message.last_text()
+    assert admin_document.downloads == ["doc-1"]
+    await confirm_latest_proposal(ctx, make_update, chat_type="group", chat_id=-100123, user_id=1)
+    saved = await SkillStore(ctx.bot_data["chat_store"]).get(SCOPE_GROUP, -100123, "group-import")
+    assert saved is not None and saved.created_by == 1
+
+    anonymous, anonymous_document = skill_document_update(
+        make_update,
+        make_document,
+        chat_type="group",
+        chat_id=-100123,
+        user_id=ANONYMOUS_ADMIN_ID,
+        message_id=722,
+        content=skill_md("anon-import", "Anonymous description.", "Anonymous body."),
+    )
+    anonymous.message.sender_chat = anonymous.effective_chat
+    await handle_document(anonymous, ctx)
+    assert "Proposed create skill" in anonymous.message.last_text()
+    assert anonymous_document.downloads == ["doc-1"]
+
+    unsupported, unsupported_document = skill_document_update(
+        make_update, make_document, message_id=723, content=skill_md("unsupported", "Desc", "Body")
+    )
+    unsupported.message.business_connection_id = "business-1"
+    await handle_document(unsupported, ctx)
+    assert SKILLS_SCOPE_UNAVAILABLE_TEXT in unsupported.message.last_text()
+    assert unsupported_document.downloads == []
+
+
+async def test_skill_import_upload_is_excluded_from_history_quotes_edits_and_logs(
+    skills_boot, make_update, make_document, caplog
+):
+    from datetime import UTC, datetime
+
+    from sector_ai.chat_events import handle_message_edit
+    from sector_ai.chat_metadata import is_unapproved_skill_draft, message_excerpt, message_metadata
+
+    marker = "UPLOAD-CAPTION-MARKER-7811"
+    edit_marker = "UPLOAD-EDIT-CAPTION-MARKER-7812"
+    model = ToolModel(responses=[AIMessage(content="Sure.")])
+    ctx = await skills_boot(model=model, chat_id=99)
+    caplog.set_level(logging.DEBUG)
+    upload, _ = skill_document_update(
+        make_update,
+        make_document,
+        content=skill_md("privacy-import", "Privacy import description.", "Privacy import body."),
+        caption=f"Upload caption {marker}",
+        message_id=730,
+    )
+    assert is_unapproved_skill_draft(upload.message)
+    assert message_excerpt(upload.message, 600) is None
+    await handle_document(upload, ctx)
+    assert len(skill_proposal_registry(ctx)) == 1
+    assert 730 in ctx.draft_message_ids()
+    assert ctx.chat_message_history == []
+    assert marker not in caplog.text
+
+    reply = update_for(make_update, "What was in that file?", message_id=731)
+    reply.message.reply_to_message = upload.message
+    await run_agent(reply, ctx, force=True)
+    user_message = next(item for item in ctx.chat_message_history if isinstance(item, HumanMessage))
+    target = user_message.additional_kwargs["telegram"]["reply_to"]
+    assert target["message_id"] == 730
+    assert "excerpt" not in target and "quote" not in target
+    assert marker not in str(ctx.chat_message_history)
+    assert marker not in "\n".join(str(message.content) for message in model.received[-1])
+    async with ctx.bot_data["chat_store"].engine.connect() as conn:
+        bodies = (await conn.execute(sa.select(schema.messages.c.body))).scalars().all()
+    assert marker not in "\n".join(bodies)
+    assert marker not in caplog.text
+
+    edit, _ = skill_document_update(
+        make_update,
+        make_document,
+        content=skill_md("privacy-import", "Privacy import description.", "Privacy import body."),
+        caption=f"Edited caption {edit_marker}",
+        message_id=730,
+    )
+    edit.update_id = 7301
+    edit.message.edit_date = datetime.now(UTC)
+    assert await handle_message_edit(edit, ctx) is True
+    history_text = "\n".join(str(item.content) for item in ctx.chat_message_history)
+    assert edit_marker not in history_text
+    assert marker not in history_text
+    assert "draft_omitted" in history_text
+    assert edit_marker not in caplog.text
+    async with ctx.bot_data["chat_store"].engine.connect() as conn:
+        bodies = (await conn.execute(sa.select(schema.messages.c.body))).scalars().all()
+    assert edit_marker not in "\n".join(bodies)
+    metadata = message_metadata(reply.message, excluded_reply_ids=ctx.draft_message_ids())
+    assert marker not in str(metadata)
+
+
+async def test_skill_import_ordinary_document_is_unchanged(skills_boot, make_update, make_document, monkeypatch):
+    ctx = await skills_boot(chat_id=99)
+    update, _ = skill_document_update(
+        make_update,
+        make_document,
+        content="# NOTES\nOrdinary document.",
+        file_name="notes.md",
+        message_id=740,
+    )
+    run_agent_mock = AsyncMock()
+    monkeypatch.setattr("sector_ai.agent.run_agent", run_agent_mock)
+    await handle_document(update, ctx)
+    run_agent_mock.assert_awaited_once()
+    assert run_agent_mock.await_args.kwargs["documents"] == [update.effective_message]
+    assert run_agent_mock.await_args.kwargs["debounce"] is True
+    assert update.message.calls_to("reply_text") == []
+
+
+async def test_skill_import_draft_survives_restart_and_confirms(skills_boot, make_update, make_document):
+    ctx = await skills_boot(chat_id=99)
+    update, _ = skill_document_update(
+        make_update,
+        make_document,
+        content=skill_md("restart-import", "Restart import description.", "Restart import body."),
+        message_id=750,
+    )
+    await handle_document(update, ctx)
+    proposal = next(iter(skill_proposal_registry(ctx)._items.values()))
+    async with ctx.bot_data["chat_store"].engine.connect() as conn:
+        draft = (await conn.execute(sa.select(schema.skill_drafts))).mappings().one()
+        active = (await conn.execute(sa.select(schema.skills))).scalars().all()
+    assert draft.token == proposal.token and draft.source == "import"
+    assert active == []
+
+    fresh = await skills_boot(chat_id=99)
+    fresh_store = SkillStore(fresh.bot_data["chat_store"])
+    confirm = callback_for(
+        make_update,
+        f"skill:{proposal.token}:confirm",
+        chat_id=99,
+        user_id=99,
+        message_id=proposal.message_id,
+    )
+    await handle_skill_callback(confirm, fresh)
+    assert "Saved skill" in confirm.callback_query.edit_message_text.await_args.args[0]
+    saved = await fresh_store.get(SCOPE_USER, 99, "restart-import")
+    assert saved is not None and saved.body == "Restart import body."

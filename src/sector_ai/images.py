@@ -910,13 +910,13 @@ async def handle_album_item(update, context) -> None:
     # arrive together while the first is awaiting SQL.
     await bind_update(context, update)
 
-    # A draft command/caption must be excluded from the moment the item is
-    # accepted, before collection, a flush, or a later late-item join. An edit
-    # can remove its prefix while the album waits, and an external reply can
-    # quote it before its turn ever starts.
-    from .chat_metadata import is_skill_definition_command
+    # A draft command/caption or SKILL.md upload must be excluded from the
+    # moment the item is accepted, before collection, a flush, or a later
+    # late-item join. An edit can remove its marker while the album waits, and
+    # an external reply can quote it before its turn ever starts.
+    from .chat_metadata import is_skill_draft_message
 
-    if is_skill_definition_command(message):
+    if is_skill_draft_message(message):
         context.remember_draft_message(message)
 
     # The reset barrier: a photo sent while a reset is queued waits for it

@@ -1470,8 +1470,9 @@ class SectorContext(CallbackContext):
 
         Only the numeric ID is stored (durable per chat, never evicted), never
         the text. Replies, pins, reactions and edits matching one of these IDs
-        omit its excerpt and quote. Command messages also match structurally by
-        text, so this list primarily tracks proposal-bearing assistant prose.
+        omit its excerpt and quote. Command messages and SKILL.md uploads also
+        match structurally, so this list primarily tracks proposal-bearing
+        assistant prose and registered uploads/cards.
         """
         identifier = message if type(message) is int else getattr(message, "message_id", None)
         if type(identifier) is not int:

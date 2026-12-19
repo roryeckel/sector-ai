@@ -14,7 +14,7 @@ from .chat_metadata import (
     actor_metadata,
     chat_metadata,
     edit_text_and_digest,
-    is_skill_definition_command,
+    is_skill_draft_message,
     message_excerpt,
     message_metadata,
     receipt_matches,
@@ -172,9 +172,7 @@ def _edit_version(update, context=None) -> dict | None:
     message = update.effective_message
     if type(getattr(message, "message_id", None)) is not int:
         return None
-    if context is not None and (
-        is_skill_definition_command(message) or message.message_id in context.draft_message_ids()
-    ):
+    if context is not None and (is_skill_draft_message(message) or message.message_id in context.draft_message_ids()):
         # A draft edit receipt stores only a hash; hash the omitted marker so
         # the digest cannot be used to confirm a guessed draft after /clear.
         message = _DraftOmittedMessage(message, DRAFT_CAPTION_OMITTED)
@@ -464,7 +462,7 @@ def _queue_unstored_edit(update, context, version, waiting):
     if status == "ignored":
         return
     message = update.effective_message
-    if is_skill_definition_command(message) or message.message_id in context.draft_message_ids():
+    if is_skill_draft_message(message) or message.message_id in context.draft_message_ids():
         context.remember_draft_message(message.message_id)
         message = _DraftOmittedMessage(message, DRAFT_CAPTION_OMITTED)
         version = {**version, "text": DRAFT_CAPTION_OMITTED}
@@ -539,7 +537,7 @@ def _remember_draft_edit(context, update) -> None:
     conversation lock; its draft must already be excluded from excerpts.
     """
     message = update.effective_message
-    if is_skill_definition_command(message):
+    if is_skill_draft_message(message):
         context.remember_draft_message(message)
 
 
@@ -800,13 +798,14 @@ async def _apply_edit(update, context, version) -> bool:
         context.accept_update(update)
         context.record_edit_version(message_id, version)
         return False
-    was_draft_command = is_skill_definition_command(message)
-    if was_draft_command:
-        # Remember even an ordinary message edited into a draft command, so a
-        # later edit removing the prefix still cannot restore the draft text.
+    was_draft_message = is_skill_draft_message(message)
+    if was_draft_message:
+        # Remember even an ordinary message edited into a draft command or
+        # SKILL.md upload, so a later edit removing the marker still cannot
+        # restore the draft content.
         context.remember_draft_message(message_id)
     excluded_ids = context.draft_message_ids()
-    draft_edit = was_draft_command or message_id in excluded_ids
+    draft_edit = was_draft_message or message_id in excluded_ids
     metadata = message_metadata(message, excluded_reply_ids=excluded_ids)
     edited_at = version["at"]
     text = version["text"]
