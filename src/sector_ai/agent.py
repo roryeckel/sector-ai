@@ -848,8 +848,9 @@ async def _run_turn(
         async def prepare_node(state):
             nonlocal bound_model, placeholder, pending_message
             turn_catalog = ""
-            request_texts = turn_request_texts(update, context, turn, interaction)
-            if skills_on and asks_for_skill_file(request_texts):
+            activation_turn = skill_command is not None
+            request_texts = [] if activation_turn else turn_request_texts(update, context, turn, interaction)
+            if skills_on and not activation_turn and asks_for_skill_file(request_texts):
                 instruction = skill_file_instruction(skill_creation_rules_text(context.settings))
                 existing = context.conversation_data.get("turn_system_suffix")
                 context.conversation_data["turn_system_suffix"] = (

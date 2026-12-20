@@ -84,12 +84,20 @@ _INFORMATIONAL_REQUEST = re.compile(
     r"(?:show|teach)\s+me\s+how\b)",
     re.IGNORECASE,
 )
-_SKILL_FILE_TERM = re.compile(r"\bskill\.md\b|\bskill[\s_-]+file\b", re.IGNORECASE)
-_SKILL_FILE_ACTION = re.compile(
-    r"\b(?:make|create|write|generate|draft|build|prepare|produce|format|export|save|"
-    r"deliver|send|give|provide|share|download|convert|turn|rewrite|update|edit|revise|fix)\b",
+_SKILL_FILE_TERM = r"(?:skill\.md\b|skill[\s_-]+file\b)"
+_SKILL_FILE_VERB = (
+    r"(?:make|create|write|generate|draft|build|prepare|produce|format|export|save|"
+    r"deliver|send|give|provide|share|download|convert|turn|rewrite|update|edit|revise|fix)"
+)
+_SKILL_FILE_REQUEST = re.compile(
+    rf"\b{_SKILL_FILE_VERB}\b\s+{_SKILL_CHANGE_MODIFIER}{_SKILL_FILE_TERM}",
     re.IGNORECASE,
 )
+_REQUEST_PREFIX = re.compile(
+    r"^(?:@[A-Za-z0-9_]+\s+|please\b[\s,:-]*|(?:can|could|would|will)\s+you\b[\s,:-]*)+",
+    re.IGNORECASE,
+)
+_REQUEST_BREAK = re.compile(r"(?<=[.!?])\s+|\n+")
 _BIDI = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u2028\u2029")
 # Default-ignorable characters that are not category Cf; U+FE0F (emoji
 # presentation) stays allowed so ordinary emoji with a variation selector work.
@@ -337,22 +345,34 @@ def skill_creation_rules_text(settings) -> str:
     )
 
 
-def asks_to_change_skill(texts) -> bool:
-    """Whether these request texts explicitly ask to create, update or delete a skill."""
-    parts = []
+def _request_units(texts) -> list[str]:
+    units = []
     for text in texts or ():
         if not isinstance(text, str):
             continue
         stripped = text.strip()
         if not stripped or _SKILL_COMMAND.match(stripped):
             continue
-        parts.append(stripped)
-    if not parts:
+        normalized = _REQUEST_PREFIX.sub("", stripped).strip()
+        for clause in _REQUEST_BREAK.split(normalized):
+            clause = clause.strip()
+            if clause and not _INFORMATIONAL_REQUEST.match(clause):
+                units.append(clause)
+    return units
+
+
+def _matches_request(texts, pattern) -> bool:
+    units = _request_units(texts)
+    if not units:
         return False
-    request = "\n".join(parts)
-    if _INFORMATIONAL_REQUEST.match(request):
-        return False
-    return bool(_SKILL_CHANGE_REQUEST.search(request))
+    if any(pattern.search(unit) for unit in units):
+        return True
+    return bool(pattern.search("\n".join(units)))
+
+
+def asks_to_change_skill(texts) -> bool:
+    """Whether these request texts explicitly ask to create, update or delete a skill."""
+    return _matches_request(texts, _SKILL_CHANGE_REQUEST)
 
 
 def update_request_texts(update) -> list[str]:
@@ -369,17 +389,7 @@ def update_request_texts(update) -> list[str]:
 
 def asks_for_skill_file(texts) -> bool:
     """Whether these request texts ask the model to create or deliver a SKILL.md file."""
-    parts = [text.strip() for text in texts or () if isinstance(text, str) and text.strip()]
-    if not parts:
-        return False
-    request = "\n".join(parts)
-    if _INFORMATIONAL_REQUEST.match(request):
-        return False
-    for match in _SKILL_FILE_TERM.finditer(request):
-        window = request[max(0, match.start() - 80) : match.end() + 80]
-        if _SKILL_FILE_ACTION.search(window):
-            return True
-    return False
+    return _matches_request(texts, _SKILL_FILE_REQUEST)
 
 
 def parse_skill_definition(text: str, settings) -> tuple[str, str, str]:

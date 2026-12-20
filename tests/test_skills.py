@@ -822,6 +822,28 @@ async def test_agent_guidance_gives_skill_limits_and_skill_md_rules(skills_boot,
     assert "Descriptions are one line of at most" not in disabled_prompt
 
 
+async def test_skill_activation_turns_keep_compact_guidance(skills_boot, make_update):
+    model = ToolModel(responses=[AIMessage(content="Done."), AIMessage(content="Done.")])
+    ctx = await skills_boot(model=model, chat_id=99)
+    await create_skill(SkillStore(ctx.bot_data["chat_store"]))
+    for message_id, request in (
+        (45, "/skill standup create a skill for these notes"),
+        (46, "/skill standup write a SKILL.md file"),
+    ):
+        update = update_for(make_update, request, message_id=message_id)
+        await skill_cmd(update, ctx)
+    for received in model.received[:2]:
+        prompt = "\n".join(str(message.content) for message in received)
+        assert "When asked to create a SKILL.md file" not in prompt
+        assert "Descriptions are one line of at most" not in prompt
+    assert ctx.conversation_data["tool_schemas"]
+    schemas = {schema["function"]["name"]: schema["function"] for schema in ctx.conversation_data["tool_schemas"]}
+    assert (
+        "at most 240 characters"
+        not in schemas["propose_skill_change"]["parameters"]["properties"]["description"]["description"]
+    )
+
+
 async def test_agent_guidance_omits_skill_limits_and_skill_md_rules_on_ordinary_turns(skills_boot, make_update):
     model = ToolModel(responses=[AIMessage(content="Done.")])
     ctx = await skills_boot(model=model, chat_id=99)
@@ -841,6 +863,8 @@ async def test_agent_guidance_omits_skill_limits_and_skill_md_rules_on_ordinary_
     "text",
     [
         "Create a skill called triage.",
+        "Please create a skill called triage.",
+        "Can you create a skill called triage?",
         "Delete both skills.",
         "Revise my standup skill.",
         "Can you update the standup skill?",
@@ -860,6 +884,8 @@ def test_skill_change_detection_accepts_explicit_changes(text):
         "Write a report about the standup skill.",
         "What does the new skill do?",
         "How do I create a skill?",
+        "@SectorBot how do I create a skill?",
+        "Please explain how to create a skill.",
         "Explain how to delete a skill.",
         "Use the skill to update the board.",
         "Apply the standup skill and write the report.",
@@ -873,6 +899,12 @@ def test_skill_change_detection_rejects_ordinary_mentions(text):
     assert not asks_to_change_skill([text])
 
 
+def test_skill_change_detection_handles_split_and_mixed_batches():
+    assert asks_to_change_skill(["Create a", "skill for standup"])
+    assert asks_to_change_skill(["What is a skill?", "Create a skill for standup"])
+    assert not asks_to_change_skill(["What is a skill?", "It helps with notes."])
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -881,6 +913,7 @@ def test_skill_change_detection_rejects_ordinary_mentions(text):
         "Create a SKILL.md for daily standup.",
         "Write a skill file for this.",
         "Can you generate a SKILL.md from these notes?",
+        "Turn this into a SKILL.md.",
         "Update my skill file with these steps.",
     ],
 )
@@ -893,9 +926,13 @@ def test_skill_file_detection_accepts_creation_or_delivery_requests(text):
     [
         "What is SKILL.md?",
         "Explain why my skill file failed to import.",
+        "Compare SKILL.md with the new draft.",
+        "Use SKILL.md to write a report.",
+        "Read SKILL.md and create a checklist.",
         "Compare SKILL.md with README.md.",
         "/skill standup summarize this SKILL.md discussion",
         "How do I create a SKILL.md?",
+        "Can you explain how to create a SKILL.md?",
         "Show me how to write a SKILL.md.",
         "Review my SKILL.md file for errors.",
         "Summarize this SKILL.md discussion.",
