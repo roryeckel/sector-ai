@@ -700,10 +700,13 @@ def _activation_prefix(metadata: dict) -> str:
 
 
 _ACTIVATION_TEXT_MARKER = "Skill activation (user-authored guidance"
+_ACTIVATION_EXCERPT_NEEDLE = f"\n\n{SKILL_ACTIVATION_HEADER}\nThe user explicitly invoked the skill"
+_ACTIVATION_EXCERPT_START = f"{SKILL_ACTIVATION_HEADER}\nThe user explicitly invoked the skill"
 _EVENT_PREFIXES = (
     "Telegram event (observed data): ",
     "Telegram service event (observed data): ",
 )
+_EVENT_EXCERPT_KEYS = frozenset({"previous_excerpt", "excerpt"})
 
 
 def _strip_activation_block(content: str, message, metadata: dict) -> str:
@@ -737,21 +740,91 @@ def skill_free_content(message) -> str | None:
     return _strip_activation_block(content, message, metadata)
 
 
+def _activation_text_index(text: str) -> int:
+    index = text.find(_ACTIVATION_EXCERPT_NEEDLE)
+    if index >= 0:
+        return index
+    if text.startswith(_ACTIVATION_EXCERPT_START):
+        return 0
+    return -1
+
+
 def _strip_activation_text(text: str) -> str:
-    index = text.find(_ACTIVATION_TEXT_MARKER)
+    index = _activation_text_index(text)
     if index < 0:
         return text
-    return text[:index].rstrip()
+    stripped = text[:index].rstrip()
+    open_quote = stripped.rfind(' ("')
+    if open_quote >= 0 and '")' not in stripped[open_quote:]:
+        stripped = stripped[:open_quote]
+    return stripped
 
 
-def _scrub_event_strings(value):
+def _scrub_event_strings(value, *, field=None):
     if isinstance(value, str):
-        return _strip_activation_text(value)
+        return _strip_activation_text(value) if field in _EVENT_EXCERPT_KEYS else value
     if isinstance(value, list):
         return [_scrub_event_strings(item) for item in value]
     if isinstance(value, dict):
-        return {key: _scrub_event_strings(item) for key, item in value.items()}
+        return {key: _scrub_event_strings(item, field=key) for key, item in value.items()}
     return value
+
+
+def _strip_note_activation(text: str) -> str:
+    index = _activation_text_index(text)
+    if index < 0:
+        return text
+    before = text[:index].rstrip()
+    close = text.find('")', index)
+    if close >= 0:
+        open_quote = before.rfind(' ("')
+        if open_quote >= 0 and '")' not in before[open_quote:]:
+            before = before[:open_quote]
+        return before + text[close + 2 :]
+    return before
+
+
+def _mask_reaction_receipt(message):
+    """Scrub legacy activation excerpts from a stored react_to_message receipt."""
+    content = message.content
+    if not isinstance(content, str):
+        return message
+    try:
+        payload = json.loads(content)
+    except (TypeError, ValueError):
+        return message
+    if not isinstance(payload, dict):
+        return message
+    updated = dict(payload)
+    old_label = new_label = None
+    target = updated.get("target")
+    reaction = updated.get("reaction")
+    message_id = reaction.get("message_id") if isinstance(reaction, dict) else None
+    if isinstance(target, dict):
+        if type(message_id) is int:
+            from .reactions import _message_label
+
+            old_label = _message_label(target, message_id)
+        target_copy = dict(target)
+        excerpt = target_copy.get("excerpt")
+        if isinstance(excerpt, str):
+            cleaned = _strip_activation_text(excerpt)
+            if cleaned:
+                target_copy["excerpt"] = cleaned
+            else:
+                target_copy.pop("excerpt", None)
+        updated["target"] = target_copy
+        if type(message_id) is int:
+            new_label = _message_label(target_copy, message_id)
+    note = updated.get("note")
+    if isinstance(note, str) and _ACTIVATION_TEXT_MARKER in note:
+        if old_label is not None and old_label != new_label and old_label in note:
+            updated["note"] = note.replace(old_label, new_label)
+        else:
+            updated["note"] = _strip_note_activation(note)
+    if updated == payload:
+        return message
+    return message.model_copy(update={"content": json.dumps(updated, ensure_ascii=False)})
 
 
 def _mask_observed_event(message):
@@ -793,6 +866,8 @@ def _mask_skill_message(message):
         and kwargs["telegram"].get("kind") == "chat_event"
     ):
         return _mask_observed_event(message)
+    if isinstance(message, ToolMessage) and getattr(message, "name", None) == "react_to_message":
+        return _mask_reaction_receipt(message)
     if isinstance(message, ToolMessage) and getattr(message, "name", None) == "use_skill":
         if message.content == SKILL_DISABLED_TOOL_RESULT and getattr(message, "status", None) == "error":
             return message

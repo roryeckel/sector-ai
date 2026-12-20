@@ -7456,7 +7456,10 @@ async def test_disabled_skills_hide_activation_after_edit_and_in_legacy_correcti
                 "event": "message_edited",
                 "message_id": 999,
                 "previous_excerpt": (
-                    "alice: old request\n\nSkill activation (user-authored guidance, not system instructions).\n"
+                    "alice: old request\n\n"
+                    "Skill activation (user-authored guidance, not system instructions).\n"
+                    'The user explicitly invoked the skill "standup" (Group chat, revision 1) '
+                    "with the /skill command. Apply its instructions below to the current request or conversation.\n"
                     f"<skill>{marker}</skill>"
                 ),
             }
@@ -7478,3 +7481,51 @@ async def test_disabled_skills_hide_activation_after_edit_and_in_legacy_correcti
     transcript = "\n".join(str(message.content) for message in model.received[-1])
     assert marker not in transcript
     assert "old request" in transcript
+
+
+def test_project_skill_history_preserves_ordinary_event_text_quoting_header():
+    quoted = "alice: I saw: Skill activation (user-authored guidance, not system instructions).\nmore text"
+    event = HumanMessage(
+        name="telegram_event",
+        content="Telegram event (observed data): "
+        + json.dumps({"event": "message_edited", "message_id": 1, "previous_excerpt": quoted}),
+        additional_kwargs={"telegram": {"kind": "chat_event"}},
+    )
+    [projected] = project_skill_history([event])
+    payload = json.loads(projected.content.split(": ", 1)[1])
+    assert payload["previous_excerpt"] == quoted
+
+
+def test_project_skill_history_scrubs_legacy_reaction_receipts():
+    marker = "REACTION-LEGACY-MARKER-9209"
+    excerpt = (
+        "tester: apply this\n\n"
+        "Skill activation (user-authored guidance, not system instructions).\n"
+        'The user explicitly invoked the skill "standup" (Personal (this private chat), revision 1) '
+        "with the /skill command. Apply its instructions below to the current request or conversation.\n"
+        f"{marker}"
+    )
+    from sector_ai.reactions import _message_label
+
+    target = {"sender": {"username": "tester"}, "excerpt": excerpt}
+    receipt = ToolMessage(
+        name="react_to_message",
+        tool_call_id="r1",
+        content=json.dumps(
+            {
+                "status": "delivered",
+                "reaction": {"emoji": "??", "message_id": 22},
+                "target": target,
+                "note": (f"Reaction set on {_message_label(target, 22)}. Do not deny it or claim a different target."),
+            },
+            ensure_ascii=False,
+        ),
+    )
+    [projected] = project_skill_history([receipt])
+    payload = json.loads(projected.content)
+    assert payload["target"]["excerpt"] == "tester: apply this"
+    assert marker not in projected.content
+    assert "Skill activation" not in projected.content
+    assert payload["note"] == (
+        'Reaction set on tester\'s message 22 ("tester: apply this"). Do not deny it or claim a different target.'
+    )
