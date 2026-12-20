@@ -332,9 +332,12 @@ Previously stored skill activations (their activation block is stripped, keeping
 the user's request) and loaded `use_skill` tool results (replaced with a
 content-free disabled result) are omitted from model prompts, compaction, token
 counting and generation commands while skills are disabled, without changing
-stored history. Saved skills and unexpired pending drafts stay stored and become
-available again when the setting is re-enabled, subject to their normal expiry
-and cleanup rules.
+stored history. Observed events and edit corrections created while skills were
+enabled also omit activation excerpts when projected with skills disabled.
+Free-text summaries already generated before disabling are not rewritten, so
+clear the conversation if a summary may have reproduced a skill body. Saved
+skills and unexpired pending drafts stay stored and become available again when
+the setting is re-enabled, subject to their normal expiry and cleanup rules.
 
 ### Scope, storage and permissions
 

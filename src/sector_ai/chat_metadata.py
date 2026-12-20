@@ -295,10 +295,23 @@ def message_excerpt(message, limit: int, *, excluded_ids=()) -> str | None:
     return _raw_message_text(message, limit)
 
 
+def user_authored_text(entry) -> str | None:
+    """Stored entry text without any appended skill activation block."""
+    content = getattr(entry, "content", None)
+    if not isinstance(content, str):
+        return None
+    kwargs = getattr(entry, "additional_kwargs", None) or {}
+    if not isinstance(kwargs.get("skill"), dict):
+        return content
+    from .skills import skill_free_content
+
+    return skill_free_content(entry)
+
+
 def transcript_excerpt(entry, limit: int) -> str | None:
     """Do not create a second copy of retained code in an observed event."""
     metadata = entry.additional_kwargs.get("telegram") or {}
-    return None if metadata.get("kind") == CODE_ARTIFACT_KIND else text_value(entry.content, limit)
+    return None if metadata.get("kind") == CODE_ARTIFACT_KIND else text_value(user_authored_text(entry), limit)
 
 
 def actor_metadata(user) -> dict:

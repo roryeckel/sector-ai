@@ -699,20 +699,85 @@ def _activation_prefix(metadata: dict) -> str:
     return header
 
 
+_ACTIVATION_TEXT_MARKER = "Skill activation (user-authored guidance"
+_EVENT_PREFIXES = (
+    "Telegram event (observed data): ",
+    "Telegram service event (observed data): ",
+)
+
+
+def _strip_activation_block(content: str, message, metadata: dict) -> str:
+    """Remove the appended activation block using trusted bounds, with a conservative legacy fallback."""
+    prefix = _activation_prefix(metadata)
+    if metadata.get("standalone") is True:
+        return ""
+    if getattr(message, "name", None) == "skill" and content.startswith(prefix):
+        return ""
+    request_chars = metadata.get("request_chars")
+    if type(request_chars) is int and 0 <= request_chars <= len(content):
+        if content.startswith("\n\n" + prefix, request_chars):
+            return content[:request_chars]
+    offset = content.find("\n\n" + prefix)
+    if offset >= 0:
+        return content[:offset]
+    if content.startswith(prefix):
+        return ""
+    return content
+
+
+def skill_free_content(message) -> str | None:
+    """Stored entry content without its skill activation block; independent of the feature switch."""
+    content = getattr(message, "content", None)
+    if not isinstance(content, str):
+        return None
+    kwargs = getattr(message, "additional_kwargs", None) or {}
+    metadata = kwargs.get("skill")
+    if not isinstance(metadata, dict):
+        return content
+    return _strip_activation_block(content, message, metadata)
+
+
+def _strip_activation_text(text: str) -> str:
+    index = text.find(_ACTIVATION_TEXT_MARKER)
+    if index < 0:
+        return text
+    return text[:index].rstrip()
+
+
+def _scrub_event_strings(value):
+    if isinstance(value, str):
+        return _strip_activation_text(value)
+    if isinstance(value, list):
+        return [_scrub_event_strings(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _scrub_event_strings(item) for key, item in value.items()}
+    return value
+
+
+def _mask_observed_event(message):
+    """Scrub activation excerpts from an already stored observed event."""
+    content = message.content
+    if not isinstance(content, str):
+        return message
+    prefix = next((item for item in _EVENT_PREFIXES if content.startswith(item)), None)
+    if prefix is None or _ACTIVATION_TEXT_MARKER not in content:
+        return message
+    try:
+        payload = json.loads(content[len(prefix) :])
+    except (TypeError, ValueError):
+        return message
+    cleaned = _scrub_event_strings(payload)
+    if cleaned == payload:
+        return message
+    return message.model_copy(update={"content": prefix + json.dumps(cleaned, ensure_ascii=False)})
+
+
 def _mask_skill_message(message):
     """One history entry without skill instructions, or None to drop it."""
     kwargs = getattr(message, "additional_kwargs", None) or {}
     if isinstance(message, HumanMessage) and isinstance(kwargs.get("skill"), dict):
-        content = message.content
-        if not isinstance(content, str):
-            return message
-        prefix = _activation_prefix(kwargs["skill"])
-        offset = content.find("\n\n" + prefix)
-        if offset >= 0:
-            cleaned = content[:offset]
-        elif content.startswith(prefix):
-            cleaned = ""
-        else:
+        cleaned = skill_free_content(message)
+        if cleaned is None:
             return message
         if not cleaned.strip():
             return None
@@ -722,6 +787,12 @@ def _mask_skill_message(message):
                 "additional_kwargs": {key: value for key, value in kwargs.items() if key != "skill"},
             }
         )
+    if (
+        isinstance(message, HumanMessage)
+        and isinstance(kwargs.get("telegram"), dict)
+        and kwargs["telegram"].get("kind") == "chat_event"
+    ):
+        return _mask_observed_event(message)
     if isinstance(message, ToolMessage) and getattr(message, "name", None) == "use_skill":
         if message.content == SKILL_DISABLED_TOOL_RESULT and getattr(message, "status", None) == "error":
             return message
@@ -739,14 +810,25 @@ def project_skill_history(messages):
     return projected
 
 
-def _activation_metadata(record: SkillRecord, scope: SkillScope) -> dict:
-    return {
+def _activation_metadata(
+    record: SkillRecord,
+    scope: SkillScope,
+    *,
+    request_chars: int | None = None,
+    standalone: bool = False,
+) -> dict:
+    metadata = {
         "name": record.name,
         "scope_kind": scope.kind,
         "scope_id": scope.id,
         "revision": record.revision,
         "incarnation": record.incarnation,
     }
+    if standalone:
+        metadata["standalone"] = True
+    elif type(request_chars) is int and request_chars >= 0:
+        metadata["request_chars"] = request_chars
+    return metadata
 
 
 def attach_skill_activation(context, record: SkillRecord, scope: SkillScope, *, message_id: int | None = None) -> bool:
@@ -769,10 +851,11 @@ def attach_skill_activation(context, record: SkillRecord, scope: SkillScope, *, 
         return False
     if message_id is not None and telegram["message_id"] != message_id:
         return False
+    request_chars = len(message.content)
     message.content = f"{message.content}\n\n{_activation_block(record, scope)}"
     message.additional_kwargs = {
         **message.additional_kwargs,
-        "skill": _activation_metadata(record, scope),
+        "skill": _activation_metadata(record, scope, request_chars=request_chars),
     }
     return True
 
@@ -781,7 +864,7 @@ def skill_activation_message(record: SkillRecord, scope: SkillScope) -> HumanMes
     return HumanMessage(
         name="skill",
         content=_activation_block(record, scope),
-        additional_kwargs={"skill": _activation_metadata(record, scope)},
+        additional_kwargs={"skill": _activation_metadata(record, scope, standalone=True)},
     )
 
 

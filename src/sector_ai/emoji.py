@@ -72,7 +72,7 @@ async def conversation_messages(context, template, variables, current_message):
         prefix.append(static)
     if context.context_summary:
         prefix.append(SystemMessage(content=f"Summary of the earlier conversation:\n{context.context_summary}"))
-    shared = [render_prompt_message(message) for message in context.shared_chat_events()]
+    shared = [render_prompt_message(message) for message in context.project_history(context.shared_chat_events())]
     suffix = list(remainder)
     if dynamic is not None:
         suffix.insert(0, dynamic)

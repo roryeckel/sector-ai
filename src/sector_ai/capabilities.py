@@ -390,7 +390,7 @@ async def generate_output(
     # without its call, or recursively bind tools to the generator itself.
     visible = context.project_history(context.chat_message_history)
     history = [render_prompt_message(message) for message in plain_history(visible)]
-    shared = [render_prompt_message(message) for message in context.shared_chat_events()]
+    shared = [render_prompt_message(message) for message in context.project_history(context.shared_chat_events())]
     # Explicit tool settings are part of the task input, so the generator sees
     # them whether or not its template interpolates the query.
     input_text = prompt

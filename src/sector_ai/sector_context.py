@@ -3338,7 +3338,7 @@ class SectorContext(CallbackContext):
         # Retained history comes before changing shared events and the current
         # snapshot so the longest possible prompt prefix stays reusable.
         messages.extend(self._prompt_projection(included_history))
-        messages.extend(render_prompt_message(message) for message in self.shared_chat_events())
+        messages.extend(render_prompt_message(message) for message in self.project_history(self.shared_chat_events()))
         if dynamic is not None:
             messages.append(dynamic)
         suffix = self.conversation_data.get("turn_system_suffix")
