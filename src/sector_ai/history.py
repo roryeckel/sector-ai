@@ -184,12 +184,22 @@ async def _answer_content_command(function, update, context, turn, *args, **kwar
 
 
 def scoped_control(
-    function, *, resets_history=False, cancels_answers=False, conversation=False, changes_settings=False
+    function,
+    *,
+    resets_history=False,
+    cancels_answers=False,
+    conversation=False,
+    changes_settings=False,
+    after_bind=None,
 ):
     """Serialize conversation controls without adding them to model history.
 
     Every control runs in its place in arrival order: after everything sent
     before it, before everything sent after it, a reset included.
+
+    ``after_bind`` runs synchronously right after the update's topic is bound
+    and before any reset or conversation-lock wait, for exclusions that must
+    cover concurrent edits/quotes while this control is still queued.
 
     ``resets_history`` registers the control's arrival boundary at arrival,
     in one synchronous step: its snapshot, its arrival number and a closed
@@ -213,6 +223,8 @@ def scoped_control(
     @wraps(function)
     async def wrapped(update, context, *args, **kwargs):
         await bind_update(context, update)
+        if after_bind is not None:
+            after_bind(update, context)
         from . import debounce
 
         if resets_history:

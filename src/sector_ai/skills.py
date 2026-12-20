@@ -23,6 +23,7 @@ import unicodedata
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -320,14 +321,14 @@ class _SkillFrontmatterLoader(yaml.SafeLoader):
 
     def construct_mapping(self, node, deep=False):
         if isinstance(node, yaml.MappingNode):
-            seen = []
+            seen = set()
             for key_node, _ in node.value:
                 key = self.construct_object(key_node, deep=deep)
                 if not isinstance(key, str):
                     raise yaml.YAMLError("Frontmatter field names must be text")
                 if key in seen:
                     raise yaml.YAMLError("Frontmatter has duplicate fields")
-                seen.append(key)
+                seen.add(key)
         return super().construct_mapping(node, deep=deep)
 
 
@@ -373,10 +374,17 @@ def parse_skill_import(text: str, settings) -> tuple[str, str, str, str]:
         raise SkillValidationError("SKILL.md frontmatter is not closed with a --- line.")
     frontmatter = "\n".join(lines[1:closing])
     body = "\n".join(lines[closing + 1 :])
+    yaml_failed = False
     try:
         metadata = yaml.load(frontmatter, Loader=_SkillFrontmatterLoader)
-    except (yaml.YAMLError, RecursionError, ValueError, TypeError, OverflowError):
-        raise SkillValidationError("SKILL.md frontmatter is not valid YAML.") from None
+    except Exception:
+        # SafeLoader's explicit-tag constructors can raise KeyError/IndexError/
+        # AttributeError with the ignored value in the message. Normalize every
+        # ordinary failure outside the except block so neither the exception nor
+        # its context can reach the global error handler or logs.
+        yaml_failed = True
+    if yaml_failed:
+        raise SkillValidationError("SKILL.md frontmatter is not valid YAML.")
     if not isinstance(metadata, dict):
         raise SkillValidationError("SKILL.md frontmatter must be a YAML mapping of fields.")
     if "name" not in metadata:
@@ -1441,7 +1449,17 @@ async def _read_skill_import_document(message) -> str:
         raise SkillValidationError("SKILL.md must be UTF-8 text.") from None
 
 
-@scoped_control
+def _remember_skill_import_upload(update, context) -> None:
+    """Register a SKILL.md upload's ID as soon as its topic is bound."""
+    message = getattr(update, "effective_message", None)
+    if is_skill_import_document(message):
+        context.remember_draft_message(message)
+
+
+_skill_import_control = partial(scoped_control, after_bind=_remember_skill_import_upload)
+
+
+@_skill_import_control
 async def handle_skill_import(update, context) -> None:
     """Import an uploaded SKILL.md as a pending skill draft.
 
@@ -1479,7 +1497,7 @@ async def handle_skill_import(update, context) -> None:
         return
     try:
         text = await _read_skill_import_document(message)
-        name, description, body, notice = parse_skill_import(text, context.settings)
+        name, description, body, notice = await asyncio.to_thread(parse_skill_import, text, context.settings)
     except SkillValidationError as error:
         await message.reply_text(str(error))
         return

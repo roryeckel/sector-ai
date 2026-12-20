@@ -14,7 +14,13 @@ from telegram.error import NetworkError
 
 from sector_ai.admin import clear_cmd
 from sector_ai.agent import run_agent
-from sector_ai.documents import handle_document, is_skill_import_document
+from sector_ai.documents import (
+    DocumentTooLarge,
+    download_document,
+    handle_document,
+    is_skill_import_document,
+    load_documents,
+)
 from sector_ai.sector_context import SectorContext
 from sector_ai.skills import (
     ANONYMOUS_ADMIN_ID,
@@ -6615,3 +6621,381 @@ async def test_skill_import_draft_survives_restart_and_confirms(skills_boot, mak
     assert "Saved skill" in confirm.callback_query.edit_message_text.await_args.args[0]
     saved = await fresh_store.get(SCOPE_USER, 99, "restart-import")
     assert saved is not None and saved.body == "Restart import body."
+
+
+async def test_skill_import_ordinary_document_edited_to_skill_md_is_not_extracted(
+    skills_boot, make_update, make_document
+):
+    from datetime import UTC, datetime
+
+    from sector_ai.chat_events import handle_message_edit
+    from sector_ai.chat_metadata import DRAFT_TEXT_OMITTED, render_metadata, render_prompt_message
+
+    marker = "EDIT-TO-SKILL-MD-MARKER-8101"
+    ctx = await skills_boot(chat_id=99)
+    original, old_document = skill_document_update(
+        make_update,
+        make_document,
+        content=b"old ordinary text",
+        file_name="notes.txt",
+        caption="old caption",
+        message_id=760,
+    )
+    [record] = await load_documents([original.message], ctx.settings)
+    assert record["status"] == "extracted" and record["text"] == "old ordinary text"
+    ctx.save_user_message(original.message, documents=[record])
+
+    edited, new_document = skill_document_update(
+        make_update,
+        make_document,
+        content=skill_md("edit-to-skill", "Edit to skill description.", f"Edited body {marker}."),
+        file_name="SKILL.md",
+        caption=f"edited caption {marker}",
+        message_id=760,
+    )
+    edited.update_id = 7601
+    edited.message.edit_date = datetime.now(UTC)
+    edited.edited_message = edited.message
+    assert await handle_message_edit(edited, ctx) is True
+
+    assert old_document.downloads == ["doc-1"]
+    assert new_document.downloads == []
+    stored = ctx.chat_message_history[0]
+    assert DRAFT_TEXT_OMITTED in stored.content
+    documents = stored.additional_kwargs["documents"]
+    assert len(documents) == 1
+    assert documents[0]["status"] == "failed" and documents[0]["error"] == "not extracted"
+    assert "text" not in documents[0] and "fence" not in documents[0]
+    assert "old ordinary text" not in str(stored.additional_kwargs)
+    assert marker not in str(stored.additional_kwargs)
+    rendered = render_metadata(stored).content
+    assert "not extracted" in rendered
+    assert "old ordinary text" not in rendered
+    assert marker not in rendered
+    assert marker not in str(render_prompt_message(stored).content)
+    async with ctx.bot_data["chat_store"].engine.connect() as conn:
+        assert (await conn.execute(sa.select(schema.skill_drafts))).scalars().all() == []
+        bodies = (await conn.execute(sa.select(schema.messages.c.body))).scalars().all()
+    assert marker not in "\n".join(bodies)
+
+
+async def test_skill_import_queued_edit_to_skill_md_is_not_loaded_or_stored(skills_boot, make_update, make_document):
+    from sector_ai import agent as agent_module
+    from sector_ai.chat_events import _DraftOmittedMessage
+    from sector_ai.chat_metadata import DRAFT_TEXT_OMITTED, render_metadata
+
+    marker = "QUEUED-EDIT-TO-SKILL-MD-MARKER-8102"
+    ctx = await skills_boot(chat_id=99)
+    original, old_document = skill_document_update(
+        make_update,
+        make_document,
+        content=b"old ordinary text",
+        file_name="notes.txt",
+        message_id=761,
+    )
+    edited, new_document = skill_document_update(
+        make_update,
+        make_document,
+        content=skill_md("queued-edit", "Queued edit description.", f"Queued body {marker}."),
+        file_name="SKILL.md",
+        caption=f"edited caption {marker}",
+        message_id=761,
+    )
+    queued = _DraftOmittedMessage(edited.message, DRAFT_TEXT_OMITTED)
+    edits = {}
+    original_get_file = old_document.get_file
+
+    async def edited_while_loading(**kwargs):
+        edits[761] = queued
+        return await original_get_file(**kwargs)
+
+    old_document.get_file = edited_while_loading
+    images, audios, documents = await agent_module._load_turn_media(
+        ctx.settings, edits, [original.message], album=False
+    )
+    assert images == [] and audios is None
+    assert old_document.downloads == ["doc-1"]
+    assert new_document.downloads == []
+    assert documents is not None and len(documents) == 1
+    assert documents[0]["status"] == "failed" and documents[0]["error"] == "not extracted"
+    assert "text" not in documents[0] and "fence" not in documents[0]
+    assert marker not in str(documents)
+
+    message = ctx.make_user_message(queued, documents=documents)
+    assert message is not None
+    assert DRAFT_TEXT_OMITTED in message.content
+    assert marker not in str(message.content)
+    assert marker not in str(message.additional_kwargs)
+    assert marker not in render_metadata(message).content
+
+
+async def test_external_reply_to_skill_md_upload_never_copies_quote():
+    from datetime import UTC, datetime
+
+    from sector_ai.chat_metadata import message_metadata
+
+    marker = "EXTERNAL-SKILL-MD-QUOTE-MARKER-8103"
+    now = datetime.now(UTC)
+    for external_chat, external_id in (
+        (None, None),
+        (SimpleNamespace(id=-100888, type="supergroup", title="Other"), 77),
+    ):
+        external = SimpleNamespace(
+            message_id=external_id,
+            origin=SimpleNamespace(type="user", sender_user=SimpleNamespace(id=42, username="other", is_bot=False)),
+            chat=external_chat,
+            document=SimpleNamespace(
+                file_name="sKiLL.md", mime_type="text/markdown", file_id="f-doc", file_unique_id="u-doc"
+            ),
+        )
+        if external_chat is not None:
+            external.origin.sender_chat = external_chat
+        incoming = SimpleNamespace(
+            message_id=196,
+            date=now,
+            chat=SimpleNamespace(id=99, type="private"),
+            from_user=SimpleNamespace(id=99, username="tester", is_bot=False),
+            sender_chat=None,
+            text="quote",
+            caption=None,
+            reply_to_message=None,
+            quote=SimpleNamespace(text=marker),
+            external_reply=external,
+        )
+        metadata = message_metadata(incoming, excluded_reply_ids={77})
+        assert metadata["reply_to"]["document"] is True
+        assert "quote" not in metadata["reply_to"]
+        assert marker not in str(metadata)
+
+
+async def test_skill_import_malformed_yaml_tags_do_not_log_ignored_values(
+    skills_boot, make_update, make_document, caplog
+):
+    marker = "MALFORMED-YAML-TAG-MARKER-8104"
+    ctx = await skills_boot(chat_id=99)
+    caplog.set_level(logging.DEBUG)
+    fields = [f"!!bool {marker}", '!!int ""', "!!timestamp not-a-date"]
+    for offset, tag in enumerate(fields, start=770):
+        content = f"---\nname: tag-skill\ndescription: Desc\nmetadata: {tag}\n---\nBody"
+        update, _ = skill_document_update(make_update, make_document, content=content, message_id=offset)
+        await handle_document(update, ctx)
+        assert "frontmatter is not valid YAML" in update.message.last_text()
+        assert marker not in update.message.last_text()
+        assert marker not in caplog.text
+    assert ctx.chat_message_history == []
+    async with ctx.bot_data["chat_store"].engine.connect() as conn:
+        assert (await conn.execute(sa.select(schema.skill_drafts))).scalars().all() == []
+        bodies = (await conn.execute(sa.select(schema.messages.c.body))).scalars().all()
+    assert marker not in "\n".join(bodies)
+    assert marker not in caplog.text
+
+
+def test_skill_md_parser_malformed_yaml_tags_have_content_free_error(make_settings):
+    marker = "MALFORMED-TAG-ERROR-MARKER-8105"
+    content = f"---\nname: tag-skill\ndescription: Desc\nmetadata: !!bool {marker}\n---\nBody"
+    with pytest.raises(SkillValidationError) as caught:
+        parse_skill_import(content, make_settings())
+    assert "frontmatter is not valid YAML" in str(caught.value)
+    assert marker not in str(caught.value)
+    assert caught.value.__context__ is None
+
+
+async def test_skill_import_upload_registers_before_lock_for_edits_and_quotes(skills_boot, make_update, make_document):
+    from datetime import UTC, datetime
+
+    from sector_ai.chat_events import _edit_version, handle_message_edit
+    from sector_ai.chat_metadata import DRAFT_TEXT_OMITTED, edit_text_and_digest, message_metadata
+
+    marker = "IMPORT-LOCK-RACE-MARKER-8106"
+    ctx = await skills_boot(chat_id=99)
+    upload, _ = skill_document_update(
+        make_update,
+        make_document,
+        content=skill_md("lock-race-import", "Lock race description.", "Lock race body."),
+        caption=f"upload caption {marker}",
+        message_id=970,
+    )
+    lock = ctx.conversation_lock
+    await lock.acquire()
+    task = None
+    try:
+        task = asyncio.create_task(handle_document(upload, ctx))
+        for _ in range(200):
+            if 970 in ctx.draft_message_ids():
+                break
+            await asyncio.sleep(0.01)
+        assert 970 in ctx.draft_message_ids()
+        assert not task.done()
+
+        edit, _ = skill_document_update(
+            make_update,
+            make_document,
+            content=b"ordinary notes",
+            file_name="notes.txt",
+            caption=f"edited caption {marker}",
+            message_id=970,
+        )
+        edit.update_id = 9701
+        edit.message.edit_date = datetime.now(UTC)
+        edit.edited_message = edit.message
+        version = _edit_version(edit, ctx)
+        _, raw_digest = edit_text_and_digest(edit.message)
+        assert version["text"] == DRAFT_TEXT_OMITTED
+        assert version["digest"] != raw_digest
+
+        now = datetime.now(UTC)
+        incoming = SimpleNamespace(
+            message_id=971,
+            date=now,
+            chat=SimpleNamespace(id=99, type="private"),
+            from_user=SimpleNamespace(id=99, username="tester", is_bot=False),
+            sender_chat=None,
+            text="quote",
+            caption=None,
+            reply_to_message=None,
+            quote=SimpleNamespace(text=marker),
+            external_reply=SimpleNamespace(
+                message_id=970,
+                origin=SimpleNamespace(
+                    type="user", sender_user=SimpleNamespace(id=99, username="tester", is_bot=False)
+                ),
+                chat=SimpleNamespace(id=99, type="private", title="Test"),
+            ),
+        )
+        metadata = message_metadata(incoming, excluded_reply_ids=ctx.draft_message_ids())
+        assert "quote" not in metadata["reply_to"]
+        assert marker not in str(metadata)
+    finally:
+        lock.release()
+        if task is not None:
+            await asyncio.wait_for(task, 3)
+    assert "Proposed create skill" in upload.message.last_text()
+
+    assert await handle_message_edit(edit, ctx) is True
+    history_text = "\n".join(str(item.content) for item in ctx.chat_message_history)
+    assert marker not in history_text
+    assert "draft_omitted" in history_text
+
+
+async def test_download_document_streams_and_stops_at_max_bytes():
+    consumed = []
+    closed = []
+
+    class Response:
+        headers = {}
+
+        def raise_for_status(self):
+            pass
+
+        async def aiter_bytes(self):
+            for chunk in (b"a" * 40, b"b" * 40, b"c" * 100000):
+                consumed.append(len(chunk))
+                yield chunk
+
+    class Stream:
+        async def __aenter__(self):
+            return Response()
+
+        async def __aexit__(self, *args):
+            closed.append(True)
+            return False
+
+    class Client:
+        def __init__(self):
+            self.call = None
+
+        def stream(self, method, url, **kwargs):
+            self.call = (method, url, kwargs)
+            return Stream()
+
+    client = Client()
+    file_url = "https://api.telegram.org/file/bot-token/documents/skill"
+
+    class File:
+        file_size = None
+        file_path = file_url
+        _credentials = None
+
+        def _get_encoded_url(self):
+            return file_url
+
+        def get_bot(self):
+            return SimpleNamespace(request=SimpleNamespace(_client=client, USER_AGENT="test-agent"))
+
+        async def download_as_bytearray(self):
+            raise AssertionError("must not buffer the whole file")
+
+    class Document:
+        async def get_file(self, read_timeout=None, connect_timeout=None):
+            return File()
+
+    with pytest.raises(DocumentTooLarge):
+        await download_document(Document(), max_bytes=64)
+    assert consumed == [40, 40]
+    assert closed == [True]
+    assert client.call[0] == "GET"
+
+
+async def test_skill_import_parsing_runs_off_the_event_loop(skills_boot, make_update, make_document, monkeypatch):
+    import threading
+
+    from sector_ai import skills as skills_module
+
+    ctx = await skills_boot(chat_id=99)
+    started = threading.Event()
+    release = threading.Event()
+    real_parse = skills_module.parse_skill_import
+
+    def blocking_parse(text, settings):
+        started.set()
+        if not release.wait(2.0):
+            raise RuntimeError("parser blocked the event loop")
+        return real_parse(text, settings)
+
+    monkeypatch.setattr(skills_module, "parse_skill_import", blocking_parse)
+    update, _ = skill_document_update(
+        make_update,
+        make_document,
+        content=skill_md("offload-import", "Offload description.", "Offload body."),
+        message_id=780,
+    )
+    task = asyncio.create_task(handle_document(update, ctx))
+    try:
+        for _ in range(200):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set()
+        release.set()
+        await asyncio.wait_for(task, 3)
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+    assert "Proposed create skill" in update.message.last_text()
+
+
+async def test_skill_md_placeholder_is_used_by_ordinary_document_helpers(skills_boot, make_update, make_document):
+    from sector_ai.chat_metadata import DRAFT_TEXT_OMITTED
+
+    body_marker = "PLACEHOLDER-BODY-MARKER-8107"
+    caption_marker = "PLACEHOLDER-CAPTION-MARKER-8108"
+    ctx = await skills_boot(chat_id=99)
+    update, document = skill_document_update(
+        make_update,
+        make_document,
+        content=skill_md("placeholder-import", "Placeholder description.", f"Body {body_marker}."),
+        caption=f"Caption {caption_marker}",
+        message_id=790,
+    )
+    [record] = await load_documents([update.message], ctx.settings)
+    assert document.downloads == []
+    assert record["status"] == "failed" and record["error"] == "not extracted"
+    assert "text" not in record and "fence" not in record
+    assert body_marker not in str(record)
+    message = ctx.make_user_message(update.message)
+    assert message is not None
+    assert DRAFT_TEXT_OMITTED in message.content
+    assert body_marker not in str(message.additional_kwargs)
+    assert caption_marker not in str(message.content)
+    assert caption_marker not in str(message.additional_kwargs)

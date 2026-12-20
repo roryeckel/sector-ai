@@ -56,6 +56,7 @@ from itertools import zip_longest
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pypdfium2 as pdfium
 
 from .errors import StoreStopped
@@ -326,6 +327,13 @@ def document_record(message) -> dict | None:
     size = getattr(document, "file_size", None)
     if type(size) is int and size > 0:
         record["size"] = size
+    # A SKILL.md upload is a pending skill draft, never ordinary document text:
+    # if it reaches an ordinary record (an edit replacing another attachment),
+    # its record is a content-free placeholder and is never downloaded/extracted.
+    if is_skill_import_document(message):
+        record["status"] = "failed"
+        record["error"] = "not extracted"
+        return record
     # A supported file stays "pending" until its turn downloads and extracts
     # it; an unsupported one is final, so no download is ever attempted.
     record["status"] = "pending" if fmt is not None else "unsupported"
@@ -1347,12 +1355,64 @@ class DocumentTooLarge(ValueError):
     """A downloaded document exceeded the caller's optional byte bound."""
 
 
+async def _stream_http_document(client, request, url: str, timeout: float, max_bytes: int) -> bytes:
+    """Read a remote document in bounded chunks, never buffering past ``max_bytes``."""
+    headers = {}
+    user_agent = getattr(request, "USER_AGENT", None)
+    if isinstance(user_agent, str) and user_agent:
+        headers["User-Agent"] = user_agent
+    buffer = bytearray()
+    async with client.stream("GET", url, headers=headers, timeout=httpx.Timeout(timeout)) as response:
+        response.raise_for_status()
+        response_headers = getattr(response, "headers", None)
+        declared = response_headers.get("content-length") if hasattr(response_headers, "get") else None
+        if isinstance(declared, str) and declared.isdigit() and int(declared) > max_bytes:
+            raise DocumentTooLarge("document exceeds the byte limit")
+        async for chunk in response.aiter_bytes():
+            if not chunk:
+                continue
+            if len(buffer) + len(chunk) > max_bytes:
+                raise DocumentTooLarge("document exceeds the byte limit")
+            buffer.extend(chunk)
+    return bytes(buffer)
+
+
 async def download_document(document, *, timeout: float = 30.0, max_bytes: int | None = None) -> bytes:
     file = await document.get_file(read_timeout=timeout, connect_timeout=timeout)
     if max_bytes is not None:
         server_size = getattr(file, "file_size", None)
         if type(server_size) is int and server_size > max_bytes:
             raise DocumentTooLarge("document exceeds the byte limit")
+        # Production telegram.File objects carry the bot's HTTPXRequest client
+        # and full file URL. Stream them so an understated/absent declared size
+        # cannot make the bot buffer an entire file before rejecting it.
+        file_path = getattr(file, "file_path", None)
+        if isinstance(file_path, str) and file_path and getattr(file, "_credentials", None) is None:
+            get_bot = getattr(file, "get_bot", None)
+            bot = get_bot() if callable(get_bot) else None
+            request = getattr(bot, "request", None)
+            client = getattr(request, "_client", None)
+            encoded = getattr(file, "_get_encoded_url", None)
+            url = None
+            if callable(encoded):
+                try:
+                    url = encoded()
+                except Exception:
+                    url = None
+            if isinstance(url, str) and url.startswith(("http://", "https://")):
+                if client is not None:
+                    return await _stream_http_document(client, request, url, timeout, max_bytes)
+            else:
+                limit = max_bytes + 1
+
+                def read_local() -> bytes:
+                    with open(file_path, "rb") as handle:
+                        return handle.read(limit)
+
+                data = await asyncio.to_thread(read_local)
+                if len(data) > max_bytes:
+                    raise DocumentTooLarge("document exceeds the byte limit")
+                return data
     data = bytes(await file.download_as_bytearray())
     if max_bytes is not None and len(data) > max_bytes:
         raise DocumentTooLarge("document exceeds the byte limit")
@@ -1447,11 +1507,12 @@ async def load_documents(messages, settings, *, measured=()) -> list[dict]:
         record = document_record(message)
         if record is None:
             continue
-        if known is not None:
+        skill_import = is_skill_import_document(message)
+        if known is not None and not skill_import:
             record["measured_size"] = known
             record["size"] = known or record.get("size")
         records.append(record)
-        if record.get("status") != "unsupported":
+        if record.get("status") != "unsupported" and not skill_import:
             targets.append((record, message))
     try:
         async with asyncio.timeout(DOCUMENT_LOAD_TIMEOUT):

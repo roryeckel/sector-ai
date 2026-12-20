@@ -414,9 +414,12 @@ configured bot admins, including anonymous admins) are checked before any
 download; unsupported business/guest/direct-message conversations are refused
 by the existing gates. Album uploads are refused, as are files that are not
 strict UTF-8 (an optional UTF-8 BOM is accepted), are empty, or exceed 64 KiB
-(checked against both Telegram's declared size and the measured download, with
-a bounded download timeout). Raw bytes are decoded, parsed and discarded,
-never stored.
+(checked against Telegram's declared size, the file size returned by Telegram
+and the bytes streamed in bounded chunks, stopping as soon as the cap would be
+exceeded, with a bounded download timeout). Raw bytes are decoded, parsed and
+discarded, never stored. Parsing runs off the event loop, and malformed or
+explicitly tagged YAML constructor failures become a content-free validation
+error without logging ignored field values.
 
 The file must start with Agent Skills YAML frontmatter between `---` lines:
 required `name` and `description`, plus the optional fields `license`,
@@ -438,9 +441,13 @@ create within the per-scope limit. The pending draft records source `import`
 and otherwise uses the existing approval, persistence, expiry, cap eviction,
 `/clear`, erase and draft-privacy rules. The upload message is recognized
 structurally as a draft by filename, registered in the durable draft-message ID
-list immediately after binding and before any download or reply, and an edit of
-it records only the omission marker. Parse and download failures reply with
-content-free messages and log only the exception type.
+list immediately after binding and before any reset, conversation-lock wait,
+download or reply, and an edit of it records only the omission marker. An edit
+that replaces an ordinary attachment with a SKILL.md (stored or queued in an
+in-flight turn) stores a content-free "not extracted" document placeholder,
+never downloads or extracts it, and keeps album slot alignment. Parse and
+download failures reply with content-free messages and log only the exception
+type.
 
 ### Model catalog and loading
 
@@ -620,9 +627,10 @@ level is `DEBUG`. Replies to, pins of, reactions to and edits of an approval
 card, a `/skill new`/`/skill edit` command draft, an uploaded `SKILL.md`
 document, or a proposal-bearing assistant message do not copy the draft back:
 approval cards, draft commands and `SKILL.md` uploads are recognized
-structurally, and proposal-bearing assistant messages are remembered by a
-chat-wide durable list of numeric message IDs only (never their text, never
-evicted). Editing a draft command or `SKILL.md` upload records the edit event
+structurally (including external replies whose target carries a `SKILL.md`
+document, even when source IDs or chat are absent or differ), and
+proposal-bearing assistant messages are remembered by a chat-wide durable list
+of numeric message IDs only (never their text, never evicted). Editing a draft command or `SKILL.md` upload records the edit event
 with its text omitted rather than storing the draft (and its edit receipt
 hashes the omission marker rather than the draft text), including malformed
 commands and ordinary messages edited into a draft command before the prefix

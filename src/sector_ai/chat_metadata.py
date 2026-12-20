@@ -468,8 +468,13 @@ def reply_metadata(message, *, excluded_reply_ids=frozenset()) -> dict:
         )
         # ExternalReplyInfo cannot tell us whether the original had a PRE
         # entity, and Telegram may omit entities from partial quotes. A quote
-        # of a tracked draft message must not restore its text either.
-        include_quote = not (target.get("sender", {}).get("is_bot") or excluded_external or _is_preformatted(quote))
+        # of a tracked draft message, a draft command or an uploaded SKILL.md
+        # must not restore its text either, even when the source IDs or chat
+        # are absent or differ from this chat's tracked exclusion list.
+        external_draft = is_skill_draft_message(external) or _is_bot_code(external)
+        include_quote = not (
+            target.get("sender", {}).get("is_bot") or excluded_external or _is_preformatted(quote) or external_draft
+        )
     if include_quote and (quoted := text_value(getattr(quote, "text", None), 600)):
         target["quote"] = quoted
     return target

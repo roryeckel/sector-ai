@@ -24,7 +24,13 @@ record knows.
 from dataclasses import dataclass
 
 from .audio import audio_inputs, audio_record, audio_source, load_audios
-from .documents import document_inputs, document_record, document_source, load_documents
+from .documents import (
+    document_inputs,
+    document_record,
+    document_source,
+    is_skill_import_document,
+    load_documents,
+)
 from .errors import StoreStopped
 from .gifs import animation_inputs, animation_record, animation_source, load_animations, record_data
 from .images import (
@@ -159,8 +165,12 @@ def loads_as(record: dict | None, message, settings) -> bool:
     """Whether ``message``, a version with the same file, loads as the one ``record`` was made from.
 
     Also without a record to compare with, or if nothing of the message
-    loads: its text and its file are all there is to it then.
+    loads: its text and its file are all there is to it then. An uploaded
+    SKILL.md never counts as unchanged against a stored record so an old
+    extracted copy can never survive as if it were this edit's content.
     """
+    if is_skill_import_document(message):
+        return False
     version = media_version(message, settings, record.get("id")) if record else None
     return version is None or _unchanged(record, version, settings)
 
@@ -263,6 +273,17 @@ async def load_items(messages, settings, stored=None, *, retained=(), hold_rendi
     items: list[Item | None] = [None] * len(messages)
     batches: dict[str, list] = {}
     for position, (message, old) in enumerate(zip(messages, stored, strict=True)):
+        if is_skill_import_document(message):
+            record = document_record(message)
+            if record is not None:
+                same = (
+                    isinstance(old, dict)
+                    and _same_file(old, record)
+                    and old.get("status") == record.get("status")
+                    and old.get("error") == record.get("error")
+                )
+                items[position] = Item(record, replaced=not same)
+            continue
         version = media_version(message, settings, old.get("id") if old and hold_renditions else None)
         if version is not None:
             kept = _reusable(old, version, settings)
