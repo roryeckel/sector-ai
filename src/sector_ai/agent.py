@@ -51,6 +51,7 @@ from .mcp_tools import MCPRegistry
 from .media import failed_record, load_failure, load_items, media_version
 from .prompts import answered_album_instruction
 from .skills import (
+    SKILLS_DISABLED_TEXT,
     SKILLS_SCOPE_UNAVAILABLE_TEXT,
     SKILLS_UNAVAILABLE_TEXT,
     SkillCommand,
@@ -64,6 +65,7 @@ from .skills import (
     skill_catalog_token_budget,
     skill_scope_for_update,
     skill_store,
+    skills_enabled,
 )
 from .source import SOURCE_MIN_WINDOW
 from .stickers import sticker_record
@@ -516,15 +518,18 @@ async def _run_turn(
                 context.conversation_data["interaction_source_user_id"] = interaction.source_user_id
         # One immutable snapshot for the whole turn: explicit activation, catalog,
         # use_skill, and proposal baselines must all name the same revision.
-        activation_scope = skill_scope_for_update(update)
-        skill_backend = skill_store(context)
+        skills_on = skills_enabled(context.settings)
+        activation_scope = skill_scope_for_update(update) if skills_on else None
+        skill_backend = skill_store(context) if skills_on else None
         skills_snapshot = []
         if activation_scope is not None and skill_backend is not None:
             skills_snapshot = await skill_backend.list(activation_scope.kind, activation_scope.id)
         activation_skill = None
         if skill_command is not None:
             error_text = None
-            if activation_scope is None:
+            if not skills_on:
+                error_text = SKILLS_DISABLED_TEXT
+            elif activation_scope is None:
                 error_text = SKILLS_SCOPE_UNAVAILABLE_TEXT
             elif skill_backend is None:
                 error_text = SKILLS_UNAVAILABLE_TEXT

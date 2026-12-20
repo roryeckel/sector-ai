@@ -228,6 +228,9 @@ class Settings(BaseSettings):
 
     # Skills are named instruction bundles persisted per user or group. Pending
     # approval drafts are stored separately and never active until confirmed.
+    # False disables the feature completely (commands, imports, approval cards,
+    # model tools and catalog) without deleting saved skills or pending drafts.
+    skills_enabled: bool = True
     skills_max_per_scope: int = Field(default=20, ge=1, le=100)
     skill_description_max_chars: int = Field(default=240, ge=40, le=500)
     skill_body_max_chars: int = Field(default=3000, ge=100, le=3300)

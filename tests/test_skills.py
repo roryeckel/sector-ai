@@ -25,6 +25,7 @@ from sector_ai.sector_context import SectorContext
 from sector_ai.skills import (
     ANONYMOUS_ADMIN_ID,
     SKILL_IMPORT_MAX_BYTES,
+    SKILLS_DISABLED_TEXT,
     SKILLS_SCOPE_UNAVAILABLE_TEXT,
     SKILLS_UNAVAILABLE_TEXT,
     SkillValidationError,
@@ -7224,3 +7225,86 @@ async def test_download_document_bounded_fails_closed_without_streaming():
 
     with pytest.raises(DocumentDownloadUnavailable):
         await download_document(Document(), max_bytes=64)
+
+
+async def test_disabled_skills_reply_and_create_no_drafts(skills_boot, make_update):
+    ctx = await skills_boot(chat_id=99)
+    ctx.settings.skills_enabled = False
+    for message_id, text in (
+        (9101, "/skill"),
+        (9102, f"/skill new blocked | {DESCRIPTION}\n{BODY}"),
+        (9103, "/skill standup apply this"),
+    ):
+        update = update_for(make_update, text, message_id=message_id)
+        await skill_cmd(update, ctx)
+        assert SKILLS_DISABLED_TEXT in update.message.last_text()
+    assert len(skill_proposal_registry(ctx)) == 0
+    assert ctx.bot_data["llm"].call_count == 0
+    async with ctx.bot_data["chat_store"].engine.connect() as conn:
+        assert (await conn.execute(sa.select(schema.skill_drafts))).scalars().all() == []
+        assert (await conn.execute(sa.select(schema.skills))).scalars().all() == []
+
+
+async def test_disabled_skills_hide_model_tools_and_catalog(skills_boot, make_update):
+    model = ToolModel(responses=[AIMessage(content="Done.")])
+    ctx = await skills_boot(model=model, chat_id=99)
+    store = SkillStore(ctx.bot_data["chat_store"])
+    record = await create_skill(store)
+    ctx.settings.skills_enabled = False
+    update = update_for(make_update, "Just answer normally.", message_id=9110)
+    await run_agent(update, ctx, force=True)
+    names = [schema_item["function"]["name"] for schema_item in ctx.conversation_data["tool_schemas"]]
+    assert "use_skill" not in names
+    assert "propose_skill_change" not in names
+    prompt = "\n".join(str(message.content) for message in model.received[-1])
+    assert "Available skills in this conversation" not in prompt
+    assert "Call use_skill only when" not in prompt
+    assert "propose_skill_change" not in prompt
+    assert skill_agent_tools(update, ctx, [record], can_manage=True) == []
+    assert await store.get(SCOPE_USER, 99, "standup") is not None
+
+
+async def test_disabled_skills_omit_persisted_tool_guidance_and_catalog(skills_boot, make_update):
+    model = ToolModel(responses=[AIMessage(content="Done.")])
+    ctx = await skills_boot(model=model, chat_id=99)
+    await create_skill(SkillStore(ctx.bot_data["chat_store"]), description="Disabled catalog marker.")
+    update = update_for(make_update, "Just answer normally.", message_id=9120)
+    await run_agent(update, ctx, force=True)
+    assert any(
+        (schema_item.get("function") or {}).get("name") == "use_skill"
+        for schema_item in ctx.conversation_data["tool_schemas"]
+    )
+    ctx.settings.skills_enabled = False
+    messages = await ctx._current_context_messages()
+    prompt = "\n".join(str(message.content) for message in messages)
+    assert "Disabled catalog marker." not in prompt
+    assert "Call use_skill only when" not in prompt
+
+
+async def test_disabled_skill_import_replies_without_downloading(skills_boot, make_update, make_document):
+    ctx = await skills_boot(chat_id=99)
+    ctx.settings.skills_enabled = False
+    update, document = skill_document_update(make_update, make_document, message_id=9130)
+    await handle_document(update, ctx)
+    assert SKILLS_DISABLED_TEXT in update.message.last_text()
+    assert document.downloads == []
+    assert len(skill_proposal_registry(ctx)) == 0
+    assert update.message.message_id in ctx.draft_message_ids()
+    async with ctx.bot_data["chat_store"].engine.connect() as conn:
+        assert (await conn.execute(sa.select(schema.skill_drafts))).scalars().all() == []
+
+
+async def test_disabled_skills_reject_existing_approval_cards(skills_boot, make_update):
+    ctx = await skills_boot(chat_id=99)
+    store = SkillStore(ctx.bot_data["chat_store"])
+    await create_skill(store)
+    delete = update_for(make_update, "/skill delete standup", message_id=9140)
+    await skill_cmd(delete, ctx)
+    ctx.settings.skills_enabled = False
+    proposal, confirm = await confirm_latest_proposal(ctx, make_update)
+    confirm.callback_query.answer.assert_awaited()
+    assert SKILLS_DISABLED_TEXT in confirm.callback_query.answer.await_args.args[0]
+    assert confirm.callback_query.answer.await_args.kwargs["show_alert"] is True
+    assert confirm.callback_query.edit_message_text.await_count == 0
+    assert await store.get(SCOPE_USER, 99, "standup") is not None
+    assert skill_proposal_registry(ctx).get(proposal.token) is not None

@@ -74,6 +74,7 @@ _LINK_PREVIEW_OFF = LinkPreviewOptions(is_disabled=True)
 SKILLS_UNAVAILABLE_TEXT = (
     "Skills need database persistence. Set SECTOR_AI_DATABASE_URL and run sector-ai-migrate first."
 )
+SKILLS_DISABLED_TEXT = "Agent skills are disabled. Set SECTOR_AI_SKILLS_ENABLED=true to turn them on."
 SKILLS_SCOPE_UNAVAILABLE_TEXT = "Skills are available in private chats and groups only."
 SKILLS_EXPIRED_TEXT = "This skill draft expired. Ask me to prepare it again."
 SKILLS_INVALID_TEXT = "This skill draft is not valid in this conversation."
@@ -166,6 +167,11 @@ def _current_chat(update):
     return chat
 
 
+def skills_enabled(settings) -> bool:
+    """Whether the agent skills feature is turned on (default: on)."""
+    return bool(getattr(settings, "skills_enabled", True))
+
+
 def skill_store(context) -> SkillStore | None:
     chat_store = context.bot_data.get("chat_store")
     if chat_store is None:
@@ -195,6 +201,8 @@ def skill_scope_for_context(context) -> SkillScope | None:
 
 async def standalone_skill_catalog_prompt(context, *, can_use: bool) -> str | None:
     """Rebuild the current budgeted catalog for a standalone count after turn cleanup."""
+    if not skills_enabled(context.settings):
+        return None
     scope = skill_scope_for_context(context)
     store = skill_store(context)
     if scope is None or store is None:
@@ -977,6 +985,8 @@ def build_proposal(
     source: str = "model",
     notice: str = "",
 ) -> SkillProposal:
+    if not skills_enabled(context.settings):
+        raise SkillValidationError(SKILLS_DISABLED_TEXT)
     scope = scope or skill_scope_for_update(update)
     if scope is None:
         raise SkillValidationError(SKILLS_SCOPE_UNAVAILABLE_TEXT)
@@ -1079,6 +1089,8 @@ def skill_agent_tools(
     can_manage: bool,
 ) -> list[AgentTool]:
     """Read-only lookup and, for managers, a draft-only proposal tool."""
+    if not skills_enabled(context.settings):
+        return []
     tools: list[AgentTool] = []
     snapshot_by_name = {skill.name: skill for skill in skills}
     if skills:
@@ -1141,6 +1153,8 @@ def skill_agent_tools(
     if can_manage:
 
         async def propose_skill_change(arguments):
+            if not skills_enabled(context.settings):
+                return {"status": "error", "error": SKILLS_DISABLED_TEXT}
             if not await can_manage_skills(update, context, force=True):
                 return {"status": "error", "error": "Only authorized managers can prepare skill changes here."}
             scope = skill_scope_for_update(update)
@@ -1359,6 +1373,9 @@ async def skill_cmd(update, context) -> None:
     if is_skill_definition_command(message):
         await bind_update(context, update)
         context.remember_draft_message(message)
+    if not skills_enabled(context.settings):
+        await usage_reply(update, context, SKILLS_DISABLED_TEXT)
+        return
     scope = skill_scope_for_update(update)
     if scope is None:
         await usage_reply(update, context, SKILLS_SCOPE_UNAVAILABLE_TEXT)
@@ -1481,6 +1498,9 @@ async def handle_skill_import(update, context) -> None:
     # re-imported from retained context.
     context.remember_draft_message(message)
     await persist(context)
+    if not skills_enabled(context.settings):
+        await message.reply_text(SKILLS_DISABLED_TEXT)
+        return
     scope = skill_scope_for_update(update)
     if scope is None:
         await message.reply_text(SKILLS_SCOPE_UNAVAILABLE_TEXT)
@@ -1708,6 +1728,9 @@ async def _callback_authorized(update, context, proposal: SkillProposal) -> bool
 
 
 async def _handle_skill_callback_placed(update, context, query, token: str, decision: str, place) -> None:
+    if not skills_enabled(context.settings):
+        await _fenced_answer(context, query, SKILLS_DISABLED_TEXT, alert=True)
+        return
     proposal = await _load_proposal(context, token)
     if proposal is None:
         await _fenced_answer(context, query, SKILLS_EXPIRED_TEXT, alert=True)
@@ -1851,8 +1874,11 @@ async def handle_skill_callback(update, context) -> None:
     query = getattr(update, "callback_query", None)
     if query is None:
         return
-    parsed = parse_proposal_callback(getattr(query, "data", None))
     await bind_update(context, update)
+    if not skills_enabled(context.settings):
+        await _fenced_answer(context, query, SKILLS_DISABLED_TEXT, alert=True)
+        return
+    parsed = parse_proposal_callback(getattr(query, "data", None))
     if parsed is None:
         await _fenced_answer(context, query, SKILLS_INVALID_TEXT, alert=True)
         return

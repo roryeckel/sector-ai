@@ -2978,6 +2978,7 @@ class SectorContext(CallbackContext):
             if tool_names is not None
             else {(schema.get("function") or {}).get("name") for schema in schemas if isinstance(schema, dict)}
         )
+        skills_on = bool(getattr(self.settings, "skills_enabled", True))
         messages.insert(
             1,
             SystemMessage(
@@ -2985,14 +2986,19 @@ class SectorContext(CallbackContext):
                     speech=bool(getattr(self.settings, "speech_base_url", "").strip()),
                     describe=image_mode(self.settings) != "off",
                     source="inspect_source" in names,
-                    skills="use_skill" in names,
-                    manage_skills="propose_skill_change" in names,
+                    skills=skills_on and "use_skill" in names,
+                    manage_skills=skills_on and "propose_skill_change" in names,
                     disabled=getattr(self.settings, "disabled_tools", ()),
                 )
             ),
         )
         catalog = self.conversation_data.get("skill_catalog_prompt") if include_catalog else None
-        if isinstance(catalog, str) and catalog and ("use_skill" in names or "propose_skill_change" in names):
+        if (
+            skills_on
+            and isinstance(catalog, str)
+            and catalog
+            and ("use_skill" in names or "propose_skill_change" in names)
+        ):
             messages.append(SystemMessage(content=catalog))
 
     async def _current_context_messages(self) -> list:
@@ -3003,7 +3009,10 @@ class SectorContext(CallbackContext):
         )
         if has_tools:
             self.add_agent_system_prompt(messages)
-            if "skill_catalog_prompt" not in self.conversation_data:
+            if (
+                bool(getattr(self.settings, "skills_enabled", True))
+                and "skill_catalog_prompt" not in self.conversation_data
+            ):
                 # No active turn pinned a snapshot (standalone /tokens or
                 # compaction before a turn). Rebuild the catalog for the current
                 # scope so the counted prompt matches the next agent request.

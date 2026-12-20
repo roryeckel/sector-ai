@@ -321,6 +321,13 @@ change MCP allowlists, grant permissions or alter admin controls. A skill's
 body is always treated as user-authored guidance below system instructions and
 the current request.
 
+`SECTOR_AI_SKILLS_ENABLED=false` turns the feature off without deleting
+anything. `/skill` commands and `SKILL.md` uploads reply with a disabled notice,
+approval-card clicks are refused, and the model is offered neither `use_skill`
+nor `propose_skill_change`, with no skill catalog or guidance in its prompt.
+Saved skills and pending drafts stay stored and become available again when the
+setting is re-enabled.
+
 ### Scope, storage and permissions
 
 - **Personal** skills use scope kind `user` and the private chat's user ID. They
@@ -2137,7 +2144,8 @@ Disabling `use_skill` removes model loading (explicit `/skill` invocations
 continue to work); the catalog remains only if `propose_skill_change` is still
 offered to a manager. Disabling `propose_skill_change` leaves conversation
 authoring unavailable, while `/skill new`, `/skill edit`, `/skill delete` and
-uploaded `SKILL.md` imports continue to work.
+uploaded `SKILL.md` imports continue to work. To turn the whole feature off,
+including the `/skill` command and imports, set `SECTOR_AI_SKILLS_ENABLED=false`.
 
 The list removes a tool from the model only. Explicit commands keep working, as
 they do with `SECTOR_AI_AGENT_TOOLS_ENABLED=false`: `/svg`, `/html`, `/poll`,
