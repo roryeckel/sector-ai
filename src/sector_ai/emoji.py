@@ -31,7 +31,8 @@ CONVERSATION_INPUT = "the recent conversation above"
 
 def conversation_history(context, current_message) -> list:
     """Rendered history without the ``/emoji`` command itself."""
-    history = [render_prompt_message(message) for message in plain_history(context.chat_message_history)]
+    visible = context.project_history(context.chat_message_history)
+    history = [render_prompt_message(message) for message in plain_history(visible)]
     if not history:
         return history
     tail = history[-1]

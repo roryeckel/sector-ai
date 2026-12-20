@@ -115,7 +115,7 @@ async def _send_help(update: Update, context: SectorContext) -> None:
     """Show the command list, adding the admin section for a private admin."""
     private = getattr(getattr(update, "effective_chat", None), "type", None) == "private"
     admin = private and is_admin(update, context.settings)
-    await update.message.reply_text(help_text(admin=admin))
+    await update.message.reply_text(help_text(admin=admin, skills_enabled=context.settings.skills_enabled))
     if admin:
         # Reply first: repairing the menu is useful, but it must not delay the
         # user-visible answer when Telegram is slow.
@@ -135,7 +135,7 @@ async def _refresh_admin_menu_once(update: Update, context: SectorContext) -> No
     # not both hit setMyCommands. A failure is removed and retried next time.
     refreshing.add(user_id)
     try:
-        if await refresh_admin_menu(context.bot, user_id):
+        if await refresh_admin_menu(context.bot, user_id, settings=context.settings):
             refreshed.add(user_id)
     finally:
         refreshing.discard(user_id)

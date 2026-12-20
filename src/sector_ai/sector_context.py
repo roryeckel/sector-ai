@@ -2320,7 +2320,7 @@ class SectorContext(CallbackContext):
         # probe. The same preflight automatic compaction uses applies to manual
         # /tokens and /compact counts; return the conservative local estimate.
         budget = await self.get_context_budget()
-        schemas = self.conversation_data.get("tool_schemas") or []
+        schemas = self._visible_tool_schemas()
         estimate = self._estimate_token_count(messages, include_tools=bool(schemas))
         if estimate > budget:
             # Only a prompt over the full window is certainly oversized; an
@@ -2359,7 +2359,7 @@ class SectorContext(CallbackContext):
         """A dependency-free fallback; conservative for non-ASCII text."""
         text = "\n".join(prompt_history_text(message) for message in messages)
         if include_tools:
-            text += json.dumps(self.conversation_data.get("tool_schemas", []), ensure_ascii=False)
+            text += json.dumps(self._visible_tool_schemas(), ensure_ascii=False)
         # Image blocks are pixels, not text; estimate them from their size.
         patch = self.settings.image_patch_px
         return _estimate_text_tokens(text) + sum(message_image_tokens(message, patch) for message in messages)
@@ -2378,7 +2378,7 @@ class SectorContext(CallbackContext):
                 (m.type, getattr(m, "name", None), _VOLATILE_TIME.sub("", prompt_history_text(m)), image_signature(m))
                 for m in messages
             ),
-            repr(self.conversation_data.get("tool_schemas", [])),
+            repr(self._visible_tool_schemas()),
         )
 
     async def prompt_exceeds(self, estimate: int, budget: int, ratio: float = 0.9) -> bool:
@@ -2405,9 +2405,7 @@ class SectorContext(CallbackContext):
         """Use ``/responses/input_tokens`` when the server has it, which costs nothing."""
         # This endpoint's Responses projection would omit Chat Completions tool
         # calls/results. Use the exact chat probe instead of undercounting them.
-        if self.conversation_data.get("tool_schemas") or any(
-            getattr(m, "tool_calls", None) or m.type == "tool" for m in messages
-        ):
+        if self._visible_tool_schemas() or any(getattr(m, "tool_calls", None) or m.type == "tool" for m in messages):
             return None
         # The text projection below would drop images and undercount them.
         if has_image_blocks(messages):
@@ -2456,7 +2454,7 @@ class SectorContext(CallbackContext):
     async def _probe_token_count(self, messages: list[BaseMessage]) -> int:
         """Ask the model for one token and read the prompt count it reports."""
         model = self.bot_llm
-        schemas = self.conversation_data.get("tool_schemas", [])
+        schemas = self._visible_tool_schemas()
         if schemas:
             model = model.bind_tools(schemas)
         probe_model = self.bind_cache(model, "token_probe")
@@ -2643,7 +2641,7 @@ class SectorContext(CallbackContext):
         started = monotonic()
         # A correction folded in after its message left is all the summary
         # gets of the edited text, so it is folded in whole.
-        folded = whole_corrections(evicted, history)
+        folded = self.project_history(whole_corrections(evicted, history))
         summary, chunk_number = await self._compact_chunks(folded, budget, max_chars, trace_id)
 
         # The prompt prefix changes here anyway, so this is where older photos
@@ -2676,6 +2674,7 @@ class SectorContext(CallbackContext):
         return {"compacted": True, "evicted": len(evicted), "kept": len(history) - len(evicted), "summary": summary}
 
     async def _compact_chunks(self, remaining: list, budget: int, max_chars: int, trace_id: str) -> tuple[str, int]:
+        remaining = self.project_history(remaining)
         summary = self.context_summary
         chunk_number = 0
         splits = 0
@@ -2820,12 +2819,12 @@ class SectorContext(CallbackContext):
         """
         history = self.chat_message_history
         original_summary = self.context_summary
-        include_tools = bool(self.conversation_data.get("tool_schemas"))
+        include_tools = bool(self._visible_tool_schemas())
 
         def estimate(messages) -> int:
             # Count history as it is sent, attached photos included; without
             # tools the actual request projects tool events into plain prose.
-            projected = messages
+            projected = self.project_history(messages)
             if not include_tools:
                 projected = plain_history(projected)
             return self.generation_prompt_tokens("chat", self._prompt_projection(projected))
@@ -2972,7 +2971,7 @@ class SectorContext(CallbackContext):
         self, messages: list, *, tool_names: set[str] | None = None, include_catalog: bool = True
     ) -> None:
         """Insert the agent guidance and trailing skill catalog shared by request and counting."""
-        schemas = self.conversation_data.get("tool_schemas") or []
+        schemas = self._visible_tool_schemas()
         names = (
             set(tool_names)
             if tool_names is not None
@@ -3002,7 +3001,7 @@ class SectorContext(CallbackContext):
             messages.append(SystemMessage(content=catalog))
 
     async def _current_context_messages(self) -> list:
-        schemas = self.conversation_data.get("tool_schemas") or []
+        schemas = self._visible_tool_schemas()
         has_tools = bool(schemas)
         messages = self.get_templated_messages(tool_history=has_tools).format_messages(
             **(await self.get_system_template_dict())
@@ -3268,6 +3267,28 @@ class SectorContext(CallbackContext):
         if detached:
             logger.info("More than %s images attached; detached %s older ones", cap, detached)
 
+    def project_history(self, messages: list) -> list:
+        """Model-facing history projection; hides skill bodies while skills are disabled."""
+        if bool(getattr(self.settings, "skills_enabled", True)):
+            return messages
+        from .skills import project_skill_history
+
+        return project_skill_history(messages)
+
+    def _visible_tool_schemas(self) -> list[dict]:
+        """Stored tool schemas without skill tools while the skills feature is off."""
+        schemas = self.conversation_data.get("tool_schemas") or []
+        if bool(getattr(self.settings, "skills_enabled", True)):
+            return schemas
+        if not isinstance(schemas, list):
+            return []
+        return [
+            schema
+            for schema in schemas
+            if isinstance(schema, dict)
+            and (schema.get("function") or {}).get("name") not in {"use_skill", "propose_skill_change"}
+        ]
+
     def _prompt_projection(self, messages: list) -> list:
         """Render history as the model receives it, with photos attached in native mode.
 
@@ -3275,7 +3296,7 @@ class SectorContext(CallbackContext):
         whole: nothing else holds the rest of its text (``whole_corrections``).
         """
         native = image_mode(self.settings) == "native"
-        rendered = [render_prompt_message(message) for message in whole_corrections(messages)]
+        rendered = [render_prompt_message(message) for message in whole_corrections(self.project_history(messages))]
         return [attach_images(message) for message in rendered] if native else rendered
 
     def message_exists(self, new_message: ChatMessage) -> bool:
@@ -3300,6 +3321,7 @@ class SectorContext(CallbackContext):
                 safe_cut(self.chat_message_history, max(0, len(self.chat_message_history) - num_history)) :
             ]
         )
+        included_history = self.project_history(included_history)
         if not tool_history:
             included_history = plain_history(included_history)
         # The prompt is text a person can edit (/system, /characterize), so its

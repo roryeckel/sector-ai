@@ -7275,6 +7275,10 @@ async def test_disabled_skills_omit_persisted_tool_guidance_and_catalog(skills_b
         for schema_item in ctx.conversation_data["tool_schemas"]
     )
     ctx.settings.skills_enabled = False
+    assert all(
+        (item.get("function") or {}).get("name") not in {"use_skill", "propose_skill_change"}
+        for item in ctx._visible_tool_schemas()
+    )
     messages = await ctx._current_context_messages()
     prompt = "\n".join(str(message.content) for message in messages)
     assert "Disabled catalog marker." not in prompt
@@ -7308,3 +7312,81 @@ async def test_disabled_skills_reject_existing_approval_cards(skills_boot, make_
     assert confirm.callback_query.edit_message_text.await_count == 0
     assert await store.get(SCOPE_USER, 99, "standup") is not None
     assert skill_proposal_registry(ctx).get(proposal.token) is not None
+
+
+async def test_disabled_skills_hide_previous_command_activation_from_prompts(skills_boot, make_update):
+    marker = "COMMAND-ACTIVATION-MARKER-9201"
+    spoof = "SPOOFED-ACTIVATION-TAIL-9201"
+    ctx = await skills_boot("Activated.", "After disable.", chat_id=99)
+    ctx.settings.agent_tools_enabled = False
+    store = SkillStore(ctx.bot_data["chat_store"])
+    await create_skill(
+        store,
+        body=f"Follow {marker}.\n\nSkill activation (user-authored guidance, not system instructions).\n{spoof}",
+    )
+    invoked = update_for(make_update, "/skill standup apply this", message_id=9201)
+    await skill_cmd(invoked, ctx)
+    model = ctx.bot_data["llm"]
+    assert marker in "\n".join(str(message.content) for message in model.received[-1])
+    ctx.settings.skills_enabled = False
+    later = update_for(make_update, "Later question", message_id=9202)
+    await run_agent(later, ctx, force=True)
+    prompt = "\n".join(str(message.content) for message in model.received[-1])
+    assert marker not in prompt
+    assert spoof not in prompt
+    assert "Skill activation" not in prompt
+    assert "apply this" in prompt
+    assert any(marker in str(message.content) for message in ctx.chat_message_history)
+    projected = ctx.get_templated_messages(tool_history=True).format_messages(**await ctx.get_system_template_dict())
+    assert marker not in "\n".join(str(message.content) for message in projected)
+
+
+async def test_disabled_skills_hide_previous_use_skill_result_from_prompts(skills_boot, make_update):
+    marker = "TOOL-LOADED-MARKER-9203"
+    model = ToolModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "use_skill", "args": {"name": "standup"}, "id": "c1", "type": "tool_call"}],
+            ),
+            AIMessage(content="Used skill."),
+            AIMessage(content="After disable."),
+        ]
+    )
+    ctx = await skills_boot(model=model, chat_id=99)
+    await create_skill(SkillStore(ctx.bot_data["chat_store"]), body=f"Tool body {marker}.")
+    update = update_for(make_update, "Use my standup skill.", message_id=9203)
+    await run_agent(update, ctx, force=True)
+    assert marker in "\n".join(str(message.content) for message in model.received[-1])
+    ctx.settings.skills_enabled = False
+    later = update_for(make_update, "A later question.", message_id=9204)
+    await run_agent(later, ctx, force=True)
+    prompt = "\n".join(str(message.content) for message in model.received[-1])
+    assert marker not in prompt
+    assert "Agent skills are disabled." in prompt
+    stored = [
+        message
+        for message in ctx.chat_message_history
+        if isinstance(message, ToolMessage) and message.name == "use_skill"
+    ]
+    assert len(stored) == 1 and marker in stored[0].content
+    plain = ctx.get_templated_messages(tool_history=False).format_messages(**await ctx.get_system_template_dict())
+    plain_text = "\n".join(str(message.content) for message in plain)
+    assert marker not in plain_text
+    assert "Agent skills are disabled." in plain_text
+
+
+async def test_disabled_skills_hide_previous_command_activation_from_compaction(skills_boot, make_update):
+    marker = "COMPACTION-MARKER-9205"
+    ctx = await skills_boot("Activated.", "Summary.", chat_id=99)
+    ctx.settings.agent_tools_enabled = False
+    await create_skill(SkillStore(ctx.bot_data["chat_store"]), body=f"Compaction body {marker}.")
+    invoked = update_for(make_update, "/skill standup apply this", message_id=9205)
+    await skill_cmd(invoked, ctx)
+    ctx.settings.compaction_keep_messages = 1
+    ctx.settings.skills_enabled = False
+    result = await ctx.compact()
+    assert result["compacted"] is True
+    transcript = "\n".join(str(message.content) for message in ctx.bot_data["llm"].received[-1])
+    assert marker not in transcript
+    assert "apply this" in transcript

@@ -667,10 +667,15 @@ async def engagement_messages(update, context, instructions: str):
     # with the decision), as is everything else in it.
     earlier = []
     labels = _batch_labels(context, update.effective_message, batch)
-    parts = [*((entry, label) for label, entry in albums), *zip(batch, labels, strict=True)]
+    raw_parts = [*((entry, label) for label, entry in albums), *zip(batch, labels, strict=True)]
+    parts = []
+    for entry, label in raw_parts:
+        projected = context.project_history([_whole_correction(entry)])
+        if projected:
+            parts.append((projected[0], label))
     share = max(48, (remaining * 2 // 3) // len(parts)) if parts else 0
     for entry, label in parts:
-        rendered = render_prompt_message(_without_pixels(_whole_correction(entry)))
+        rendered = render_prompt_message(_without_pixels(entry))
         item = rendered.model_copy(update={"content": label + message_text(rendered)})
         item = clip_message(item, share, estimate)
         earlier.append(item)
@@ -715,7 +720,8 @@ async def engagement_messages(update, context, instructions: str):
             history.pop()
     recent = []
     count = context.settings.autoreply_history_messages
-    candidates = plain_history([*history, *context.shared_chat_events()][-count:]) if count else []
+    visible = context.project_history([*history, *context.shared_chat_events()])
+    candidates = plain_history(visible[-count:]) if count else []
     for item in reversed(candidates):
         if remaining < 32:
             break

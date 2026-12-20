@@ -323,10 +323,18 @@ the current request.
 
 `SECTOR_AI_SKILLS_ENABLED=false` turns the feature off without deleting
 anything. `/skill` commands and `SKILL.md` uploads reply with a disabled notice,
-approval-card clicks are refused, and the model is offered neither `use_skill`
-nor `propose_skill_change`, with no skill catalog or guidance in its prompt.
-Saved skills and pending drafts stay stored and become available again when the
-setting is re-enabled.
+approval-card clicks are refused, and the `/start`/`/help` text and Telegram
+command menus omit `/skill` (the handler stays registered so a typed `/skill`
+gets the notice). The model is offered neither `use_skill` nor
+`propose_skill_change`, with no skill catalog or guidance in its prompt,
+including when old skill tool schemas are still stored in conversation data.
+Previously stored skill activations (their activation block is stripped, keeping
+the user's request) and loaded `use_skill` tool results (replaced with a
+content-free disabled result) are omitted from model prompts, compaction, token
+counting and generation commands while skills are disabled, without changing
+stored history. Saved skills and unexpired pending drafts stay stored and become
+available again when the setting is re-enabled, subject to their normal expiry
+and cleanup rules.
 
 ### Scope, storage and permissions
 
