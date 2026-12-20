@@ -757,6 +757,80 @@ async def test_skill_tools_offer_proposals_only_to_managers(skills_boot, make_up
     assert [tool.name for tool in admin_tools] == ["use_skill", "propose_skill_change"]
 
 
+async def test_propose_tool_schema_advertises_configured_skill_limits(skills_boot, make_update):
+    ctx = await skills_boot(chat_id=99)
+    ctx.settings.skill_description_max_chars = 123
+    ctx.settings.skill_body_max_chars = 456
+    ctx.settings.skills_max_per_scope = 7
+    update = update_for(make_update, "Create a skill.", message_id=39)
+    tools = skill_agent_tools(update, ctx, [], can_manage=True)
+    propose = next(tool for tool in tools if tool.name == "propose_skill_change")
+    schema = propose.schema["function"]
+    properties = schema["parameters"]["properties"]
+    assert "Descriptions are one line of at most 123 characters" in propose.description
+    assert "instruction bodies are at most 456 characters" in propose.description
+    assert "a scope can hold at most 7 skills" in propose.description
+    assert "reserved" in propose.description
+    assert "48" in properties["name"]["description"]
+    assert "at most 123 characters" in properties["description"]["description"]
+    assert "at most 456 characters" in properties["body"]["description"]
+
+
+async def test_slash_skill_commands_keep_the_compact_proposal_schema(skills_boot, make_update):
+    ctx = await skills_boot(chat_id=99)
+    update = update_for(make_update, "/skill standup update the notes", message_id=43)
+    tools = skill_agent_tools(update, ctx, [], can_manage=True)
+    propose = next(tool for tool in tools if tool.name == "propose_skill_change")
+    assert "at most 240 characters" not in propose.description
+
+
+async def test_agent_guidance_gives_skill_limits_and_skill_md_rules(skills_boot, make_update):
+    model = ToolModel(responses=[AIMessage(content="Done."), AIMessage(content="Done.")])
+    ctx = await skills_boot(model=model, chat_id=99)
+    ctx.settings.skill_description_max_chars = 123
+    ctx.settings.skill_body_max_chars = 456
+    ctx.settings.skills_max_per_scope = 7
+    update = update_for(make_update, "Make me a SKILL.md file.", message_id=40)
+    await run_agent(update, ctx, force=True)
+    prompt = "\n".join(str(message.content) for message in model.received[0])
+    assert "Descriptions are one line of at most 123 characters" in prompt
+    assert "instruction bodies are at most 456 characters" in prompt
+    assert "a scope can hold at most 7 skills" in prompt
+    assert "When asked to create a SKILL.md file" in prompt
+    assert "YAML frontmatter between --- lines" in prompt
+    assert "required name and description" in prompt
+    assert "optional or unknown frontmatter fields" in prompt
+    assert "no duplicate keys, anchors or aliases" in prompt
+    assert "pending draft for a manager to confirm" in prompt
+    schemas = {schema["function"]["name"]: schema["function"] for schema in ctx.conversation_data["tool_schemas"]}
+    properties = schemas["propose_skill_change"]["parameters"]["properties"]
+    assert "at most 123 characters" in properties["description"]["description"]
+    assert "at most 456 characters" in properties["body"]["description"]
+
+    ctx.settings.skills_enabled = False
+    later = update_for(make_update, "Make another SKILL.md file.", message_id=41)
+    await run_agent(later, ctx, force=True)
+    disabled_prompt = "\n".join(str(message.content) for message in model.received[1])
+    assert "When asked to create a SKILL.md file" not in disabled_prompt
+    assert "YAML frontmatter between --- lines" not in disabled_prompt
+    assert "Descriptions are one line of at most" not in disabled_prompt
+
+
+async def test_agent_guidance_omits_skill_limits_and_skill_md_rules_on_ordinary_turns(skills_boot, make_update):
+    model = ToolModel(responses=[AIMessage(content="Done.")])
+    ctx = await skills_boot(model=model, chat_id=99)
+    update = update_for(make_update, "Just answer normally.", message_id=42)
+    await run_agent(update, ctx, force=True)
+    prompt = "\n".join(str(message.content) for message in model.received[0])
+    assert "When asked to create a SKILL.md file" not in prompt
+    assert "Descriptions are one line of at most" not in prompt
+    schemas = {schema["function"]["name"]: schema["function"] for schema in ctx.conversation_data["tool_schemas"]}
+    assert (
+        "at most 240 characters"
+        not in schemas["propose_skill_change"]["parameters"]["properties"]["description"]["description"]
+    )
+
+
 async def test_anonymous_group_admin_can_manage(skills_boot, make_update):
     from sector_ai.skills import ANONYMOUS_ADMIN_ID
 

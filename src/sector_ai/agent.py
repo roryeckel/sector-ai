@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 from collections.abc import Mapping
 from typing import TypedDict
 from uuid import uuid4
@@ -49,7 +50,7 @@ from .interactions import (
 from .logging_utils import log_prompt, quiet_serialization_warnings, user_error_text
 from .mcp_tools import MCPRegistry
 from .media import failed_record, load_failure, load_items, media_version
-from .prompts import answered_album_instruction
+from .prompts import answered_album_instruction, skill_file_instruction
 from .skills import (
     SKILLS_DISABLED_TEXT,
     SKILLS_SCOPE_UNAVAILABLE_TEXT,
@@ -63,6 +64,7 @@ from .skills import (
     skill_activation_message,
     skill_agent_tools,
     skill_catalog_token_budget,
+    skill_creation_rules_text,
     skill_scope_for_update,
     skill_store,
     skills_enabled,
@@ -88,6 +90,16 @@ ATTACH_TIMEOUT_SEC = 15.0
 #: Tools whose delivery does not by itself answer a button press: a reaction
 #: or a keyboard is not the explanation or content the press asked for.
 PRESS_NEUTRAL_TOOLS = frozenset({"react_to_message", "offer_actions"})
+_SKILL_FILE_REQUEST = re.compile(r"\bskill\.md\b|\bskill[\s_-]+file\b", re.IGNORECASE)
+
+
+def asks_for_skill_file(update, interaction) -> bool:
+    """Whether this turn asks the model to create a SKILL.md file."""
+    message = getattr(update, "effective_message", None)
+    texts = [getattr(message, "text", None), getattr(message, "caption", None)]
+    if interaction is not None:
+        texts.append(getattr(interaction, "prompt", None))
+    return any(isinstance(text, str) and _SKILL_FILE_REQUEST.search(text) for text in texts)
 
 
 class AgentState(TypedDict, total=False):
@@ -781,6 +793,14 @@ async def _run_turn(
         async def prepare_node(state):
             nonlocal bound_model, placeholder, pending_message
             turn_catalog = ""
+            if skills_on and asks_for_skill_file(update, interaction):
+                instruction = skill_file_instruction(skill_creation_rules_text(context.settings))
+                existing = context.conversation_data.get("turn_system_suffix")
+                context.conversation_data["turn_system_suffix"] = (
+                    f"{existing.strip()}\n{instruction}"
+                    if isinstance(existing, str) and existing.strip()
+                    else instruction
+                )
             await indicator.enter_async_context(typing(update.effective_message))
             if not command:
                 placeholder = LazyReply(context, update.effective_message, allow_buttons=not system_prompt)

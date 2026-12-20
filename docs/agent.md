@@ -388,7 +388,14 @@ the setting is re-enabled, subject to their normal expiry and cleanup rules.
   (direction marks, zero-width characters, joiners, BOM, soft hyphen, tag
   characters), line/paragraph separators and other default-ignorable code
   points (except the emoji presentation selector U+FE0F), so nothing invisible
-  can hide in a full-preview card. Ordinary emoji remain allowed.
+  can hide in a full-preview card. Ordinary emoji remain allowed. On a turn
+  whose request explicitly asks to create, update or delete a skill, the
+  `propose_skill_change` tool description and field descriptions include the
+  active name rules, configured description/body limits and per-scope cap;
+  ordinary turns keep the compact schema. When the request asks for a
+  `SKILL.md` file while skills are enabled, a turn-scoped system note gives the
+  Agent Skills frontmatter rules and these limits; ordinary turns do not carry
+  it, and it is absent when skills are disabled.
 
 ### Commands and explicit invocation
 

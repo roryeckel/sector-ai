@@ -212,6 +212,21 @@ MANAGE_SKILLS_TOOL_NOTE = (
     "saved or applied: only the card's receipt or a human's confirmation can establish that."
 )
 
+#: Appended for a turn asking the model to create a SKILL.md file while skills are on.
+SKILL_FILE_NOTE = (
+    "When asked to create a SKILL.md file (for example to deliver as a file), use the Agent Skills format: "
+    "start with YAML frontmatter between --- lines containing required name and description fields, followed by the "
+    "Markdown instructions. Only name and description are used; optional or unknown frontmatter fields are accepted "
+    "but ignored on import. Use a plain YAML mapping with no duplicate keys, anchors or aliases. Uploading a "
+    "SKILL.md only proposes a pending draft for a manager to confirm; it does not save immediately."
+)
+
+
+def skill_file_instruction(skill_rules: str) -> str:
+    """Turn-scoped guidance for creating a SKILL.md file."""
+    return f"{SKILL_FILE_NOTE} {skill_rules}" if skill_rules else SKILL_FILE_NOTE
+
+
 #: Tools the base prompt describes whether or not they are offered.
 PROMPT_TOOL_NAMES = (
     "generate_svg",
