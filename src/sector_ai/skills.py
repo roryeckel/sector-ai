@@ -65,11 +65,30 @@ ANONYMOUS_ADMIN_ID = 1087968824  # Telegram's GroupAnonymousBot
 
 _SKILL_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _PROPOSAL_DATA = re.compile(r"^skill:([A-Za-z0-9_-]{8,32}):(confirm|cancel)$")
+_SKILL_CHANGE_VERB = (
+    r"(?:create|add|make|propose|draft|write|author|build|define|update|edit|change|modify|"
+    r"delete|remove|save|rename|revise|fix|tweak|rewrite|turn|convert)"
+)
+_SKILL_CHANGE_MODIFIER = (
+    r"(?:(?!to\b|using\b|with\b|for\b|from\b|by\b|in\b|on\b|of\b|about\b|regarding\b|concerning\b|"
+    r"around\b|through\b|and\b|or\b|via\b)[A-Za-z0-9][\w-]*\s+){0,4}"
+)
 _SKILL_CHANGE_REQUEST = re.compile(
-    r"\b(?:create|add|make|new|propose|draft|write|author|update|edit|change|modify|delete|remove|save|rename)\b"
-    r".{0,80}\bskill\b|\bskill\b.{0,80}\b"
-    r"(?:create|add|make|new|propose|draft|write|author|update|edit|change|modify|delete|remove|save|rename)\b",
-    re.IGNORECASE | re.DOTALL,
+    rf"\b{_SKILL_CHANGE_VERB}\b\s+{_SKILL_CHANGE_MODIFIER}skills?\b",
+    re.IGNORECASE,
+)
+_SKILL_COMMAND = re.compile(r"^/skill(?:@[A-Za-z0-9_]+)?(?:\s|$)", re.IGNORECASE)
+_INFORMATIONAL_REQUEST = re.compile(
+    r"^(?:how\b|what\b|why\b|when\b|where\b|who\b|which\b|explain\b|describe\b|should\b|"
+    r"does\b|do\b|is\b|are\b|tell\s+me\s+(?:how|what|why|about)\b|"
+    r"(?:show|teach)\s+me\s+how\b)",
+    re.IGNORECASE,
+)
+_SKILL_FILE_TERM = re.compile(r"\bskill\.md\b|\bskill[\s_-]+file\b", re.IGNORECASE)
+_SKILL_FILE_ACTION = re.compile(
+    r"\b(?:make|create|write|generate|draft|build|prepare|produce|format|export|save|"
+    r"deliver|send|give|provide|share|download|convert|turn|rewrite|update|edit|revise|fix)\b",
+    re.IGNORECASE,
 )
 _BIDI = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u2028\u2029")
 # Default-ignorable characters that are not category Cf; U+FE0F (emoji
@@ -318,16 +337,47 @@ def skill_creation_rules_text(settings) -> str:
     )
 
 
-def asks_to_change_skill(update) -> bool:
-    """Whether this turn explicitly asks to create, update or delete a skill."""
-    message = getattr(update, "effective_message", None)
-    for text in (getattr(message, "text", None), getattr(message, "caption", None)):
+def asks_to_change_skill(texts) -> bool:
+    """Whether these request texts explicitly ask to create, update or delete a skill."""
+    parts = []
+    for text in texts or ():
         if not isinstance(text, str):
             continue
-        stripped = text.lstrip()
-        if re.match(r"^/skill(?:@[A-Za-z0-9_]+)?(?:\s|$)", stripped, re.IGNORECASE):
+        stripped = text.strip()
+        if not stripped or _SKILL_COMMAND.match(stripped):
             continue
-        if _SKILL_CHANGE_REQUEST.search(text):
+        parts.append(stripped)
+    if not parts:
+        return False
+    request = "\n".join(parts)
+    if _INFORMATIONAL_REQUEST.match(request):
+        return False
+    return bool(_SKILL_CHANGE_REQUEST.search(request))
+
+
+def update_request_texts(update) -> list[str]:
+    """Plain current-message request texts when no turn input extractor is supplied."""
+    message = getattr(update, "effective_message", None)
+    texts = []
+    for attribute in ("text", "caption"):
+        value = getattr(message, attribute, None)
+        if isinstance(value, str) and value.strip():
+            texts.append(value)
+            break
+    return texts
+
+
+def asks_for_skill_file(texts) -> bool:
+    """Whether these request texts ask the model to create or deliver a SKILL.md file."""
+    parts = [text.strip() for text in texts or () if isinstance(text, str) and text.strip()]
+    if not parts:
+        return False
+    request = "\n".join(parts)
+    if _INFORMATIONAL_REQUEST.match(request):
+        return False
+    for match in _SKILL_FILE_TERM.finditer(request):
+        window = request[max(0, match.start() - 80) : match.end() + 80]
+        if _SKILL_FILE_ACTION.search(window):
             return True
     return False
 
@@ -1333,6 +1383,7 @@ def skill_agent_tools(
     skills: list[SkillRecord],
     *,
     can_manage: bool,
+    request_texts=None,
 ) -> list[AgentTool]:
     """Read-only lookup and, for managers, a draft-only proposal tool."""
     if not skills_enabled(context.settings):
@@ -1532,7 +1583,9 @@ def skill_agent_tools(
                 ),
             }
 
-        change_requested = asks_to_change_skill(update)
+        change_requested = asks_to_change_skill(
+            update_request_texts(update) if request_texts is None else request_texts
+        )
         rules = f" {skill_creation_rules_text(context.settings)}" if change_requested else ""
         description_field = "One line saying what the skill does and when to use it (required for create/update)."
         body_field = "Full skill instructions in Markdown (required for create/update)."

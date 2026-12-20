@@ -13,7 +13,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from telegram.error import NetworkError
 
 from sector_ai.admin import clear_cmd
-from sector_ai.agent import run_agent
+from sector_ai.agent import run_agent, turn_request_texts
 from sector_ai.documents import (
     DocumentTooLarge,
     download_document,
@@ -31,6 +31,8 @@ from sector_ai.skills import (
     SkillScope,
     SkillValidationError,
     _store_proposal,
+    asks_for_skill_file,
+    asks_to_change_skill,
     budgeted_skill_catalog_prompt,
     build_proposal,
     handle_skill_callback,
@@ -799,8 +801,12 @@ async def test_agent_guidance_gives_skill_limits_and_skill_md_rules(skills_boot,
     assert "When asked to create a SKILL.md file" in prompt
     assert "YAML frontmatter between --- lines" in prompt
     assert "required name and description" in prompt
+    assert "nonempty Markdown instruction body" in prompt
     assert "optional or unknown frontmatter fields" in prompt
+    assert "string keys and string name and description values" in prompt
+    assert "quote YAML strings such as on, yes or numeric names" in prompt
     assert "no duplicate keys, anchors or aliases" in prompt
+    assert "strict UTF-8 and at most 64 KiB" in prompt
     assert "pending draft for a manager to confirm" in prompt
     schemas = {schema["function"]["name"]: schema["function"] for schema in ctx.conversation_data["tool_schemas"]}
     properties = schemas["propose_skill_change"]["parameters"]["properties"]
@@ -829,6 +835,135 @@ async def test_agent_guidance_omits_skill_limits_and_skill_md_rules_on_ordinary_
         "at most 240 characters"
         not in schemas["propose_skill_change"]["parameters"]["properties"]["description"]["description"]
     )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Create a skill called triage.",
+        "Delete both skills.",
+        "Revise my standup skill.",
+        "Can you update the standup skill?",
+        "Please add a new skill for notes.",
+        "Make a skill named weekly.",
+        "Turn this into a skill.",
+    ],
+)
+def test_skill_change_detection_accepts_explicit_changes(text):
+    assert asks_to_change_skill([text])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Use the standup skill to write a report.",
+        "Write a report about the standup skill.",
+        "What does the new skill do?",
+        "How do I create a skill?",
+        "Explain how to delete a skill.",
+        "Use the skill to update the board.",
+        "Apply the standup skill and write the report.",
+        "Can you summarize the standup skill?",
+        "Tell me how to create a skill.",
+        "Save the report using the skill.",
+        "/skill standup update the notes",
+    ],
+)
+def test_skill_change_detection_rejects_ordinary_mentions(text):
+    assert not asks_to_change_skill([text])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Make me a SKILL.md file.",
+        "Give me a SKILL.md.",
+        "Create a SKILL.md for daily standup.",
+        "Write a skill file for this.",
+        "Can you generate a SKILL.md from these notes?",
+        "Update my skill file with these steps.",
+    ],
+)
+def test_skill_file_detection_accepts_creation_or_delivery_requests(text):
+    assert asks_for_skill_file([text])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "What is SKILL.md?",
+        "Explain why my skill file failed to import.",
+        "Compare SKILL.md with README.md.",
+        "/skill standup summarize this SKILL.md discussion",
+        "How do I create a SKILL.md?",
+        "Show me how to write a SKILL.md.",
+        "Review my SKILL.md file for errors.",
+        "Summarize this SKILL.md discussion.",
+    ],
+)
+def test_skill_file_detection_rejects_informational_mentions(text):
+    assert not asks_for_skill_file([text])
+
+
+async def test_interaction_turn_uses_button_prompt_for_skill_guidance(skills_boot, make_update):
+    from sector_ai.interactions import InteractionTrigger
+
+    model = ToolModel(responses=[AIMessage(content="Done.")])
+    ctx = await skills_boot(model=model, chat_id=99)
+    trigger = InteractionTrigger(
+        action="ask",
+        label="Create skill",
+        prompt="Create a skill for this workflow.",
+        reply_text="Earlier reply about SKILL.md.",
+    )
+    update = update_for(make_update, "Earlier reply about SKILL.md.", message_id=44)
+    await run_agent(update, ctx, force=True, ingest=False, interaction=trigger)
+    prompt = "\n".join(str(message.content) for message in model.received[0])
+    assert "When asked to create a SKILL.md file" not in prompt
+    assert "YAML frontmatter between --- lines" not in prompt
+    schemas = {schema["function"]["name"]: schema["function"] for schema in ctx.conversation_data["tool_schemas"]}
+    assert (
+        "at most 240 characters"
+        in schemas["propose_skill_change"]["parameters"]["properties"]["description"]["description"]
+    )
+
+
+async def test_turn_request_texts_reads_batch_and_voice_without_document_contents():
+    from sector_ai.debounce import Turn
+
+    history = [
+        HumanMessage(
+            content="alice: Create a",
+            additional_kwargs={"telegram": {"message_id": 1, "sender": {"username": "alice"}}},
+        ),
+        HumanMessage(
+            content="alice: SKILL.md file",
+            additional_kwargs={"telegram": {"message_id": 2, "sender": {"username": "alice"}}},
+        ),
+        HumanMessage(
+            content="alice:",
+            additional_kwargs={
+                "telegram": {"message_id": 3, "sender": {"username": "alice"}},
+                "audio": [{"status": "transcribed", "transcript": "Create a skill called standup."}],
+                "documents": [{"status": "extracted", "text": "DOCUMENT-CONTENT-MARKER"}],
+            },
+        ),
+    ]
+    context = SimpleNamespace(
+        conversation_data={"clear_epoch": 0},
+        chat_message_history=history,
+    )
+    first = Turn(message_ids={1}, sender_id=1)
+    second = Turn(message_ids={2}, sender_id=1)
+    second.replaced = [first]
+    current = Turn(message_ids={3}, sender_id=1)
+    current.replaced = [second]
+    update = SimpleNamespace(effective_message=SimpleNamespace(text="fallback", caption=None))
+    texts = turn_request_texts(update, context, current, None)
+    assert texts == ["Create a", "SKILL.md file", "Create a skill called standup."]
+    assert asks_for_skill_file(texts)
+    assert asks_to_change_skill(texts)
+    assert "DOCUMENT-CONTENT-MARKER" not in "\n".join(texts)
 
 
 async def test_anonymous_group_admin_can_manage(skills_boot, make_update):

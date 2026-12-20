@@ -392,10 +392,13 @@ the setting is re-enabled, subject to their normal expiry and cleanup rules.
   whose request explicitly asks to create, update or delete a skill, the
   `propose_skill_change` tool description and field descriptions include the
   active name rules, configured description/body limits and per-scope cap;
-  ordinary turns keep the compact schema. When the request asks for a
-  `SKILL.md` file while skills are enabled, a turn-scoped system note gives the
-  Agent Skills frontmatter rules and these limits; ordinary turns do not carry
-  it, and it is absent when skills are disabled.
+  ordinary turns keep the compact schema. When the turn's sanitized user input
+  (including combined batch messages and transcribed voice, but not document
+  contents) asks to create or deliver a `SKILL.md` file while skills are
+  enabled, a turn-scoped system note gives the Agent Skills frontmatter rules
+  and these limits; ordinary turns do not carry it, and it is absent when skills
+  are disabled. Button turns use the selected button prompt as the request, not
+  the earlier bot reply.
 
 ### Commands and explicit invocation
 

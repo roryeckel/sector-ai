@@ -215,10 +215,12 @@ MANAGE_SKILLS_TOOL_NOTE = (
 #: Appended for a turn asking the model to create a SKILL.md file while skills are on.
 SKILL_FILE_NOTE = (
     "When asked to create a SKILL.md file (for example to deliver as a file), use the Agent Skills format: "
-    "start with YAML frontmatter between --- lines containing required name and description fields, followed by the "
-    "Markdown instructions. Only name and description are used; optional or unknown frontmatter fields are accepted "
-    "but ignored on import. Use a plain YAML mapping with no duplicate keys, anchors or aliases. Uploading a "
-    "SKILL.md only proposes a pending draft for a manager to confirm; it does not save immediately."
+    "start with YAML frontmatter between --- lines containing required name and description fields, followed by a "
+    "nonempty Markdown instruction body. Only name and description are used; optional or unknown frontmatter fields "
+    "are accepted but ignored on import. Use a plain YAML mapping with string keys and string name and description "
+    "values (quote YAML strings such as on, yes or numeric names) and no duplicate keys, anchors or aliases. "
+    "Uploaded files must be strict UTF-8 and at most 64 KiB. Uploading a SKILL.md only proposes a pending draft for "
+    "a manager to confirm; it does not save immediately."
 )
 
 

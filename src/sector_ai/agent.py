@@ -8,7 +8,6 @@ import asyncio
 import contextlib
 import json
 import logging
-import re
 from collections.abc import Mapping
 from typing import TypedDict
 from uuid import uuid4
@@ -31,6 +30,7 @@ from .chat_metadata import (
     is_skill_draft_message,
     is_unsupported_conversation,
     message_metadata,
+    user_authored_text,
     utc_now,
 )
 from .engagement import album_addresses_bot
@@ -56,6 +56,7 @@ from .skills import (
     SKILLS_SCOPE_UNAVAILABLE_TEXT,
     SKILLS_UNAVAILABLE_TEXT,
     SkillCommand,
+    asks_for_skill_file,
     attach_skill_activation,
     budgeted_skill_catalog_prompt,
     can_manage_skills,
@@ -90,16 +91,70 @@ ATTACH_TIMEOUT_SEC = 15.0
 #: Tools whose delivery does not by itself answer a button press: a reaction
 #: or a keyboard is not the explanation or content the press asked for.
 PRESS_NEUTRAL_TOOLS = frozenset({"react_to_message", "offer_actions"})
-_SKILL_FILE_REQUEST = re.compile(r"\bskill\.md\b|\bskill[\s_-]+file\b", re.IGNORECASE)
 
 
-def asks_for_skill_file(update, interaction) -> bool:
-    """Whether this turn asks the model to create a SKILL.md file."""
-    message = getattr(update, "effective_message", None)
-    texts = [getattr(message, "text", None), getattr(message, "caption", None)]
+def _entry_request_text(entry) -> str:
+    text = user_authored_text(entry)
+    if not isinstance(text, str):
+        return ""
+    sender = (entry.additional_kwargs.get("telegram") or {}).get("sender") or {}
+    label = sender.get("username") or sender.get("display_name") or str(sender.get("id", "unknown"))
+    if text.startswith(label + ":"):
+        text = text[len(label) + 1 :].lstrip()
+    return text
+
+
+def turn_request_texts(update, context, turn, interaction) -> list[str]:
+    """The current turn's request text, from its button prompt or stored user input.
+
+    For a button turn the selected prompt is the request; the earlier bot reply
+    in ``effective_message`` is context, not what the user asked for. Ordinary
+    turns read their sanitized stored user entries (including combined batch
+    messages and voice transcripts), without document contents.
+    """
     if interaction is not None:
-        texts.append(getattr(interaction, "prompt", None))
-    return any(isinstance(text, str) and _SKILL_FILE_REQUEST.search(text) for text in texts)
+        prompt = getattr(interaction, "prompt", None)
+        return [prompt.strip()] if isinstance(prompt, str) and prompt.strip() else []
+    texts = []
+    if turn is not None:
+        epoch = context.conversation_data.get("clear_epoch", 0)
+        identifiers = set()
+        for item in (turn, *debounce_turns.survivors(turn, epoch)):
+            retired = getattr(item, "retired_ids", set())
+            identifiers |= getattr(item, "message_ids", set()) - retired
+            identifiers |= getattr(item, "command_input_ids", set()) - retired
+        if identifiers:
+            for entry in context.chat_message_history:
+                if getattr(entry, "type", None) != "human":
+                    continue
+                telegram = entry.additional_kwargs.get("telegram") or {}
+                if telegram.get("kind") == "chat_event":
+                    continue
+                entry_ids = set(entry.additional_kwargs.get("album_message_ids") or ())
+                message_id = telegram.get("message_id")
+                if type(message_id) is int:
+                    entry_ids.add(message_id)
+                if not (entry_ids & identifiers):
+                    continue
+                text = _entry_request_text(entry)
+                if text:
+                    texts.append(text)
+                audio = entry.additional_kwargs.get("audio") or []
+                if isinstance(audio, list):
+                    for record in audio:
+                        if not isinstance(record, dict) or record.get("status") != "transcribed":
+                            continue
+                        transcript = record.get("transcript")
+                        if isinstance(transcript, str) and transcript.strip():
+                            texts.append(transcript.strip())
+    if not texts:
+        message = getattr(update, "effective_message", None)
+        for attribute in ("text", "caption"):
+            value = getattr(message, attribute, None)
+            if isinstance(value, str) and value.strip():
+                texts.append(value.strip())
+                break
+    return texts
 
 
 class AgentState(TypedDict, total=False):
@@ -793,7 +848,8 @@ async def _run_turn(
         async def prepare_node(state):
             nonlocal bound_model, placeholder, pending_message
             turn_catalog = ""
-            if skills_on and asks_for_skill_file(update, interaction):
+            request_texts = turn_request_texts(update, context, turn, interaction)
+            if skills_on and asks_for_skill_file(request_texts):
                 instruction = skill_file_instruction(skill_creation_rules_text(context.settings))
                 existing = context.conversation_data.get("turn_system_suffix")
                 context.conversation_data["turn_system_suffix"] = (
@@ -809,7 +865,15 @@ async def _run_turn(
             if command or agent_tools:
                 if not command and agent_tools and activation_scope is not None and skill_backend is not None:
                     can_manage = await can_manage_skills(update, context)
-                    specs.extend(skill_agent_tools(update, context, skills_snapshot, can_manage=can_manage))
+                    specs.extend(
+                        skill_agent_tools(
+                            update,
+                            context,
+                            skills_snapshot,
+                            can_manage=can_manage,
+                            request_texts=request_texts,
+                        )
+                    )
                 tools.update((tool.name, tool) for tool in specs)
                 if not command and context.settings.mcp_config:
                     registry = context.bot_data.get("mcp_registry")
