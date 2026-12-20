@@ -400,6 +400,22 @@ def is_skill_import_document(message) -> bool:
     return basename.casefold() == SKILL_DOCUMENT_FILENAME
 
 
+_SKILL_PLACEHOLDER_KEYS = frozenset(
+    {"type", "format", "id", "file_id", "file_name", "mime_type", "size", "measured_size", "status", "error"}
+)
+
+
+def is_skill_import_placeholder(record) -> bool:
+    """Whether a document record is the content-free placeholder for a SKILL.md draft."""
+    return (
+        isinstance(record, dict)
+        and record.get("type") == "document"
+        and record.get("status") == "failed"
+        and record.get("error") == "not extracted"
+        and set(record) <= _SKILL_PLACEHOLDER_KEYS
+    )
+
+
 def _normalize_text(text: str) -> str:
     """Windows and classic Mac line endings become ``\\n``; NUL bytes vanish."""
     return text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
@@ -1355,9 +1371,13 @@ class DocumentTooLarge(ValueError):
     """A downloaded document exceeded the caller's optional byte bound."""
 
 
+class DocumentDownloadUnavailable(RuntimeError):
+    """A bounded download could not be performed safely by the available client."""
+
+
 async def _stream_http_document(client, request, url: str, timeout: float, max_bytes: int) -> bytes:
-    """Read a remote document in bounded chunks, never buffering past ``max_bytes``."""
-    headers = {}
+    """Read a remote document in bounded raw chunks, never buffering past ``max_bytes``."""
+    headers = {"Accept-Encoding": "identity"}
     user_agent = getattr(request, "USER_AGENT", None)
     if isinstance(user_agent, str) and user_agent:
         headers["User-Agent"] = user_agent
@@ -1365,10 +1385,13 @@ async def _stream_http_document(client, request, url: str, timeout: float, max_b
     async with client.stream("GET", url, headers=headers, timeout=httpx.Timeout(timeout)) as response:
         response.raise_for_status()
         response_headers = getattr(response, "headers", None)
+        encoding = response_headers.get("content-encoding") if hasattr(response_headers, "get") else None
+        if isinstance(encoding, str) and encoding.strip() and encoding.strip().lower() != "identity":
+            raise DocumentDownloadUnavailable("compressed responses cannot be bounded")
         declared = response_headers.get("content-length") if hasattr(response_headers, "get") else None
         if isinstance(declared, str) and declared.isdigit() and int(declared) > max_bytes:
             raise DocumentTooLarge("document exceeds the byte limit")
-        async for chunk in response.aiter_bytes():
+        async for chunk in response.aiter_raw():
             if not chunk:
                 continue
             if len(buffer) + len(chunk) > max_bytes:
@@ -1379,42 +1402,41 @@ async def _stream_http_document(client, request, url: str, timeout: float, max_b
 
 async def download_document(document, *, timeout: float = 30.0, max_bytes: int | None = None) -> bytes:
     file = await document.get_file(read_timeout=timeout, connect_timeout=timeout)
-    if max_bytes is not None:
-        server_size = getattr(file, "file_size", None)
-        if type(server_size) is int and server_size > max_bytes:
-            raise DocumentTooLarge("document exceeds the byte limit")
-        # Production telegram.File objects carry the bot's HTTPXRequest client
-        # and full file URL. Stream them so an understated/absent declared size
-        # cannot make the bot buffer an entire file before rejecting it.
-        file_path = getattr(file, "file_path", None)
-        if isinstance(file_path, str) and file_path and getattr(file, "_credentials", None) is None:
-            get_bot = getattr(file, "get_bot", None)
-            bot = get_bot() if callable(get_bot) else None
-            request = getattr(bot, "request", None)
-            client = getattr(request, "_client", None)
-            encoded = getattr(file, "_get_encoded_url", None)
+    if max_bytes is None:
+        return bytes(await file.download_as_bytearray())
+    server_size = getattr(file, "file_size", None)
+    if type(server_size) is int and server_size > max_bytes:
+        raise DocumentTooLarge("document exceeds the byte limit")
+    # Bounded downloads must never fall back to an unbounded whole-file read.
+    # Production telegram.File objects carry the bot's HTTPXRequest client and
+    # full file URL; stream them so an understated/absent declared size cannot
+    # make the bot buffer an entire file before rejecting it.
+    file_path = getattr(file, "file_path", None)
+    if not isinstance(file_path, str) or not file_path or getattr(file, "_credentials", None) is not None:
+        raise DocumentDownloadUnavailable("bounded download is unavailable for this file")
+    encoded = getattr(file, "_get_encoded_url", None)
+    url = None
+    if callable(encoded):
+        try:
+            url = encoded()
+        except Exception:
             url = None
-            if callable(encoded):
-                try:
-                    url = encoded()
-                except Exception:
-                    url = None
-            if isinstance(url, str) and url.startswith(("http://", "https://")):
-                if client is not None:
-                    return await _stream_http_document(client, request, url, timeout, max_bytes)
-            else:
-                limit = max_bytes + 1
+    if isinstance(url, str) and url.startswith(("http://", "https://")):
+        get_bot = getattr(file, "get_bot", None)
+        bot = get_bot() if callable(get_bot) else None
+        request = getattr(bot, "request", None)
+        client = getattr(request, "_client", None)
+        if client is None:
+            raise DocumentDownloadUnavailable("bounded download is unavailable for this file")
+        return await _stream_http_document(client, request, url, timeout, max_bytes)
+    limit = max_bytes + 1
 
-                def read_local() -> bytes:
-                    with open(file_path, "rb") as handle:
-                        return handle.read(limit)
+    def read_local() -> bytes:
+        with open(file_path, "rb") as handle:
+            return handle.read(limit)
 
-                data = await asyncio.to_thread(read_local)
-                if len(data) > max_bytes:
-                    raise DocumentTooLarge("document exceeds the byte limit")
-                return data
-    data = bytes(await file.download_as_bytearray())
-    if max_bytes is not None and len(data) > max_bytes:
+    data = await asyncio.to_thread(read_local)
+    if len(data) > max_bytes:
         raise DocumentTooLarge("document exceeds the byte limit")
     return data
 

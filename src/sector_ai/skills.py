@@ -1450,10 +1450,14 @@ async def _read_skill_import_document(message) -> str:
 
 
 def _remember_skill_import_upload(update, context) -> None:
-    """Register a SKILL.md upload's ID as soon as its topic is bound."""
+    """Register a SKILL.md upload's ID as soon as its topic is bound.
+
+    Exclusion only: reaction route registration waits for ``accept_update`` so
+    a redelivered upload cannot restore a route removed by ``/clear``.
+    """
     message = getattr(update, "effective_message", None)
     if is_skill_import_document(message):
-        context.remember_draft_message(message)
+        context.remember_draft_message(message, route=False)
 
 
 _skill_import_control = partial(scoped_control, after_bind=_remember_skill_import_upload)

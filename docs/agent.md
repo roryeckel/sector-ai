@@ -415,11 +415,12 @@ download; unsupported business/guest/direct-message conversations are refused
 by the existing gates. Album uploads are refused, as are files that are not
 strict UTF-8 (an optional UTF-8 BOM is accepted), are empty, or exceed 64 KiB
 (checked against Telegram's declared size, the file size returned by Telegram
-and the bytes streamed in bounded chunks, stopping as soon as the cap would be
-exceeded, with a bounded download timeout). Raw bytes are decoded, parsed and
-discarded, never stored. Parsing runs off the event loop, and malformed or
-explicitly tagged YAML constructor failures become a content-free validation
-error without logging ignored field values.
+and raw bytes streamed with identity encoding in bounded chunks, stopping as
+soon as the cap would be exceeded; unexpected content encodings or an
+unavailable bounded client fail closed, with a bounded download timeout). Raw
+bytes are decoded, parsed and discarded, never stored. Parsing runs off the
+event loop, and malformed or explicitly tagged YAML constructor failures
+become a content-free validation error without logging ignored field values.
 
 The file must start with Agent Skills YAML frontmatter between `---` lines:
 required `name` and `description`, plus the optional fields `license`,

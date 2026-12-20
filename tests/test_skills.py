@@ -6178,6 +6178,7 @@ def skill_document_update(
     declared_size=None,
     fail=False,
     media_group_id=None,
+    file_unique_id="doc-1",
 ):
     if chat_id is None:
         chat_id = user_id if chat_type == "private" else -100123
@@ -6190,6 +6191,7 @@ def skill_document_update(
         file_name=file_name,
         mime_type="text/markdown",
         fail=fail,
+        file_unique_id=file_unique_id,
     )
     update = make_update(
         text=None,
@@ -6887,7 +6889,7 @@ async def test_download_document_streams_and_stops_at_max_bytes():
         def raise_for_status(self):
             pass
 
-        async def aiter_bytes(self):
+        async def aiter_raw(self):
             for chunk in (b"a" * 40, b"b" * 40, b"c" * 100000):
                 consumed.append(len(chunk))
                 yield chunk
@@ -6999,3 +7001,152 @@ async def test_skill_md_placeholder_is_used_by_ordinary_document_helpers(skills_
     assert body_marker not in str(message.additional_kwargs)
     assert caption_marker not in str(message.content)
     assert caption_marker not in str(message.additional_kwargs)
+
+
+async def test_redelivered_skill_import_after_clear_does_not_restore_reaction_route(
+    skills_boot, make_update, make_document
+):
+    from datetime import UTC, datetime
+
+    from telegram import Update
+
+    from sector_ai.chat_events import handle_message_reaction
+
+    ctx = await skills_boot(chat_id=99)
+    ctx.settings.observe_reactions = True
+    upload, _ = skill_document_update(
+        make_update,
+        make_document,
+        content=skill_md("route-import", "Route import description.", "Route import body."),
+        caption="upload caption",
+        message_id=980,
+    )
+    upload.update_id = 9800
+    await handle_document(upload, ctx)
+    assert 980 in ctx.chat_data.get("message_routes", {})
+
+    clear = update_for(make_update, "/clear", message_id=981)
+    clear.update_id = 9801
+    await clear_cmd(clear, ctx)
+    assert 980 not in ctx.chat_data.get("message_routes", {})
+
+    redelivered, _ = skill_document_update(
+        make_update,
+        make_document,
+        content=skill_md("route-import", "Route import description.", "Route import body."),
+        caption="upload caption",
+        message_id=980,
+    )
+    redelivered.update_id = 9800
+    await handle_document(redelivered, ctx)
+    assert redelivered.message.calls_to("reply_text") == []
+    assert 980 in ctx.draft_message_ids()
+    assert 980 not in ctx.chat_data.get("message_routes", {})
+
+    reaction = Update.de_json(
+        {
+            "update_id": 9802,
+            "message_reaction": {
+                "chat": {"id": 99, "type": "private"},
+                "message_id": 980,
+                "date": int(datetime.now(UTC).timestamp()),
+                "old_reaction": [],
+                "new_reaction": [{"type": "emoji", "emoji": "👍"}],
+                "user": {"id": 99, "first_name": "T", "username": "tester", "is_bot": False},
+            },
+        },
+        None,
+    )
+    await handle_message_reaction(reaction, ctx)
+    assert ctx.chat_message_history == []
+
+
+async def test_unchanged_skill_md_edit_snapshots_do_not_duplicate_corrections(skills_boot, make_update, make_document):
+    from datetime import UTC, datetime, timedelta
+
+    from sector_ai.chat_events import handle_message_edit
+
+    ctx = await skills_boot(chat_id=99)
+    original, _ = skill_document_update(
+        make_update,
+        make_document,
+        content=b"ordinary old text",
+        file_name="notes.txt",
+        message_id=791,
+        file_unique_id="orig-doc",
+    )
+    [record] = await load_documents([original.message], ctx.settings)
+    ctx.save_user_message(original.message, documents=[record])
+
+    content = skill_md("snapshot-skill", "Snapshot description.", "Snapshot body.")
+    when = datetime.now(UTC)
+    first, _ = skill_document_update(
+        make_update,
+        make_document,
+        content=content,
+        caption=None,
+        message_id=791,
+        file_unique_id="skill-doc",
+    )
+    first.update_id = 7911
+    first.message.edit_date = when
+    first.edited_message = first.message
+    assert await handle_message_edit(first, ctx) is True
+    history_after_first = list(ctx.chat_message_history)
+    assert len(history_after_first) == 2
+    assert history_after_first[0].additional_kwargs["documents"][0]["status"] == "failed"
+
+    second, _ = skill_document_update(
+        make_update,
+        make_document,
+        content=content,
+        caption=None,
+        message_id=791,
+        file_unique_id="skill-doc",
+    )
+    second.update_id = 7912
+    second.message.edit_date = when + timedelta(seconds=1)
+    second.edited_message = second.message
+    assert await handle_message_edit(second, ctx) is False
+    assert len(ctx.chat_message_history) == len(history_after_first)
+
+
+async def test_download_document_rejects_compressed_response_with_identity_request():
+    import gzip
+
+    import httpx
+
+    from sector_ai.documents import DocumentDownloadUnavailable, _stream_http_document
+
+    marker = "COMPRESSED-DOC-MARKER-8109"
+    seen = {}
+
+    def handler(request):
+        seen["accept_encoding"] = request.headers.get("accept-encoding")
+        return httpx.Response(
+            200,
+            headers={"content-encoding": "gzip"},
+            content=gzip.compress(marker.encode() * 4000),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(DocumentDownloadUnavailable):
+            await _stream_http_document(
+                client,
+                SimpleNamespace(USER_AGENT="test-agent"),
+                "https://example.invalid/file",
+                5.0,
+                64,
+            )
+    assert seen["accept_encoding"] == "identity"
+
+
+async def test_download_document_bounded_fails_closed_without_streaming():
+    from sector_ai.documents import DocumentDownloadUnavailable
+
+    class Document:
+        async def get_file(self, read_timeout=None, connect_timeout=None):
+            return SimpleNamespace(file_size=None)
+
+    with pytest.raises(DocumentDownloadUnavailable):
+        await download_document(Document(), max_bytes=64)

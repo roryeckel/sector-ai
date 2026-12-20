@@ -29,6 +29,7 @@ from .documents import (
     document_record,
     document_source,
     is_skill_import_document,
+    is_skill_import_placeholder,
     load_documents,
 )
 from .errors import StoreStopped
@@ -170,7 +171,8 @@ def loads_as(record: dict | None, message, settings) -> bool:
     extracted copy can never survive as if it were this edit's content.
     """
     if is_skill_import_document(message):
-        return False
+        current = document_record(message)
+        return current is not None and is_skill_import_placeholder(record) and _same_file(record, current)
     version = media_version(message, settings, record.get("id")) if record else None
     return version is None or _unchanged(record, version, settings)
 
@@ -276,12 +278,7 @@ async def load_items(messages, settings, stored=None, *, retained=(), hold_rendi
         if is_skill_import_document(message):
             record = document_record(message)
             if record is not None:
-                same = (
-                    isinstance(old, dict)
-                    and _same_file(old, record)
-                    and old.get("status") == record.get("status")
-                    and old.get("error") == record.get("error")
-                )
+                same = is_skill_import_placeholder(old) and _same_file(old, record)
                 items[position] = Item(record, replaced=not same)
             continue
         version = media_version(message, settings, old.get("id") if old and hold_renditions else None)

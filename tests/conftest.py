@@ -563,15 +563,55 @@ def make_document():
         fail=False,
     ):
         downloads = []
+        declared_size = file_size
+        payload = data
+        fail_download = fail
+        file_url = f"https://api.telegram.org/file/bot-test/{file_unique_id}"
+
+        class _Response:
+            def __init__(self):
+                self.headers = {"content-length": str(len(payload))}
+
+            def raise_for_status(self):
+                pass
+
+            async def aiter_raw(self):
+                if payload:
+                    yield payload
+
+        class _Stream:
+            async def __aenter__(self):
+                downloads.append(file_unique_id)
+                if fail_download:
+                    raise RuntimeError("download broke")
+                return _Response()
+
+            async def __aexit__(self, *args):
+                return False
+
+        class _Client:
+            def stream(self, method, url, **kwargs):
+                return _Stream()
+
+        class _File:
+            file_size = declared_size
+            file_path = file_url
+            _credentials = None
+
+            def _get_encoded_url(self):
+                return file_url
+
+            def get_bot(self):
+                return SimpleNamespace(request=SimpleNamespace(_client=_Client(), USER_AGENT="test-agent"))
+
+            async def download_as_bytearray(self):
+                downloads.append(file_unique_id)
+                if fail_download:
+                    raise RuntimeError("download broke")
+                return bytearray(payload)
 
         async def get_file(read_timeout=None, connect_timeout=None):
-            async def download_as_bytearray():
-                downloads.append(file_unique_id)
-                if fail:
-                    raise RuntimeError("download broke")
-                return bytearray(data)
-
-            return SimpleNamespace(download_as_bytearray=download_as_bytearray)
+            return _File()
 
         return SimpleNamespace(
             file_size=file_size,

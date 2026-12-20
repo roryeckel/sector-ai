@@ -1465,14 +1465,16 @@ class SectorContext(CallbackContext):
     def sent_by_bot(self, message_id) -> bool:
         return message_id in self.conversation_data.get("sent_message_ids", [])
 
-    def remember_draft_message(self, message) -> None:
+    def remember_draft_message(self, message, *, route: bool = True) -> None:
         """Remember a Telegram message whose text contains an unapproved draft.
 
         Only the numeric ID is stored (durable per chat, never evicted), never
         the text. Replies, pins, reactions and edits matching one of these IDs
         omit its excerpt and quote. Command messages and SKILL.md uploads also
         match structurally, so this list primarily tracks proposal-bearing
-        assistant prose and registered uploads/cards.
+        assistant prose and registered uploads/cards. ``route=False`` registers
+        only the exclusion before an update is accepted, so a redelivery after
+        ``/clear`` cannot restore a reaction route the clear removed.
         """
         identifier = message if type(message) is int else getattr(message, "message_id", None)
         if type(identifier) is not int:
@@ -1483,7 +1485,8 @@ class SectorContext(CallbackContext):
         if identifier in ids:
             ids.remove(identifier)
         ids.append(identifier)
-        self.remember_message_route(identifier)
+        if route:
+            self.remember_message_route(identifier)
 
     def draft_message_ids(self) -> set[int]:
         """Message IDs whose Telegram text must be excluded from excerpts.
