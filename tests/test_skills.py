@@ -929,6 +929,8 @@ def test_skill_file_detection_accepts_creation_or_delivery_requests(text):
     "text",
     [
         "What is SKILL.md?",
+        "Create a skill.mdx component.",
+        "Create a skill.md5 checksum.",
         "Explain why my skill file failed to import.",
         "Compare SKILL.md with the new draft.",
         "Use SKILL.md to write a report.",
@@ -7566,6 +7568,55 @@ async def test_disabled_skills_reject_existing_approval_cards(skills_boot, make_
     assert confirm.callback_query.edit_message_text.await_count == 0
     assert await store.get(SCOPE_USER, 99, "standup") is not None
     assert skill_proposal_registry(ctx).get(proposal.token) is not None
+
+
+async def test_disabled_restart_preserves_pending_draft_for_later_confirmation(skills_boot, make_update):
+    first = await skills_boot(chat_id=99)
+    command = update_for(
+        make_update,
+        f"/skill new persisted-card | {DESCRIPTION}\nPersisted lifecycle body.",
+        message_id=9141,
+    )
+    await skill_cmd(command, first)
+    proposal = next(iter(skill_proposal_registry(first)._items.values()))
+    token = proposal.token
+    async with first.bot_data["chat_store"].engine.connect() as conn:
+        drafts = (await conn.execute(sa.select(schema.skill_drafts))).mappings().all()
+    assert [(row.token, row.body) for row in drafts] == [(token, "Persisted lifecycle body.")]
+
+    first.settings.skills_enabled = False
+    disabled = await skills_boot(chat_id=99)
+    assert disabled.settings.skills_enabled is False
+    disabled_store = SkillStore(disabled.bot_data["chat_store"])
+    assert skill_proposal_registry(disabled).get(token) is None
+    confirm = callback_for(
+        make_update, f"skill:{token}:confirm", chat_id=99, user_id=99, message_id=proposal.message_id
+    )
+    await handle_skill_callback(confirm, disabled)
+    assert SKILLS_DISABLED_TEXT in confirm.callback_query.answer.await_args.args[0]
+    assert confirm.callback_query.answer.await_args.kwargs["show_alert"] is True
+    assert confirm.callback_query.edit_message_text.await_count == 0
+    assert await disabled_store.get(SCOPE_USER, 99, "persisted-card") is None
+    async with disabled.bot_data["chat_store"].engine.connect() as conn:
+        drafts = (await conn.execute(sa.select(schema.skill_drafts))).mappings().all()
+    assert [(row.token, row.body) for row in drafts] == [(token, "Persisted lifecycle body.")]
+
+    disabled.settings.skills_enabled = True
+    enabled = await skills_boot(chat_id=99)
+    assert enabled.settings.skills_enabled is True
+    enabled_store = SkillStore(enabled.bot_data["chat_store"])
+    assert skill_proposal_registry(enabled).get(token) is None
+    confirm = callback_for(
+        make_update, f"skill:{token}:confirm", chat_id=99, user_id=99, message_id=proposal.message_id
+    )
+    await handle_skill_callback(confirm, enabled)
+    assert "Saved skill" in confirm.callback_query.edit_message_text.await_args.args[0]
+    saved = await enabled_store.get(SCOPE_USER, 99, "persisted-card")
+    assert saved is not None and saved.revision == 1
+    assert saved.body == "Persisted lifecycle body."
+    async with enabled.bot_data["chat_store"].engine.connect() as conn:
+        drafts = (await conn.execute(sa.select(schema.skill_drafts))).scalars().all()
+    assert drafts == []
 
 
 async def test_disabled_skills_hide_previous_command_activation_from_prompts(skills_boot, make_update):

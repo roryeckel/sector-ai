@@ -84,7 +84,7 @@ _INFORMATIONAL_REQUEST = re.compile(
     r"(?:show|teach)\s+me\s+how\b)",
     re.IGNORECASE,
 )
-_SKILL_FILE_TERM = r"(?:[`\"']?skill\.md[`\"']?|skill[\s_-]+file\b)"
+_SKILL_FILE_TERM = r"(?:[`\"']?skill\.md[`\"']?(?![A-Za-z0-9_])|skill[\s_-]+file\b)"
 _SKILL_FILE_VERB = (
     r"(?:make|create|write|generate|draft|build|prepare|produce|format|export|save|"
     r"deliver|send|give|provide|share|download|convert|turn|rewrite|update|edit|revise|fix)"
