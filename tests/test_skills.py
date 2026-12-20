@@ -7118,6 +7118,73 @@ async def test_unchanged_skill_md_edit_snapshots_do_not_duplicate_corrections(
     assert len(ctx.chat_message_history) == (0 if trimmed else len(history_after_first))
 
 
+async def test_skill_md_edit_in_legacy_all_document_album_replaces_extracted_record(
+    skills_boot, make_update, make_document
+):
+    from datetime import UTC, datetime
+
+    from sector_ai.chat_events import _edit_version, handle_message_edit
+    from sector_ai.chat_metadata import render_metadata, render_prompt_message
+
+    old_marker = "LEGACY-ALBUM-EXTRACTED-MARKER-8110"
+    marker = "LEGACY-ALBUM-SKILL-MARKER-8111"
+    ctx = await skills_boot(chat_id=99)
+    first, _ = skill_document_update(
+        make_update,
+        make_document,
+        content=old_marker.encode(),
+        file_name="notes.md",
+        message_id=795,
+        file_unique_id="legacy-doc",
+    )
+    second, _ = skill_document_update(
+        make_update,
+        make_document,
+        content=b"other text",
+        file_name="other.txt",
+        message_id=796,
+        file_unique_id="other-doc",
+    )
+    [record_one] = await load_documents([first.message], ctx.settings)
+    [record_two] = await load_documents([second.message], ctx.settings)
+    ctx.save_user_message(first.message, album=[first.message, second.message], documents=[record_one, record_two])
+    entry = ctx.chat_message_history[0]
+    assert entry.additional_kwargs.get("album_media") == ["documents", "documents"]
+    entry.additional_kwargs.pop("album_media", None)
+
+    edit, _ = skill_document_update(
+        make_update,
+        make_document,
+        content=skill_md("legacy-album-skill", "Legacy album description.", f"Body {marker}."),
+        file_name="SKILL.md",
+        caption=None,
+        message_id=795,
+        file_unique_id="legacy-doc",
+    )
+    edit.update_id = 7951
+    edit.message.edit_date = datetime.now(UTC)
+    edit.edited_message = edit.message
+    version = _edit_version(edit, ctx)
+    ctx.conversation_data.setdefault("message_edits", {})[795] = {
+        "at": "2026-01-01T00:00:00Z",
+        "sequence": 1,
+        "digest": version["digest"],
+    }
+    assert await handle_message_edit(edit, ctx) is True
+
+    entry = ctx.chat_message_history[0]
+    documents = entry.additional_kwargs["documents"]
+    assert len(documents) == 2
+    assert documents[0]["status"] == "failed" and documents[0]["error"] == "not extracted"
+    assert "text" not in documents[0]
+    assert documents[1]["status"] == "extracted" and documents[1]["text"] == "other text"
+    rendered = render_metadata(entry).content
+    assert old_marker not in rendered and marker not in rendered
+    assert "other text" in rendered
+    prompt = str(render_prompt_message(entry).content)
+    assert old_marker not in prompt and marker not in prompt
+
+
 async def test_download_document_rejects_compressed_response_with_identity_request():
     import gzip
 
