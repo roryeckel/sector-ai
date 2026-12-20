@@ -7061,7 +7061,11 @@ async def test_redelivered_skill_import_after_clear_does_not_restore_reaction_ro
     assert ctx.chat_message_history == []
 
 
-async def test_unchanged_skill_md_edit_snapshots_do_not_duplicate_corrections(skills_boot, make_update, make_document):
+@pytest.mark.parametrize("caption", [None, "same caption"])
+@pytest.mark.parametrize("trimmed", [False, True])
+async def test_unchanged_skill_md_edit_snapshots_do_not_duplicate_corrections(
+    skills_boot, make_update, make_document, caption, trimmed
+):
     from datetime import UTC, datetime, timedelta
 
     from sector_ai.chat_events import handle_message_edit
@@ -7084,7 +7088,7 @@ async def test_unchanged_skill_md_edit_snapshots_do_not_duplicate_corrections(sk
         make_update,
         make_document,
         content=content,
-        caption=None,
+        caption=caption,
         message_id=791,
         file_unique_id="skill-doc",
     )
@@ -7095,12 +7099,15 @@ async def test_unchanged_skill_md_edit_snapshots_do_not_duplicate_corrections(sk
     history_after_first = list(ctx.chat_message_history)
     assert len(history_after_first) == 2
     assert history_after_first[0].additional_kwargs["documents"][0]["status"] == "failed"
+    if trimmed:
+        # History trimming can drop the entry while the receipt and ingested ID stay.
+        ctx.chat_message_history.clear()
 
     second, _ = skill_document_update(
         make_update,
         make_document,
         content=content,
-        caption=None,
+        caption=caption,
         message_id=791,
         file_unique_id="skill-doc",
     )
@@ -7108,7 +7115,7 @@ async def test_unchanged_skill_md_edit_snapshots_do_not_duplicate_corrections(sk
     second.message.edit_date = when + timedelta(seconds=1)
     second.edited_message = second.message
     assert await handle_message_edit(second, ctx) is False
-    assert len(ctx.chat_message_history) == len(history_after_first)
+    assert len(ctx.chat_message_history) == (0 if trimmed else len(history_after_first))
 
 
 async def test_download_document_rejects_compressed_response_with_identity_request():

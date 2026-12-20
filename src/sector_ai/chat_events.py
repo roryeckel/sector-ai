@@ -167,15 +167,23 @@ def observed_event(event: dict, metadata: dict, extra: dict | None = None):
     )
 
 
+def _draft_receipt_message(context, message):
+    """The omission-normalized message whose digest a draft edit receipt stores."""
+    if context is not None and (
+        is_skill_draft_message(message) or getattr(message, "message_id", None) in context.draft_message_ids()
+    ):
+        # A draft edit receipt stores only a hash; hash the omitted marker so
+        # the digest cannot be used to confirm a guessed draft after /clear.
+        return _DraftOmittedMessage(message, DRAFT_CAPTION_OMITTED)
+    return message
+
+
 def _edit_version(update, context=None) -> dict | None:
     """When the edit was made, its update order and a digest of the edited content."""
     message = update.effective_message
     if type(getattr(message, "message_id", None)) is not int:
         return None
-    if context is not None and (is_skill_draft_message(message) or message.message_id in context.draft_message_ids()):
-        # A draft edit receipt stores only a hash; hash the omitted marker so
-        # the digest cannot be used to confirm a guessed draft after /clear.
-        message = _DraftOmittedMessage(message, DRAFT_CAPTION_OMITTED)
+    message = _draft_receipt_message(context, message)
     metadata = message_metadata(message)
     text, digest = edit_text_and_digest(message)
     update_id = getattr(update, "update_id", None)
@@ -230,7 +238,8 @@ def _edit_status(update, context, version, *, waiting=None):
         if at < previous["at"] or (at == previous["at"] and sequence < previous["sequence"]):
             return "ignored"
         held = _held_record(context, message.message_id, waiting)
-        if receipt_matches(previous, message) and loads_as(held, message, context.settings):
+        receipt_message = _draft_receipt_message(context, message)
+        if receipt_matches(previous, receipt_message) and loads_as(held, message, context.settings):
             # The same content, whatever its timestamp, changes nothing: a later
             # snapshot of it only advances the recorded version (rules 3, 5).
             # The receipt tells the text and the file; the record, how the file

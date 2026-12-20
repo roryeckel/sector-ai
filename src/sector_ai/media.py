@@ -171,6 +171,8 @@ def loads_as(record: dict | None, message, settings) -> bool:
     extracted copy can never survive as if it were this edit's content.
     """
     if is_skill_import_document(message):
+        if record is None:
+            return True  # No retained/queued attachment: the matching receipt decides.
         current = document_record(message)
         return current is not None and is_skill_import_placeholder(record) and _same_file(record, current)
     version = media_version(message, settings, record.get("id")) if record else None
