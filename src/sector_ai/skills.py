@@ -84,13 +84,20 @@ _INFORMATIONAL_REQUEST = re.compile(
     r"(?:show|teach)\s+me\s+how\b)",
     re.IGNORECASE,
 )
-_SKILL_FILE_TERM = r"(?:skill\.md\b|skill[\s_-]+file\b)"
+_SKILL_FILE_TERM = r"(?:[`\"']?skill\.md[`\"']?|skill[\s_-]+file\b)"
 _SKILL_FILE_VERB = (
     r"(?:make|create|write|generate|draft|build|prepare|produce|format|export|save|"
     r"deliver|send|give|provide|share|download|convert|turn|rewrite|update|edit|revise|fix)"
 )
 _SKILL_FILE_REQUEST = re.compile(
     rf"\b{_SKILL_FILE_VERB}\b\s+{_SKILL_CHANGE_MODIFIER}{_SKILL_FILE_TERM}",
+    re.IGNORECASE,
+)
+_SKILL_FILE_CONVERT = re.compile(
+    rf"\b(?:convert|turn|export|save|rewrite|change)\b\s+"
+    r"(?:(?!to\b|using\b|with\b|for\b|from\b|by\b|in\b|on\b|of\b|about\b|regarding\b|concerning\b|"
+    r"around\b|through\b|and\b|or\b|via\b)[A-Za-z0-9][\w-]*\s+){0,4}"
+    rf"(?:to|into|as)\s+(?:a\s+|an\s+)?{_SKILL_FILE_TERM}",
     re.IGNORECASE,
 )
 _REQUEST_PREFIX = re.compile(
@@ -353,21 +360,21 @@ def _request_units(texts) -> list[str]:
         stripped = text.strip()
         if not stripped or _SKILL_COMMAND.match(stripped):
             continue
-        normalized = _REQUEST_PREFIX.sub("", stripped).strip()
-        for clause in _REQUEST_BREAK.split(normalized):
-            clause = clause.strip()
-            if clause and not _INFORMATIONAL_REQUEST.match(clause):
-                units.append(clause)
+        for clause in _REQUEST_BREAK.split(stripped):
+            normalized = _REQUEST_PREFIX.sub("", clause.strip()).strip()
+            if normalized and not _INFORMATIONAL_REQUEST.match(normalized):
+                units.append(normalized)
     return units
 
 
-def _matches_request(texts, pattern) -> bool:
+def _matches_request(texts, *patterns) -> bool:
     units = _request_units(texts)
     if not units:
         return False
-    if any(pattern.search(unit) for unit in units):
+    if any(pattern.search(unit) for pattern in patterns for unit in units):
         return True
-    return bool(pattern.search("\n".join(units)))
+    combined = "\n".join(units)
+    return any(pattern.search(combined) for pattern in patterns)
 
 
 def asks_to_change_skill(texts) -> bool:
@@ -389,7 +396,7 @@ def update_request_texts(update) -> list[str]:
 
 def asks_for_skill_file(texts) -> bool:
     """Whether these request texts ask the model to create or deliver a SKILL.md file."""
-    return _matches_request(texts, _SKILL_FILE_REQUEST)
+    return _matches_request(texts, _SKILL_FILE_REQUEST, _SKILL_FILE_CONVERT)
 
 
 def parse_skill_definition(text: str, settings) -> tuple[str, str, str]:

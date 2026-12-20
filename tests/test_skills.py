@@ -893,6 +893,7 @@ def test_skill_change_detection_accepts_explicit_changes(text):
         "Tell me how to create a skill.",
         "Save the report using the skill.",
         "/skill standup update the notes",
+        "Thanks! Can you explain how to create a skill?",
     ],
 )
 def test_skill_change_detection_rejects_ordinary_mentions(text):
@@ -914,6 +915,9 @@ def test_skill_change_detection_handles_split_and_mixed_batches():
         "Write a skill file for this.",
         "Can you generate a SKILL.md from these notes?",
         "Turn this into a SKILL.md.",
+        "Convert this to a SKILL.md file.",
+        "Write a `SKILL.md` for daily standup.",
+        "Export this skill to SKILL.md.",
         "Update my skill file with these steps.",
     ],
 )
@@ -933,6 +937,7 @@ def test_skill_file_detection_accepts_creation_or_delivery_requests(text):
         "/skill standup summarize this SKILL.md discussion",
         "How do I create a SKILL.md?",
         "Can you explain how to create a SKILL.md?",
+        "Thanks! Can you explain how to create a SKILL.md?",
         "Show me how to write a SKILL.md.",
         "Review my SKILL.md file for errors.",
         "Summarize this SKILL.md discussion.",
