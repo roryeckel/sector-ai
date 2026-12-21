@@ -59,6 +59,19 @@ ADMIN_COMMANDS = (
 
 COMMAND_NAMES = frozenset(command.command for command in (*USER_COMMANDS, *ADMIN_COMMANDS))
 
+
+def _public_commands(skills_enabled: bool) -> tuple[BotCommand, ...]:
+    if skills_enabled:
+        return USER_COMMANDS
+    return tuple(command for command in USER_COMMANDS if command.command != "skill")
+
+
+def user_commands(settings=None) -> tuple[BotCommand, ...]:
+    """The public command menu, hiding ``/skill`` while the feature is disabled."""
+    enabled = True if settings is None else bool(getattr(settings, "skills_enabled", True))
+    return _public_commands(enabled)
+
+
 # Process-wide bookkeeping for the per-admin private menus. Kept here so the
 # startup sync and the on-demand repair use the same keys.
 ADMIN_MENU_REFRESHED_KEY = "admin_menu_refreshed"
@@ -95,14 +108,14 @@ _COMMAND_USAGE = {
 }
 
 
-def help_text(*, admin: bool) -> str:
+def help_text(*, admin: bool, skills_enabled: bool = True) -> str:
     """The /start and /help reply, listing only commands the sender can use."""
     lines = [
         "I'm Sector AI, a chat bot backed by a local or OpenAI-compatible model.",
         "",
         "Chat naturally, or use a command:",
     ]
-    lines.extend(_command_line(command) for command in USER_COMMANDS)
+    lines.extend(_command_line(command) for command in _public_commands(skills_enabled))
     if admin:
         lines.extend(("", "Admin commands:"))
         lines.extend(_command_line(command) for command in ADMIN_COMMANDS)
@@ -127,7 +140,7 @@ async def _attempt(label: str, call: Callable[[], Awaitable[object]]) -> bool:
     return bool(result)
 
 
-async def refresh_admin_menu(bot: Bot, user_id: int) -> bool:
+async def refresh_admin_menu(bot: Bot, user_id: int, *, settings=None) -> bool:
     """Grant one admin the full menu in their private chat.
 
     Telegram has no list of configured scopes, so this is also how an admin who
@@ -136,7 +149,7 @@ async def refresh_admin_menu(bot: Bot, user_id: int) -> bool:
     return await _attempt(
         f"the admin command menu for {user_id}",
         lambda: bot.set_my_commands(
-            [*USER_COMMANDS, *ADMIN_COMMANDS],
+            [*user_commands(settings), *ADMIN_COMMANDS],
             scope=BotCommandScopeChat(chat_id=user_id),
         ),
     )
@@ -147,14 +160,15 @@ async def apply_bot_profile(bot: Bot, settings: Settings) -> set[int]:
 
     Returns the admin IDs whose private menu was set successfully.
     """
+    commands = user_commands(settings)
     await _attempt(
         "the default command menu",
-        lambda: bot.set_my_commands([*USER_COMMANDS], scope=BotCommandScopeDefault()),
+        lambda: bot.set_my_commands([*commands], scope=BotCommandScopeDefault()),
     )
 
     admins: set[int] = set()
     for admin_id in dict.fromkeys(settings.admin_user_ids):
-        if await refresh_admin_menu(bot, admin_id):
+        if await refresh_admin_menu(bot, admin_id, settings=settings):
             admins.add(admin_id)
 
     await _attempt("the bot description", lambda: bot.set_my_description(BOT_DESCRIPTION))
@@ -168,7 +182,7 @@ async def apply_bot_profile(bot: Bot, settings: Settings) -> set[int]:
     )
     logger.info(
         "Bot profile: %s public commands, %s admin commands, %s admin menu(s)",
-        len(USER_COMMANDS),
+        len(commands),
         len(ADMIN_COMMANDS),
         len(admins),
     )

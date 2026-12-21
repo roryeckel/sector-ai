@@ -110,6 +110,20 @@ async def test_admin_without_a_numeric_id_does_not_scope_a_menu(make_context, ma
     context.bot.set_my_commands.assert_not_awaited()
 
 
+async def test_help_hides_disabled_skills_and_refreshes_admin_menu(make_context, make_update, make_settings):
+    settings = make_settings(skills_enabled=False, admin_user_ids=[99])
+    context = make_context("unused", settings=settings)
+    update = make_update(text="/help")
+
+    await help_cmd(update, context)
+
+    shown = update.message.last_text()
+    assert "/skill" not in shown
+    assert context.bot.set_my_commands.await_count == 1
+    commands = context.bot.set_my_commands.await_args.args[0]
+    assert "skill" not in [command.command for command in commands]
+
+
 async def test_help_shows_admin_commands_and_refreshes_menu_once(make_context, make_update, make_settings):
     settings = make_settings(admin_user_ids=[99])
     context = make_context("unused", settings=settings)

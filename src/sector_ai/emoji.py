@@ -31,7 +31,8 @@ CONVERSATION_INPUT = "the recent conversation above"
 
 def conversation_history(context, current_message) -> list:
     """Rendered history without the ``/emoji`` command itself."""
-    history = [render_prompt_message(message) for message in plain_history(context.chat_message_history)]
+    visible = context.project_history(context.chat_message_history)
+    history = [render_prompt_message(message) for message in plain_history(visible)]
     if not history:
         return history
     tail = history[-1]
@@ -71,7 +72,7 @@ async def conversation_messages(context, template, variables, current_message):
         prefix.append(static)
     if context.context_summary:
         prefix.append(SystemMessage(content=f"Summary of the earlier conversation:\n{context.context_summary}"))
-    shared = [render_prompt_message(message) for message in context.shared_chat_events()]
+    shared = [render_prompt_message(message) for message in context.project_history(context.shared_chat_events())]
     suffix = list(remainder)
     if dynamic is not None:
         suffix.insert(0, dynamic)

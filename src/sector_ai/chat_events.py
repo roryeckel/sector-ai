@@ -20,6 +20,7 @@ from .chat_metadata import (
     receipt_matches,
     text_value,
     transcript_excerpt,
+    user_authored_text,
     utc_now,
     utc_timestamp,
 )
@@ -882,7 +883,9 @@ async def _apply_edit(update, context, version) -> bool:
             context.chat_message_history[index] = updated
             break
         if not draft_edit:
-            event["previous_excerpt"] = item.content[:600]
+            previous = user_authored_text(item)
+            if previous:
+                event["previous_excerpt"] = previous[:600]
         replacement = context.make_user_message(message, include_command=True, audios=audios, documents=documents)
         if replacement is None:
             sender = actor_metadata(getattr(message, "from_user", None))

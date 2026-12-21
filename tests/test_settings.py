@@ -71,6 +71,15 @@ def test_streaming_defaults_match_the_shipped_configuration():
     assert settings.interaction_cooldown_sec == 2.0
 
 
+def test_skills_are_enabled_by_default_and_can_be_disabled(monkeypatch):
+    monkeypatch.delenv("SECTOR_AI_SKILLS_ENABLED", raising=False)
+    assert env_only().skills_enabled is True
+
+    monkeypatch.setenv("SECTOR_AI_SKILLS_ENABLED", "false")
+
+    assert env_only().skills_enabled is False
+
+
 def test_streaming_transport_can_be_configured(monkeypatch):
     monkeypatch.setenv("SECTOR_AI_STREAMING_DRAFTS", "false")
     monkeypatch.setenv("SECTOR_AI_STREAMING_PRIVATE_MIN_INTERVAL_SEC", "2.5")

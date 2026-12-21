@@ -321,6 +321,25 @@ change MCP allowlists, grant permissions or alter admin controls. A skill's
 body is always treated as user-authored guidance below system instructions and
 the current request.
 
+`SECTOR_AI_SKILLS_ENABLED=false` turns the feature off without deleting
+anything. `/skill` commands and `SKILL.md` uploads reply with a disabled notice,
+approval-card clicks are refused, and the `/start`/`/help` text and Telegram
+command menus omit `/skill` (the handler stays registered so a typed `/skill`
+gets the notice). The model is offered neither `use_skill` nor
+`propose_skill_change`, with no skill catalog or guidance in its prompt,
+including when old skill tool schemas are still stored in conversation data.
+Previously stored skill activations (their activation block is stripped, keeping
+the user's request) and loaded `use_skill` tool results (replaced with a
+content-free disabled result) are omitted from model prompts, compaction, token
+counting and generation commands while skills are disabled, without changing
+stored history. Observed events, edit corrections and legacy reaction tool receipts created
+while skills were enabled also omit activation excerpts when projected with
+skills disabled.
+Free-text summaries already generated before disabling are not rewritten, so
+clear the conversation if a summary may have reproduced a skill body. Saved
+skills and unexpired pending drafts stay stored and become available again when
+the setting is re-enabled, subject to their normal expiry and cleanup rules.
+
 ### Scope, storage and permissions
 
 - **Personal** skills use scope kind `user` and the private chat's user ID. They
@@ -369,7 +388,17 @@ the current request.
   (direction marks, zero-width characters, joiners, BOM, soft hyphen, tag
   characters), line/paragraph separators and other default-ignorable code
   points (except the emoji presentation selector U+FE0F), so nothing invisible
-  can hide in a full-preview card. Ordinary emoji remain allowed.
+  can hide in a full-preview card. Ordinary emoji remain allowed. On a turn
+  whose request explicitly asks to create, update or delete a skill, the
+  `propose_skill_change` tool description and field descriptions include the
+  active name rules, configured description/body limits and per-scope cap;
+  ordinary turns keep the compact schema. When the turn's sanitized user input
+  (including combined batch messages and transcribed voice, but not document
+  contents) asks to create or deliver a `SKILL.md` file while skills are
+  enabled, a turn-scoped system note gives the Agent Skills frontmatter rules
+  and these limits; ordinary turns do not carry it, and it is absent when skills
+  are disabled. Button turns use the selected button prompt as the request, not
+  the earlier bot reply.
 
 ### Commands and explicit invocation
 
@@ -2137,7 +2166,8 @@ Disabling `use_skill` removes model loading (explicit `/skill` invocations
 continue to work); the catalog remains only if `propose_skill_change` is still
 offered to a manager. Disabling `propose_skill_change` leaves conversation
 authoring unavailable, while `/skill new`, `/skill edit`, `/skill delete` and
-uploaded `SKILL.md` imports continue to work.
+uploaded `SKILL.md` imports continue to work. To turn the whole feature off,
+including the `/skill` command and imports, set `SECTOR_AI_SKILLS_ENABLED=false`.
 
 The list removes a tool from the model only. Explicit commands keep working, as
 they do with `SECTOR_AI_AGENT_TOOLS_ENABLED=false`: `/svg`, `/html`, `/poll`,

@@ -36,6 +36,26 @@ async def test_default_scope_gets_only_public_commands(make_settings):
     assert not set(_names(default_call.args[0])) & set(_names(ADMIN_COMMANDS))
 
 
+async def test_disabled_skills_are_hidden_from_menus(make_settings):
+    bot = AsyncMock()
+
+    await apply_bot_profile(bot, make_settings(admin_user_ids=[111], skills_enabled=False))
+
+    default_call = bot.set_my_commands.await_args_list[0]
+    admin_call = bot.set_my_commands.await_args_list[1]
+    assert "skill" not in _names(default_call.args[0])
+    assert "skill" not in _names(admin_call.args[0])
+    assert set(_names(admin_call.args[0])) == (set(_names(USER_COMMANDS)) - {"skill"}) | set(_names(ADMIN_COMMANDS))
+
+
+def test_help_text_hides_disabled_skills():
+    shown = help_text(admin=True, skills_enabled=False)
+
+    assert "/skill" not in shown
+    assert "/chat" in shown
+    assert "/models" in shown
+
+
 async def test_each_numeric_admin_gets_the_full_menu(make_settings):
     bot = AsyncMock()
 
