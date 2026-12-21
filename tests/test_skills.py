@@ -7831,3 +7831,784 @@ def test_project_skill_history_scrubs_legacy_reaction_receipts():
     assert payload["note"] == (
         'Reaction set on tester\'s message 22 ("tester: apply this"). Do not deny it or claim a different target.'
     )
+
+
+def test_skill_validation_helper_edge_branches(make_settings):
+    from sector_ai.skills import (
+        _current_chat,
+        _normalize_body,
+        asks_for_skill_file,
+        asks_to_change_skill,
+        lookup_skill_name,
+        normalize_skill_name,
+        parse_skill_definition,
+        parse_skill_import,
+        skill_scope_for_context,
+        validate_skill_definition,
+    )
+
+    settings = make_settings()
+    assert (
+        _current_chat(
+            SimpleNamespace(
+                effective_chat=None,
+                effective_message=SimpleNamespace(chat=SimpleNamespace(id=99, type="private")),
+            )
+        ).id
+        == 99
+    )
+    ctx = SimpleNamespace(
+        chat_data={"chat_metadata": {"id": 99, "type": "private"}},
+        _chat_id=99,
+        _user_id=77,
+    )
+    assert skill_scope_for_context(ctx) is None
+    assert not asks_to_change_skill([None, 3])
+    assert not asks_for_skill_file([None])
+    with pytest.raises(SkillValidationError):
+        normalize_skill_name("   ")
+    with pytest.raises(SkillValidationError):
+        normalize_skill_name("a" * 49)
+    assert lookup_skill_name("Bad Name!") is None
+    with pytest.raises(SkillValidationError):
+        _normalize_body(123)
+    with pytest.raises(SkillValidationError):
+        _normalize_body("   ")
+    with pytest.raises(SkillValidationError):
+        _normalize_body("bad\x01body")
+    with pytest.raises(SkillValidationError):
+        validate_skill_definition("standup", "", BODY, settings)
+    with pytest.raises(SkillValidationError):
+        validate_skill_definition("standup", "bad\x01desc", BODY, settings)
+    with pytest.raises(SkillValidationError):
+        validate_skill_definition("standup", "x" * 241, BODY, settings)
+    assert validate_skill_definition("standup", "Desc", "line1\nline2\tindented", settings)[2].startswith("line1")
+    with pytest.raises(SkillValidationError):
+        parse_skill_definition("standup without a pipe\nbody", settings)
+    with pytest.raises(SkillValidationError):
+        parse_skill_import(123, settings)
+    extra = "".join(f"x{i}: value\n" for i in range(10))
+    _, _, _, notice = parse_skill_import(skill_md(extra=extra), settings)
+    assert "and 2 more" in notice
+
+
+async def test_standalone_catalog_and_manage_permission_branches(skills_boot, make_update):
+    from time import monotonic
+
+    from sector_ai.skills import can_manage_skills, standalone_skill_catalog_prompt
+
+    ctx = await skills_boot(chat_id=99)
+    ctx.chat_data["chat_metadata"] = {"id": 99, "type": "private"}
+    ctx.settings.skills_enabled = False
+    assert await standalone_skill_catalog_prompt(ctx, can_use=True) is None
+    ctx.settings.skills_enabled = True
+    assert await standalone_skill_catalog_prompt(ctx, can_use=True) is None
+    ctx.bot_data.pop("chat_store", None)
+    ctx.bot_data.pop("skill_store", None)
+    assert await standalone_skill_catalog_prompt(ctx, can_use=True) is None
+
+    admin = await skills_boot(chat_id=-100123, admin_status="administrator")
+    channel = update_for(make_update, "/skill", chat_type="channel", chat_id=-100999, user_id=1)
+    assert await can_manage_skills(channel, admin) is False
+    nameless = update_for(make_update, "/skill", chat_type="group", chat_id=-100123, user_id=2)
+    nameless.effective_user.id = None
+    assert await can_manage_skills(nameless, admin) is False
+    member_update = update_for(make_update, "/skill", chat_type="group", chat_id=-100123, user_id=2)
+    admin.bot_data.pop("skill_admin_cache", None)
+    assert await can_manage_skills(member_update, admin) is True
+    assert await can_manage_skills(member_update, admin) is True
+    admin.bot_data["skill_admin_cache"].update(
+        {(-100123, index + 1000): (monotonic() + 999, False) for index in range(2050)}
+    )
+    assert await can_manage_skills(member_update, admin, force=True) is True
+    assert len(admin.bot_data["skill_admin_cache"]) == 1
+
+
+def test_skill_projection_helper_edge_branches():
+    from sector_ai.skills import (
+        SKILL_ACTIVATION_HEADER,
+        _activation_prefix,
+        _mask_observed_event,
+        _mask_reaction_receipt,
+        _mask_skill_message,
+        _scrub_event_strings,
+        _strip_activation_text,
+        _strip_note_activation,
+        skill_free_content,
+    )
+
+    header = SKILL_ACTIVATION_HEADER
+    prefix = header + '\nThe user explicitly invoked the skill "standup" ('
+    activation = prefix + "Personal (this private chat), revision 1) with the /skill command."
+    assert _activation_prefix({}) == header + "\n"
+    assert (
+        skill_free_content(
+            HumanMessage(content="hello\n\n" + activation, additional_kwargs={"skill": {"name": "standup"}})
+        )
+        == "hello"
+    )
+    assert skill_free_content(HumanMessage(content=activation, additional_kwargs={"skill": {"name": "standup"}})) == ""
+    assert (
+        skill_free_content(HumanMessage(content="hello", additional_kwargs={"skill": {"name": "standup"}})) == "hello"
+    )
+    assert skill_free_content(HumanMessage(content=[{"type": "text", "text": "x"}])) is None
+    assert skill_free_content(HumanMessage(content="hello")) == "hello"
+    assert _strip_activation_text(activation) == ""
+    assert _strip_activation_text('before ("\n\n' + activation) == "before"
+    assert _scrub_event_strings(["x", {"excerpt": "y"}]) == ["x", {"excerpt": "y"}]
+    assert _strip_note_activation("plain") == "plain"
+    note = 'prefix ("\n\n' + activation + '") tail'
+    assert _strip_note_activation(note) == "prefix tail"
+    no_close = 'prefix ("\n\n' + activation
+    assert _strip_note_activation(no_close) == 'prefix ("'
+
+    non_str = ToolMessage(name="react_to_message", content=[{"type": "text", "text": "x"}], tool_call_id="r1")
+    assert _mask_reaction_receipt(non_str) is non_str
+    bad_json = ToolMessage(name="react_to_message", content="{bad", tool_call_id="r1")
+    assert _mask_reaction_receipt(bad_json) is bad_json
+    list_json = ToolMessage(name="react_to_message", content="[]", tool_call_id="r1")
+    assert _mask_reaction_receipt(list_json) is list_json
+    empty_excerpt = ToolMessage(
+        name="react_to_message",
+        tool_call_id="r1",
+        content=json.dumps(
+            {
+                "status": "delivered",
+                "reaction": {"emoji": "x", "message_id": 1},
+                "target": {"sender": {"username": "u"}, "excerpt": activation},
+            }
+        ),
+    )
+    cleaned = _mask_reaction_receipt(empty_excerpt)
+    assert "excerpt" not in json.loads(cleaned.content)["target"]
+    note_receipt = ToolMessage(
+        name="react_to_message",
+        tool_call_id="r1",
+        content=json.dumps(
+            {
+                "status": "delivered",
+                "note": "Reaction set on u's message 1 (\"\n\n" + activation + '"). Do not deny it.',
+            }
+        ),
+    )
+    assert "Skill activation" not in _mask_reaction_receipt(note_receipt).content
+    unchanged = ToolMessage(
+        name="react_to_message",
+        tool_call_id="r1",
+        content=json.dumps({"status": "delivered", "target": {"excerpt": "plain"}}),
+    )
+    assert _mask_reaction_receipt(unchanged) is unchanged
+    non_str_event = HumanMessage(
+        content=[{"type": "text", "text": "x"}], additional_kwargs={"telegram": {"kind": "chat_event"}}
+    )
+    assert _mask_observed_event(non_str_event) is non_str_event
+    invalid_event = HumanMessage(
+        content="Telegram event (observed data): {bad Skill activation (user-authored guidance",
+        additional_kwargs={"telegram": {"kind": "chat_event"}},
+    )
+    assert _mask_observed_event(invalid_event) is invalid_event
+    skill_non_str = HumanMessage(content=[{"type": "text", "text": "x"}], additional_kwargs={"skill": {"name": "x"}})
+    assert _mask_skill_message(skill_non_str) is skill_non_str
+
+
+def test_proposal_helper_and_registry_edge_branches():
+    from sector_ai.skills import (
+        SkillProposalRegistry,
+        _safe_proposal_args,
+        sanitize_proposal_content,
+        sanitize_proposal_tool_call,
+    )
+
+    assert _safe_proposal_args(None) == {}
+    assert _safe_proposal_args({"action": "create", "name": "Bad Name!"}) == {"action": "create"}
+    original = {"name": "other", "args": {}}
+    assert sanitize_proposal_tool_call(original) is original
+    assert sanitize_proposal_content("text") == ""
+    assert sanitize_proposal_content([{"type": "text", "text": "hi"}]) == ""
+    assert (
+        sanitize_proposal_content(
+            [{"type": "tool_call", "name": "x", "id": "1", "args": {}}],
+            proposal_calls=[{"name": "other"}, {"name": "propose_skill_change"}],
+        )
+        == []
+    )
+    registry = SkillProposalRegistry(ttl_sec=10, max_entries=2, clock=lambda: 100)
+    registry.add(SimpleNamespace(token="old", expires_at=50))
+    registry.prune()
+    assert registry.get("old") is None
+    live = SimpleNamespace(token="live", expires_at=200)
+    registry.add(live)
+    assert registry.claim("live") is live
+    assert registry.claim("live") is None
+
+
+async def test_proposal_load_build_and_card_helper_branches(skills_boot, make_update):
+    from telegram.error import TelegramError
+
+    from sector_ai.skills import (
+        SKILLS_DISABLED_TEXT,
+        SKILLS_SCOPE_UNAVAILABLE_TEXT,
+        SkillProposalRegistry,
+        _answer_query,
+        _claim_proposal,
+        _edit_card,
+        _load_proposal,
+        build_proposal,
+        skill_proposal_registry,
+    )
+
+    ctx = await skills_boot(chat_id=99)
+    update = update_for(make_update, "Create a skill", message_id=1001)
+    proposal = build_proposal(
+        ctx,
+        update,
+        action="create",
+        name="standup",
+        description=DESCRIPTION,
+        body=BODY,
+        base_revision=None,
+    )
+    registry = skill_proposal_registry(ctx)
+    registry.add(proposal)
+    saved_chat = ctx.bot_data.pop("chat_store")
+    saved_skill = ctx.bot_data.pop("skill_store", None)
+    try:
+        assert await _load_proposal(ctx, proposal.token) is proposal
+        assert await _claim_proposal(ctx, proposal.token) is proposal
+    finally:
+        ctx.bot_data["chat_store"] = saved_chat
+        if saved_skill is not None:
+            ctx.bot_data["skill_store"] = saved_skill
+    assert await _claim_proposal(ctx, "no-such-token") is None
+    ctx.settings.skills_enabled = False
+    with pytest.raises(SkillValidationError, match=SKILLS_DISABLED_TEXT):
+        build_proposal(ctx, update, action="create", name="x", description="d", body="b", base_revision=None)
+    ctx.settings.skills_enabled = True
+    channel = update_for(make_update, "/skill", chat_type="channel", chat_id=-100999, user_id=1)
+    with pytest.raises(SkillValidationError, match=SKILLS_SCOPE_UNAVAILABLE_TEXT):
+        build_proposal(ctx, channel, action="create", name="x", description="d", body="b", base_revision=None)
+    bad_chat = SimpleNamespace(
+        effective_chat=SimpleNamespace(id="bad", type="private"),
+        effective_message=SimpleNamespace(chat=SimpleNamespace(id="bad"), message_id=1),
+        effective_user=SimpleNamespace(id=99),
+    )
+    with pytest.raises(SkillValidationError):
+        build_proposal(
+            ctx,
+            bad_chat,
+            action="create",
+            name="x",
+            description="d",
+            body="b",
+            base_revision=None,
+            scope=SkillScope(SCOPE_USER, 99),
+        )
+    query = SimpleNamespace(answer=AsyncMock(side_effect=TelegramError("x")))
+    await _answer_query(query)
+    edit_query = SimpleNamespace(
+        edit_message_text=AsyncMock(side_effect=TypeError("no access")),
+        message=SimpleNamespace(edit_reply_markup=AsyncMock(side_effect=TelegramError("gone"))),
+    )
+    await _edit_card(edit_query, "done")
+    assert isinstance(registry, SkillProposalRegistry)
+
+
+async def test_propose_skill_tool_error_branches(skills_boot, make_update, monkeypatch):
+    from telegram.error import BadRequest, TelegramError
+
+    ctx = await skills_boot(chat_id=99)
+    store = SkillStore(ctx.bot_data["chat_store"])
+    record = await create_skill(store)
+    update = update_for(make_update, "Create a skill", message_id=1100)
+    use = next(tool for tool in skill_agent_tools(update, ctx, [record], can_manage=False) if tool.name == "use_skill")
+    assert (await use.invoke({"name": "missing"}))["status"] == "error"
+    propose = next(
+        tool
+        for tool in skill_agent_tools(update, ctx, [record], can_manage=True)
+        if tool.name == "propose_skill_change"
+    )
+    ctx.settings.skills_enabled = False
+    assert (await propose.invoke({"action": "create", "name": "fresh", "description": "d", "body": "b"}))[
+        "error"
+    ] == SKILLS_DISABLED_TEXT
+    ctx.settings.skills_enabled = True
+    with monkeypatch.context() as patch:
+        patch.setattr("sector_ai.skills.can_manage_skills", AsyncMock(return_value=False))
+        result = await propose.invoke({"action": "create", "name": "fresh", "description": "d", "body": "b"})
+        assert "Only authorized managers" in result["error"]
+    saved_chat = ctx.bot_data.pop("chat_store")
+    saved_skill = ctx.bot_data.pop("skill_store", None)
+    try:
+        result = await propose.invoke({"action": "create", "name": "fresh", "description": "d", "body": "b"})
+        assert result["error"] == SKILLS_UNAVAILABLE_TEXT
+    finally:
+        ctx.bot_data["chat_store"] = saved_chat
+        if saved_skill is not None:
+            ctx.bot_data["skill_store"] = saved_skill
+    assert "action must be" in (await propose.invoke({"action": "rename", "name": "fresh"}))["error"]
+    assert (
+        "lowercase letters"
+        in (await propose.invoke({"action": "create", "name": "Bad Name!", "description": "d", "body": "b"}))["error"]
+    )
+    assert (
+        "already exists"
+        in (await propose.invoke({"action": "create", "name": "standup", "description": "d", "body": "b"}))["error"]
+    )
+    await create_skill(store, name="other")
+    ctx.settings.skills_max_per_scope = 2
+    limited = next(
+        tool
+        for tool in skill_agent_tools(update, ctx, [record], can_manage=True)
+        if tool.name == "propose_skill_change"
+    )
+    assert (
+        "maximum number"
+        in (await limited.invoke({"action": "create", "name": "fresh", "description": "d", "body": "b"}))["error"]
+    )
+    ctx.settings.skills_max_per_scope = 20
+    assert (
+        "one-line description"
+        in (await limited.invoke({"action": "create", "name": "fresh", "description": "", "body": "b"}))["error"]
+    )
+    assert (
+        "catalog snapshot"
+        in (await limited.invoke({"action": "update", "name": "missing", "description": "d", "body": "b"}))["error"]
+    )
+    assert (
+        "instructions"
+        in (await limited.invoke({"action": "update", "name": "standup", "description": "d", "body": ""}))["error"]
+    )
+    assert (await limited.invoke({"action": "delete", "name": "standup"}))["status"] == "delivered"
+    ctx.settings.skill_description_max_chars = 500
+    ctx.settings.skill_body_max_chars = 3300
+    huge = next(
+        tool
+        for tool in skill_agent_tools(update, ctx, [record], can_manage=True)
+        if tool.name == "propose_skill_change"
+    )
+    assert (
+        "too long to show"
+        in (await huge.invoke({"action": "create", "name": "huge", "description": "d", "body": "😀" * 2000}))["error"]
+    )
+    ctx.settings.skill_description_max_chars = 240
+    ctx.settings.skill_body_max_chars = 3000
+    for index, (error, expected) in enumerate(
+        [
+            (BadRequest("x"), "delivery_failed"),
+            (NetworkError("x"), "delivery_uncertain"),
+            (TelegramError("x"), "delivery_failed"),
+        ]
+    ):
+        failure_update = update_for(make_update, "Create a skill", message_id=1110 + index)
+        failure_update.message.reply_text = AsyncMock(side_effect=error)
+        tool = next(
+            tool
+            for tool in skill_agent_tools(failure_update, ctx, [record], can_manage=True)
+            if tool.name == "propose_skill_change"
+        )
+        result = await tool.invoke({"action": "create", "name": f"fail{index}", "description": "d", "body": "b"})
+        assert result["status"] == expected
+    no_id = update_for(make_update, "Create a skill", message_id=1120)
+    no_id.message.reply_text = AsyncMock(return_value=SimpleNamespace(message_id=None))
+    tool = next(
+        tool for tool in skill_agent_tools(no_id, ctx, [record], can_manage=True) if tool.name == "propose_skill_change"
+    )
+    result = await tool.invoke({"action": "create", "name": "no-id", "description": "d", "body": "b"})
+    assert result["status"] == "delivery_failed" and "message ID" in result["error"]
+
+
+async def test_skill_command_edge_branches(skills_boot, make_update, monkeypatch):
+    from sector_ai.skills import (
+        _current_definition,
+        _first_word,
+        _send_plain,
+        _split_subcommand,
+        skill_help_text,
+    )
+
+    ctx = await skills_boot(chat_id=99)
+    store = SkillStore(ctx.bot_data["chat_store"])
+    await create_skill(store)
+    help_update = update_for(make_update, "/skill help", message_id=1200)
+    await skill_cmd(help_update, ctx)
+    assert "Skills saved for your private chat" in help_update.message.last_text()
+    assert skill_help_text(SkillScope(SCOPE_USER, 99)).startswith("Skills saved for your private chat")
+    show_missing = update_for(make_update, "/skill show", message_id=1201)
+    await skill_cmd(show_missing, ctx)
+    assert "Use /skill show <name>" in show_missing.message.last_text()
+    show_bad = update_for(make_update, "/skill show Bad_Name", message_id=1202)
+    await skill_cmd(show_bad, ctx)
+    assert "Skill names use lowercase letters" in show_bad.message.last_text()
+    use_missing = update_for(make_update, "/skill use", message_id=1203)
+    await skill_cmd(use_missing, ctx)
+    assert "Skill names use lowercase letters" in use_missing.message.last_text()
+    no_text = update_for(make_update, None, message_id=1204)
+    await skill_cmd(no_text, ctx)
+    duplicate = update_for(make_update, "/skill new standup | Desc\nBody", message_id=1205)
+    await skill_cmd(duplicate, ctx)
+    assert "already exists" in duplicate.message.last_text()
+    ctx.settings.skills_max_per_scope = 1
+    limit = update_for(make_update, "/skill new other | Desc\nBody", message_id=1206)
+    await skill_cmd(limit, ctx)
+    assert "maximum of 1 skills" in limit.message.last_text()
+    ctx.settings.skills_max_per_scope = 20
+    edit_missing = update_for(make_update, "/skill edit missing | Desc\nBody", message_id=1207)
+    await skill_cmd(edit_missing, ctx)
+    assert "No skill named" in edit_missing.message.last_text()
+    delete_missing = update_for(make_update, "/skill delete missing", message_id=1208)
+    await skill_cmd(delete_missing, ctx)
+    assert "No skill named" in delete_missing.message.last_text()
+    assert _split_subcommand("   ") == ("", "")
+    assert _first_word("   ") == ""
+    message = update_for(make_update, "hello", message_id=1209).message
+    monkeypatch.setattr("sector_ai.skills.split_entities", lambda *args, **kwargs: [])
+    await _send_plain(message, "")
+    assert message.last_text() == ""
+    channel = update_for(make_update, "/skill", chat_type="channel", chat_id=-100999, user_id=1)
+    with pytest.raises(SkillValidationError):
+        _current_definition(channel, ctx)
+    saved_chat = ctx.bot_data.pop("chat_store")
+    saved_skill = ctx.bot_data.pop("skill_store", None)
+    try:
+        with pytest.raises(SkillValidationError, match="database persistence"):
+            _current_definition(update_for(make_update, "/skill", message_id=1210), ctx)
+    finally:
+        ctx.bot_data["chat_store"] = saved_chat
+        if saved_skill is not None:
+            ctx.bot_data["skill_store"] = saved_skill
+
+
+async def test_manage_skill_build_error_branches(skills_boot, make_update, monkeypatch):
+    ctx = await skills_boot(chat_id=99)
+    await create_skill(SkillStore(ctx.bot_data["chat_store"]))
+
+    def fail_build(*args, **kwargs):
+        raise SkillValidationError("build failed")
+
+    monkeypatch.setattr("sector_ai.skills.build_proposal", fail_build)
+    create = update_for(make_update, "/skill new fresh | Desc\nBody", message_id=1220)
+    await skill_cmd(create, ctx)
+    assert "build failed" in create.message.last_text()
+    delete = update_for(make_update, "/skill delete standup", message_id=1221)
+    await skill_cmd(delete, ctx)
+    assert "build failed" in delete.message.last_text()
+
+
+async def test_post_command_proposal_error_branches(skills_boot, make_update):
+    from telegram.error import BadRequest, TelegramError
+
+    ctx = await skills_boot(chat_id=99)
+    for index, (error, expected) in enumerate(
+        [
+            (BadRequest("x"), "Telegram rejected"),
+            (NetworkError("x"), "did not confirm"),
+            (TelegramError("x"), "could not be posted"),
+        ]
+    ):
+        update = update_for(make_update, f"/skill new cardfail{index} | Desc\nBody", message_id=1230 + index)
+        original = update.message.reply_text
+        calls = 0
+
+        async def reply(text, _original=original, _error=error, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise _error
+            return await _original(text, **kwargs)
+
+        update.message.reply_text = reply
+        await skill_cmd(update, ctx)
+        assert expected in update.message.last_text()
+    no_id = update_for(make_update, "/skill new noid | Desc\nBody", message_id=1240)
+    original = no_id.message.reply_text
+
+    async def reply_without_id(text, _original=original, **kwargs):
+        if not hasattr(reply_without_id, "sent"):
+            reply_without_id.sent = True
+            return SimpleNamespace(message_id=None)
+        return await _original(text, **kwargs)
+
+    no_id.message.reply_text = reply_without_id
+    await skill_cmd(no_id, ctx)
+    assert "message ID" in no_id.message.last_text()
+    ctx.settings.skill_description_max_chars = 500
+    ctx.settings.skill_body_max_chars = 3300
+    huge = update_for(make_update, "/skill new huge | d\n" + "😀" * 2000, message_id=1241)
+    await skill_cmd(huge, ctx)
+    assert "too long to show" in huge.message.last_text()
+
+
+async def test_skill_import_helper_error_branches(skills_boot, make_update, make_document, monkeypatch):
+    from sector_ai.errors import StoreStopped
+    from sector_ai.skills import (
+        SKILL_IMPORT_MAX_BYTES,
+        _read_skill_import_document,
+        handle_skill_import,
+    )
+
+    ctx = await skills_boot(chat_id=99)
+    with pytest.raises(SkillValidationError, match="no SKILL.md document"):
+        await _read_skill_import_document(SimpleNamespace(document=None))
+    with pytest.raises(SkillValidationError, match="64 KB"):
+        await _read_skill_import_document(
+            SimpleNamespace(document=SimpleNamespace(file_size=SKILL_IMPORT_MAX_BYTES + 1))
+        )
+    message = SimpleNamespace(document=SimpleNamespace(file_size=10))
+    with monkeypatch.context() as patch:
+        patch.setattr("sector_ai.skills.download_document", AsyncMock(side_effect=TimeoutError))
+        with pytest.raises(SkillValidationError, match="timed out"):
+            await _read_skill_import_document(message)
+        patch.setattr("sector_ai.skills.download_document", AsyncMock(side_effect=StoreStopped("stop")))
+        with pytest.raises(StoreStopped):
+            await _read_skill_import_document(message)
+        patch.setattr(
+            "sector_ai.skills.download_document",
+            AsyncMock(return_value=b"x" * (SKILL_IMPORT_MAX_BYTES + 1)),
+        )
+        with pytest.raises(SkillValidationError, match="64 KB"):
+            await _read_skill_import_document(message)
+    await handle_skill_import.__wrapped__(SimpleNamespace(effective_message=SimpleNamespace(document=None)), ctx)
+    unavailable, _ = skill_document_update(
+        make_update,
+        make_document,
+        content=skill_md("no-store", "Desc", "Body"),
+        message_id=1300,
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr("sector_ai.skills.skill_store", lambda context: None)
+        await handle_skill_import(unavailable, ctx)
+        assert SKILLS_UNAVAILABLE_TEXT in unavailable.message.last_text()
+    limited = await skills_boot(chat_id=99)
+    await create_skill(SkillStore(limited.bot_data["chat_store"]))
+    limited.settings.skills_max_per_scope = 1
+    at_limit, _ = skill_document_update(
+        make_update,
+        make_document,
+        content=skill_md("other", "Desc", "Body"),
+        message_id=1301,
+    )
+    await handle_document(at_limit, limited)
+    assert "maximum of 1 skills" in at_limit.message.last_text()
+    limited.settings.skills_max_per_scope = 20
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "sector_ai.skills.build_proposal",
+            lambda *args, **kwargs: (_ for _ in ()).throw(SkillValidationError("import failed")),
+        )
+        failed, _ = skill_document_update(
+            make_update,
+            make_document,
+            content=skill_md("fresh-import", "Desc", "Body"),
+            message_id=1302,
+        )
+        await handle_document(failed, limited)
+        assert "import failed" in failed.message.last_text()
+
+
+async def test_skill_store_direct_error_and_draft_branches(skills_boot):
+    from sector_ai.storage.skills import (
+        SkillConflict,
+        SkillDraftRecord,
+        SkillExists,
+        SkillLimitReached,
+        SkillNotFound,
+    )
+
+    ctx = await skills_boot(chat_id=99)
+    store = SkillStore(ctx.bot_data["chat_store"])
+    with pytest.raises(ValueError):
+        await store.list("bad", 1)
+    with pytest.raises(ValueError):
+        await store.get("bad", 1, "x")
+    with pytest.raises(ValueError):
+        await store.create(ctx, "bad", 1, "x", "d", "b", actor_id=99, max_count=20)
+    with pytest.raises(ValueError):
+        await store.update(ctx, "bad", 1, "x", "d", "b", actor_id=99)
+    with pytest.raises(ValueError):
+        await store.delete(ctx, "bad", 1, "x")
+    with pytest.raises(SkillLimitReached):
+        await store.create(ctx, SCOPE_USER, 99, "one", "d", "b", actor_id=99, max_count=0)
+    record = await create_skill(store)
+    with pytest.raises(SkillExists):
+        await create_skill(store)
+    with pytest.raises(SkillNotFound):
+        await store.update(ctx, SCOPE_USER, 99, "missing", "d", "b", actor_id=99)
+    with pytest.raises(SkillConflict):
+        await store.update(
+            ctx,
+            SCOPE_USER,
+            99,
+            "standup",
+            "d",
+            "b",
+            actor_id=99,
+            expected_revision=record.revision + 1,
+        )
+    with pytest.raises(SkillNotFound):
+        await store.delete(ctx, SCOPE_USER, 99, "missing")
+    with pytest.raises(SkillConflict):
+        await store.delete(ctx, SCOPE_USER, 99, "standup", expected_revision=record.revision + 1)
+    assert (await store.delete(ctx, SCOPE_USER, 99, "standup")).name == "standup"
+
+    def draft(token, **overrides):
+        values = {
+            "token": token,
+            "chat_id": 99,
+            "message_thread_id": 0,
+            "generation": 0,
+            "scope_kind": SCOPE_USER,
+            "scope_id": 99,
+            "action": "create",
+            "name": f"draft-{token}",
+            "description": "Desc",
+            "body": "Body",
+            "base_revision": None,
+            "base_incarnation": None,
+            "proposer_user_id": 99,
+            "message_id": 1,
+            "source": "command",
+            "created_at": "2026-12-20T00:00:00Z",
+            "expires_at": 200.0,
+        }
+        values.update(overrides)
+        return SkillDraftRecord(**values)
+
+    await store.save_draft(ctx, draft("first"), max_entries=1, now=100)
+    await store.save_draft(ctx, draft("second"), max_entries=1, now=100)
+    assert await store.get_draft("first") is None
+    assert await store.claim_draft(ctx, "missing", now=100) is None
+    await store.save_draft(ctx, draft("expired-claim", expires_at=50.0), max_entries=10, now=10)
+    assert await store.claim_draft(ctx, "expired-claim", now=100) is None
+    assert (await store.confirm_draft(ctx, "missing", now=100, actor_id=99, max_count=20)).draft is None
+    await store.save_draft(ctx, draft("expired", expires_at=50.0), max_entries=10, now=10)
+    assert (await store.confirm_draft(ctx, "expired", now=100, actor_id=99, max_count=20)).error == "expired"
+    await store.save_draft(ctx, draft("invalid", scope_kind="bad"), max_entries=10, now=100)
+    assert (await store.confirm_draft(ctx, "invalid", now=100, actor_id=99, max_count=20)).error == "invalid"
+    await store.save_draft(ctx, draft("baseline", action="update"), max_entries=10, now=100)
+    assert (await store.confirm_draft(ctx, "baseline", now=100, actor_id=99, max_count=20)).error == "baseline"
+    await create_skill(store, name="exists-skill")
+    await store.save_draft(ctx, draft("exists", name="exists-skill"), max_entries=10, now=100)
+    assert (await store.confirm_draft(ctx, "exists", now=100, actor_id=99, max_count=20)).error == "exists"
+    await store.save_draft(ctx, draft("limit", name="limit-skill"), max_entries=10, now=100)
+    assert (await store.confirm_draft(ctx, "limit", now=100, actor_id=99, max_count=1)).error == "limit"
+
+
+def test_attach_activation_and_command_hint_edge_branches():
+    from sector_ai.skills import _command_hint, attach_skill_activation, skill_list_text
+
+    record = SimpleNamespace(name="standup", revision=1, body=BODY)
+    scope = SkillScope(SCOPE_USER, 99)
+    assert attach_skill_activation(SimpleNamespace(chat_message_history=[]), record, scope) is False
+    non_human = SimpleNamespace(chat_message_history=[AIMessage(content="x")])
+    assert attach_skill_activation(non_human, record, scope) is False
+    bad_metadata = SimpleNamespace(
+        chat_message_history=[HumanMessage(content="x", additional_kwargs={"telegram": {"message_id": "bad"}})]
+    )
+    assert attach_skill_activation(bad_metadata, record, scope) is False
+    kind_event = SimpleNamespace(
+        chat_message_history=[
+            HumanMessage(content="x", additional_kwargs={"telegram": {"message_id": 1, "kind": "chat_event"}})
+        ]
+    )
+    assert attach_skill_activation(kind_event, record, scope) is False
+    mismatch = SimpleNamespace(
+        chat_message_history=[HumanMessage(content="x", additional_kwargs={"telegram": {"message_id": 1}})]
+    )
+    assert attach_skill_activation(mismatch, record, scope, message_id=2) is False
+    assert "Updated description" in _command_hint("edit")
+    assert "none saved yet" in skill_list_text(scope, [])
+
+
+async def test_skill_callback_edge_branches(skills_boot, make_update, monkeypatch):
+    from dataclasses import replace
+
+    from sector_ai.skills import (
+        SKILLS_INVALID_TEXT,
+        _callback_authorized,
+        _handle_skill_callback_placed,
+        parse_proposal_callback,
+    )
+    from sector_ai.storage.skills import DraftConfirmation
+
+    assert parse_proposal_callback(None) is None
+    ctx = await skills_boot(chat_id=99)
+    await handle_skill_callback(SimpleNamespace(callback_query=None), ctx)
+    invalid = callback_for(make_update, "bad", chat_id=99, user_id=99)
+    await handle_skill_callback(invalid, ctx)
+    assert SKILLS_INVALID_TEXT in invalid.callback_query.answer.await_args.args[0]
+    unready = callback_for(make_update, "skill:AbCdEfGh12345678:confirm", chat_id=99, user_id=99)
+    with monkeypatch.context() as patch:
+        patch.setattr(ctx, "wait_for_resets", AsyncMock(return_value=False))
+        await handle_skill_callback(unready, ctx)
+    assert (
+        await _callback_authorized(
+            update_for(make_update, "x", chat_id=99, user_id=99),
+            ctx,
+            SimpleNamespace(scope_kind=SCOPE_USER, scope_id=100),
+        )
+        is False
+    )
+    channel = update_for(make_update, "/skill", chat_type="channel", chat_id=-100999, user_id=1)
+    assert await _callback_authorized(channel, ctx, SimpleNamespace(scope_kind=SCOPE_GROUP, scope_id=-100999)) is False
+    disabled = callback_for(make_update, "skill:AbCdEfGh12345678:confirm", chat_id=99, user_id=99)
+    ctx.settings.skills_enabled = False
+    await _handle_skill_callback_placed(disabled, ctx, disabled.callback_query, "AbCdEfGh12345678", "confirm", None)
+    assert SKILLS_DISABLED_TEXT in disabled.callback_query.answer.await_args.args[0]
+    ctx.settings.skills_enabled = True
+    command = update_for(make_update, "/skill new cbranch | Desc\nBody", message_id=1400)
+    await skill_cmd(command, ctx)
+    stored = next(iter(skill_proposal_registry(ctx)._items.values()))
+    with monkeypatch.context() as patch:
+        patch.setattr(SkillStore, "confirm_draft", AsyncMock(return_value=DraftConfirmation(draft=None)))
+        cb = callback_for(
+            make_update, f"skill:{stored.token}:confirm", chat_id=99, user_id=99, message_id=stored.message_id
+        )
+        await handle_skill_callback(cb, ctx)
+        assert cb.callback_query.edit_message_text.await_count == 0
+    for error, expected in (
+        ("expired", "expired"),
+        ("baseline", "baseline"),
+        ("exists", "already exists"),
+        ("limit", "maximum"),
+        ("conflict", "changed or removed"),
+        ("invalid", "not valid"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                SkillStore,
+                "confirm_draft",
+                AsyncMock(return_value=DraftConfirmation(draft=stored, error=error)),
+            )
+            cb = callback_for(
+                make_update, f"skill:{stored.token}:confirm", chat_id=99, user_id=99, message_id=stored.message_id
+            )
+            await handle_skill_callback(cb, ctx)
+            assert expected in cb.callback_query.edit_message_text.await_args.args[0]
+    skill_proposal_registry(ctx).add(stored)
+    with monkeypatch.context() as patch:
+        patch.setattr("sector_ai.skills.skill_store", lambda context: None)
+        cb = callback_for(
+            make_update, f"skill:{stored.token}:confirm", chat_id=99, user_id=99, message_id=stored.message_id
+        )
+        await handle_skill_callback(cb, ctx)
+        assert "storage is unavailable" in cb.callback_query.edit_message_text.await_args.args[0]
+    skill_proposal_registry(ctx).add(stored)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "sector_ai.skills._load_proposal",
+            AsyncMock(side_effect=[stored, replace(stored, generation=1)]),
+        )
+        patch.setattr("sector_ai.skills._claim_proposal", AsyncMock(return_value=stored))
+        cb = callback_for(
+            make_update, f"skill:{stored.token}:confirm", chat_id=99, user_id=99, message_id=stored.message_id
+        )
+        await handle_skill_callback(cb, ctx)
+        assert "cleared after this draft" in cb.callback_query.edit_message_text.await_args.args[0]
+    skill_proposal_registry(ctx).add(stored)
+    with monkeypatch.context() as patch:
+        patch.setattr("sector_ai.skills._claim_proposal", AsyncMock(return_value=None))
+        cb = callback_for(
+            make_update, f"skill:{stored.token}:cancel", chat_id=99, user_id=99, message_id=stored.message_id
+        )
+        await handle_skill_callback(cb, ctx)
+        assert cb.callback_query.edit_message_text.await_count == 0
