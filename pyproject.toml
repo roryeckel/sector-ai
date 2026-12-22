@@ -44,9 +44,8 @@ dependencies = [
     "pyyaml==6.0.4",
     "python-dotenv==1.2.4",
     "httpx==0.28.1",
-    # The audio endpoint uses the OpenAI SDK. langchain-openai==1.8.5 requires
-    # openai>=2.45.0; 3.57.0 is the version tested here. The SDK ships its own
-    # HTTP client (httpx2), which audio.py uses for the transport hook.
+    # Pin the SDK used by the audio endpoint alongside langchain-openai.
+    # audio.py uses the SDK's HTTP client (httpx2) for the transport hook.
     "openai==3.74.1",
     "httpx2>=2.16.2,<3",
     "sqlalchemy[asyncio]==2.0.59",
