@@ -31,6 +31,18 @@
       "groupName": null
     },
     {
+      "description": "Change the supported Python floor and release interpreter with the CI matrix",
+      "matchManagers": ["pep621", "github-actions"],
+      "matchDepNames": ["python"],
+      "enabled": false
+    },
+    {
+      "description": "Keep httpx within python-telegram-bot 22.8's supported range",
+      "matchManagers": ["pep621"],
+      "matchPackageNames": ["httpx"],
+      "allowedVersions": "<0.29"
+    },
+    {
       "description": "The base image tracks the 3.11-3.13 CI matrix",
       "matchDatasources": ["docker"],
       "matchPackageNames": ["python"],

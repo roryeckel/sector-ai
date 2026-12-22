@@ -10,7 +10,7 @@ authors = [
     { name = "Rory Eckel" }
 ]
 readme = "README.md"
-requires-python = ">=3.15.3"
+requires-python = ">=3.11"
 license = "GPL-3.0-only"
 license-files = ["LICENSE"]
 keywords = ["telegram", "bot", "ollama", "openai", "langchain", "llm"]
@@ -43,7 +43,7 @@ dependencies = [
     "pydantic-settings==2.16.4",
     "pyyaml==6.0.5",
     "python-dotenv==1.2.4",
-    "httpx==0.29.0",
+    "httpx==0.28.1",
     # The audio endpoint uses the OpenAI SDK. langchain-openai==1.8.5 requires
     # openai>=2.45.0; 3.57.0 is the version tested here. The SDK ships its own
     # HTTP client (httpx2), which audio.py uses for the transport hook.
