@@ -34,21 +34,21 @@ dependencies = [
     "python-telegram-bot==22.8",
     # Backs the outbound limiter, which extends PTB's AIORateLimiter.
     "aiolimiter==1.3.0",
-    "telegramify-markdown==1.4.2",
+    "telegramify-markdown==1.4.4",
     "cssselect2==0.10.1",
     "tinycss2==1.5.1",
     "pillow==13.0.0",
     "pypdfium2==5.15.2",
     "pydantic==2.14.4",
-    "pydantic-settings==2.16.3",
-    "pyyaml==6.0.4",
+    "pydantic-settings==2.16.4",
+    "pyyaml==6.0.5",
     "python-dotenv==1.2.4",
     "httpx==0.28.1",
     # Pin the SDK used by the audio endpoint alongside langchain-openai.
     # audio.py uses the SDK's HTTP client (httpx2) for the transport hook.
     "openai==3.74.1",
-    "httpx2>=2.16.2,<3",
-    "sqlalchemy[asyncio]==2.0.59",
+    "httpx2>=2.18.1,<3",
+    "sqlalchemy[asyncio]==2.1.10",
     "alembic==1.20.1",
     "aiosqlite==0.22.1",
     "asyncpg==0.32.0",
@@ -63,7 +63,7 @@ sector-ai-erase-chat = "sector_ai.storage.erase:main"
 [project.optional-dependencies]
 dev = [
     "reportlab==5.1.0",
-    "ruff==0.17.6",
+    "ruff==0.17.8",
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
     "pytest-cov==7.1.0",
