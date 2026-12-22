@@ -3172,6 +3172,13 @@ async def test_legacy_function_call_proposal_is_detected_and_excluded(
     assert "Second reply." in " ".join(follow_up.message.shown())
 
 
+@pytest.fixture
+def api_request():
+    import httpx2
+
+    return httpx2.Request("POST", "https://example.test/v1/chat/completions")
+
+
 @pytest.mark.parametrize("tools_enabled", [True, False])
 @pytest.mark.parametrize(
     "error_kind",
@@ -3200,7 +3207,7 @@ async def test_legacy_function_call_proposal_is_detected_and_excluded(
     ],
 )
 async def test_provider_parse_failures_conservatively_exclude_partial_response(
-    skills_boot, make_update, caplog, tools_enabled, error_kind
+    skills_boot, make_update, caplog, tools_enabled, error_kind, api_request
 ):
     import openai
     from langchain_core.messages import AIMessageChunk
@@ -3215,13 +3222,13 @@ async def test_provider_parse_failures_conservatively_exclude_partial_response(
     elif error_kind == "openai":
         provider_error = openai.APIError(
             f"Failed to call a function: {marker}",
-            SimpleNamespace(),
+            api_request,
             body={"code": "tool_use_failed", "type": "invalid_request_error", "message": f"failed {marker}"},
         )
     elif error_kind == "failed_generation":
         provider_error = openai.APIError(
             "Failed to call a function",
-            SimpleNamespace(),
+            api_request,
             body={
                 "message": "Failed to call a function",
                 "type": "invalid_request_error",
@@ -3231,13 +3238,13 @@ async def test_provider_parse_failures_conservatively_exclude_partial_response(
     elif error_kind == "reason":
         provider_error = openai.APIError(
             f"Generation error: {marker}",
-            SimpleNamespace(),
+            api_request,
             body={"message": f"Generation error: {marker}", "reason": "tool_use_failed"},
         )
     elif error_kind == "serialized_raw":
         provider_error = openai.APIError(
             "Generation error",
-            SimpleNamespace(),
+            api_request,
             body={
                 "metadata": {
                     "raw": json.dumps(
@@ -3250,7 +3257,7 @@ async def test_provider_parse_failures_conservatively_exclude_partial_response(
     elif error_kind == "deep_reason":
         provider_error = openai.APIError(
             "Generation error",
-            SimpleNamespace(),
+            api_request,
             body={"error": {"details": [{"reason": "tool_use_failed"}]}},
         )
     elif error_kind == "runtime_message":
@@ -3258,7 +3265,7 @@ async def test_provider_parse_failures_conservatively_exclude_partial_response(
     elif error_kind == "chained":
         inner = openai.APIError(
             "Failed to call a function",
-            SimpleNamespace(),
+            api_request,
             body={"code": "tool_use_failed", "failed_generation": marker},
         )
         try:
@@ -3292,7 +3299,7 @@ async def test_provider_parse_failures_conservatively_exclude_partial_response(
 
         provider_error = openai.APIError(
             "Generation error",
-            SimpleNamespace(),
+            api_request,
             body=MappingProxyType(
                 {
                     "code": "tool_use_failed",
@@ -3303,13 +3310,13 @@ async def test_provider_parse_failures_conservatively_exclude_partial_response(
     elif error_kind in {"tool_call_failed", "malformed_function_call", "function_call_error"}:
         provider_error = openai.APIError(
             "Generation error",
-            SimpleNamespace(),
+            api_request,
             body={"code": error_kind, "message": "Generation error"},
         )
     elif error_kind == "malformed_message":
         provider_error = openai.APIError(
             "Malformed function call",
-            SimpleNamespace(),
+            api_request,
             body={"message": "Malformed function call", "type": "invalid_request_error"},
         )
     elif error_kind == "invalid_json_message":
@@ -3317,7 +3324,7 @@ async def test_provider_parse_failures_conservatively_exclude_partial_response(
     elif error_kind in {"function_call_failed", "invalid_function_call"}:
         provider_error = openai.APIError(
             "Generation error",
-            SimpleNamespace(),
+            api_request,
             body={"code": error_kind, "message": "Generation error"},
         )
     elif error_kind == "function_call_message":
@@ -3325,7 +3332,7 @@ async def test_provider_parse_failures_conservatively_exclude_partial_response(
     elif error_kind == "proposal_name":
         provider_error = openai.APIError(
             f"Failed to call a function: propose_skill_change. Arguments: {marker}",
-            SimpleNamespace(),
+            api_request,
             body={
                 "type": "invalid_request_error",
                 "message": f"Failed to call a function: propose_skill_change. Arguments: {marker}",
@@ -3373,9 +3380,8 @@ async def test_provider_parse_failures_conservatively_exclude_partial_response(
     assert marker not in "\n".join(bodies)
 
 
-def test_provider_parse_classifier_preserves_ordinary_transport_failures():
+def test_provider_parse_classifier_preserves_ordinary_transport_failures(api_request):
     from json import JSONDecodeError
-    from types import SimpleNamespace
 
     import openai
     from ollama import ResponseError
@@ -3383,79 +3389,77 @@ def test_provider_parse_classifier_preserves_ordinary_transport_failures():
     from sector_ai.errors import is_model_parse_error
 
     assert is_model_parse_error(AttributeError("bad shape"))
-    assert is_model_parse_error(openai.APIError("tool failed", SimpleNamespace(), body={"code": "tool_use_failed"}))
+    assert is_model_parse_error(openai.APIError("tool failed", api_request, body={"code": "tool_use_failed"}))
     assert is_model_parse_error(ResponseError("error parsing tool call"))
     assert is_model_parse_error(
         openai.APIError(
             "Failed to call a function",
-            SimpleNamespace(),
+            api_request,
             body={"message": "Failed to call a function", "failed_generation": ""},
         )
     )
     assert is_model_parse_error(
         openai.APIError(
             "Failed to call a function",
-            SimpleNamespace(),
+            api_request,
             body={"error": {"message": "Failed to call a function", "failed_generation": None}},
         )
     )
     assert is_model_parse_error(
-        openai.APIError("generic", SimpleNamespace(), body={"message": "generic", "reason": "tool_use_failed"})
+        openai.APIError("generic", api_request, body={"message": "generic", "reason": "tool_use_failed"})
     )
-    assert is_model_parse_error(
-        openai.APIError("generic", SimpleNamespace(), body={"error": {"reason": "tool_use_failed"}})
-    )
+    assert is_model_parse_error(openai.APIError("generic", api_request, body={"error": {"reason": "tool_use_failed"}}))
     assert is_model_parse_error(
         openai.APIError(
             "Failed to call a function: propose_skill_change. Arguments: {}",
-            SimpleNamespace(),
+            api_request,
             body={"type": "invalid_request_error", "message": "Failed to call a function: propose_skill_change."},
         )
     )
     assert is_model_parse_error(
         openai.APIError(
             "Failed to call a function",
-            SimpleNamespace(),
+            api_request,
             body={"type": "invalid_request_error", "message": "Failed to call a function"},
         )
     )
     assert is_model_parse_error(
         openai.APIError(
             "Generation error",
-            SimpleNamespace(),
+            api_request,
             body={"metadata": {"raw": json.dumps({"error": {"failed_generation": "DRAFT"}})}},
         )
     )
     assert is_model_parse_error(
         openai.APIError(
             "Generation error",
-            SimpleNamespace(),
+            api_request,
             body={"error": {"details": [{"reason": "tool_use_failed"}]}},
         )
     )
     deep = {"error": "no marker"}
     for _ in range(12):
         deep = {"wrapper": deep}
-    assert is_model_parse_error(openai.APIError("Generation error", SimpleNamespace(), body=deep))
-    assert is_model_parse_error(openai.APIError("Generation error", SimpleNamespace(), body={"blob": "x" * 70000}))
+    assert is_model_parse_error(openai.APIError("Generation error", api_request, body=deep))
+    assert is_model_parse_error(openai.APIError("Generation error", api_request, body={"blob": "x" * 70000}))
     for code in ("tool_call_failed", "malformed_function_call", "function_call_error"):
         assert is_model_parse_error(
-            openai.APIError("Generation error", SimpleNamespace(), body={"code": code, "message": "Generation error"})
+            openai.APIError("Generation error", api_request, body={"code": code, "message": "Generation error"})
         )
     assert is_model_parse_error(
-        openai.APIError("Malformed function call", SimpleNamespace(), body={"message": "Malformed function call"})
+        openai.APIError("Malformed function call", api_request, body={"message": "Malformed function call"})
     )
     assert is_model_parse_error(ResponseError("Tool call arguments are not valid JSON"))
     assert is_model_parse_error(ResponseError("Malformed function call"))
     for code in ("function_call_failed", "invalid_function_call"):
         assert is_model_parse_error(
-            openai.APIError("Generation error", SimpleNamespace(), body={"code": code, "message": "Generation error"})
+            openai.APIError("Generation error", api_request, body={"code": code, "message": "Generation error"})
         )
     assert is_model_parse_error(ResponseError("function call failed"))
     assert is_model_parse_error(RuntimeError("Failed to call a function: propose_skill_change. Arguments: {}"))
     inner = openai.APIError(
         "Failed to call a function",
-        SimpleNamespace(),
+        api_request,
         body={"code": "tool_use_failed", "failed_generation": "DRAFT"},
     )
     try:
@@ -3466,13 +3470,11 @@ def test_provider_parse_classifier_preserves_ordinary_transport_failures():
     assert is_model_parse_error(
         openai.APIError(
             "Generation error",
-            SimpleNamespace(),
+            api_request,
             body={"parts": ["x" * 4096 for _ in range(64)]},
         )
     )
-    assert is_model_parse_error(
-        openai.APIError("Generation error", SimpleNamespace(), body={"values": list(range(10000))})
-    )
+    assert is_model_parse_error(openai.APIError("Generation error", api_request, body={"values": list(range(10000))}))
     wrapped_json = JSONDecodeError("Expecting value", "", 0)
     try:
         raise wrapped_json
@@ -3504,12 +3506,12 @@ def test_provider_parse_classifier_preserves_ordinary_transport_failures():
         MappingProxyType({"error": MappingProxyType({"failed_generation": "DRAFT"})}),
         UserDict({"error": UserDict({"reason": "tool_use_failed"})}),
     ):
-        assert is_model_parse_error(openai.APIError("Generation error", SimpleNamespace(), body=body))
+        assert is_model_parse_error(openai.APIError("Generation error", api_request, body=body))
     assert not is_model_parse_error(RuntimeError("stream broke"))
     assert not is_model_parse_error(RuntimeError("stream interrupted"))
     assert is_model_parse_error(RuntimeError(b"x" * 4_000_000))
-    assert not is_model_parse_error(openai.APIConnectionError(request=SimpleNamespace()))
-    assert not is_model_parse_error(openai.APIError("server error", SimpleNamespace(), body={"code": "server_error"}))
+    assert not is_model_parse_error(openai.APIConnectionError(request=api_request))
+    assert not is_model_parse_error(openai.APIError("server error", api_request, body={"code": "server_error"}))
     assert not is_model_parse_error(ResponseError("connection refused", status_code=500))
 
 
@@ -4164,7 +4166,7 @@ async def test_unsupported_tools_fallback_classifies_proposal_error_first(skills
     assert marker not in "\n".join(bodies)
 
 
-def test_mcp_tool_names_containing_proposal_name_are_not_misclassified():
+def test_mcp_tool_names_containing_proposal_name_are_not_misclassified(api_request):
     from types import SimpleNamespace
 
     from ollama import ResponseError
@@ -4242,7 +4244,7 @@ def test_mcp_tool_names_containing_proposal_name_are_not_misclassified():
     assert not is_model_parse_error(
         __import__("openai").APIError(
             "tools are not supported",
-            SimpleNamespace(),
+            api_request,
             body={"message": "function calling is not supported", "type": "invalid_request_error"},
         )
     )
