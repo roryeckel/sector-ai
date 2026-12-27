@@ -23,16 +23,16 @@ PROTECTED = "I can’t send a protected image to the image editor."
 LIMITED_VISIBILITY = "Reply to the image you want to edit. I may not see every message in this group."
 
 
-def track_source_edits(handler):
-    """Expose edits to an image job that may already hold the conversation lock."""
+def track_image_access_changes(handler):
+    """Announce message edits and bot membership changes before any SQL or lock wait."""
 
     @wraps(handler)
     async def wrapped(update, context):
         if not context.settings.image_edit_enabled:
             return await handler(update, context)
-        # Message IDs are chat-wide. Register before even waiting to load the
-        # topic. Separate tokens let overlapping edits finish independently.
-        pending = context.chat_data.setdefault("pending_source_edits", {})
+        # Membership updates load the root topic, which can be cold even
+        # while a forum topic is active. Use the chat's shared, transient map.
+        pending = context.chat_data.setdefault("pending_image_access_changes", {})
         token = object()
         pending[token] = update
         try:
@@ -163,11 +163,16 @@ def _source(context, message_id, record: dict, *, check_history=None, group_hist
     file_id = record.get("file_id")
     if type(message_id) is not int or message_id <= 0 or not isinstance(file_id, str) or not file_id:
         raise ImageGenerationError(NO_IMAGE)
+    membership = context.image_membership_version()
 
     def check_state():
+        if membership != context.image_membership_version():
+            raise ImageGenerationError(NO_IMAGE)
         # Once accepted, the saved version governs selection, including for
         # an agent restarted by the very handler that registered this edit.
-        for change in context.chat_data.get("pending_source_edits", {}).values():
+        for change in context.chat_data.get("pending_image_access_changes", {}).values():
+            if getattr(change, "my_chat_member", None) is not None:
+                raise ImageGenerationError(NO_IMAGE)
             if change.effective_message.message_id == message_id and not context.is_processed(change):
                 raise ImageGenerationError(CHANGED)
         if check_history is not None:

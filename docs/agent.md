@@ -1723,6 +1723,9 @@ Before downloading the source and again before uploading it to the provider,
 the bot checks current chat protection with `getChat`. For group history it
 also checks visibility with `getMe`. Failed lookups stop the edit. The bot
 rechecks pending source edits and membership after the network calls.
+An incoming bot membership update blocks edits in every topic before its
+handler starts loading the chat from SQL. A change of membership also
+invalidates sources already selected by a waiting job.
 On a button press, a selected history image must already have been visible
 when the keyboard was posted. Within one turn the model can also select a
 confirmed output of that turn for another edit. An explicit ID can

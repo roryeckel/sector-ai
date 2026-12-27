@@ -51,7 +51,7 @@ from .debounce import (
 )
 from .documents import document_record, is_skill_import_document, message_document_records
 from .history import conversation_event, in_place
-from .image_editing import has_image_delivery, track_source_edits
+from .image_editing import has_image_delivery, track_image_access_changes
 from .images import album_group, message_photos, remember_incoming_media
 from .media import load_items, loads_as, media_version, unloaded_record
 from .poll_tracking import (
@@ -559,7 +559,7 @@ def _remember_draft_edit(context, update) -> None:
         context.remember_draft_message(message)
 
 
-@track_source_edits
+@track_image_access_changes
 async def handle_edited_message(update, context):
     """Apply an edit; if it changes a message the bot is still silently working on, restart that turn."""
     await bind_update(context, update)
@@ -665,7 +665,7 @@ async def _edit_in_place(update, context, version, place):
     )
 
 
-@track_source_edits
+@track_image_access_changes
 async def handle_message_edit(update, context) -> bool:
     """Apply a passive correction without starting or restarting a turn."""
     await bind_update(context, update)
@@ -1523,6 +1523,7 @@ def _admit_membership(update, context):
 _membership_event = partial(conversation_event, after_bind=_admit_membership)
 
 
+@track_image_access_changes
 @_membership_event
 async def handle_bot_membership(update, context):
     change = getattr(update, "my_chat_member", None)

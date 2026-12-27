@@ -1480,7 +1480,7 @@ class SectorContext(CallbackContext):
             for item in self.conversation_data.get("message_history", ())
         )
 
-    def _membership_version(self):
+    def image_membership_version(self):
         membership = self.chat_data.get("bot_membership", {})
         saved = [membership.get("changed_at", ""), membership.get("sequence", -1)]
         return max(saved, self.chat_data.get("image_membership_version", saved))
@@ -1493,7 +1493,7 @@ class SectorContext(CallbackContext):
     def mark_image_membership_change(self, at: str, sequence: int | None, *, group: bool) -> None:
         """Invalidate every topic before the membership event waits for the root topic's lock."""
         version = [at, sequence if type(sequence) is int else -1]
-        if version > self._membership_version():
+        if version > self.image_membership_version():
             self.chat_data["image_membership_version"] = version
             self.chat_data["image_membership_cutoff"] = self.chat_data.get(ARRIVALS, 0)
             if group:
@@ -1504,20 +1504,20 @@ class SectorContext(CallbackContext):
     def group_images_visible(self) -> bool:
         return (
             not self.chat_data.get("image_visibility_pending")
-            and self.chat_data.get("image_visibility_lost") != self._membership_version()
+            and self.chat_data.get("image_visibility_lost") != self.image_membership_version()
             and getattr(self.bot, "can_read_all_group_messages", None) is True
         )
 
     async def verify_group_image_visibility(self, *, membership=None) -> bool:
         """Recheck BotFather privacy mode. Never certify a later membership with an older lookup."""
-        version = self._membership_version()
+        version = self.image_membership_version()
         if membership is not None and membership != version:
             return False
         try:
             profile = await self.bot.get_me()
         except TelegramError:
             return False
-        if version != self._membership_version():
+        if version != self.image_membership_version():
             return False
         if membership is not None:
             self.chat_data.pop("image_visibility_pending", None)
@@ -1531,7 +1531,7 @@ class SectorContext(CallbackContext):
         start = self.conversation_data.get(key)
         if not isinstance(start, dict) or not 0 <= time() - start.get("seen", 0) < IMAGE_HISTORY_IDLE_LIMIT:
             return None
-        if start.get("membership") != self._membership_version():
+        if start.get("membership") != self.image_membership_version():
             return None
         return start["message_id"]
 
@@ -1553,7 +1553,7 @@ class SectorContext(CallbackContext):
         self.conversation_data[key] = {
             "message_id": self.image_history_start(group=group) or identifier,
             "seen": time(),
-            "membership": self._membership_version(),
+            "membership": self.image_membership_version(),
         }
 
     def remember_sent(self, message) -> None:
