@@ -50,7 +50,7 @@ from .documents import flatten_name_text
 from .errors import UserFacingError
 from .gifs import find_ffmpeg
 from .history import plain_history
-from .image_editing import ImageSource, resolve_image
+from .image_editing import ImageHistory, ImageSource, resolve_image
 from .image_generation import GeneratedImage, ImageGenerationError, image_generator
 from .images import image_mode
 from .interactions import reply_delivered, request_attach_to_delivered
@@ -1201,8 +1201,9 @@ async def edit_and_deliver_image(
 def edit_image_tool(update, context, *, image_outputs=None) -> AgentTool:
     # An implicit source belongs to the request. Sibling tool calls may add
     # receipts before the next variant runs; only an explicit ID selects one.
+    history = ImageHistory.capture(context)
     try:
-        implicit = resolve_image(context, update)
+        implicit = resolve_image(context, update, history=history)
     except ImageGenerationError as error:
         implicit = str(error)
 
@@ -1210,7 +1211,9 @@ def edit_image_tool(update, context, *, image_outputs=None) -> AgentTool:
         source = implicit
         if arguments.get("message_id") is not None:
             try:
-                source = resolve_image(context, update, arguments["message_id"], image_outputs=image_outputs)
+                source = resolve_image(
+                    context, update, arguments["message_id"], image_outputs=image_outputs, history=history
+                )
             except ImageGenerationError as error:
                 return {"status": "error", "error": str(error)}
         if isinstance(source, str):
@@ -1228,7 +1231,8 @@ def edit_image_tool(update, context, *, image_outputs=None) -> AgentTool:
         "message_id": {
             "type": "integer",
             "minimum": 1,
-            "description": "Telegram image message in this topic. Omit for a reply or single attachment. "
+            "description": "Telegram image message in this topic. Omit for a reply, single attachment or simple "
+            "follow-up. Use an ID for a specific earlier image or album member. "
             "To chain edits, use the message ID of the result you just delivered.",
         },
     }

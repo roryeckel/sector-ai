@@ -2019,7 +2019,9 @@ async def test_compaction_cannot_make_a_pending_photo_newer_than_an_evicted_phot
     finally:
         gate.set()
         await finish(pending)
-    restored = await restart_editor()
+    guess = tool_call("edit_image", "blue")
+    guess.tool_calls[0]["args"]["message_id"] = 10
+    restored = await restart_editor(ToolModel(responses=[guess, AIMessage(content="Please reply to the photo.")]))
     restored.bot.can_read_all_group_messages = True
     assert restored.context_summary == "Compacted."
     assert restored.image_history_start(group=True) == 10
@@ -2028,18 +2030,24 @@ async def test_compaction_cannot_make_a_pending_photo_newer_than_an_evicted_phot
         for m in restored.chat_message_history
         if m.additional_kwargs.get("images")
     ] == [10]
-    followup = make_update(
-        text="/edit_image blue", message_id=13, date=revised.edited_message.date + timedelta(seconds=1)
-    )
+    when = revised.edited_message.date + timedelta(seconds=1)
+    followup = make_update(text="/edit_image blue", message_id=12, date=when)
     followup.update_id = 26
-    followup.effective_chat.type = "supergroup"
-    requests = simulate()
+    followup.effective_chat.type = followup.message.chat.type = "supergroup"
+    requests = simulate(openai_response())
     await edit_image_cmd(followup, restored)
     assert not requests
     assert "Reply to the image" in followup.message.shown()[0]
     result = await edit_image_tool(followup, restored).invoke({"prompt": "blue"})
     assert result["status"] == "error"
+    request = make_update(text="Make the last photo blue", message_id=13, date=when)
+    request.update_id = 27
+    request.effective_chat.type = request.message.chat.type = "supergroup"
+    await run_agent(request, restored, force=True)
+    assert not requests
     restored.bot.get_file.assert_not_awaited()
+    receipt = next(m for m in reversed(restored.chat_message_history) if isinstance(m, ToolMessage))
+    assert "Reply to" in json.loads(receipt.content)["error"]
     followup.message.reply_to_message = bob.message
     assert resolve_image(restored, followup) == ImageSource(11, "bob")
     restored.clear_history()
@@ -2147,6 +2155,75 @@ async def test_replaced_channel_delivery_cannot_upload_the_original(
             assert resolve_image(current, followup) == ImageSource(10, "new")
         followup.message.reply_to_message = None
     assert not requests
+
+
+async def test_group_photo_seen_only_through_a_reply_is_not_an_observed_post(make_update, restart_editor, photo):
+    context = await restart_editor(default_model_vision=True)
+    start = make_update(text="hello", message_id=10).message
+    unseen = make_update(text=None, photos=[photo("other-bot")], message_id=11).message
+    question = make_update(text="What is this?", message_id=12, reply_to_message=unseen)
+    for message in (start, unseen, question.message):
+        message.chat.type = "supergroup"
+    context.save_user_message(start)
+    context.save_user_message(question.message)
+    context.conversation_data["reply_target"] = unseen
+    assert await context.ensure_reply_target()
+    await persist(context)
+    restored = await restart_editor()
+    request = make_update(text="Make that blue", message_id=13)
+    request.effective_chat.type = request.message.chat.type = "supergroup"
+    with pytest.raises(ImageGenerationError, match="Reply to"):
+        resolve_image(restored, request, 11)
+    request.message.reply_to_message = unseen
+    assert resolve_image(restored, request, 11) == ImageSource(11, "other-bot")
+
+
+@pytest.mark.parametrize("kind", ["restored", "photo", "document", "delivery"])
+async def test_new_reply_snapshot_retires_the_superseded_image(kind, make_update, restart_editor, photo, simulate):
+    context = await restart_editor(default_model_vision=True)
+    chat = "channel" if kind == "delivery" else "supergroup"
+    at = datetime.now(UTC) - timedelta(seconds=10)
+    start = make_update(text="hello", message_id=10, date=at).message
+    old = make_update(text=None, photos=[photo("old")], message_id=11, date=at).message
+    first = make_update(text="Describe this", message_id=12, reply_to_message=old)
+    current = make_update(text=None, photos=[photo("replacement")], message_id=11, date=at).message
+    current.edit_date = at + timedelta(seconds=3)
+    request = make_update(text="/edit-image blue", message_id=13, reply_to_message=current)
+    sent = make_update(message_id=14, photos=[photo("blue")]).message
+    for message in (start, old, first.message, current, request.message, sent):
+        message.chat.type = chat
+    request.effective_chat.type = chat
+    context.save_user_message(start)
+    if kind == "delivery":
+        context.remember_sent(old)
+        context.save_assistant_message("Delivered", old, image_reference={"message_id": 11, "file_id": "old"})
+    elif kind != "restored":
+        if kind == "document":
+            old.photo = []
+            old.document = SimpleNamespace(file_id="old", file_name="old.png", mime_type="image/png")
+        context.save_user_message(old)
+    context.save_user_message(first.message)
+    if kind == "restored":
+        context.conversation_data["reply_target"] = old
+        assert await context.ensure_reply_target()
+        context.conversation_data.pop("reply_target")
+    requests = simulate(openai_response(), openai_response())
+    request.message.reply_photo = AsyncMock(return_value=sent)
+    await edit_image_cmd(request, context)
+    context.bot.get_file.assert_awaited_once_with("replacement", read_timeout=30, connect_timeout=30)
+    followup = make_update(text="Stripe the updated original", message_id=15)
+    followup.effective_chat.type = followup.message.chat.type = chat
+    with pytest.raises(ImageGenerationError):
+        resolve_image(context, followup, 11)
+    call = tool_call("edit_image", "striped")
+    call.tool_calls[0]["args"]["message_id"] = 11
+    restored = await restart_editor(ToolModel(responses=[call, AIMessage(content="Please reply to the image.")]))
+    assert resolve_image(restored, followup) == ImageSource(14, "blue")
+    await run_agent(followup, restored, force=True)
+    restored.bot.get_file.assert_not_awaited()
+    assert len(requests) == 1
+    followup.message.reply_to_message = current
+    assert resolve_image(restored, followup, 11) == ImageSource(11, "replacement")
 
 
 @pytest.mark.parametrize("clear", [False, True])
@@ -2365,12 +2442,17 @@ async def test_compaction_cannot_turn_an_input_or_variant_into_an_implicit_choic
         m.additional_kwargs.get(IMAGE_REFERENCE, {}).get("message_id") == 11 for m in context.chat_message_history
     )
     assert any(m.additional_kwargs.get("images") for m in context.chat_message_history)
-    restored = await restart_editor()
+    guess = tool_call("edit_image", "striped", identifier="guess")
+    guess.tool_calls[0]["args"]["message_id"] = 12 if variants else 10
+    restored = await restart_editor(ToolModel(responses=[guess, AIMessage(content="Please reply to the image.")]))
     assert restored.conversation_data["last_image_outputs"] == ([11, 12] if variants else [11])
     followup = make_update(text="/edit_image add stripes", message_id=13)
     await edit_image_cmd(followup, restored)
     assert "Reply to" in followup.message.shown()[0]
+    await run_agent(make_update(text="Add stripes to it", message_id=14), restored, force=True)
     restored.bot.get_file.assert_not_awaited()
+    receipt = next(m for m in reversed(restored.chat_message_history) if isinstance(m, ToolMessage))
+    assert "Reply to" in json.loads(receipt.content)["error"]
     followup.message.reply_to_message = outputs[0]
     assert resolve_image(restored, followup) == ImageSource(11, "11")
     restored.clear_history()
@@ -2558,6 +2640,62 @@ async def test_upload_interrupted_before_receipt_keeps_uncertainty_across_restar
     assert "unconfirmed_image_delivery" not in restored.conversation_data
 
 
+@pytest.mark.parametrize("gap", ["lost", "compacted"])
+async def test_new_output_cannot_restore_missing_context_for_an_earlier_choice(
+    gap, make_update, edit_context, photo, simulate
+):
+    create = tool_call("generate_image", "a boat")
+    guess = tool_call("edit_image", "striped", identifier="guess")
+    guess.tool_calls[0]["args"]["message_id"] = 10
+    model = ToolModel(responses=[create, guess, AIMessage(content="Please reply to the original.")])
+    context = edit_context(model, **OPENAI, image_edit_openai_enabled=True)
+    context.save_user_message(make_update(text=None, photos=[photo("original")], message_id=10).message)
+    if gap == "lost":
+        context.conversation_data["unconfirmed_image_delivery"] = True
+    else:
+        context.conversation_data["last_image_outputs"] = [11]
+    request = make_update(text="Draw a boat and add stripes to the previous image", message_id=12)
+    request.message.reply_photo = AsyncMock(return_value=make_update(message_id=13, photos=[photo("boat")]).message)
+    requests = simulate(openai_response(), openai_response())
+    await run_agent(request, context, force=True)
+    assert [r.url.path for r in requests] == ["/v1/images/generations"]
+    context.bot.get_file.assert_not_awaited()
+    assert resolve_image(context, make_update(message_id=14)) == ImageSource(13, "boat")
+
+
+@pytest.mark.parametrize("lost", [True, False])
+async def test_agent_can_choose_an_original_only_with_confirmed_history(
+    lost, make_update, restart_editor, photo, simulate
+):
+    context = await restart_editor()
+    original = make_update(text=None, photos=[photo("original")], message_id=10).message
+    context.save_user_message(original)
+    first = make_update(text="/edit-image blue", message_id=11)
+    first.message.reply_photo = AsyncMock(
+        side_effect=NetworkError("lost confirmation") if lost else None,
+        return_value=make_update(message_id=12, photos=[photo("blue")]).message,
+    )
+    requests = simulate(openai_response(), openai_response())
+    await edit_image_cmd(first, context)
+    assert len(requests) == 1
+    call = tool_call("edit_image", "striped")
+    call.tool_calls[0]["args"]["message_id"] = 10
+    restored = await restart_editor(ToolModel(responses=[call, AIMessage(content="Please reply." if lost else "")]))
+    followup = make_update(text="Add stripes to it" if lost else "Add stripes to the original", message_id=13)
+    followup.message.reply_photo = AsyncMock(return_value=make_update(message_id=14, photos=[photo("striped")]).message)
+    await run_agent(followup, restored, force=True)
+    [receipt] = [json.loads(m.content) for m in restored.chat_message_history if isinstance(m, ToolMessage)]
+    if lost:
+        assert len(requests) == 1
+        restored.bot.get_file.assert_not_awaited()
+        assert "Reply to the version" in receipt["error"]
+        followup.message.reply_to_message = original
+        assert resolve_image(restored, followup, 10) == ImageSource(10, "original")
+    else:
+        assert len(requests) == 2 and receipt["status"] == "delivered"
+        restored.bot.get_file.assert_awaited_once_with("original", read_timeout=30, connect_timeout=30)
+
+
 @pytest.mark.parametrize("confirmed_first", [False, True])
 async def test_uncertain_edit_requires_selection_on_followup(
     confirmed_first, make_update, edit_context, photo, simulate
@@ -2579,9 +2717,11 @@ async def test_uncertain_edit_requires_selection_on_followup(
     await edit_image_cmd(followup, context)
     assert "Reply to the version" in followup.message.shown()[0]
     assert len(requests) == len(sends) == context.bot.get_file.await_count
-    assert resolve_image(context, followup, 1) == ImageSource(1, "original")
+    with pytest.raises(ImageGenerationError, match="Reply to the version"):
+        resolve_image(context, followup, 1)
     if confirmed_first:
-        assert resolve_image(context, followup, 2) == ImageSource(2, "blue")
+        with pytest.raises(ImageGenerationError, match="Reply to the version"):
+            resolve_image(context, followup, 2)
     # Compaction can retain a pending input while dropping all tool receipts.
     context.chat_message_history = context.chat_message_history[:1]
     with pytest.raises(ImageGenerationError, match="Reply to the version"):

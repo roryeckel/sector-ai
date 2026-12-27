@@ -188,9 +188,10 @@ IMAGE_TOOL_NOTE = (
 )
 IMAGE_EDIT_NOTE = (
     " For a requested change to an existing image use edit_image. Prefer the replied-to image or attachment. "
-    "For a follow-up, choose the source message_id from this conversation's photo, album member or delivered "
-    "image receipt. Use the last edit for further changes, or the original when requested. If ambiguous, ask "
-    "which image. Describe the complete desired result including details to preserve. Never substitute a new "
+    "Omit message_id for a simple follow-up to the preceding image. Use an ID from this conversation for a "
+    "specific earlier image, album member or delivered variant the user identifies. Use the last edit for "
+    "further changes, or the original when requested. If unclear or delivery is uncertain, ask the user to "
+    "reply to the image. Describe the complete desired result including details to preserve. Never substitute a new "
     "generation for a missing image. A delivered edit is visible; do not retry it or claim to have seen its pixels."
 )
 

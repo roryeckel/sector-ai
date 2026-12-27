@@ -333,20 +333,20 @@ def _history_source(context, update, message_id: int, record: dict) -> ImageSour
     chat = getattr(update, "effective_chat", None)
     group = getattr(chat, "type", None) in {ChatType.GROUP, ChatType.SUPERGROUP}
     if group:
-        # Telegram may omit other bots' posts even with privacy mode off.
-        # Count bounded receipts, never iterate an arbitrary message-ID span.
+        # Telegram may omit other bots' posts and edits even with privacy
+        # mode off. Include the source: restoring a preview from a reply
+        # doesn't establish that we receive updates for the original post.
         current = getattr(update.effective_message, "message_id", None)
         if type(current) is not int:
             raise ImageGenerationError(NO_IMAGE)
-        if current > message_id + 1:
-            observed = {
-                mid
-                for key in ("ingested_messages", "sent_message_ids")
-                for mid in context.conversation_data.get(key, ())
-                if message_id < mid < current
-            }
-            if len(observed) != current - message_id - 1:
-                raise ImageGenerationError(LIMITED_VISIBILITY)
+        observed = {
+            mid
+            for key in ("ingested_messages", "sent_message_ids")
+            for mid in context.conversation_data.get(key, ())
+            if message_id <= mid < current
+        }
+        if len(observed) != current - message_id:
+            raise ImageGenerationError(LIMITED_VISIBILITY)
 
     def check_history():
         if group and not context.group_images_visible():
@@ -359,8 +359,63 @@ def _history_source(context, update, message_id: int, record: dict) -> ImageSour
     return _source(context, update, message_id, record, check_history=check_history, group_history=group)
 
 
+@dataclass(frozen=True)
+class ImageHistory:
+    """What was known when the request began, before a sibling tool can send another image."""
+
+    latest_input: int
+    outputs: tuple[int, ...]
+    unconfirmed: bool
+
+    @classmethod
+    def capture(cls, context):
+        data = context.conversation_data
+        return cls(
+            data.get("latest_media_id", 0),
+            tuple(data.get("last_image_outputs", ())),
+            bool(data.get("unconfirmed_image_delivery")),
+        )
+
+
+def _selected_image(context, message_id: int, history: ImageHistory) -> dict:
+    """A model-selected ID can name an older image only with the newer context intact."""
+    latest = history.latest_input
+    missing_input = latest > message_id
+    outputs = history.outputs
+    # A single surviving variant can look like the only result. Require the
+    # whole set of receipts before selecting one of them or an earlier input.
+    missing_outputs = set(outputs) if outputs and message_id <= max(outputs) else set()
+    selected = None
+    for entry in reversed(context.chat_message_history):
+        if entry.type in {"ai", "tool"}:
+            ref = _delivered_image(entry, implicit=False)
+            if ref and ref.get("file_id"):
+                missing_outputs.discard(ref.get("message_id"))
+                if ref.get("message_id") == message_id:
+                    # Prefer the delivery over a smaller restored vision preview.
+                    selected = ref
+        elif entry.type == "human":
+            extra = entry.additional_kwargs
+            meta = extra.get("telegram", {})
+            if meta.get("kind") == "chat_event":
+                continue
+            ids = extra.get("album_message_ids") or [meta.get("message_id")]
+            if latest in ids:
+                missing_input = False
+            if selected is None and message_id in ids:
+                selected = _history_images(entry, implicit=False).get(message_id)
+    if missing_input or missing_outputs or not selected:
+        raise ImageGenerationError(NO_IMAGE)
+    return selected
+
+
 def resolve_image(
-    context, update, message_id: int | None = None, *, image_outputs: dict[int, dict] | None = None
+    context,
+    update,
+    message_id: int | None = None,
+    *,
+    image_outputs: dict[int, dict] | None = None,
+    history: ImageHistory | None = None,
 ) -> ImageSource:
     """Prefer a live reply or attachment. Only resolve IDs from trusted records in this topic."""
     if message_id is not None and (type(message_id) is not int or message_id <= 0):
@@ -410,19 +465,15 @@ def resolve_image(
     elif message_id is not None and type(current_id) is int and message_id >= current_id:
         # A previous turn may have delivered after this request arrived.
         raise ImageGenerationError(NO_IMAGE)
-    if message_id is None and context.conversation_data.get("unconfirmed_image_delivery"):
+    # A model guessing an ID cannot disambiguate a lost Telegram acknowledgment.
+    history = history or ImageHistory.capture(context)
+    if history.unconfirmed or context.conversation_data.get("unconfirmed_image_delivery"):
         raise ImageGenerationError(UNCONFIRMED)
+    if message_id is not None:
+        return _history_source(context, update, message_id, _selected_image(context, message_id, history))
     candidates = {}
     for entry in reversed(context.chat_message_history):
-        images = _history_images(entry, implicit=message_id is None)
-        if message_id is not None:
-            if message_id in images:
-                # Vision can restore a smaller rendition under the same ID.
-                # Prefer a confirmed delivery over that preview.
-                if entry.type in {"ai", "tool"} and images[message_id].get("file_id"):
-                    return _history_source(context, update, message_id, images[message_id])
-                candidates.setdefault(message_id, images[message_id])
-            continue
+        images = _history_images(entry, implicit=True)
         # A restarted request can see a newer participant's attachment as
         # well as later deliveries. Neither was present when the user asked.
         if type(current_id) is int and any(type(mid) is int and mid >= current_id for mid in images):
@@ -446,17 +497,13 @@ def resolve_image(
         raise ImageGenerationError(AMBIGUOUS)
     if candidates:
         source = _history_source(context, update, *next(iter(candidates.items())))
-        if message_id is None:
-            if source.message_id < context.conversation_data.get("latest_media_id", 0):
+        if source.message_id < history.latest_input:
+            raise ImageGenerationError(NO_IMAGE)
+        outputs = history.outputs
+        if outputs and source.message_id <= max(outputs):
+            if len(outputs) > 1:
+                raise ImageGenerationError(AMBIGUOUS)
+            if source.message_id != outputs[0]:
                 raise ImageGenerationError(NO_IMAGE)
-            # Compaction can keep a pending input or just the last variant
-            # while evicting earlier tool receipts. IDs alone cannot fetch
-            # pixels, but they tell us when this apparent choice is unsafe.
-            outputs = context.conversation_data.get("last_image_outputs", ())
-            if outputs and source.message_id <= max(outputs):
-                if len(outputs) > 1:
-                    raise ImageGenerationError(AMBIGUOUS)
-                if source.message_id != outputs[0]:
-                    raise ImageGenerationError(NO_IMAGE)
         return source
     raise ImageGenerationError(NO_IMAGE)

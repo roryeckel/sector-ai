@@ -153,11 +153,13 @@ For a paid image server, set spending limits with the provider. The bot limits c
 
 With SQL storage, automatic selection survives a normal restart. After a crash, 24 hours of inactivity in a topic, or a gap in the bot's access to messages, reply directly to an earlier image or send it again. Telegram keeps undelivered updates for at most 24 hours, so the bot may have missed a newer photo.
 
+If Telegram didn't confirm delivery or the bot lost track of the latest photo or a generated version when shortening the conversation, reply to the version you want or attach it. The bot won't guess from the remaining photos.
+
 If a channel administrator edits an image the bot posted, reply directly to select that image or an earlier one. Telegram can keep the message ID when the administrator replaces the picture.
 
 The bot checks Telegram's current chat protection and, in groups and channels, its membership before downloading an image and again before sending it to the editor. A protected chat or image blocks editing. After the bot leaves and rejoins, send a new request. If the bot was offline and missed the rejoin, reply directly to the image or attach it again so the bot can verify access and resume tracking.
 
-Group history selection requires privacy mode to be off. Even then, [Telegram can omit other bots' posts](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get). If the topic history can't account for every message ID between the image and your request, reply directly or attach the image. Activity in another forum topic can also cause a gap. If you change privacy mode in BotFather, remove and re-add the bot to the group before relying on automatic selection.
+Group history selection requires privacy mode to be off. Even then, [Telegram can omit other bots' posts](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get). The bot must have received or sent the original post and know about every message ID between the image and your request in this topic. If it only saw the image in a reply, or there's a gap, reply directly or attach the image. Activity in another forum topic can also cause a gap. If you change privacy mode in BotFather, remove and re-add the bot to the group before relying on automatic selection.
 
 If Telegram delivered a large result as a document over 20 MiB, resize it and upload a smaller copy before editing it again.
 

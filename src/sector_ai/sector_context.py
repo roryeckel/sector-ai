@@ -77,6 +77,7 @@ from .images import (
     describe_pending_images,
     detach_images,
     has_image_blocks,
+    has_visual_media,
     image_mode,
     image_signature,
     message_image_tokens,
@@ -481,14 +482,15 @@ class SectorContext(CallbackContext):
         self._observe_chat_labels(update)
         message = getattr(update, "effective_message", None)
         reply = getattr(message, "reply_to_message", None)
-        if (
-            self.settings.image_edit_enabled
-            and getattr(reply, "has_protected_content", None) is True
-            and self.in_conversation(reply)
-        ):
-            # A newer Telegram snapshot can revoke an earlier, unprotected
-            # reference, even when we never received an edit of the original.
-            self.retire_image_history_through(reply.message_id)
+        if self.settings.image_edit_enabled and reply is not None and self.in_conversation(reply):
+            # A reply can be our first evidence that Telegram protected or
+            # replaced an image. The vision cache may still hold the old file.
+            if getattr(reply, "has_protected_content", None) is True:
+                self.retire_image_history_through(reply.message_id)
+            elif (edited := utc_timestamp(getattr(reply, "edit_date", None))) and has_visual_media(reply):
+                receipt = self.conversation_data.get("message_edits", {}).get(reply.message_id)
+                if not receipt or (edited >= receipt["at"] and not receipt_matches(receipt, reply)):
+                    self.retire_image_history_through(reply.message_id)
         if not is_message_edit(update):
             # An edit of a message sent before /clear must not recreate a route
             # that /clear removed. An applied correction remains findable in

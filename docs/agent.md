@@ -1693,9 +1693,9 @@ delivered in the same turn, allowing a second edit of that result.
 Otherwise a message ID can select a retained photo, image document, album
 member or previously delivered image in the current chat and topic. This
 includes the PNG render of an SVG; editing that render leaves the SVG source intact.
-Without an ID the bot looks back to the preceding exchange, skipping passive
-events such as reactions. Multiple versions or an unconfirmed delivery require
-an explicit selection. A reply to unsupported media stops the edit. Variants
+For a simple follow-up, omit the ID. The bot looks back to the preceding
+exchange, skipping passive events such as reactions. Use an ID for a specific
+earlier image or version the user identifies. A reply to unsupported media stops the edit. Variants
 requested together use the same implicit source. Select an album member by ID
 or by replying to it, including when Telegram delivered it late. A sibling
 saved separately is subject to the same visibility checks as other history.
@@ -1707,7 +1707,9 @@ arbitrary file IDs, paths and URLs cannot be used as inputs.
 In groups, history selection requires Telegram to report that the bot can
 read all group messages. Telegram can still omit other bots' posts. For a
 history source, the bot checks that the topic's recent incoming and sent
-message IDs account for every ID between the source and the request. A gap
+message IDs include the source itself and every ID up to the request. Seeing
+a preview in a reply doesn't establish that the bot receives edits of the
+original group post. A gap
 requires a reply or attachment, even if the model supplied an ID. Commands
 addressed to other bots, posts in other forum topics and expired receipts
 can all cause gaps. The bot remembers
@@ -1763,7 +1765,9 @@ If ingestion fails, it requires a direct reply for images at or before the
 missing message.
 When the bot missed a replacement, the edit time on a direct reply must
 precede the original request, even if the bot has no edit receipt. It must
-also be later than any conflicting saved version.
+also be later than any conflicting saved version. If a reply reveals an
+unrecognized media edit, the bot retires history through that message ID
+so a later request cannot select a cached copy of the replaced file.
 When editing is enabled, standalone videos, video notes, live photos,
 stories and paid media leave only their latest message ID as a boundary.
 An edit to a bot-delivered image also sets this boundary. For example, a
@@ -1774,13 +1778,15 @@ Earlier releases stored those previews as ordinary photos, so photos from
 before the upgrade require a direct reply or a new upload.
 Reply directly to edit a photo from before that boundary. The bot also
 keeps the newest incoming visual attachment ID and the message IDs from its
-last image delivery turn. If compaction removes a newer photo or a delivery
-receipt, those IDs prevent the bot from silently choosing an older input or
-a surviving variant. Before uploading a photo or PNG, the bot
-records that delivery is pending. If Telegram never confirms the upload,
-implicit history selection pauses until a confirmed image delivery or
-`/clear`. Reply to an image, attach it, or select a specific retained ID
-where allowed. `/clear` forgets the delivery state and both sets of IDs.
+last image delivery turn. If compaction removes the latest photo or one
+of those receipts, a model-supplied ID cannot select an older input or
+a surviving variant. Before uploading a photo or PNG, the bot records that
+delivery is pending. If Telegram never confirms the upload, history selection
+pauses until a confirmed image delivery or `/clear`. Reply to the intended
+version or attach it again. Each request uses the delivery state it started
+with, so generating another image in the same turn cannot make an older
+source eligible. Chaining an edit of that new image still works.
+`/clear` forgets the delivery state and both sets of IDs.
 
 The bot retains Telegram file references for delivered images in private
 message metadata so a follow-up can fetch the image even after a restart
