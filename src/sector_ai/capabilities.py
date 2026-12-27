@@ -734,6 +734,8 @@ async def deliver_output(output: GeneratedOutput, update, context, *, history_te
                 sent = await message.reply_photo(photo=output.png)
             if track_image:
                 image_reference = telegram_references(sent)
+                if getattr(sent, "has_protected_content", None) is True:
+                    image_reference["has_protected_content"] = True
                 if image_reference.get("message_id", 0) <= 0 or not image_reference.get("file_id"):
                     raise TelegramError("Missing image delivery reference")
         elif output.kind == "html":

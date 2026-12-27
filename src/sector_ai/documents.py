@@ -310,6 +310,8 @@ def document_record(message) -> dict | None:
         mime_type if isinstance(mime_type, str) else "",
     )
     record = {"type": "document"}
+    if getattr(message, "has_protected_content", None) is True:
+        record["has_protected_content"] = True
     if fmt is not None:
         record["format"] = fmt
     identifier = getattr(document, "file_unique_id", None) or getattr(document, "file_id", None)
@@ -1609,6 +1611,8 @@ def document_marker(record: dict, *, image_editing=False) -> str:
         return f"[document: {name}: could not be read ({record.get('error') or 'unknown error'})]"
     if status == "unsupported":
         if image_editing and is_image_document(record):
+            if record.get("has_protected_content"):
+                return f"[document: {name}: protected image; editing unavailable]"
             return f"[document: {name}: image file for editing; no text extracted]"
         return f"[document: {name}: file type not supported]"
     return f"[document: {name}: contents not extracted yet]"

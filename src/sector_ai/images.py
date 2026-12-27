@@ -89,6 +89,8 @@ def select_photo_size(sizes, max_side: int):
 
 def image_record(size, message=None) -> dict:
     record = {}
+    if getattr(message, "has_protected_content", None) is True:
+        record["has_protected_content"] = True
     identifier = getattr(size, "file_unique_id", None)
     if isinstance(identifier, str) and identifier:
         record["id"] = identifier

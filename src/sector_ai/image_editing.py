@@ -3,6 +3,7 @@
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import wraps
 
 from telegram.constants import ChatType, MessageAttachmentType
 
@@ -16,6 +17,27 @@ from .images import image_record, message_photos, remember_incoming_media
 NO_IMAGE = "Reply to the image you want to edit or send it again."
 AMBIGUOUS = "There are multiple images. Reply to the one you want to edit."
 UNCONFIRMED = "Image delivery was uncertain. Reply to the version you want to edit."
+CHANGED = "That message has changed. Reply to the updated image."
+
+
+def track_source_edits(handler):
+    """Expose edits to an image job that may already hold the conversation lock."""
+
+    @wraps(handler)
+    async def wrapped(update, context):
+        if not context.settings.image_edit_enabled:
+            return await handler(update, context)
+        # Message IDs are chat-wide. Register before even waiting to load the
+        # topic. Separate tokens let overlapping edits finish independently.
+        pending = context.chat_data.setdefault("pending_source_edits", {})
+        token = object()
+        pending[token] = update
+        try:
+            return await handler(update, context)
+        finally:
+            del pending[token]
+
+    return wrapped
 
 
 @conversation_event
@@ -29,7 +51,7 @@ async def record_unhandled_media(update, context):
 class ImageSource:
     message_id: int
     file_id: str
-    # Only a selection from saved history depends on uninterrupted observation.
+    # A replacement can arrive while any source is waiting for a slot or downloading.
     check_access: Callable[[], None] | None = field(default=None, compare=False, repr=False)
 
     async def download(self, bot) -> bytes:
@@ -46,7 +68,7 @@ class ImageSource:
 def _live_image(message, *, reply: bool = False) -> dict | None:
     photos = message_photos(message)
     if photos:
-        return image_record(photos[-1])
+        return image_record(photos[-1], message)
     document = document_record(message)
     if document and is_image_document(document):
         return document
@@ -132,20 +154,33 @@ def _history_images(entry, *, implicit: bool) -> dict[int, dict]:
     return result
 
 
-def _source(message_id, record: dict, *, check_access=None) -> ImageSource:
+def _source(context, message_id, record: dict, *, check_history=None) -> ImageSource:
+    if record.get("has_protected_content"):
+        raise ImageGenerationError("I can’t send a protected image to the image editor.")
     file_id = record.get("file_id")
     if type(message_id) is not int or message_id <= 0 or not isinstance(file_id, str) or not file_id:
         raise ImageGenerationError(NO_IMAGE)
+
+    def check_access():
+        # Once accepted, the saved version governs selection, including for
+        # an agent restarted by the very handler that registered this edit.
+        for change in context.chat_data.get("pending_source_edits", {}).values():
+            if change.effective_message.message_id == message_id and not context.is_processed(change):
+                raise ImageGenerationError(CHANGED)
+        if check_history is not None:
+            check_history()
+
+    check_access()
     return ImageSource(message_id, file_id, check_access)
 
 
-def _live_source(message, record, requested_id) -> ImageSource:
+def _live_source(context, message, record, requested_id) -> ImageSource:
     identifier = getattr(message, "message_id", None)
     if requested_id is not None and requested_id != identifier:
         raise ImageGenerationError(
             "The selected image conflicts with the reply or attachment. Ask which image to edit."
         )
-    return _source(identifier, record)
+    return _source(context, identifier, record)
 
 
 def _request_time(update):
@@ -174,7 +209,24 @@ def _check_version(context, update, message_id: int) -> None:
             and 0 <= sequence < request_id
         ):
             return
-    raise ImageGenerationError("That message has changed. Reply to the updated image.")
+    raise ImageGenerationError(CHANGED)
+
+
+def _check_reply_version(context, update, reply) -> None:
+    """An edited instruction may carry a newer reply snapshot than the original request."""
+    receipt = context.conversation_data.get("message_edits", {}).get(reply.message_id)
+    edited = utc_timestamp(getattr(reply, "edit_date", None))
+    requested = _request_time(update)
+    if receipt and not receipt_matches(receipt, reply):
+        # A live reply can prove an edit we missed only between two known times.
+        known = receipt.get("at")
+        if not (known and edited and requested and known < edited < requested):
+            raise ImageGenerationError(CHANGED)
+    if edited and (not requested or edited >= requested):
+        # Only a matching receipt has a sequence to break a timestamp tie.
+        if not receipt or edited != requested or receipt.get("at") != edited:
+            raise ImageGenerationError(CHANGED)
+    _check_version(context, update, reply.message_id)
 
 
 def _history_source(context, update, message_id: int, record: dict) -> ImageSource:
@@ -182,7 +234,7 @@ def _history_source(context, update, message_id: int, record: dict) -> ImageSour
     chat = getattr(update, "effective_chat", None)
     group = getattr(chat, "type", None) in {ChatType.GROUP, ChatType.SUPERGROUP}
 
-    def check_access():
+    def check_history():
         if group and getattr(context.bot, "can_read_all_group_messages", None) is not True:
             raise ImageGenerationError(
                 "Reply to the image you want to edit. I may not see every message in this group."
@@ -192,9 +244,7 @@ def _history_source(context, update, message_id: int, record: dict) -> ImageSour
             raise ImageGenerationError(NO_IMAGE)
         _check_version(context, update, message_id)
 
-    source = _source(message_id, record, check_access=check_access)
-    check_access()
-    return source
+    return _source(context, message_id, record, check_history=check_history)
 
 
 def resolve_image(
@@ -210,26 +260,16 @@ def resolve_image(
         raise ImageGenerationError("Please send the image in this conversation.")
     current_id = getattr(update.effective_message, "message_id", None)
     if message_id is not None and image_outputs and message_id in image_outputs:
-        return _source(message_id, image_outputs[message_id])
+        return _source(context, message_id, image_outputs[message_id])
     reply = getattr(message, "reply_to_message", None)
     if getattr(reply, "forum_topic_created", None) and reply.message_id == context._message_thread_id:
         reply = None  # Telegram's automatic topic anchor.
     if reply is not None:
         if not context.in_conversation(reply):
             raise ImageGenerationError("Please send the image in this conversation.")
-        receipt = context.conversation_data.get("message_edits", {}).get(reply.message_id)
-        if receipt and not receipt_matches(receipt, reply):
-            # Telegram may have replaced the image while the bot was offline.
-            # A live reply can prove the new version, but has no replacement
-            # update ID to break timestamp ties.
-            known = receipt.get("at")
-            edited = utc_timestamp(getattr(reply, "edit_date", None))
-            requested = _request_time(update)
-            if not (known and edited and requested and known < edited < requested):
-                raise ImageGenerationError("That message has changed. Reply to the updated image.")
+        _check_reply_version(context, update, reply)
         if record := _live_image(reply, reply=True):
-            _check_version(context, update, reply.message_id)
-            return _live_source(reply, record, message_id)
+            return _live_source(context, reply, record, message_id)
     if group := getattr(message, "media_group_id", None):
         if message_id is None:
             raise ImageGenerationError(AMBIGUOUS)
@@ -237,7 +277,7 @@ def resolve_image(
             if member.message_id == message_id and (record := _live_image(member)):
                 if message_id != current_id:
                     _check_version(context, update, message_id)
-                return _live_source(member, record, message_id)
+                return _live_source(context, member, record, message_id)
         # A late caption can refer to a sibling that was flushed separately.
         if saved_together(context, group, current_id, message_id):
             for entry in reversed(context.chat_message_history):
@@ -245,7 +285,7 @@ def resolve_image(
                     return _history_source(context, update, message_id, record)
         raise ImageGenerationError("Select an image from the attached album.")
     if record := _live_image(message):
-        return _live_source(message, record, message_id)
+        return _live_source(context, message, record, message_id)
     # A button press has no message ID of its own. The keyboard's creation
     # is the latest point at which we can prove an image was already visible.
     if message is None:

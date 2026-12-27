@@ -1724,14 +1724,17 @@ select a member of the attached album. If someone posts a photo or a previous
 turn delivers an image while this request is waiting, the bot asks which
 version to use. This also applies when a message edit restarts the request.
 If the selected photo was replaced while the request waited, reply to the
-updated photo. Telegram timestamps and update IDs determine the order.
+updated photo. The bot checks for pending edits of the source before download
+and before provider upload, even when the edit handler is still waiting for
+the conversation lock. This can also interrupt a job for a caption change.
+Telegram timestamps and update IDs determine the order.
 Correcting the request preserves its original timestamp and update ID for
 this check. The bot saves incoming media before initializing the chat model.
 If ingestion fails, it requires a direct reply for images at or before the
 missing message.
 When the bot missed a replacement, the edit time on a direct reply must
-be later than the previous recorded edit and earlier than the request
-to resolve a conflict with the saved version.
+precede the original request, even if the bot has no edit receipt. It must
+also be later than any conflicting saved version.
 When editing is enabled, standalone videos, video notes, live photos,
 stories and paid media leave only their latest message ID as a boundary.
 An edit to a bot-delivered image also sets this boundary. For example, a
@@ -1755,7 +1758,13 @@ message metadata so a follow-up can fetch the image even after a restart
 with SQL storage. A photo selected from user history uses the rendition
 retained for vision, which can be smaller than the one available in a direct
 reply. Telegram can compress photos; send a PNG as a file for lossless input.
-The bot downloads at most 20 MiB, checks
+The editor rejects sources Telegram marks as protected, including attachments,
+replies and bot deliveries. This restriction applies to the image editor only;
+the chat model's vision settings still govern chat inputs. Telegram does not
+report ordinary message deletions to the bot.
+The bot downloads at most 20 MiB. A larger generated PNG may be delivered
+as a document but needs resizing and re-uploading for a follow-up edit.
+The bot checks
 the same pixel and format limits as for output, applies EXIF orientation,
 strips metadata and sends a PNG (up to 50 MiB after conversion). Only the
 selected image and prompt go to the image server along with the configured

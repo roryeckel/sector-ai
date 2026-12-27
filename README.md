@@ -147,11 +147,15 @@ An album is collected until no new photo has arrived for `SECTOR_AI_ALBUM_WAIT` 
 
 Image generation is off by default. Choose **one** provider in `.env`. Each uses the dedicated image URL and optional bearer key. The bot never borrows chat credentials or falls back to another provider.
 
+For a paid image server, set spending limits with the provider. The bot limits concurrent jobs but has no per-user spending quota.
+
 **Editing is a separate opt-in.** It sends the selected photo or image file and your prompt to the configured provider. Use a server you trust with chat images. After you enable it, reply to a photo with `/edit-image a watercolor painting of this scene`, or ask in chat, “Make the cabin snowy.” The agent can select a previously uploaded, generated or edited image in the current topic. Reply to a specific version to remove ambiguity. For photos saved before this feature was installed, reply directly or resend the photo: older history cannot distinguish still photos from live-photo previews.
 
 With SQL storage, automatic selection survives a normal restart. After a crash, 24 hours of inactivity in a topic, or a gap in the bot's access to messages, reply directly to an earlier image or send it again. Telegram keeps undelivered updates for at most 24 hours, so the bot may have missed a newer photo.
 
 If a channel administrator edits an image the bot posted, reply directly to select that image or an earlier one. Telegram can keep the message ID when the administrator replaces the picture.
+
+Images marked as protected by Telegram cannot be sent to the image editor. If Telegram delivered a large result as a document over 20 MiB, resize it and upload a smaller copy before editing it again.
 
 #### ComfyUI on your desktop
 

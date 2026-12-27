@@ -1068,6 +1068,40 @@ def test_mixed_album_prompt_pairs_each_media_marker_with_its_id(names, edit_cont
             assert resolve_image(context, make_update(message_id=13), mid) == ImageSource(mid, f"private-{name}")
 
 
+@pytest.mark.parametrize("kind", ["photo", "document", "generated"])
+async def test_protected_images_cannot_be_sent_to_the_editor(kind, make_update, restart_editor, photo, simulate):
+    context = await restart_editor()
+    protected = make_update(text=None, photos=[photo("private")], message_id=10)
+    protected.message.has_protected_content = True
+    if kind == "document":
+        protected.message.photo = []
+        protected.message.document = SimpleNamespace(file_id="private", file_name="cabin.png", mime_type="image/png")
+    if kind == "generated":
+        command = make_update(text="/image cabin", message_id=9)
+        command.message.reply_photo = AsyncMock(return_value=protected.message)
+        simulate(openai_response())
+        await image_cmd(command, context)
+        reference = context.chat_message_history[-1].additional_kwargs[IMAGE_REFERENCE]
+        with pytest.raises(ImageGenerationError, match="protected"):
+            resolve_image(context, command, 10, image_outputs={10: reference})
+    else:
+        context.save_user_message(protected.message)
+        await persist(context)
+        with pytest.raises(ImageGenerationError, match="protected"):
+            resolve_image(context, protected)
+    restored = await restart_editor()
+    requests = simulate()
+    request = make_update(text="/edit-image red", message_id=11)
+    for selected in (None, 10):
+        with pytest.raises(ImageGenerationError, match="protected"):
+            resolve_image(restored, request, selected)
+    request.message.reply_to_message = protected.message
+    await edit_image_cmd(request, restored)
+    assert "protected" in request.message.last_text()
+    restored.bot.get_file.assert_not_awaited()
+    assert not requests
+
+
 def test_image_document_marker_follows_configuration(make_update, edit_context):
     doc = SimpleNamespace(file_id="private", file_name="cabin.png", mime_type="image/png")
     context = edit_context(**OPENAI)
@@ -1503,8 +1537,9 @@ async def test_command_waiting_for_prior_turn_cannot_select_a_later_delivery(
 
 
 @pytest.mark.parametrize("explicit", [False, True])
-async def test_correction_cannot_move_the_original_request_past_a_same_second_replacement(
-    explicit, make_update, edit_context, photo, simulate
+@pytest.mark.parametrize("missed_by", [None, 0, 1])
+async def test_correction_cannot_move_the_original_request_past_a_replacement(
+    explicit, missed_by, make_update, edit_context, photo, simulate
 ):
     gate = asyncio.Event()
     call = tool_call("edit_image", "red")
@@ -1518,7 +1553,7 @@ async def test_correction_cannot_move_the_original_request_past_a_same_second_re
         ]
     )
     context = edit_context(model, **OPENAI, image_edit_openai_enabled=True)
-    context.bot.can_read_all_group_messages = True
+    context.bot.can_read_all_group_messages = missed_by is None
     at = datetime.now(UTC).replace(microsecond=0)
     before = at - timedelta(seconds=5)
     original = make_update(text=None, photos=[photo("original")], message_id=10, date=before)
@@ -1533,16 +1568,26 @@ async def test_correction_cannot_move_the_original_request_past_a_same_second_re
     for update, moment in ((changed, at), (corrected, at + timedelta(seconds=2))):
         update.edited_message, update.message = update.message, None
         update.edited_message.edit_date = moment
-    context.save_user_message(original.message)
+    if missed_by is None:
+        context.save_user_message(original.message)
+    else:
+        # In privacy mode, the only evidence of a replacement may be
+        # Telegram's refreshed reply snapshot on the corrected instruction.
+        request.message.reply_to_message = original.message
+        changed.edited_message.edit_date = at + timedelta(seconds=missed_by)
+        corrected.edited_message.reply_to_message = changed.edited_message
     other = type(context)(context.application, chat_id=1, user_id=100)
     restart = type(context)(context.application, chat_id=1, user_id=99)
     requests = simulate()
     asking = asyncio.create_task(run_agent(request, context, debounce=True))
     try:
         await until(lambda: len(model.received) == 1)
-        replacing = asyncio.create_task(handle_edited_message(changed, other))
-        await until(lambda: len(context.conversation_data.get("turns", ())) == 2)
-        await finish(handle_edited_message(corrected, restart), replacing)
+        if missed_by is None:
+            replacing = asyncio.create_task(handle_edited_message(changed, other))
+            await until(lambda: len(context.conversation_data.get("turns", ())) == 2)
+            await finish(handle_edited_message(corrected, restart), replacing)
+        else:
+            await finish(handle_edited_message(corrected, restart))
     finally:
         gate.set()
         await finish(asking)
@@ -1791,6 +1836,62 @@ async def test_live_reply_can_prove_a_newer_version_after_a_missed_replacement(
     await edit_image_cmd(request, restored)
     restored.bot.get_file.assert_awaited_once_with("current", read_timeout=30, connect_timeout=30)
     assert len(requests) == 1
+
+
+@pytest.mark.parametrize("reply", [False, True])
+@pytest.mark.parametrize("when", ["slot", "download"])
+async def test_replacement_waiting_on_command_lock_stops_image_upload(
+    reply, when, make_update, restart_editor, photo, simulate
+):
+    context = await restart_editor()
+    at = datetime(2026, 1, 1, tzinfo=UTC)
+    original = make_update(text=None, photos=[photo("original")], message_id=10, date=at)
+    context.save_user_message(original.message)
+    request = make_update(
+        text="/edit_image blue",
+        message_id=11,
+        reply_to_message=original.message if reply else None,
+        date=at + timedelta(seconds=1),
+    )
+    request.update_id = 101
+    changed = make_update(text=None, photos=[photo("replacement")], message_id=10, date=at)
+    changed.edited_message, changed.message = changed.message, None
+    changed.edited_message.edit_date = at + timedelta(seconds=2)
+    changed.update_id = 102
+    other = type(context)(context.application, chat_id=1, user_id=100)
+    requests = simulate(openai_response())
+    waiting, release = asyncio.Event(), asyncio.Event()
+    generator = image_generator(context.bot_data)
+
+    async def download(*args, **kwargs):
+        waiting.set()
+        await release.wait()
+        return context.bot.get_file.return_value
+
+    if when == "slot":
+        await generator._slots.acquire()
+    else:
+        context.bot.get_file.side_effect = download
+    editing = asyncio.create_task(edit_image_cmd(request, context))
+    try:
+        if when == "slot":
+            await until(lambda: generator._slots._waiters)
+        else:
+            await asyncio.wait_for(waiting.wait(), 5)
+        handler = handle_message_edit if reply else handle_edited_message
+        replacing = asyncio.create_task(handler(changed, other))
+        await until(lambda: len(context.conversation_data.get("turns", ())) == 2)
+        assert not replacing.done()
+    finally:
+        if when == "slot":
+            generator._slots.release()
+        release.set()
+    await finish(editing, replacing)
+    assert not requests
+    assert context.bot.get_file.await_count == int(when == "download")
+    assert "updated image" in request.message.last_text()
+    later = make_update(message_id=12, date=at + timedelta(seconds=3))
+    assert resolve_image(context, later, 10) == ImageSource(10, "replacement")
 
 
 @pytest.mark.parametrize("queued", [True, False])

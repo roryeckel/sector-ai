@@ -64,6 +64,7 @@ _METADATA = frozenset(
         "size",
         "source",
         "still_photo",
+        "has_protected_content",
     }
 )
 #: A batch-wide load bound ran out before the item's loading ended: not a failure of the item itself.
@@ -151,6 +152,8 @@ def _unchanged(stored: dict | None, version: Version, settings) -> bool:
     file is all there is to go by. So it is of one never loaded, its feature off.
     """
     if not stored or ("still_photo" in stored and stored["still_photo"] != version.record.get("still_photo")):
+        return False
+    if stored.get("has_protected_content") != version.record.get("has_protected_content"):
         return False
     source = document_source(stored) if version.kind == "document" else stored.get("source")
     if not isinstance(source, dict) or stored.get("status") == "unavailable":
