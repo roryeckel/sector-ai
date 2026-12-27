@@ -71,6 +71,7 @@ from .speech import (
     synthesize,
 )
 from .stickers import MAX_STICKER_SIDE, describe_sticker, resolve_sticker, sticker_image, sticker_media_record
+from .storage.hooks import persist
 from .svg_render import SvgRendererUnavailable, render_svg_png, resolve_svg_tools, search_svg_fonts
 from .svg_render import validate_svg as validate_svg
 from .tools import EXTERNAL, NONE, TELEGRAM, AgentTool
@@ -699,6 +700,15 @@ async def deliver_output(output: GeneratedOutput, update, context, *, history_te
     # Its first Telegram write: from here the turn is no longer cancelled
     # (a /clear or a newer message before it stops it here, rule 1).
     await commit_durably(context)
+    # SVG has its own delivery contract when raster editing is disabled.
+    track_image = kind == "image" or (kind == "svg" and context.settings.image_edit_enabled)
+    if track_image:
+        # A queued photo may predate the send even if it enters history later.
+        # Save this before uploading: a crash can lose the acknowledgment and
+        # compaction can drop the tool receipt. Direct commands have no tool receipt.
+        previously_unconfirmed = context.conversation_data.get("unconfirmed_image_delivery")
+        context.conversation_data["unconfirmed_image_delivery"] = True
+        await persist(context)
     image_reference = None
     try:
         message = update.effective_message
@@ -755,7 +765,7 @@ async def deliver_output(output: GeneratedOutput, update, context, *, history_te
     except UserFacingError as error:
         result.update(status="delivery_failed", error=str(error))
     except Exception as error:
-        if kind == "image" and "side_effect_started" in context.conversation_data:
+        if track_image and "side_effect_started" in context.conversation_data:
             # Missing result fields can also fail during deserialization after HTTP success.
             logger.warning("Telegram image delivery was uncertain (%s)", type(error).__name__)
             result.update(
@@ -796,8 +806,12 @@ async def deliver_output(output: GeneratedOutput, update, context, *, history_te
                 if reference and reference.get("message_id"):
                     history_text += f" (message_id={reference['message_id']})"
                 context.save_assistant_message(history_text, sent, image_reference=reference)
+            if kind in PNG_FILENAMES and result["telegram"].get("message_id"):
+                context.conversation_data.pop("unconfirmed_image_delivery", None)
         except Exception:
             logger.exception("Recording a delivered %s failed", output.kind)
+    if track_image and result["status"] == "delivery_failed" and not previously_unconfirmed:
+        context.conversation_data.pop("unconfirmed_image_delivery", None)
     # The outcome is known now (a cancellation skips this on purpose).
     context.conversation_data.pop("side_effect_started", None)
     return result
@@ -1171,7 +1185,7 @@ async def edit_and_deliver_image(
         return {"status": "execution_uncertain" if error.uncertain else "error", "error": str(error)}
 
 
-def edit_image_tool(update, context) -> AgentTool:
+def edit_image_tool(update, context, *, image_outputs=None) -> AgentTool:
     # An implicit source belongs to the request. Sibling tool calls may add
     # receipts before the next variant runs; only an explicit ID selects one.
     try:
@@ -1183,7 +1197,7 @@ def edit_image_tool(update, context) -> AgentTool:
         source = implicit
         if arguments.get("message_id") is not None:
             try:
-                source = resolve_image(context, update, arguments["message_id"])
+                source = resolve_image(context, update, arguments["message_id"], image_outputs=image_outputs)
             except ImageGenerationError as error:
                 return {"status": "error", "error": str(error)}
         if isinstance(source, str):
@@ -1821,7 +1835,7 @@ def offer_actions_tool(update, context) -> AgentTool:
     )
 
 
-def builtin_tools(update, context, model, *, topic=False) -> list[AgentTool]:
+def builtin_tools(update, context, model, *, topic=False, image_outputs=None) -> list[AgentTool]:
     tools = []
     artifact = reply_artifact(context.chat_message_history, update.effective_message)
     for name, kind, description, parameters in [
@@ -1900,7 +1914,7 @@ def builtin_tools(update, context, model, *, topic=False) -> list[AgentTool]:
     if context.settings.image_generation_provider:
         tools.append(generate_image_tool(update, context))
         if context.settings.image_edit_enabled:
-            tools.append(edit_image_tool(update, context))
+            tools.append(edit_image_tool(update, context, image_outputs=image_outputs))
     if speech_enabled(context.settings):
         tools.append(send_voice_tool(update, context))
     if context.settings.reply_buttons:

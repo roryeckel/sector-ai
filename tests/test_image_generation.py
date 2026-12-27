@@ -644,6 +644,7 @@ async def test_rejected_photo_is_a_confirmed_failure(make_update, edit_context, 
     simulate(openai_response())
     result = await generate_image_tool(update, context).invoke({"prompt": "cat"})
     assert result["status"] == "delivery_failed"
+    assert "unconfirmed_image_delivery" not in context.conversation_data
 
 
 async def test_provider_slot_is_held_until_telegram_finishes(make_update, edit_context, simulate):
@@ -876,6 +877,24 @@ def test_edit_command_routing(command):
     )
 
 
+def test_story_reply_never_selects_an_older_photo(edit_context, make_update, photo):
+    context = edit_context(**OPENAI, image_edit_openai_enabled=True)
+    context.save_user_message(make_update(text=None, photos=[photo("old")], message_id=10).message)
+    chat = {"id": 1, "type": "private"}
+    message = {
+        "message_id": 11,
+        "chat": chat,
+        "date": 1234,
+        "text": "/edit-image blue",
+        "reply_to_story": {"chat": chat, "id": 7},
+    }
+    update = Update.de_json({"update_id": 100, "message": message}, SimpleNamespace(username="TestBot"))
+    assert ImageCommandHandler("edit_image", edit_image_cmd).check_update(update)
+    for selection in (None, 10):
+        with pytest.raises(ImageGenerationError):
+            resolve_image(context, update, selection)
+
+
 @pytest.mark.parametrize("text", ["/edit-image", "/edit-image --strength high blue", "/edit-image --strength 0.3"])
 async def test_edit_command_usage(text, make_update, edit_context, editor):
     update = make_update(text=text, message_id=1)
@@ -974,8 +993,19 @@ def test_mixed_album_prompt_pairs_each_media_marker_with_its_id(names, edit_cont
         if name == "clip.gif":
             assert "[gif," in line
         else:
-            assert name in line
+            assert name in line and "image file for editing" in line
             assert resolve_image(context, make_update(message_id=13), mid) == ImageSource(mid, f"private-{name}")
+
+
+def test_image_document_marker_follows_configuration(make_update, edit_context):
+    doc = SimpleNamespace(file_id="private", file_name="cabin.png", mime_type="image/png")
+    context = edit_context(**OPENAI)
+    context.save_user_message(make_update(text=None, document=doc, message_id=1).message)
+    assert "file type not supported" in context._prompt_projection(context.chat_message_history)[0].content
+    enabled = edit_context(**OPENAI, image_edit_openai_enabled=True)
+    content = enabled._prompt_projection(context.chat_message_history)[0].content
+    assert "cabin.png: image file for editing" in content
+    assert "private" not in content and "file type not supported" not in content
 
 
 def test_reject_unknown_external_stale_and_forged_sources(make_update, edit_context, photo):
@@ -1338,6 +1368,83 @@ async def test_late_album_item_can_select_an_earlier_member(restart, make_update
         resolve_image(context, late, 9)
 
 
+@pytest.mark.parametrize("agent", [False, True])
+async def test_queued_photo_after_lost_ack_requires_selection_even_after_restart(
+    agent, restart_editor, make_update, photo, simulate
+):
+    model = ToolModel(responses=[tool_call("generate_image"), AIMessage(content="Check the chat.")])
+    context = await restart_editor(model)
+    context.bot.can_read_all_group_messages = True
+    alice = make_update(text="draw a boat" if agent else "/image a boat", message_id=10)
+    bob = make_update(text=None, photos=[photo("bob")], message_id=11)
+    bob.effective_user.id = bob.message.from_user.id = 100
+    alice.effective_chat.type = bob.effective_chat.type = "supergroup"
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def lose_ack(**kwargs):
+        started.set()
+        await release.wait()
+        raise NetworkError("ACK lost")
+
+    alice.message.reply_photo = AsyncMock(side_effect=lose_ack)
+    requests = simulate(openai_response(), openai_response())
+    task = asyncio.create_task(
+        run_agent(alice, context, force=True, debounce=True) if agent else image_cmd(alice, context)
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        other = type(context)(context.application, chat_id=1, user_id=100)
+        incoming = asyncio.create_task(run_agent(bob, other, photos=[bob.message], debounce=True, engage=False))
+        await until(lambda: len(context.conversation_data["turns"]) == 2)
+    finally:
+        release.set()
+        await finish(task)
+    await finish(incoming)
+    restored = await restart_editor()
+    restored.bot.can_read_all_group_messages = True
+    followup = make_update(text="/edit_image make it rainy", message_id=13)
+    followup.effective_chat.type = "supergroup"
+    await edit_image_cmd(followup, restored)
+    assert len(requests) == 1
+    restored.bot.get_file.assert_not_awaited()
+    assert "Reply to the version" in followup.message.shown()[0]
+    assert restored.conversation_data["unconfirmed_image_delivery"] is True
+    selected = make_update(text="/edit_image make it rainy", message_id=14, reply_to_message=bob.message)
+    selected.message.reply_photo = AsyncMock(return_value=make_update(message_id=15, photos=[photo("rain")]).message)
+    await edit_image_cmd(selected, restored)
+    assert len(requests) == 2
+    assert resolve_image(restored, make_update(message_id=16)) == ImageSource(15, "rain")
+    assert "unconfirmed_image_delivery" not in restored.conversation_data
+
+
+async def test_upload_interrupted_before_receipt_keeps_uncertainty_across_restart(
+    restart_editor, make_update, photo, simulate
+):
+    context = await restart_editor()
+    update = make_update(text="/image boat", message_id=10)
+    started = asyncio.Event()
+
+    async def interrupted(**kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    update.message.reply_photo = AsyncMock(side_effect=interrupted)
+    simulate(openai_response())
+    task = asyncio.create_task(image_cmd(update, context))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    restored = await restart_editor()
+    restored.save_user_message(make_update(text=None, photos=[photo("queued")], message_id=11).message)
+    with pytest.raises(ImageGenerationError, match="Reply to the version"):
+        resolve_image(restored, make_update(message_id=13))
+    restored.clear_history()
+    assert "unconfirmed_image_delivery" not in restored.conversation_data
+
+
 @pytest.mark.parametrize("confirmed_first", [False, True])
 async def test_uncertain_edit_requires_selection_on_followup(
     confirmed_first, make_update, edit_context, photo, simulate
@@ -1362,6 +1469,10 @@ async def test_uncertain_edit_requires_selection_on_followup(
     assert resolve_image(context, followup, 1) == ImageSource(1, "original")
     if confirmed_first:
         assert resolve_image(context, followup, 2) == ImageSource(2, "blue")
+    # Compaction can retain a pending input while dropping all tool receipts.
+    context.chat_message_history = context.chat_message_history[:1]
+    with pytest.raises(ImageGenerationError, match="Reply to the version"):
+        resolve_image(context, make_update(message_id=5))
 
 
 def test_inherited_reply_and_callback_are_not_user_selections(make_update, edit_context, photo):
@@ -1549,6 +1660,61 @@ def test_topic_anchor_and_observations_do_not_hide_previous_image(make_update, e
     event.additional_kwargs["interaction"] = {"action": "explain"}
     with pytest.raises(ImageGenerationError):
         resolve_image(context, update)
+
+
+@pytest.mark.parametrize("compact", [True, False])
+async def test_restart_can_chain_only_its_own_deliveries(
+    compact, make_update, edit_context, photo, simulate, monkeypatch
+):
+    gate = asyncio.Event()
+    chain = tool_call("edit_image", "add stars", identifier="chain")
+    chain.tool_calls[0]["args"]["message_id"] = 12 if compact else 13
+    calls = [chain] if compact else [tool_call("edit_image", "blue"), chain]
+    model = GatedModel(
+        responses=[(AIMessage(content="superseded"), gate), *((c, None) for c in calls), (AIMessage(content=""), None)]
+    )
+    context = edit_context(
+        model,
+        **OPENAI,
+        image_edit_openai_enabled=True,
+        compaction_max_messages=5 if compact else 500,
+        compaction_keep_messages=2,
+    )
+    context.bot.can_read_all_group_messages = False
+    other = type(context)(context.application, chat_id=1, user_id=100)
+    restart = type(context)(context.application, chat_id=1, user_id=99)
+    monkeypatch.setattr(restart, "_compact_chunks", AsyncMock(return_value=("Compacted.", 1)))
+    alice = make_update(text=None, caption="@testbot recolor this", photos=[photo("input")], message_id=10)
+    bob = make_update(text="/image a house", message_id=11)
+    bob.effective_user.id = bob.message.from_user.id = 100
+    bob.message.reply_photo = AsyncMock(return_value=make_update(message_id=12, photos=[photo("other")]).message)
+    revised = make_update(text=None, caption="@testbot blue, then add stars", photos=alice.message.photo, message_id=10)
+    revised.edited_message, revised.message = revised.message, None
+    revised.edited_message.edit_date = revised.edited_message.date
+    revised.update_id = 25
+    revised.edited_message.reply_photo = AsyncMock(
+        side_effect=[make_update(message_id=i, photos=[photo(str(i))]).message for i in (13, 14)]
+    )
+    for update in (alice, bob, revised):
+        update.effective_chat.type = "supergroup"
+    requests = simulate(openai_response(), openai_response(), openai_response())
+    pending = asyncio.create_task(run_agent(alice, context, photos=[alice.message], debounce=True))
+    try:
+        await until(lambda: len(model.received) == 1)
+        command = asyncio.create_task(image_cmd(bob, other))
+        await until(lambda: len(context.conversation_data["turns"]) == 2)
+        await finish(handle_edited_message(revised, restart), command)
+    finally:
+        gate.set()
+        await finish(pending)
+    bob.message.reply_photo.assert_awaited_once()
+    if compact:
+        assert context.context_summary == "Compacted."
+        assert len(requests) == 1
+        context.bot.get_file.assert_not_awaited()
+    else:
+        assert [c.args[0] for c in context.bot.get_file.await_args_list] == ["input", "13"]
+        assert len(requests) == 3
 
 
 @pytest.mark.parametrize("selection", ["history", "reply", "attachment"])

@@ -7,13 +7,14 @@ from telegram.constants import ChatType, MessageAttachmentType
 
 from .chat_metadata import IMAGE_REFERENCE, receipt_matches, utc_timestamp
 from .debounce import saved_together
-from .documents import DocumentTooLarge, document_record, download_telegram_file
+from .documents import DocumentTooLarge, document_record, download_telegram_file, is_image_document
 from .history import conversation_event
 from .image_generation import MAX_IMAGE_BYTES, ImageGenerationError
 from .images import image_record, message_photos, remember_unhandled_media
 
 NO_IMAGE = "Reply to the image you want to edit or send it again."
 AMBIGUOUS = "There are multiple images. Reply to the one you want to edit."
+UNCONFIRMED = "Image delivery was uncertain. Reply to the version you want to edit."
 
 
 @conversation_event
@@ -39,19 +40,12 @@ class ImageSource:
             raise ImageGenerationError("Could not retrieve that image from Telegram. Please send it again.") from None
 
 
-def _image_document(record: dict) -> bool:
-    return record.get("status") == "unsupported" and (
-        record.get("mime_type", "").lower() in {"image/png", "image/jpeg", "image/webp"}
-        or record.get("file_name", "").lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
-    )
-
-
 def _live_image(message, *, reply: bool = False) -> dict | None:
     photos = message_photos(message)
     if photos:
         return image_record(photos[-1])
     document = document_record(message)
-    if document and _image_document(document):
+    if document and is_image_document(document):
         return document
     # A spoken request can describe an edit. A reply to someone else's
     # recording, or to any other unsupported attachment, cannot select a photo.
@@ -79,7 +73,7 @@ def _delivered_image(entry, *, implicit: bool) -> dict | None:
         if not isinstance(receipt, dict):
             return None
         if implicit and receipt.get("status") in {"delivery_uncertain", "execution_uncertain"}:
-            raise ImageGenerationError("Image delivery was uncertain. Reply to the version you want to edit.")
+            raise ImageGenerationError(UNCONFIRMED)
         if receipt.get("status") == "delivered" and receipt.get("kind") == (
             "svg" if entry.name == "generate_svg" else "image"
         ):
@@ -118,7 +112,7 @@ def _history_images(entry, *, implicit: bool) -> dict[int, dict]:
         for mid, record in zip(member_ids, records, strict=True):
             if kind == "images" and not record.get("type") and record.get("still_photo") is True:
                 result[mid] = record
-            elif kind == "documents" and _image_document(record):
+            elif kind == "documents" and is_image_document(record):
                 result[mid] = record
     return result
 
@@ -139,23 +133,6 @@ def _live_source(message, record, requested_id) -> ImageSource:
     return _source(identifier, record)
 
 
-def _turn_output(history, current_id, message_id) -> ImageSource | None:
-    """An explicitly chosen result of this request can be the next step of an edit."""
-    reference = None
-    for entry in reversed(history):
-        if entry.type == "human":
-            meta = entry.additional_kwargs.get("telegram", {})
-            if meta.get("kind") == "chat_event" and not entry.additional_kwargs.get("interaction"):
-                continue
-            if reference and meta.get("message_id") == current_id:
-                return _source(message_id, reference)
-            break
-        delivered = entry.additional_kwargs.get(IMAGE_REFERENCE)
-        if delivered and delivered.get("message_id") == message_id:
-            reference = delivered
-    return None
-
-
 def _check_version(context, update, message_id: int) -> None:
     """A queued replacement keeps the original ID even if sent after the edit request."""
     receipt = context.conversation_data.get("message_edits", {}).get(message_id)
@@ -174,19 +151,20 @@ def _check_version(context, update, message_id: int) -> None:
     raise ImageGenerationError("That message has changed. Reply to the updated image.")
 
 
-def resolve_image(context, update, message_id: int | None = None) -> ImageSource:
+def resolve_image(
+    context, update, message_id: int | None = None, *, image_outputs: dict[int, dict] | None = None
+) -> ImageSource:
     """Prefer a live reply or attachment. Only resolve IDs from trusted records in this topic."""
     if message_id is not None and (type(message_id) is not int or message_id <= 0):
         raise ImageGenerationError("message_id must be a positive integer.")
     # A callback's message belongs to the bot. Its reply and any reply a
     # superseded turn left in reply_target are context, not user selections.
     message = None if getattr(update, "callback_query", None) else update.effective_message
-    if getattr(message, "external_reply", None) is not None:
+    if getattr(message, "external_reply", None) is not None or getattr(message, "reply_to_story", None) is not None:
         raise ImageGenerationError("Please send the image in this conversation.")
     current_id = getattr(message, "message_id", None)
-    if message_id is not None and current_id is not None:
-        if result := _turn_output(context.chat_message_history, current_id, message_id):
-            return result
+    if message_id is not None and image_outputs and message_id in image_outputs:
+        return _source(message_id, image_outputs[message_id])
     reply = getattr(message, "reply_to_message", None)
     if getattr(reply, "forum_topic_created", None) and reply.message_id == context._message_thread_id:
         reply = None  # Telegram's automatic topic anchor.
@@ -217,6 +195,8 @@ def resolve_image(context, update, message_id: int | None = None) -> ImageSource
         return _live_source(message, record, message_id)
     if (reply is not None or message is None) and message_id is None:
         raise ImageGenerationError(NO_IMAGE)
+    if message_id is None and context.conversation_data.get("unconfirmed_image_delivery"):
+        raise ImageGenerationError(UNCONFIRMED)
     # With group privacy enabled, Telegram may have hidden a newer image.
     # A model-selected ID alone cannot establish which photo the user saw.
     chat = getattr(update, "effective_chat", None)

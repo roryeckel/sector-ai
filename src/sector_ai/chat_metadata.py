@@ -523,7 +523,7 @@ def message_metadata(message, *, include_reply=True, excluded_reply_ids=frozense
     return result
 
 
-def render_metadata(message):
+def render_metadata(message, *, image_editing=False):
     """Render our private metadata explicitly; providers ignore arbitrary kwargs.
 
     Photo, voice/audio and document markers are rendered here too, so every
@@ -541,7 +541,7 @@ def render_metadata(message):
     markers = {
         "images": media_markers(message_images(message)),
         "audio": audio_markers(message_audio_records(message)),
-        "documents": document_markers(records),
+        "documents": document_markers(records, image_editing=image_editing),
     }
     # Markers are grouped by kind, while Telegram IDs are in album order.
     # Only pair them when the retained mapping accounts for every member.
@@ -579,7 +579,7 @@ def render_metadata(message):
     )
 
 
-def render_prompt_message(message, *, include_album_ids=False):
+def render_prompt_message(message, *, image_editing=False):
     """Render metadata for context, but never on assistant messages.
 
     The assistant role already identifies the bot. Repeatedly showing an
@@ -595,12 +595,12 @@ def render_prompt_message(message, *, include_album_ids=False):
         message = message.model_copy(update={"additional_kwargs": kwargs})
     if isinstance(message, AIMessage):
         return message
-    if include_album_ids and (ids := message.additional_kwargs.get("album_message_ids")):
+    if image_editing and (ids := message.additional_kwargs.get("album_message_ids")):
         # Albums can predate editing being enabled, or have a rebuilt primary caption.
         kwargs = dict(message.additional_kwargs)
         kwargs["telegram"] = {**kwargs.get("telegram", {}), "album_message_ids": ids}
         message = message.model_copy(update={"additional_kwargs": kwargs})
-    return render_metadata(message)
+    return render_metadata(message, image_editing=image_editing)
 
 
 def _envelope_end(text: str, start: int) -> tuple[int | None, bool]:

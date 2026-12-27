@@ -1713,7 +1713,11 @@ before the upgrade require a direct reply or a new upload.
 Reply directly to edit a photo from before that boundary. The bot also
 keeps the message IDs from its last image delivery turn. If compaction
 removed a delivery receipt, those IDs keep the bot from silently choosing
-the input or a surviving variant. `/clear` forgets both sets of IDs.
+the input or a surviving variant. Before uploading a photo or PNG, the bot
+records that delivery is pending. If Telegram never confirms the upload,
+implicit history selection pauses until a confirmed image delivery or
+`/clear`. Reply to an image, attach it, or select a specific retained ID
+where allowed. `/clear` forgets the delivery state and both sets of IDs.
 
 The bot retains Telegram file references for delivered images in private
 message metadata so a follow-up can fetch the image even after a restart

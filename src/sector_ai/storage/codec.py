@@ -32,6 +32,7 @@ TOPIC_FIELDS = (
     "sent_message_ids",
     "ingested_messages",
     "last_image_outputs",
+    "unconfirmed_image_delivery",
     "unhandled_media_id",
     "processed_updates",
     "album_expiries",

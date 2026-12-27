@@ -1561,7 +1561,15 @@ async def load_documents(messages, settings, *, measured=()) -> list[dict]:
     return records
 
 
-def document_marker(record: dict) -> str:
+def is_image_document(record: dict) -> bool:
+    """A candidate for image editing, with no document text extraction."""
+    return record.get("status") == "unsupported" and (
+        record.get("mime_type", "").lower() in {"image/png", "image/jpeg", "image/webp"}
+        or record.get("file_name", "").lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
+    )
+
+
+def document_marker(record: dict, *, image_editing=False) -> str:
     """One stable text line per document; it changes only when its state does."""
     name = safe_filename(record.get("file_name") or str(record.get("format", "document")).upper())
     fmt = record.get("format")
@@ -1600,13 +1608,15 @@ def document_marker(record: dict) -> str:
     if status == "failed":
         return f"[document: {name}: could not be read ({record.get('error') or 'unknown error'})]"
     if status == "unsupported":
+        if image_editing and is_image_document(record):
+            return f"[document: {name}: image file for editing; no text extracted]"
         return f"[document: {name}: file type not supported]"
     return f"[document: {name}: contents not extracted yet]"
 
 
-def document_markers(records) -> list[str]:
+def document_markers(records, *, image_editing=False) -> list[str]:
     """One marker line per document."""
-    return [document_marker(record) for record in records or []]
+    return [document_marker(record, image_editing=image_editing) for record in records or []]
 
 
 #: A record's fence tag: 16 lowercase hex digits.

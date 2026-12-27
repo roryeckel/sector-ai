@@ -645,7 +645,9 @@ async def _run_turn(
         indicator = contextlib.AsyncExitStack()
         executions = {}
         image_edit_failed = False
-        image_outputs: set[int] = set()
+        # Only confirmed deliveries by this invocation can start a chained edit.
+        # A restart can share the transcript with other turns, even after compaction.
+        image_outputs: dict[int, dict] = {}
         pending_message = None
         # Tool requests and results recorded before the turn's first visible
         # effect: a turn cancelled before it had none, so they are dropped.
@@ -864,7 +866,7 @@ async def _run_turn(
             await indicator.enter_async_context(typing(update.effective_message))
             if not command:
                 placeholder = LazyReply(context, update.effective_message, allow_buttons=not system_prompt)
-            specs = builtin_tools(update, context, model, topic=command == "topic")
+            specs = builtin_tools(update, context, model, topic=command == "topic", image_outputs=image_outputs)
             agent_tools = context.settings.agent_tools_enabled and model_key not in unsupported and not system_prompt
             if command or agent_tools:
                 if not command and agent_tools and activation_scope is not None and skill_backend is not None:
@@ -1602,7 +1604,7 @@ async def _run_turn(
                     reference = result.get("telegram") or {}
                     if reference.get("message_id"):
                         kwargs[IMAGE_REFERENCE] = reference
-                        image_outputs.add(reference["message_id"])
+                        image_outputs[reference["message_id"]] = reference
                         context.conversation_data["last_image_outputs"] = sorted(image_outputs)
                     if reference.get("file_id"):
                         result = {**result, "telegram": {k: v for k, v in reference.items() if k != "file_id"}}

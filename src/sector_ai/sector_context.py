@@ -1692,6 +1692,7 @@ class SectorContext(CallbackContext):
         for key in (
             "message_history",
             "last_image_outputs",
+            "unconfirmed_image_delivery",
             "unhandled_media_id",
             "context_summary",
             "context_compaction",
@@ -3316,7 +3317,7 @@ class SectorContext(CallbackContext):
         """
         native = image_mode(self.settings) == "native"
         rendered = [
-            render_prompt_message(message, include_album_ids=self.settings.image_edit_enabled)
+            render_prompt_message(message, image_editing=self.settings.image_edit_enabled)
             for message in whole_corrections(self.project_history(messages))
         ]
         return [attach_images(message) for message in rendered] if native else rendered
