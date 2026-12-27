@@ -49,7 +49,7 @@ from .debounce import (
 )
 from .documents import document_record, is_skill_import_document, message_document_records
 from .history import conversation_event, in_place
-from .images import album_group, message_photos
+from .images import album_group, message_photos, remember_unhandled_media
 from .media import load_items, loads_as, media_version, unloaded_record
 from .poll_tracking import (
     MAX_POLL_OPTIONS,
@@ -793,6 +793,9 @@ def accept_queued_edits(context, turn, album_updates=None):
         for message_id, version in turn.edit_versions.items():
             if message_id in retained:
                 context.record_edit_version(message_id, version)
+                # Only the winning replacement is ingested; it bypasses normal dispatch.
+                if message_id in turn.edits:
+                    remember_unhandled_media(context, turn.edits[message_id])
 
 
 async def _apply_edit(update, context, version) -> bool:
@@ -937,6 +940,7 @@ async def _apply_edit(update, context, version) -> bool:
         break
     event["original_in_recent_history"] = found
     context.accept_update(update)
+    remember_unhandled_media(context, message)
     if draft_edit:
         event["draft_omitted"] = True
     else:

@@ -89,9 +89,6 @@ def select_photo_size(sizes, max_side: int):
 
 def image_record(size, message=None) -> dict:
     record = {}
-    if getattr(message, "live_photo", None):
-        # A preview ingested for vision must stay ineligible if editing is enabled later.
-        record["live_photo"] = True
     identifier = getattr(size, "file_unique_id", None)
     if isinstance(identifier, str) and identifier:
         record["id"] = identifier
@@ -99,6 +96,9 @@ def image_record(size, message=None) -> dict:
     file_id = getattr(size, "file_id", None)
     if isinstance(file_id, str) and file_id:
         record["file_id"] = file_id
+        if message is not None:
+            # Older records cannot distinguish live-photo previews from stills.
+            record["still_photo"] = not bool(getattr(message, "live_photo", None))
     for key in ("width", "height"):
         value = _int(getattr(size, key, None))
         if value:
@@ -860,6 +860,15 @@ async def handle_photo(update, context) -> None:
         await run_agent(update, context, photos=[message], debounce=True)
         return
     await handle_album_item(update, context)
+
+
+def remember_unhandled_media(context, message) -> None:
+    """A standalone visual attachment can replace a photo without leaving any history entry."""
+    if not context.settings.image_edit_enabled or album_group(message):
+        return
+    if any(getattr(message, kind, None) for kind in ("video", "video_note", "story", "paid_media", "live_photo")):
+        data = context.conversation_data
+        data["unhandled_media_id"] = max(data.get("unhandled_media_id", 0), message.message_id)
 
 
 async def handle_video(update, context) -> None:

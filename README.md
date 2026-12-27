@@ -147,7 +147,7 @@ An album is collected until no new photo has arrived for `SECTOR_AI_ALBUM_WAIT` 
 
 Image generation is off by default. Choose **one** provider in `.env`. Each uses the dedicated image URL and optional bearer key. The bot never borrows chat credentials or falls back to another provider.
 
-**Editing is a separate opt-in.** It sends the selected photo or image file and your prompt to the configured provider. Use a server you trust with chat images. After you enable it, reply to a photo with `/edit-image a watercolor painting of this scene`, or ask in chat, “Make the cabin snowy.” The agent can select a previously uploaded, generated or edited image in the current topic. Reply to a specific version to remove ambiguity.
+**Editing is a separate opt-in.** It sends the selected photo or image file and your prompt to the configured provider. Use a server you trust with chat images. After you enable it, reply to a photo with `/edit-image a watercolor painting of this scene`, or ask in chat, “Make the cabin snowy.” The agent can select a previously uploaded, generated or edited image in the current topic. Reply to a specific version to remove ambiguity. For photos saved before this feature was installed, reply directly or resend the photo: older history cannot distinguish still photos from live-photo previews.
 
 #### ComfyUI on your desktop
 

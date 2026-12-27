@@ -5,6 +5,7 @@ import base64
 import json
 import re
 import threading
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -1147,6 +1148,99 @@ async def test_restarted_edit_cannot_upload_another_users_later_photo(make_updat
     assert receipt["status"] == "error" and "Reply to the image" in receipt["error"]
     assert not requests
     context.bot.get_file.assert_not_awaited()
+
+
+async def test_legacy_photo_without_still_provenance_requires_a_fresh_reply(
+    make_update, restart_editor, photo, simulate
+):
+    context = await restart_editor()
+    original = make_update(text=None, photos=[photo("frame")], message_id=10).message
+    context.save_user_message(original)
+    # Before image editing, a live photo's preview was stored exactly like this still.
+    context.chat_message_history[0].additional_kwargs["images"] = [
+        {"id": "unique-frame", "file_id": "frame", "width": 320, "height": 240, "status": "detached"}
+    ]
+    await persist(context)
+    restored = await restart_editor()
+    followup = make_update(text="/edit_image blue", message_id=11)
+    requests = simulate()
+    await edit_image_cmd(followup, restored)
+    assert "Reply to" in followup.message.shown()[0]
+    assert not requests
+    restored.bot.get_file.assert_not_awaited()
+    with pytest.raises(ImageGenerationError):
+        resolve_image(restored, followup, 10)
+    followup.message.reply_to_message = original
+    assert resolve_image(restored, followup) == ImageSource(10, "frame")
+    original.live_photo = SimpleNamespace(file_id="movie")
+    with pytest.raises(ImageGenerationError):
+        resolve_image(restored, followup)
+
+
+@pytest.mark.parametrize("queued", [True, False])
+@pytest.mark.parametrize("replacement", ["video", "live_photo", "photo"])
+async def test_replacing_a_photo_while_an_edit_is_pending(
+    queued, replacement, make_update, restart_editor, photo, simulate
+):
+    context = await restart_editor()
+    context.chat_autoreply_mode = False
+    context.bot.can_read_all_group_messages = True
+    at = datetime(2026, 1, 1, tzinfo=UTC)
+    context.save_user_message(make_update(text=None, photos=[photo("alice")], message_id=10).message)
+    original = make_update(text=None, photos=[photo("bob")], message_id=11, date=at)
+    changed = make_update(
+        text=None, photos=[photo("changed")] if replacement != "video" else [], message_id=11, date=at
+    )
+    if replacement != "photo":
+        setattr(changed.message, replacement, SimpleNamespace(file_id="clip", file_unique_id="video"))
+    changed.edited_message, changed.message = changed.message, None
+    changed.edited_message.edit_date = at + timedelta(seconds=1)
+    command = make_update(text="/edit_image blue", message_id=12, date=changed.edited_message.edit_date)
+    for sequence, update in enumerate((original, command, changed), start=100):
+        update.update_id = sequence
+        update.effective_chat.type = "supergroup"
+    for update in (original, changed):
+        update.effective_user.id = update.effective_message.from_user.id = 100
+    handler = type(context)(context.application, chat_id=1, user_id=100)
+    requests = simulate()
+    if queued:
+        async with context.conversation_lock:
+            storing = asyncio.create_task(handle_photo(original, handler))
+            await until(lambda: len(context.conversation_data.get("turns", ())) == 1)
+            editing = asyncio.create_task(edit_image_cmd(command, context))
+            await until(lambda: len(context.conversation_data["turns"]) == 2)
+            await finish(handle_edited_message(changed, type(context)(context.application, chat_id=1, user_id=100)))
+        await finish(storing, editing)
+    else:
+        await handle_photo(original, handler)
+        await handle_edited_message(changed, handler)
+        await edit_image_cmd(command, context)
+    assert not requests
+    context.bot.get_file.assert_not_awaited()
+    assert "Reply to" in command.message.shown()[0]
+    restored = await restart_editor()
+    restored.bot.can_read_all_group_messages = True
+    assert restored.conversation_data["message_edits"][11]["sequence"] == 102
+    if replacement == "photo":
+        with pytest.raises(ImageGenerationError):
+            resolve_image(restored, command, 11)
+        # Telegram timestamps have second precision; update order breaks ties.
+        later = make_update(message_id=13, date=changed.edited_message.edit_date)
+        with pytest.raises(ImageGenerationError):
+            resolve_image(restored, later, 11)
+        later.update_id = 103
+        assert resolve_image(restored, later, 11) == ImageSource(11, "changed")
+        later.message.reply_to_message = changed.edited_message
+        assert resolve_image(restored, later) == ImageSource(11, "changed")
+        later.message.date -= timedelta(seconds=1)
+        with pytest.raises(ImageGenerationError):
+            resolve_image(restored, later, 11)
+        later.message.date += timedelta(seconds=2)
+        assert resolve_image(restored, later) == ImageSource(11, "changed")
+    else:
+        assert restored.conversation_data["unhandled_media_id"] == 11
+        with pytest.raises(ImageGenerationError):
+            resolve_image(restored, command, 10)
 
 
 @pytest.mark.parametrize("kind", ["video", "video_note", "story", "paid_media", "live_photo"])

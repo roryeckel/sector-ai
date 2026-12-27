@@ -5,12 +5,12 @@ from dataclasses import dataclass
 
 from telegram.constants import ChatType, MessageAttachmentType
 
-from .chat_metadata import IMAGE_REFERENCE, receipt_matches
+from .chat_metadata import IMAGE_REFERENCE, receipt_matches, utc_timestamp
 from .debounce import saved_together
 from .documents import DocumentTooLarge, document_record, download_telegram_file
 from .history import conversation_event
 from .image_generation import MAX_IMAGE_BYTES, ImageGenerationError
-from .images import image_record, message_photos
+from .images import image_record, message_photos, remember_unhandled_media
 
 NO_IMAGE = "Reply to the image you want to edit or send it again."
 AMBIGUOUS = "There are multiple images. Reply to the one you want to edit."
@@ -20,8 +20,7 @@ AMBIGUOUS = "There are multiple images. Reply to the one you want to edit."
 async def record_unhandled_media(update, context):
     """Remember only the ID, in arrival order. No caption, media, or agent turn."""
     if context.accept_update(update):
-        data = context.conversation_data
-        data["unhandled_media_id"] = max(data.get("unhandled_media_id", 0), update.effective_message.message_id)
+        remember_unhandled_media(context, update.effective_message)
 
 
 @dataclass(frozen=True)
@@ -117,7 +116,7 @@ def _history_images(entry, *, implicit: bool) -> dict[int, dict]:
         if len(member_ids) != len(records):
             continue
         for mid, record in zip(member_ids, records, strict=True):
-            if kind == "images" and not record.get("type") and not record.get("live_photo"):
+            if kind == "images" and not record.get("type") and record.get("still_photo") is True:
                 result[mid] = record
             elif kind == "documents" and _image_document(record):
                 result[mid] = record
@@ -157,6 +156,24 @@ def _turn_output(history, current_id, message_id) -> ImageSource | None:
     return None
 
 
+def _check_version(context, update, message_id: int) -> None:
+    """A queued replacement keeps the original ID even if sent after the edit request."""
+    receipt = context.conversation_data.get("message_edits", {}).get(message_id)
+    if not receipt:
+        return
+    requested = utc_timestamp(getattr(update.effective_message, "date", None))
+    edited = receipt.get("at")
+    if requested and edited:
+        if edited < requested:
+            return
+        # Telegram dates have one-second precision. Only a known ordering
+        # within that second establishes that the requester saw this version.
+        sequence, request_id = receipt.get("sequence"), getattr(update, "update_id", None)
+        if edited == requested and type(sequence) is int and type(request_id) is int and 0 <= sequence < request_id:
+            return
+    raise ImageGenerationError("That message has changed. Reply to the updated image.")
+
+
 def resolve_image(context, update, message_id: int | None = None) -> ImageSource:
     """Prefer a live reply or attachment. Only resolve IDs from trusted records in this topic."""
     if message_id is not None and (type(message_id) is not int or message_id <= 0):
@@ -180,10 +197,13 @@ def resolve_image(context, update, message_id: int | None = None) -> ImageSource
         if receipt and not receipt_matches(receipt, reply):
             raise ImageGenerationError("That message has changed. Reply to the updated image.")
         if record := _live_image(reply, reply=True):
+            _check_version(context, update, reply.message_id)
             return _live_source(reply, record, message_id)
     if group := getattr(message, "media_group_id", None):
         if message_id is None:
             raise ImageGenerationError(AMBIGUOUS)
+        if message_id != current_id:
+            _check_version(context, update, message_id)
         for member in getattr(message, "album_messages", None) or [message]:
             if member.message_id == message_id and (record := _live_image(member)):
                 return _live_source(member, record, message_id)
@@ -248,6 +268,7 @@ def resolve_image(context, update, message_id: int | None = None) -> ImageSource
         raise ImageGenerationError(AMBIGUOUS)
     if candidates:
         source = _source(*next(iter(candidates.items())))
+        _check_version(context, update, source.message_id)
         if message_id is None:
             if source.message_id <= boundary:
                 raise ImageGenerationError(NO_IMAGE)

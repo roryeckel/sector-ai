@@ -1703,9 +1703,13 @@ request: the bot may have missed a more recent photo. An explicit ID can
 select a member of the attached album. If someone posts a photo or a previous
 turn delivers an image while this request is waiting, the bot asks which
 version to use. This also applies when a message edit restarts the request.
+If the selected photo was replaced while the request waited, reply to the
+updated photo. Telegram timestamps and update IDs determine the order.
 When editing is enabled, standalone videos, video notes, live photos,
 stories and paid media leave only their latest message ID as a boundary.
 Telegram's still preview of a live photo cannot be selected for editing.
+Earlier releases stored those previews as ordinary photos, so photos from
+before the upgrade require a direct reply or a new upload.
 Reply directly to edit a photo from before that boundary. The bot also
 keeps the message IDs from its last image delivery turn. If compaction
 removed a delivery receipt, those IDs keep the bot from silently choosing
