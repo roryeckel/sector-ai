@@ -48,7 +48,7 @@ def _delivered_image(entry) -> dict | None:
     reference = entry.additional_kwargs.get(IMAGE_REFERENCE)
     if reference:
         return reference
-    if entry.type == "tool" and entry.name == "generate_image" and isinstance(entry.content, str):
+    if entry.type == "tool" and entry.name in {"generate_image", "generate_svg"} and isinstance(entry.content, str):
         try:
             receipt = json.loads(entry.content)
         except ValueError:
@@ -56,10 +56,13 @@ def _delivered_image(entry) -> dict | None:
         if (
             isinstance(receipt, dict)
             and receipt.get("status") == "delivered"
-            and receipt.get("kind") == "image"
-            and not receipt.get("truncated")
+            and receipt.get("kind") == ("svg" if entry.name == "generate_svg" else "image")
             and isinstance(receipt.get("telegram"), dict)
         ):
+            if receipt.get("truncated"):
+                # A shortened file ID isn't usable. Still mark the delivery so
+                # an implicit edit cannot fall back to the original input.
+                return {"message_id": receipt["telegram"].get("message_id")}
             return receipt["telegram"]
     return None
 
@@ -97,6 +100,32 @@ def _source(message_id, record: dict) -> ImageSource:
     return ImageSource(message_id, file_id)
 
 
+def _live_source(message, record, requested_id) -> ImageSource:
+    identifier = getattr(message, "message_id", None)
+    if requested_id is not None and requested_id != identifier:
+        raise ImageGenerationError(
+            "The selected image conflicts with the reply or attachment. Ask which image to edit."
+        )
+    return _source(identifier, record)
+
+
+def _turn_output(history, current_id, message_id) -> ImageSource | None:
+    """An explicitly chosen result of this request can be the next step of an edit."""
+    reference = None
+    for entry in reversed(history):
+        if entry.type == "human":
+            meta = entry.additional_kwargs.get("telegram", {})
+            if meta.get("kind") == "chat_event" and not entry.additional_kwargs.get("interaction"):
+                continue
+            if reference and meta.get("message_id") == current_id:
+                return _source(message_id, reference)
+            break
+        delivered = entry.additional_kwargs.get(IMAGE_REFERENCE)
+        if delivered and delivered.get("message_id") == message_id:
+            reference = delivered
+    return None
+
+
 def resolve_image(context, update, message_id: int | None = None) -> ImageSource:
     """Prefer a live reply or attachment. Only resolve IDs from trusted records in this topic."""
     if message_id is not None and (type(message_id) is not int or message_id <= 0):
@@ -106,6 +135,10 @@ def resolve_image(context, update, message_id: int | None = None) -> ImageSource
     message = None if getattr(update, "callback_query", None) else update.effective_message
     if getattr(message, "external_reply", None) is not None:
         raise ImageGenerationError("Please send the image in this conversation.")
+    current_id = getattr(message, "message_id", None)
+    if message_id is not None and current_id is not None:
+        if result := _turn_output(context.chat_message_history, current_id, message_id):
+            return result
     reply = getattr(message, "reply_to_message", None)
     if getattr(reply, "forum_topic_created", None) and reply.message_id == context._message_thread_id:
         reply = None  # Telegram's automatic topic anchor.
@@ -116,11 +149,10 @@ def resolve_image(context, update, message_id: int | None = None) -> ImageSource
         if receipt and not receipt_matches(receipt, reply):
             raise ImageGenerationError("That message has changed. Reply to the updated image.")
         if record := _live_image(reply):
-            return _source(reply.message_id, record)
-    current_id = getattr(message, "message_id", None)
+            return _live_source(reply, record, message_id)
     if not getattr(message, "media_group_id", None):
         if record := _live_image(message):
-            return _source(current_id, record)
+            return _live_source(message, record, message_id)
         if any(getattr(message, kind, None) for kind in ("document", "animation", "sticker", "video", "video_note")):
             raise ImageGenerationError("Provide a still PNG, JPEG or WebP image.")
     elif message_id is None:

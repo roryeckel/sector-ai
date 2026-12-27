@@ -400,6 +400,16 @@ def test_debug_logging_does_not_expose_image_metadata(isolated_root):
         child.setLevel(saved[1])
 
 
+def test_comfyui_output_names_do_not_reach_http_logs(isolated_root):
+    stream = io.StringIO()
+    isolated_root.addHandler(logging.StreamHandler(stream))
+    configure_logging(Settings(telegram_bot_token=TOKEN, log_level="INFO", _env_file=None))
+    url = "http://desktop:8188/proxy/view?type=output&filename=private+prompt.png&subfolder=private/folder"
+    logging.getLogger("httpx").info('HTTP Request: GET %s "HTTP/1.1 200 OK"', url)
+    assert "private" not in stream.getvalue()
+    assert '/proxy/view?<redacted> "HTTP/1.1 200 OK"' in stream.getvalue()
+
+
 def test_only_user_facing_errors_are_shown_verbatim():
     from sector_ai.errors import UserFacingError
     from sector_ai.logging_utils import user_error_text

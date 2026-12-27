@@ -1585,11 +1585,15 @@ async def _run_turn(
                 kwargs = {"telegram": {"kind": "tool_result", "at": utc_now()}}
                 if artifact is not None:
                     kwargs[ARTIFACT_SOURCE] = artifact
-                if call["name"] in {"generate_image", "edit_image"} and result.get("status") == "delivered":
+                if (
+                    call["name"] in {"generate_image", "edit_image", "generate_svg"}
+                    and result.get("status") == "delivered"
+                ):
                     # Keep the full reference even when model-visible tool text is truncated.
                     reference = result.get("telegram") or {}
-                    if reference.get("file_id"):
+                    if reference.get("message_id"):
                         kwargs[IMAGE_REFERENCE] = reference
+                    if reference.get("file_id"):
                         result = {**result, "telegram": {k: v for k, v in reference.items() if k != "file_id"}}
                 record = ToolMessage(
                     name=call["name"],

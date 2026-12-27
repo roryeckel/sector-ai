@@ -1678,16 +1678,20 @@ provider response or workflow to history.
 ### Editing images
 
 `/edit-image` (Telegram menu: `/edit_image`) sends a description directly.
+The command token must be outside code blocks, inline code and quotes.
 The `edit_image` agent tool takes `prompt` and an optional positive Telegram
 `message_id`. The agent should ask for clarification if the source is ambiguous.
 An explicit image reply wins, then a single image attached to the request.
+A conflicting ID stops the edit unless it identifies an image the bot just
+delivered in the same turn, allowing a second edit of that result.
 Otherwise a message ID can select a retained photo, image document, album
-member or previously delivered image in the current chat and topic.
+member or previously delivered image in the current chat and topic. This
+includes the PNG render of an SVG; editing that render leaves the SVG source intact.
 Without an ID the bot looks back to the preceding exchange, skipping passive
 events such as reactions. Variants requested together use the same implicit
 source. Select an album member by ID or by replying to it, including when
-Telegram delivered it late. A reply
-to an individual photo also works after compaction because Telegram supplies
+Telegram delivered it late. A reply to an individual photo also works
+after compaction because Telegram supplies
 the source again. `/clear` removes history references. External replies,
 arbitrary file IDs, paths and URLs cannot be used as inputs.
 
@@ -1696,8 +1700,9 @@ message metadata so a follow-up can fetch the image even after a restart
 with SQL storage. A photo may have undergone Telegram compression; send a
 PNG as a file for lossless input. The bot downloads at most 20 MiB, checks
 the same pixel and format limits as for output, applies EXIF orientation,
-strips metadata and sends a PNG (up to 50 MiB after conversion). No other conversation content goes to the
-image server. The provider may retain the input and result.
+strips metadata and sends a PNG (up to 50 MiB after conversion). Only the
+selected image and prompt go to the image server along with the configured
+workflow or API parameters. The provider may retain the input and result.
 
 - **ComfyUI:** Set `SECTOR_AI_IMAGE_EDIT_WORKFLOW` to a second API export.
   Validation requires `%prompt%` and a whole-string `%image%` input. The bot

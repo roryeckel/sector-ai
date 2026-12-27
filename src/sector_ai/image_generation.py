@@ -14,7 +14,7 @@ from io import BytesIO
 from pathlib import Path
 
 import httpx
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, WebPImagePlugin
 from telegram.constants import FileSizeLimit
 
 from .errors import UserFacingError
@@ -135,7 +135,7 @@ def _openai_image(data: bytearray) -> bytes:
     # Never follow a provider-supplied URL or send our credentials to it.
     encoded = entries[0].get("b64_json")
     if not isinstance(encoded, str) or not encoded:
-        raise ImageGenerationError("Image provider must return inline b64_json image data.")
+        raise ImageGenerationError("Image provider must return inline b64_json image data.", uncertain=True)
     try:
         return base64.b64decode(encoded, validate=True)
     except (ValueError, binascii.Error):
@@ -201,6 +201,8 @@ async def _comfyui(client: httpx.AsyncClient, graph: dict) -> bytearray:
     prompt_id = submission.get("prompt_id")
     if not isinstance(prompt_id, str) or not re.fullmatch(r"[\w-]{1,128}", prompt_id):
         raise ImageGenerationError("ComfyUI did not return a valid job ID.", uncertain=True)
+    if submission.get("node_errors") or submission.get("error"):
+        raise ImageGenerationError("ComfyUI could not validate the entire workflow.", uncertain=True)
     while True:
         history = _json_object(await _read(client, "GET", f"history/{prompt_id}", MAX_JSON_BYTES))
         record = history.get(prompt_id)
@@ -210,7 +212,7 @@ async def _comfyui(client: httpx.AsyncClient, graph: dict) -> bytearray:
             status = record.get("status", {})
             if status.get("status_str") == "error":
                 raise ImageGenerationError("ComfyUI could not run the workflow. Check the ComfyUI log.")
-            completed = status.get("completed", "outputs" in record or None)
+            completed = status.get("completed", True if "outputs" in record else None)
             if type(completed) is not bool:
                 raise ImageGenerationError("Invalid ComfyUI job status.", uncertain=True)
             if completed:
@@ -225,6 +227,12 @@ def _clean_image(data: bytes | bytearray, *, source: bool = False) -> GeneratedI
         raise ImageGenerationError(f"The {label} image is too large.")
     png = BytesIO()
     try:
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            # The pinned Pillow WebP decoder allocates the canvas inside
+            # Image.open(). Apply our tighter limit with its header parser first.
+            size = WebPImagePlugin._get_size(bytes(data[:30]))
+            if not size or size[0] * size[1] > MAX_GENERATED_PIXELS:
+                raise ImageGenerationError(f"The {label} WebP image is invalid or too large.")
         with Image.open(BytesIO(data), formats=("PNG", "JPEG", "WEBP")) as image:
             if image.width * image.height > MAX_GENERATED_PIXELS or getattr(image, "is_animated", False):
                 raise ImageGenerationError(f"The {label} image is too large or animated.")
@@ -232,6 +240,11 @@ def _clean_image(data: bytes | bytearray, *, source: bool = False) -> GeneratedI
             if image.mode == "I;16":
                 # Direct RGB conversion clips every grayscale sample above 255.
                 pixels = image.point(lambda value: value / 257 + 0.5).convert("RGB")
+                if (transparent := image.info.get("transparency")) is not None:
+                    # Compare full-resolution samples before rounding merges distinct tones.
+                    alpha = [255] * 65536
+                    alpha[transparent] = 0
+                    pixels.putalpha(image.convert("I").point(alpha, "L"))
             else:
                 pixels = image.convert("RGBA" if image.has_transparency_data else "RGB")
             pixels.info.clear()

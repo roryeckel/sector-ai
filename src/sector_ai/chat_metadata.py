@@ -560,7 +560,7 @@ def render_metadata(message):
     )
 
 
-def render_prompt_message(message):
+def render_prompt_message(message, *, include_album_ids=False):
     """Render metadata for context, but never on assistant messages.
 
     The assistant role already identifies the bot. Repeatedly showing an
@@ -576,6 +576,11 @@ def render_prompt_message(message):
         message = message.model_copy(update={"additional_kwargs": kwargs})
     if isinstance(message, AIMessage):
         return message
+    if include_album_ids and (ids := message.additional_kwargs.get("album_message_ids")):
+        # Albums can predate editing being enabled, or have a rebuilt primary caption.
+        kwargs = dict(message.additional_kwargs)
+        kwargs["telegram"] = {**kwargs.get("telegram", {}), "album_message_ids": ids}
+        message = message.model_copy(update={"additional_kwargs": kwargs})
     return render_metadata(message)
 
 

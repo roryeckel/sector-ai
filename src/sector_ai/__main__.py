@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 from dotenv import dotenv_values
 from pydantic import ValidationError
 from pydantic_settings import SettingsError
-from telegram import Update
+from telegram import MessageEntity, Update
 from telegram.error import TelegramError
 from telegram.ext import (
     Application,
@@ -170,6 +170,7 @@ class UnsupportedConversationGate(TypeHandler):
 
 EDIT_IMAGE_COMMAND = re.compile(r"^/edit[-_]image(?:@(\w+))?(?=\s|$)", re.IGNORECASE)
 CHAT_TEXT = filters.TEXT & ~filters.COMMAND & ~filters.Regex(EDIT_IMAGE_COMMAND)
+QUOTED_COMMAND = {MessageEntity.CODE, MessageEntity.PRE, MessageEntity.BLOCKQUOTE, MessageEntity.EXPANDABLE_BLOCKQUOTE}
 
 
 class EditImageCommandHandler(CommandHandler):
@@ -182,6 +183,8 @@ class EditImageCommandHandler(CommandHandler):
         text = message.text or ""
         match = EDIT_IMAGE_COMMAND.match(text)
         if not match or (match[1] and match[1].lower() != message.get_bot().username.lower()):
+            return None
+        if any(entity.offset < match.end() and entity.type in QUOTED_COMMAND for entity in message.entities):
             return None
         return text.split()[1:], True
 

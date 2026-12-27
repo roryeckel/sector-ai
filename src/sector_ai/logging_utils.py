@@ -36,6 +36,7 @@ LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 #: File downloads put the token in the URL path percent-encoded ("%3A" for the
 #: colon), and httpx logs that URL as is, so both forms must match.
 TOKEN_IN_URL = re.compile(r"bot\d+(?::|%3A)[A-Za-z0-9_-]{30,}", re.IGNORECASE)
+COMFY_VIEW_QUERY = re.compile(r"""/view\?[^"'\s]+""")
 
 # Credentials registered after startup, kept for the process lifetime so a
 # rotated key does not make the previous one loggable again.
@@ -303,6 +304,8 @@ class TokenRedactingFormatter(logging.Formatter):
         text = super().format(record)
         if getattr(record, _SANITIZED_PROMPT_LOG, False):
             return text
+        # ComfyUI output filenames and subfolders can include prompt text.
+        text = COMFY_VIEW_QUERY.sub("/view?<redacted>", text)
         return _redact_log(text, self._secrets | _REGISTERED_SECRETS)
 
 

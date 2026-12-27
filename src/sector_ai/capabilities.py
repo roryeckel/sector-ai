@@ -1195,7 +1195,8 @@ def edit_image_tool(update, context) -> AgentTool:
         "message_id": {
             "type": "integer",
             "minimum": 1,
-            "description": "Telegram image message in this topic. Omit for a reply or single attachment.",
+            "description": "Telegram image message in this topic. Omit for a reply or single attachment. "
+            "To chain edits, use the message ID of the result you just delivered.",
         },
     }
     if image_generator(context.bot_data).supports_strength:

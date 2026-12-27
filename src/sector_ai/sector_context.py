@@ -1188,8 +1188,6 @@ class SectorContext(CallbackContext):
             # Every item of an album, in member order, so an edit of any of them
             # can be matched to this entry. Image editing can target a specific member.
             additional_kwargs["album_message_ids"] = album_ids
-            if self.settings.image_edit_enabled:
-                additional_kwargs["telegram"]["album_message_ids"] = album_ids
             if len(album_ids) == len(album):
                 # Each item's caption, so an edit of one keeps the others.
                 additional_kwargs["album_captions"] = [
@@ -3314,7 +3312,10 @@ class SectorContext(CallbackContext):
         whole: nothing else holds the rest of its text (``whole_corrections``).
         """
         native = image_mode(self.settings) == "native"
-        rendered = [render_prompt_message(message) for message in whole_corrections(self.project_history(messages))]
+        rendered = [
+            render_prompt_message(message, include_album_ids=self.settings.image_edit_enabled)
+            for message in whole_corrections(self.project_history(messages))
+        ]
         return [attach_images(message) for message in rendered] if native else rendered
 
     def message_exists(self, new_message: ChatMessage) -> bool:

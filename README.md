@@ -455,7 +455,7 @@ Below is a summary of each command:
 
 ### Edit an Image (`/edit-image`)
 - **Usage**: `/edit-image <description>` or `/edit-image --strength 0.75 <description>` with an adjustable ComfyUI workflow. Telegram's command menu uses `/edit_image` because Telegram disallows hyphens in menu names. Both spellings work when the bot receives the text. Use `/edit_image@YourBot` in groups with privacy mode.
-- **Source**: Reply to a photo or a still PNG, JPEG or WebP document, or send the command immediately after one image. For a specific album member, reply to that member. Send a natural-language caption with an attachment to use the agent instead.
+- **Source**: Reply to a photo or a still PNG, JPEG or WebP document, or send the command immediately after one image. For a specific album member, reply to that member. A rendered `/svg` image works too; editing it produces a new PNG. Send a natural-language caption with an attachment to use the agent instead.
 - **Output**: A new image in the same chat. The direct command works with agent tools off. See [image generation](#image-generation) to enable editing.
 
 ### Speak a Reply as a Voice Note (`/speak`)
