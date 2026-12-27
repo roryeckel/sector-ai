@@ -11,6 +11,7 @@ from telegram.error import TelegramError
 from .chat_metadata import IMAGE_REFERENCE, receipt_matches, utc_timestamp
 from .debounce import saved_together
 from .documents import DocumentTooLarge, document_record, download_telegram_file, is_image_document
+from .errors import StoreStopped
 from .history import conversation_event
 from .image_generation import MAX_IMAGE_BYTES, ImageGenerationError
 from .images import image_record, message_photos, remember_incoming_media
@@ -21,6 +22,7 @@ UNCONFIRMED = "Image delivery was uncertain. Reply to the version you want to ed
 CHANGED = "That message has changed. Reply to the updated image."
 PROTECTED = "I can’t send a protected image to the image editor."
 LIMITED_VISIBILITY = "Reply to the image you want to edit. I may not see every message in this group."
+MEMBERSHIP_UNKNOWN = "I couldn’t verify my membership in this chat. Please try again later."
 
 
 def track_image_access_changes(handler):
@@ -37,6 +39,13 @@ def track_image_access_changes(handler):
         pending[token] = update
         try:
             return await handler(update, context)
+        except BaseException:
+            # A cancelled or failed observation must not release an older
+            # source when its pending marker goes away. Startup rechecks access.
+            if not context.is_processed(update):
+                context.chat_data["image_access_failed"] = True
+                context.bot_data["incomplete_media_updates"] = True
+            raise
         finally:
             del pending[token]
 
@@ -61,6 +70,8 @@ class ImageSource:
         try:
             file = await bot.get_file(self.file_id, read_timeout=30, connect_timeout=30)
             return await download_telegram_file(file, max_bytes=MAX_IMAGE_BYTES)
+        except StoreStopped:
+            raise
         except DocumentTooLarge:
             raise ImageGenerationError("The source image exceeds 20 MiB.") from None
         except Exception:
@@ -157,17 +168,50 @@ def _history_images(entry, *, implicit: bool) -> dict[int, dict]:
     return result
 
 
-def _source(context, message_id, record: dict, *, check_history=None, group_history=False) -> ImageSource:
+def _active_member(status, is_member) -> bool:
+    return status in {"member", "administrator", "creator"} or (status == "restricted" and is_member is True)
+
+
+async def _check_membership(context, version):
+    try:
+        member = await context.bot.get_chat_member(context._chat_id, context.bot.id)
+    except TelegramError:
+        raise ImageGenerationError(MEMBERSHIP_UNKNOWN) from None
+    if member.user.id != context.bot.id:
+        raise ImageGenerationError(MEMBERSHIP_UNKNOWN)
+    if not _active_member(member.status, getattr(member, "is_member", None)):
+        if version == context.image_membership_version():
+            # A subsequent successful lookup alone cannot account for the gap.
+            context.chat_data["image_membership_lost"] = version
+        raise ImageGenerationError(MEMBERSHIP_UNKNOWN)
+
+
+def _source(context, update, message_id, record: dict, *, check_history=None, group_history=False) -> ImageSource:
     if record.get("has_protected_content"):
         raise ImageGenerationError(PROTECTED)
     file_id = record.get("file_id")
     if type(message_id) is not int or message_id <= 0 or not isinstance(file_id, str) or not file_id:
         raise ImageGenerationError(NO_IMAGE)
     membership = context.image_membership_version()
+    # Arrival tickets cover in-flight handlers. Telegram ordering also covers
+    # an older request redelivered after the membership update was persisted.
+    if membership[0] and not _before_request(update, *membership):
+        raise ImageGenerationError(NO_IMAGE)
+    chat_type = getattr(getattr(update, "effective_chat", None), "type", None)
 
     def check_state():
-        if membership != context.image_membership_version():
+        store = context.bot_data.get("chat_store")
+        if store is not None:
+            store.check()
+        if membership != context.image_membership_version() or context.image_request_predates_membership():
             raise ImageGenerationError(NO_IMAGE)
+        saved = context.chat_data.get("bot_membership", {})
+        if (
+            context.chat_data.get("image_access_failed")
+            or context.chat_data.get("image_membership_lost") == membership
+            or (saved and not _active_member(saved.get("status"), saved.get("permissions", {}).get("is_member")))
+        ):
+            raise ImageGenerationError(MEMBERSHIP_UNKNOWN)
         # Once accepted, the saved version governs selection, including for
         # an agent restarted by the very handler that registered this edit.
         for change in context.chat_data.get("pending_image_access_changes", {}).values():
@@ -182,6 +226,8 @@ def _source(context, message_id, record: dict, *, check_history=None, group_hist
         check_state()
         if group_history and not await context.verify_group_image_visibility():
             raise ImageGenerationError(LIMITED_VISIBILITY)
+        if chat_type in {ChatType.GROUP, ChatType.SUPERGROUP, ChatType.CHANNEL}:
+            await _check_membership(context, membership)
         try:
             chat = await context.bot.get_chat(context._chat_id)
         except TelegramError:
@@ -192,49 +238,50 @@ def _source(context, message_id, record: dict, *, check_history=None, group_hist
         if chat.has_protected_content:
             context.retire_image_history_through(message_id)
             raise ImageGenerationError(PROTECTED)
-        # A membership change or replacement may have arrived during either lookup.
+        # A membership change or replacement may have arrived during the lookups.
         check_state()
 
     check_state()
     return ImageSource(message_id, file_id, check_access)
 
 
-def _live_source(context, message, record, requested_id) -> ImageSource:
+def _live_source(context, update, message, record, requested_id) -> ImageSource:
     identifier = getattr(message, "message_id", None)
     if requested_id is not None and requested_id != identifier:
         raise ImageGenerationError(
             "The selected image conflicts with the reply or attachment. Ask which image to edit."
         )
-    return _source(context, identifier, record)
+    return _source(context, update, identifier, record)
 
 
 def _request_time(update):
     return utc_timestamp(getattr(update, "original_message_date", getattr(update.effective_message, "date", None)))
 
 
-def _check_version(context, update, message_id: int) -> None:
+def _before_request(update, at, sequence=None) -> bool:
+    """Telegram dates have second precision; a tap orders the tap, never its keyboard."""
+    requested = _request_time(update)
+    if not requested or not at:
+        return False
+    if at != requested:
+        return at < requested
+    request_id = getattr(update, "update_id", None)
+    return (
+        not getattr(update, "callback_query", None)
+        and type(sequence) is int
+        and type(request_id) is int
+        and 0 <= sequence < request_id
+    )
+
+
+def _check_version(context, update, message_id: int, *, edited_at=None) -> None:
     """A queued replacement keeps the original ID even if sent after the edit request."""
     receipt = context.conversation_data.get("message_edits", {}).get(message_id)
-    if not receipt:
-        return
-    requested = _request_time(update)
-    edited = receipt.get("at")
-    if requested and edited:
-        if edited < requested:
-            return
-        # Telegram dates have one-second precision. Only a known ordering
-        # within that second establishes that the requester saw this version.
-        sequence, request_id = receipt.get("sequence"), getattr(update, "update_id", None)
-        # A tap's update ID orders the tap, never the creation of its keyboard.
-        if (
-            edited == requested
-            and not getattr(update, "callback_query", None)
-            and type(sequence) is int
-            and type(request_id) is int
-            and 0 <= sequence < request_id
-        ):
-            return
-    raise ImageGenerationError(CHANGED)
+    if receipt and not _before_request(update, receipt.get("at"), receipt.get("sequence")):
+        raise ImageGenerationError(CHANGED)
+    # Restored replies and album members can outlive the bounded receipt.
+    if edited_at and (not receipt or edited_at > receipt["at"]) and not _before_request(update, edited_at):
+        raise ImageGenerationError(CHANGED)
 
 
 def _check_reply_version(context, update, reply) -> None:
@@ -258,6 +305,21 @@ def _history_source(context, update, message_id: int, record: dict) -> ImageSour
     """Freeze the file for sibling variants, but recheck access after any wait."""
     chat = getattr(update, "effective_chat", None)
     group = getattr(chat, "type", None) in {ChatType.GROUP, ChatType.SUPERGROUP}
+    if group:
+        # Telegram may omit other bots' posts even with privacy mode off.
+        # Count bounded receipts, never iterate an arbitrary message-ID span.
+        current = getattr(update.effective_message, "message_id", None)
+        if type(current) is not int:
+            raise ImageGenerationError(NO_IMAGE)
+        if current > message_id + 1:
+            observed = {
+                mid
+                for key in ("ingested_messages", "sent_message_ids")
+                for mid in context.conversation_data.get(key, ())
+                if message_id < mid < current
+            }
+            if len(observed) != current - message_id - 1:
+                raise ImageGenerationError(LIMITED_VISIBILITY)
 
     def check_history():
         if group and not context.group_images_visible():
@@ -265,9 +327,9 @@ def _history_source(context, update, message_id: int, record: dict) -> ImageSour
         start = context.image_history_start(group=group)
         if not start or message_id < start or message_id <= context.conversation_data.get("unhandled_media_id", 0):
             raise ImageGenerationError(NO_IMAGE)
-        _check_version(context, update, message_id)
+        _check_version(context, update, message_id, edited_at=record.get("edited_at"))
 
-    return _source(context, message_id, record, check_history=check_history, group_history=group)
+    return _source(context, update, message_id, record, check_history=check_history, group_history=group)
 
 
 def resolve_image(
@@ -285,7 +347,7 @@ def resolve_image(
         raise ImageGenerationError("Please send the image in this conversation.")
     current_id = getattr(update.effective_message, "message_id", None)
     if message_id is not None and image_outputs and message_id in image_outputs:
-        return _source(context, message_id, image_outputs[message_id])
+        return _source(context, update, message_id, image_outputs[message_id])
     reply = getattr(message, "reply_to_message", None)
     if getattr(reply, "forum_topic_created", None) and reply.message_id == context._message_thread_id:
         reply = None  # Telegram's automatic topic anchor.
@@ -294,7 +356,7 @@ def resolve_image(
             raise ImageGenerationError("Please send the image in this conversation.")
         _check_reply_version(context, update, reply)
         if record := _live_image(reply, reply=True):
-            return _live_source(context, reply, record, message_id)
+            return _live_source(context, update, reply, record, message_id)
     if group := getattr(message, "media_group_id", None):
         if message_id is None:
             raise ImageGenerationError(AMBIGUOUS)
@@ -302,7 +364,7 @@ def resolve_image(
             if member.message_id == message_id and (record := _live_image(member)):
                 if message_id != current_id:
                     _check_version(context, update, message_id)
-                return _live_source(context, member, record, message_id)
+                return _live_source(context, update, member, record, message_id)
         # A late caption can refer to a sibling that was flushed separately.
         if saved_together(context, group, current_id, message_id):
             for entry in reversed(context.chat_message_history):
@@ -310,7 +372,7 @@ def resolve_image(
                     return _history_source(context, update, message_id, record)
         raise ImageGenerationError("Select an image from the attached album.")
     if record := _live_image(message):
-        return _live_source(context, message, record, message_id)
+        return _live_source(context, update, message, record, message_id)
     # A button press has no message ID of its own. The keyboard's creation
     # is the latest point at which we can prove an image was already visible.
     if message is None:

@@ -6,6 +6,7 @@ import math
 import re
 from collections.abc import Callable
 from contextlib import contextmanager
+from datetime import datetime
 from time import monotonic, time
 from typing import Optional
 from urllib.parse import urlsplit
@@ -391,6 +392,7 @@ class SectorContext(CallbackContext):
         self._turn = None
         # Each update's ticket at the reset barrier, by id: (update, ticket).
         self._reset_tickets = {}
+        self._image_observed_at = None
 
     @staticmethod
     def update_topic(update) -> int:
@@ -510,6 +512,11 @@ class SectorContext(CallbackContext):
         ticket = self.next_arrival()
         self._reset_tickets[id(update)] = (update, ticket)
         ARRIVAL.set(ticket)
+        if self.settings.image_edit_enabled:
+            # Never extend the observation window by time spent in the update
+            # queue, waiting for a lock, or finishing a job during shutdown.
+            date = getattr(getattr(update, "effective_message", None), "date", None)
+            self._image_observed_at = min(time(), date.timestamp()) if isinstance(date, datetime) else time()
         return ticket
 
     def take_place(self, update, *, edit_version=None, queues_on_lock=False, answers=False) -> bool:
@@ -1485,6 +1492,11 @@ class SectorContext(CallbackContext):
         saved = [membership.get("changed_at", ""), membership.get("sequence", -1)]
         return max(saved, self.chat_data.get("image_membership_version", saved))
 
+    def image_request_predates_membership(self) -> bool:
+        arrival = self._turn.original_ticket if self._turn is not None else None
+        arrival = arrival or ARRIVAL.get()
+        return arrival is not None and arrival <= self.chat_data.get("image_membership_cutoff", 0)
+
     def retire_image_history_through(self, message_id: int) -> None:
         """Require a new live selection for this and earlier sources, even after compaction."""
         data = self.conversation_data
@@ -1547,12 +1559,11 @@ class SectorContext(CallbackContext):
             return
         # A photo queued before removal can finish ingestion after the bot
         # rejoins a channel or group. Group privacy is a separate constraint.
-        arrival = ARRIVAL.get()
-        if arrival is not None and arrival <= self.chat_data.get("image_membership_cutoff", 0):
+        if self.image_request_predates_membership():
             return
         self.conversation_data[key] = {
             "message_id": self.image_history_start(group=group) or identifier,
-            "seen": time(),
+            "seen": self._image_observed_at if self._image_observed_at is not None else time(),
             "membership": self.image_membership_version(),
         }
 

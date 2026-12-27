@@ -125,6 +125,16 @@ def utc_timestamp(value) -> str | None:
     return value.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
+def attachment_access(message) -> dict:
+    """Keep each attachment's own version, even after its edit receipt expires."""
+    metadata = {}
+    if getattr(message, "has_protected_content", None) is True:
+        metadata["has_protected_content"] = True
+    if edited := utc_timestamp(getattr(message, "edit_date", None)):
+        metadata["edited_at"] = edited
+    return metadata
+
+
 def text_value(value, limit=256) -> str | None:
     return value[:limit] if isinstance(value, str) and value else None
 

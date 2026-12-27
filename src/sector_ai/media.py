@@ -65,6 +65,7 @@ _METADATA = frozenset(
         "source",
         "still_photo",
         "has_protected_content",
+        "edited_at",
     }
 )
 #: A batch-wide load bound ran out before the item's loading ended: not a failure of the item itself.

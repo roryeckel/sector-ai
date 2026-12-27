@@ -18,7 +18,7 @@ import httpx
 from PIL import Image, ImageOps, WebPImagePlugin
 from telegram.constants import FileSizeLimit
 
-from .errors import UserFacingError
+from .errors import StoreStopped, UserFacingError
 from .settings import MAX_GENERATED_PIXELS, Settings
 
 logger = logging.getLogger(__name__)
@@ -384,7 +384,7 @@ class ImageGenerator:
                 except ImageGenerationError as error:
                     # The provider may have billed us even for an unusable result.
                     raise ImageGenerationError(str(error), uncertain=True) from None
-        except ImageGenerationError:
+        except (ImageGenerationError, StoreStopped):
             raise
         except (TimeoutError, httpx.TimeoutException):
             if not acquired:

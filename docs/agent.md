@@ -1701,8 +1701,12 @@ the source again. `/clear` removes history references. External replies,
 arbitrary file IDs, paths and URLs cannot be used as inputs.
 
 In groups, history selection requires Telegram to report that the bot can
-read all group messages. Otherwise, reply to the image or attach it to the
-request: the bot may have missed a more recent photo. The bot remembers
+read all group messages. Telegram can still omit other bots' posts. For a
+history source, the bot checks that the topic's recent incoming and sent
+message IDs account for every ID between the source and the request. A gap
+requires a reply or attachment, even if the model supplied an ID. Commands
+addressed to other bots, posts in other forum topics and expired receipts
+can all cause gaps. The bot remembers
 when it started tracking media in each topic. Starting with editing disabled
 resets that record. Starting without full group visibility resets it for
 groups. A change to the bot's membership, including in a channel, also
@@ -1716,16 +1720,22 @@ The SQL store marks a clean stop only after Telegram polling has stopped
 and the application has finished handling queued updates. A crash or a
 takeover can lose an acknowledged update. Either resets the range, as does
 a gap of 24 hours between observations in a topic, since Telegram expires
-pending updates after at most a day.
+pending updates after at most a day. The range uses the time of the incoming
+request, capped at admission time. Finishing a queued turn or delivering an
+image during shutdown cannot extend the observation window.
 For earlier images, including those from before tracking began, reply to the
 image or upload it again. This applies even if the model supplies an ID.
 Before downloading the source and again before uploading it to the provider,
-the bot checks current chat protection with `getChat`. For group history it
+the bot checks current chat protection with `getChat`. For groups and channels
+it verifies its own membership with `getChatMember`. For group history it
 also checks visibility with `getMe`. Failed lookups stop the edit. The bot
-rechecks pending source edits and membership after the network calls.
+rechecks pending source edits, membership and database health after the
+network calls. If a membership or edit update fails before it can be
+recorded, the bot suspends editing in that chat until restart.
 An incoming bot membership update blocks edits in every topic before its
 handler starts loading the chat from SQL. A change of membership also
-invalidates sources already selected by a waiting job.
+invalidates earlier requests, including queued replies and corrections.
+Send a fresh request after the bot rejoins.
 On a button press, a selected history image must already have been visible
 when the keyboard was posted. Within one turn the model can also select a
 confirmed output of that turn for another edit. An explicit ID can
@@ -1738,7 +1748,10 @@ and before provider upload, even when the edit handler is still waiting for
 the conversation lock. This can also interrupt a job for a caption change.
 Telegram timestamps and update IDs determine the order.
 Correcting the request preserves its original timestamp and update ID for
-this check. The bot saves incoming media before initializing the chat model.
+this check. Each image record also retains its own edit time, including
+individual album members. Once the detailed edit receipt expires, a
+same-second edit can no longer be ordered before the request. The bot
+saves incoming media before initializing the chat model.
 If ingestion fails, it requires a direct reply for images at or before the
 missing message.
 When the bot missed a replacement, the edit time on a direct reply must

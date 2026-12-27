@@ -141,6 +141,8 @@ class Turn:
     retired_ids: set[int] = field(default_factory=set, repr=False)
     #: Its update's place at the reset barrier (``SectorContext.wait_for_resets``).
     ticket: int | None = None
+    #: A correction can restart a request, but cannot renew access granted to its original message.
+    original_ticket: int | None = None
     #: A place in line, not a message's turn (``register_place``): a command's
     #: or a button press's answer, or a control's, event's, edit's or reset's place. It holds no
     #: message, never takes over, is never taken over or restarted by an edit.
@@ -1263,6 +1265,7 @@ def restart_of(update, context, turn: Turn, *, restarts: int, place=None) -> Tur
     if replacement is None:
         return None
     replacement.engaged, replacement.owns_engagement = turn.engaged, turn.owns_engagement
+    replacement.original_ticket = turn.original_ticket or turn.ticket
     # It answers the restarted turn's message, whoever edited which message
     # of the batch: a follow-up from that sender may take it over.
     replacement.sender_id = turn.sender_id

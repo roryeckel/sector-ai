@@ -751,6 +751,7 @@ def edit_context(make_context, make_settings, tmp_path):
         context = make_context(model=model, settings=make_settings(context_length=16384, **settings))
         context.bot.get_file = AsyncMock(return_value=SimpleNamespace(file_path=str(path)))
         context.bot.get_chat = AsyncMock(return_value=SimpleNamespace(id=1, has_protected_content=None))
+        context.bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(user=context.bot, status="member"))
         context.bot.get_me = AsyncMock(
             return_value=SimpleNamespace(username="testbot", can_read_all_group_messages=True)
         )
@@ -1266,7 +1267,7 @@ async def test_stale_profile_cannot_authorize_group_history(when, make_update, r
     await handle_bot_membership(membership_update(member("left"), member("member")), context)
     context.bot.get_me.side_effect = None
     original = make_update(text=None, photos=[photo("visible")], message_id=10)
-    request = make_update(text="/edit_image red", message_id=12)
+    request = make_update(text="/edit_image red", message_id=11)
     for update in (original, request):
         update.effective_chat.type = update.message.chat.type = "supergroup"
     context.save_user_message(original.message)
@@ -1345,7 +1346,7 @@ async def test_only_continuously_observed_images_can_be_selected_after_restart(
         # During a whole privacy-mode run, Telegram may deliver nothing in this topic.
         await restart_editor(full_visibility=False)
     if gap == "rejoined":
-        context.chat_data["bot_membership"] = {"changed_at": "2026-12-01T00:00:00Z", "sequence": 44}
+        context.chat_data["bot_membership"] = {"status": "member", "changed_at": "2026-12-01T00:00:00Z", "sequence": 44}
         await persist(context)
     if gap == "editing_off":
         other = make_update(text=None, message_id=11)
@@ -1353,7 +1354,7 @@ async def test_only_continuously_observed_images_can_be_selected_after_restart(
         other.message.video = SimpleNamespace(file_id="bob")
         await handle_video(other, context)
     restored = await restart_editor()
-    bob = make_update(text="/edit-image blue", message_id=12)
+    bob = make_update(text="/edit-image blue", message_id=12 if gap == "editing_off" else 11)
     bob.effective_chat.type = bob.message.chat.type = "supergroup"
     bob.message.from_user.id = bob.effective_user.id = 100
     if gap == "uninterrupted":
@@ -1400,18 +1401,19 @@ async def test_polling_gap_never_falls_back_to_a_stale_photo(
     clock = 1_800_000_000
     monkeypatch.setattr("sector_ai.sector_context.time", lambda: clock)
     context = await restart_editor()
-    original = make_update(text=None, photos=[photo("alice")], message_id=10)
+    original = make_update(text=None, photos=[photo("alice")], message_id=10, date=datetime.fromtimestamp(clock, UTC))
     original.effective_chat.type = original.message.chat.type = "supergroup"
     await run_agent(original, context, photos=[original.message], debounce=True, engage=False)
     # Bob's #11 was acknowledged before the process died, or expired at Telegram.
     clock += 86400 if gap == "expired" else 30
     restored = await restart_editor(crashed=gap == "crash")
-    request = make_update(text="/edit-image blue", message_id=12)
+    request = make_update(text="/edit-image blue", message_id=11 if gap == "clean" else 12)
     request.effective_chat.type = request.message.chat.type = "supergroup"
     request.effective_user.id = request.message.from_user.id = 100
     if gap == "clean":
         assert resolve_image(restored, request) == ImageSource(10, "alice")
         return
+    assert restored.image_history_start(group=True) is None
     requests = simulate()
     await edit_image_cmd(request, restored)
     assert "Reply to the image" in request.message.last_text()
@@ -1421,6 +1423,25 @@ async def test_polling_gap_never_falls_back_to_a_stale_photo(
     assert not requests
     request.message.reply_to_message = original.message
     assert resolve_image(restored, request) == ImageSource(10, "alice")
+
+
+async def test_slow_ingestion_does_not_extend_polling_coverage(make_update, restart_editor, photo, monkeypatch):
+    clock = 1_800_000_000
+    monkeypatch.setattr("sector_ai.sector_context.time", lambda: clock)
+    context = await restart_editor()
+    original = make_update(text=None, photos=[photo("early")], message_id=10, date=datetime.fromtimestamp(clock, UTC))
+    async with context.conversation_lock:
+        incoming = asyncio.create_task(
+            run_agent(original, context, photos=[original.message], debounce=True, engage=False)
+        )
+        await until(lambda: context.conversation_data.get("turns"))
+        # Polling stops here. Handlers and SQL finish two minutes later.
+        clock += 120
+    await finish(incoming)
+    clock += 86400 - 60
+    restored = await restart_editor()
+    with pytest.raises(ImageGenerationError):
+        resolve_image(restored, make_update(message_id=12))
 
 
 @pytest.mark.parametrize("cold", [True, False])
@@ -1520,6 +1541,160 @@ async def test_channel_membership_gaps_invalidate_history_independently_of_group
     assert resolve_image(restored, request) == ImageSource(10, "before")
 
 
+@pytest.mark.parametrize("when", ["command", "model", "correction"])
+async def test_rejoining_does_not_renew_a_waiting_live_reply(when, make_update, restart_editor, photo, simulate):
+    gate = asyncio.Event()
+    call = tool_call("edit_image", "red")
+    call.tool_calls[0]["args"]["message_id"] = 10
+    model = GatedModel(
+        responses=[
+            (AIMessage(content="superseded"), gate),
+            (call, None),
+            (AIMessage(content="Please reply again."), None),
+        ]
+        if when == "correction"
+        else [(call, gate), (AIMessage(content="Please reply again."), None)]
+    )
+    root = await restart_editor(model)
+    topic = type(root)(root.application, chat_id=1, user_id=99)
+    await load_topic(topic, 7)
+    topic.bind_topic(7)
+    original = make_update(text=None, photos=[photo("old")], message_id=10, thread_id=7).message
+    original.chat.type = "supergroup"
+    prompt = "/edit_image red" if when == "command" else "@testbot make this red"
+    request = make_update(text=prompt, message_id=11, thread_id=7, reply_to_message=original)
+    request.effective_chat.type = request.message.chat.type = "supergroup"
+    request.update_id = 99
+    requests = simulate(openai_response())
+
+    async def rejoin():
+        for sequence, (old, new) in enumerate([("member", "left"), ("left", "member")], 100):
+            await handle_bot_membership(membership_update(member(old), member(new), update_id=sequence), root)
+
+    if when == "command":
+        async with topic.conversation_lock:
+            asking = asyncio.create_task(edit_image_cmd(request, topic))
+            await until(lambda: topic.conversation_data.get("turns"))
+            await rejoin()
+        await finish(asking)
+        assert "Reply to" in request.message.last_text()
+    else:
+        asking = asyncio.create_task(run_agent(request, topic, debounce=True))
+        try:
+            await until(lambda: len(model.received) == 1)
+            await rejoin()
+            if when == "correction":
+                corrected = make_update(
+                    text="@testbot red please", message_id=11, thread_id=7, reply_to_message=original
+                )
+                corrected.effective_chat.type = corrected.message.chat.type = "supergroup"
+                corrected.update_id = 102
+                corrected.edited_message, corrected.message = corrected.message, None
+                corrected.edited_message.edit_date = corrected.edited_message.date
+                await finish(handle_edited_message(corrected, type(root)(root.application, chat_id=1, user_id=99)))
+        finally:
+            gate.set()
+            await finish(asking)
+        [receipt] = [json.loads(m.content) for m in topic.chat_message_history if isinstance(m, ToolMessage)]
+        assert receipt["status"] == "error" and "Reply to" in receipt["error"]
+    root.bot.get_file.assert_not_awaited()
+    assert not requests
+    fresh = make_update(text="/edit_image red", message_id=12, thread_id=7, reply_to_message=original)
+    fresh.effective_chat.type = fresh.message.chat.type = "supergroup"
+    fresh.message.reply_photo = AsyncMock(return_value=make_update(message_id=13, photos=[photo("red")]).message)
+    await edit_image_cmd(fresh, topic)
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("group", ["supergroup", "channel"])
+@pytest.mark.parametrize("status", ["left", "restricted", "unknown", "active"])
+async def test_live_selection_rechecks_membership(group, status, make_update, restart_editor, photo, simulate):
+    context = await restart_editor()
+    original = make_update(text=None, photos=[photo("original")], message_id=10).message
+    request = make_update(text="/edit_image red", reply_to_message=original, message_id=11)
+    request.message.chat.type = request.effective_chat.type = original.chat.type = group
+    request.message.reply_photo = AsyncMock(return_value=make_update(message_id=12, photos=[photo("red")]).message)
+    if status == "unknown":
+        context.bot.get_chat_member.side_effect = NetworkError("private Telegram URL")
+    else:
+        context.bot.get_chat_member.return_value = SimpleNamespace(
+            user=context.bot, status="restricted" if status == "active" else status, is_member=status == "active"
+        )
+    requests = simulate(openai_response())
+    await edit_image_cmd(request, context)
+    assert len(requests) == int(status == "active")
+    if status == "active":
+        assert context.bot.get_chat_member.await_count == 2
+        return
+    context.bot.get_file.assert_not_awaited()
+    assert "membership" in request.message.last_text() and "private Telegram URL" not in request.message.last_text()
+    restored = await restart_editor()
+    if status == "unknown":
+        assert resolve_image(restored, request) == ImageSource(10, "original")
+    else:
+        with pytest.raises(ImageGenerationError, match="membership"):
+            resolve_image(restored, request)
+
+
+async def test_redelivered_request_must_follow_the_latest_join(make_update, restart_editor, photo):
+    context = await restart_editor()
+    at = datetime.now(UTC).replace(microsecond=0)
+    original = make_update(text=None, photos=[photo("old")], message_id=10).message
+    request = make_update(text="/edit_image red", reply_to_message=original, message_id=11, date=at)
+    request.message.chat.type = request.effective_chat.type = original.chat.type = "supergroup"
+    request.update_id = 101
+    await handle_bot_membership(
+        membership_update(member("member"), member("left"), update_id=100, date=int(at.timestamp())), context
+    )
+    with pytest.raises(ImageGenerationError, match="membership"):
+        resolve_image(context, request)
+    await handle_bot_membership(
+        membership_update(member("left"), member("member"), update_id=102, date=int(at.timestamp())), context
+    )
+    restored = await restart_editor()
+    with pytest.raises(ImageGenerationError, match="Reply to"):
+        resolve_image(restored, request)
+    request.update_id = 103
+    assert resolve_image(restored, request) == ImageSource(10, "old")
+
+
+@pytest.mark.parametrize("when", ["membership_read", "download", "permission_lookup"])
+async def test_access_failure_during_download_stops_the_provider(
+    when, make_update, restart_editor, photo, simulate, monkeypatch
+):
+    root = await restart_editor()
+    topic = type(root)(root.application, chat_id=1, user_id=99)
+    await load_topic(topic, 7)
+    topic.bind_topic(7)
+    store = root.bot_data["chat_store"]
+    original = make_update(text=None, photos=[photo("old")], message_id=10, thread_id=7).message
+    request = make_update(message_id=11, thread_id=7, reply_to_message=original)
+    request.effective_chat.type = request.message.chat.type = original.chat.type = "supergroup"
+    tool = edit_image_tool(request, topic)
+    requests = simulate(openai_response())
+
+    async def download(*args, **kwargs):
+        if when == "download":
+            raise StoreStopped("stopped")
+        if when == "membership_read":
+            store.topics.pop((1, 0))
+            monkeypatch.setattr(store, "_load", AsyncMock(side_effect=RuntimeError("read failed")))
+            with pytest.raises(StoreStopped):
+                await handle_bot_membership(membership_update(member("member"), member("left")), root)
+        return root.bot.get_file.return_value
+
+    async def lookup(*args, **kwargs):
+        if when == "permission_lookup" and root.bot.get_chat.await_count == 2:
+            store.failed = True
+        return root.bot.get_chat.return_value
+
+    root.bot.get_file.side_effect = download
+    root.bot.get_chat.side_effect = lookup
+    with pytest.raises(StoreStopped):
+        await tool.invoke({"prompt": "blue"})
+    assert not requests
+
+
 @pytest.mark.parametrize("when", ["model", "download", "slot"])
 async def test_history_source_loses_eligibility_before_provider_upload(
     when, make_update, restart_editor, photo, simulate
@@ -1579,7 +1754,7 @@ async def test_membership_transition_invalidates_all_topics_at_admission(
     topic.bind_topic(7)
     original = make_update(text=None, photos=[photo("before")], message_id=10, thread_id=7)
     original.effective_chat.type = original.message.chat.type = "supergroup"
-    request = make_update(text="/edit-image blue", message_id=12, thread_id=7)
+    request = make_update(text="/edit-image blue", message_id=11, thread_id=7)
     request.effective_chat.type = request.message.chat.type = "supergroup"
     changes = [
         membership_update(member("member"), member("left"), update_id=100),
@@ -1966,7 +2141,7 @@ async def test_replacement_waiting_on_command_lock_stops_image_upload(
     reply, when, make_update, restart_editor, photo, simulate
 ):
     context = await restart_editor()
-    at = datetime(2026, 1, 1, tzinfo=UTC)
+    at = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=5)
     original = make_update(text=None, photos=[photo("original")], message_id=10, date=at)
     context.save_user_message(original.message)
     request = make_update(
@@ -2024,7 +2199,7 @@ async def test_replacing_a_photo_while_an_edit_is_pending(
     context = await restart_editor()
     context.chat_autoreply_mode = False
     context.bot.can_read_all_group_messages = True
-    at = datetime(2026, 1, 1, tzinfo=UTC)
+    at = datetime.now(UTC).replace(microsecond=0)
     previous = make_update(text=None, photos=[photo("alice")], message_id=10).message
     previous.chat.type = "supergroup"
     context.save_user_message(previous)
@@ -2380,6 +2555,41 @@ def test_inherited_reply_and_callback_are_not_user_selections(make_update, edit_
     with pytest.raises(ImageGenerationError):
         resolve_image(context, click, 4)
     assert resolve_image(context, click, 4, image_outputs={4: late}) == ImageSource(4, "sent-after-click")
+
+
+@pytest.mark.parametrize("source", ["restored", "album_photo", "album_document"])
+async def test_old_button_cannot_use_a_replacement_after_receipt_eviction(source, restart_editor, make_update, photo):
+    context = await restart_editor(default_model_vision=True)
+    at = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=60)
+    first = make_update(text=None, photos=[photo("first")], message_id=609, date=at).message
+    changed = make_update(text=None, photos=[photo("changed")], message_id=610, date=at).message
+    changed.edit_date = at + timedelta(seconds=20)
+    click = make_update(callback_data="sector:button", message_id=611, date=at + timedelta(seconds=10))
+    context.record_edit_version(610, {"at": changed.edit_date.isoformat(), "sequence": 100, "digest": "updated"})
+    for mid in range(612, 1124):
+        context.record_edit_version(mid, {"at": changed.edit_date.isoformat(), "sequence": mid, "digest": "other"})
+    assert 610 not in context.conversation_data["message_edits"]
+    if source == "restored":
+        context.save_user_message(first)
+        context.conversation_data["reply_target"] = changed
+        assert await context.ensure_reply_target()
+    else:
+        documents = []
+        if source == "album_document":
+            changed.photo = []
+            changed.document = SimpleNamespace(file_id="changed", file_name="photo.png", mime_type="image/png")
+            documents.append(document_record(changed))
+        context.save_user_message(first, album=[first, changed], documents=documents)
+    await persist(context)
+    restored = await restart_editor()
+    assert resolve_image(restored, click, 609) == ImageSource(609, "first")
+    with pytest.raises(ImageGenerationError, match="changed"):
+        resolve_image(restored, click, 610)
+    click.message.date = changed.edit_date
+    with pytest.raises(ImageGenerationError, match="changed"):
+        resolve_image(restored, click, 610)
+    click.message.date += timedelta(seconds=1)
+    assert resolve_image(restored, click, 610) == ImageSource(610, "changed")
 
 
 def test_click_sequence_does_not_prove_which_photo_was_visible_when_keyboard_was_posted(

@@ -28,7 +28,7 @@ FIXTURES = (simulate,)
 
 
 @pytest.mark.parametrize("agent", [False, True])
-@pytest.mark.parametrize("change", ["removal", "protected", "privacy", "unchanged"])
+@pytest.mark.parametrize("change", ["removal", "protected", "privacy", "left", "other_bot", "unchanged"])
 async def test_permissions_at_upload(agent, change, monkeypatch, make_settings, tmp_path, simulate):
     application = (
         Application.builder()
@@ -42,8 +42,13 @@ async def test_permissions_at_upload(agent, change, monkeypatch, make_settings, 
     application.add_handler(ChatMemberHandler(handle_bot_membership, ChatMemberHandler.MY_CHAT_MEMBER, block=False))
     errors = AsyncMock()
     application.add_error_handler(errors)
-    settings = make_settings(**OPENAI, image_edit_openai_enabled=True, context_length=8192, default_model_vision=False)
-    model = ToolModel(responses=[tool_call("edit_image", "red"), AIMessage(content="Please select an image.")])
+    settings = make_settings(
+        **OPENAI, image_edit_openai_enabled=True, context_length=8192, default_model_vision=False, skills_enabled=False
+    )
+    call = tool_call("edit_image", "red")
+    if change == "other_bot":
+        call.tool_calls[0]["args"]["message_id"] = 10
+    model = ToolModel(responses=[call, AIMessage(content="Please select an image.")])
     application.bot_data.update(settings=settings, llm=model, model_name="fake")
     path = tmp_path / "source.png"
     path.write_bytes(png())
@@ -67,6 +72,9 @@ async def test_permissions_at_upload(agent, change, monkeypatch, make_settings, 
         result = True
         if method == "getMe":
             result = {**BOT, "can_read_all_group_messages": change != "privacy" or calls.count(method) == 1}
+        elif method == "getChatMember":
+            assert kwargs["request_data"].parameters["user_id"] == BOT["id"]
+            result = member("left" if change == "left" and calls.count(method) == 2 else "member")
         elif method == "getChat":
             result = {
                 **CHAT,
@@ -99,18 +107,27 @@ async def test_permissions_at_upload(agent, change, monkeypatch, make_settings, 
             await load_topic(topic, 7)
             topic.bind_topic(7)
             photo = text_update(None, thread=7).to_dict()
+            photo["message"]["date"] = int(time.time()) - 10
             photo["message"]["photo"] = [{"file_id": "source", "file_unique_id": "photo", "width": 32, "height": 24}]
             topic.save_user_message(Update.de_json(photo, application.bot).message)
             await persist(topic)
             await application.start()
             prompt = "@testbot make it red" if agent else "/edit_image red"
-            request = text_update(prompt, thread=7, message_id=11, update_id=502).to_dict()
+            if change == "other_bot":
+                command = text_update("/image@OtherBot a cat", thread=7, message_id=11, update_id=502)
+                await application.process_update(Update.de_json(command.to_dict(), application.bot))
+                # Telegram did not send us OtherBot's photo #12.
+            request = text_update(
+                prompt, thread=7, message_id=13 if change == "other_bot" else 11, update_id=503
+            ).to_dict()
             request["message"]["date"] = int(time.time())
             await application.process_update(Update.de_json(request, application.bot))
             [job] = application.bot_data["update_tasks"]
             await asyncio.wait_for(job, 10)
             assert loading.is_set() == (change == "removal")
             assert len(requests) == int(change == "unchanged")
+            if change in {"unchanged", "left"}:
+                assert calls.count("getChatMember") == 2
             assert "sendMessage" in calls or "sendPhoto" in calls
         finally:
             release.set()

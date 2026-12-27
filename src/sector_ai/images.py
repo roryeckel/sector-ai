@@ -88,9 +88,9 @@ def select_photo_size(sizes, max_side: int):
 
 
 def image_record(size, message=None) -> dict:
-    record = {}
-    if getattr(message, "has_protected_content", None) is True:
-        record["has_protected_content"] = True
+    from .chat_metadata import attachment_access
+
+    record = attachment_access(message)
     identifier = getattr(size, "file_unique_id", None)
     if isinstance(identifier, str) and identifier:
         record["id"] = identifier

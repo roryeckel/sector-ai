@@ -300,6 +300,8 @@ def _identifiable(media) -> bool:
 
 def document_record(message) -> dict | None:
     """Metadata-only record, enough to render a marker without downloading."""
+    from .chat_metadata import attachment_access
+
     document = getattr(message, "document", None)
     if document is None or not _identifiable(document) or message_animation(message) is not None:
         return None
@@ -309,9 +311,7 @@ def document_record(message) -> dict | None:
         file_name if isinstance(file_name, str) else "",
         mime_type if isinstance(mime_type, str) else "",
     )
-    record = {"type": "document"}
-    if getattr(message, "has_protected_content", None) is True:
-        record["has_protected_content"] = True
+    record = {"type": "document", **attachment_access(message)}
     if fmt is not None:
         record["format"] = fmt
     identifier = getattr(document, "file_unique_id", None) or getattr(document, "file_id", None)
