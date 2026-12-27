@@ -50,6 +50,7 @@ from .debounce import (
 )
 from .documents import document_record, is_skill_import_document, message_document_records
 from .history import conversation_event, in_place
+from .image_editing import has_image_delivery
 from .images import album_group, message_photos, remember_incoming_media
 from .media import load_items, loads_as, media_version, unloaded_record
 from .poll_tracking import (
@@ -251,6 +252,7 @@ def _edit_status(update, context, version, *, waiting=None):
         and not message_photos(message, context.settings)
         and not _in_history(context, message.message_id)
         and message.message_id not in context.conversation_data.get("ingested_messages", ())
+        and not (context.settings.image_edit_enabled and has_image_delivery(context, message.message_id))
     ):
         # A textless edit of something never stored (a live location, a
         # sticker, an inline keyboard) changes nothing the transcript holds.
@@ -939,6 +941,12 @@ async def _apply_edit(update, context, version) -> bool:
     event["original_in_recent_history"] = found
     context.accept_update(update)
     remember_incoming_media(context, message)
+    if context.settings.image_edit_enabled and has_image_delivery(context, message_id):
+        # A channel admin can replace a delivered photo or document without
+        # changing its ID. The receipt describes what we sent, not the current
+        # media. Keep the boundary even after edit receipts are evicted.
+        data = context.conversation_data
+        data["unhandled_media_id"] = max(data.get("unhandled_media_id", 0), message_id)
     if draft_edit:
         event["draft_omitted"] = True
     else:

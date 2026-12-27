@@ -14,14 +14,22 @@ from langchain_core.messages import AIMessage
 from sqlalchemy import event
 from sqlalchemy.util import await_only
 from telegram import Update
-from telegram.error import RetryAfter
-from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
+from telegram.error import Forbidden, RetryAfter
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    PollHandler,
+    filters,
+)
 from telegram.request import HTTPXRequest
 
 import sector_ai.agent as agent_module
 import sector_ai.sector_context as sector_context_module
 import sector_ai.storage.erase as erase_module
-from sector_ai.__main__ import PollingApplication, error_handler, handle_message, polling_stopped
+from sector_ai.__main__ import PollingApplication, error_handler, handle_message, help_cmd, polling_stopped
 from sector_ai.admin import clear_cmd, compact_cmd
 from sector_ai.agent import run_agent
 from sector_ai.characterize import characterize_cmd
@@ -712,6 +720,74 @@ def telegram_calls(monkeypatch):
 
     monkeypatch.setattr(HTTPXRequest, "do_request", api)
     return calls
+
+
+async def test_polling_shutdown_yields_to_finished_handler_callbacks(telegram_calls, monkeypatch):
+    """An open poll's handler returns before its done callbacks get their first chance to run."""
+    application = Application.builder().application_class(PollingApplication).token(TEST_TOKEN).build()
+    application.add_handler(PollHandler(handle_poll_result, block=False))
+    await application.initialize()
+    await application.start()
+    gather = asyncio.gather
+    seen = set()
+
+    def bounded(*tasks, **kwargs):
+        # wait_for cannot stop an event loop spinning on synchronously completed gathers.
+        if tasks and all(task.done() for task in tasks):
+            assert not seen.intersection(tasks), "Shutdown is waiting on the same finished task repeatedly"
+            seen.update(tasks)
+        return gather(*tasks, **kwargs)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "gather", bounded)
+            await application.update_queue.put(poll_update(closed=False))
+            await application.stop()
+        assert not application.bot_data["update_tasks"]
+    finally:
+        if application.running:
+            await asyncio.sleep(0)
+            await application.stop()
+        await application.shutdown()
+
+
+@pytest.mark.parametrize("media", [False, True])
+async def test_failed_help_reply_preserves_clean_stop_but_lost_media_does_not(
+    media, telegram_calls, monkeypatch, make_settings
+):
+    application = (
+        Application.builder()
+        .application_class(PollingApplication)
+        .token(TEST_TOKEN)
+        .context_types(ContextTypes(context=SectorContext))
+        .build()
+    )
+    await application.initialize()
+    application.bot_data["settings"] = make_settings()
+    failed = AsyncMock(side_effect=Forbidden("unavailable"))
+    errors = AsyncMock()
+    application.add_error_handler(errors)
+    msg = {"message_id": 8, "date": int(time.time()), "chat": CHAT, "from": USER}
+    if media:
+        application.add_handler(MessageHandler(filters.PHOTO, failed, block=False))
+        msg["photo"] = [{"file_id": "new", "file_unique_id": "new", "height": 5, "width": 5}]
+    else:
+        application.add_handler(CommandHandler("help", help_cmd, block=False))
+        monkeypatch.setattr(type(application.bot), "send_message", failed)
+        msg.update(text="/help", entities=[{"type": "bot_command", "offset": 0, "length": 5}])
+    try:
+        await application.start()
+        await application.process_update(Update.de_json({"update_id": 8, "message": msg}, application.bot))
+        await application.stop()
+        failed.assert_awaited_once()
+        errors.assert_awaited_once()
+        store = application.bot_data["chat_store"] = AsyncMock()
+        await polling_stopped(application)
+        assert store.mark_polling_stopped.await_count == (0 if media else 1)
+    finally:
+        if application.running:
+            await application.stop()
+        await application.shutdown()
 
 
 async def test_polling_shutdown_waits_for_album_flush_created_after_hydration(

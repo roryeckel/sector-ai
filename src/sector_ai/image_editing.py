@@ -89,6 +89,18 @@ def _delivered_image(entry, *, implicit: bool) -> dict | None:
     return None
 
 
+def has_image_delivery(context, message_id: int) -> bool:
+    """Include command deliveries and tool receipts, even those predating private file references."""
+    if message_id in context.conversation_data.get("last_image_outputs", ()):
+        return True  # Compaction can drop the receipt for the most recent output.
+    for entry in context.chat_message_history:
+        if entry.type in {"ai", "tool"}:
+            reference = _delivered_image(entry, implicit=False)
+            if reference and reference.get("message_id") == message_id:
+                return True
+    return False
+
+
 def _history_images(entry, *, implicit: bool) -> dict[int, dict]:
     extra = entry.additional_kwargs
     if entry.type in {"ai", "tool"}:
@@ -223,7 +235,7 @@ def resolve_image(
     start = context.image_history_start(group=group_chat)
     if not start:
         raise ImageGenerationError(NO_IMAGE)
-    # Standalone videos and stories leave no transcript entry.
+    # Unsupported media and replacements of delivered images have no usable source in history.
     boundary = max(start - 1, context.conversation_data.get("unhandled_media_id", 0))
     if message_id is not None and message_id <= boundary:
         raise ImageGenerationError(NO_IMAGE)

@@ -1550,6 +1550,82 @@ async def test_legacy_photo_without_still_provenance_requires_a_fresh_reply(
         resolve_image(restored, followup)
 
 
+@pytest.mark.parametrize(
+    ("delivery", "replacement"),
+    [
+        ("command", "photo"),
+        ("generate_image", "photo"),
+        ("edit_image", "document"),
+        ("generate_svg", "video"),
+        ("legacy", "document"),
+    ],
+)
+async def test_replaced_channel_delivery_cannot_upload_the_original(
+    delivery, replacement, make_update, restart_editor, photo, simulate
+):
+    context = await restart_editor()
+    at = datetime(2026, 1, 1, tzinfo=UTC)
+    original = make_update(text=None, message_id=10, photos=[photo("original")], date=at).message
+    original.chat.type = "channel"
+    ref = {"message_id": 10, "file_id": "original"}
+    if delivery == "command":
+        context.save_assistant_message("Delivered.", original, image_reference=ref)
+    else:
+        legacy = delivery == "legacy"
+        kind = "svg" if delivery == "generate_svg" else "image"
+        receipt = {"kind": kind, "status": "delivered", "telegram": ref if legacy else {"message_id": 10}}
+        context.observe_image_history(original)
+        context.append_history_message(
+            ToolMessage(
+                content=json.dumps(receipt),
+                name="generate_image" if legacy else delivery,
+                tool_call_id="call",
+                additional_kwargs={} if legacy else {IMAGE_REFERENCE: ref},
+            )
+        )
+    await persist(context)
+    followup = make_update(text="paint it blue", message_id=11, date=at + timedelta(seconds=2))
+    followup.effective_chat.type = followup.message.chat.type = "channel"
+    assert resolve_image(context, followup) == ImageSource(10, "original")
+    changed = make_update(text=None, message_id=10, date=at)
+    changed.effective_chat.type = changed.message.chat.type = "channel"
+    changed.edited_channel_post, changed.message = changed.message, None
+    changed.update_id = 100
+    message = changed.edited_channel_post
+    message.edit_date = at + timedelta(seconds=1)
+    if replacement == "photo":
+        message.photo = [photo("new")]
+    else:
+        setattr(
+            message,
+            replacement,
+            SimpleNamespace(file_id="new", file_unique_id="unique-new", file_name="new.png", mime_type="image/png"),
+        )
+    await handle_edited_message(changed, context)
+    requests = simulate()
+    for restart in (False, True):
+        current = await restart_editor() if restart else context
+        for selection in (None, 10):
+            with pytest.raises(ImageGenerationError):
+                resolve_image(current, followup, selection)
+            args = {"prompt": "blue"}
+            if selection:
+                args["message_id"] = selection
+            assert (await edit_image_tool(followup, current).invoke(args))["status"] == "error"
+        current.bot.get_file.assert_not_awaited()
+        followup.message.reply_to_message = original
+        with pytest.raises(ImageGenerationError):
+            resolve_image(current, followup)
+        followup.message.reply_to_message = message
+        if replacement == "video":
+            with pytest.raises(ImageGenerationError):
+                resolve_image(current, followup)
+        else:
+            assert resolve_image(current, followup) == ImageSource(10, "new")
+        followup.message.reply_to_message = None
+    assert not requests
+
+
 @pytest.mark.parametrize("queued", [True, False])
 @pytest.mark.parametrize("replacement", ["video", "live_photo", "photo"])
 async def test_replacing_a_photo_while_an_edit_is_pending(

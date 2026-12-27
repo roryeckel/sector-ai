@@ -151,6 +151,8 @@ Image generation is off by default. Choose **one** provider in `.env`. Each uses
 
 With SQL storage, automatic selection survives a normal restart. After a crash, 24 hours of inactivity in a topic, or a gap in the bot's access to messages, reply directly to an earlier image or send it again. Telegram keeps undelivered updates for at most 24 hours, so the bot may have missed a newer photo.
 
+If a channel administrator edits an image the bot posted, reply directly to select that image or an earlier one. Telegram can keep the message ID when the administrator replaces the picture.
+
 #### ComfyUI on your desktop
 
 1. Run a trusted text-to-image workflow in ComfyUI. Check that it saves the final picture (for example, with **Save Image**). Sector AI takes the first saved image and skips temporary previews.

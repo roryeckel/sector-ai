@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import warnings
+from functools import partial
 from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
@@ -297,13 +298,23 @@ class PollingApplication(Application):
         task = super().create_task(coroutine, update=update, name=name)
         if update is not None:
             self.bot_data.setdefault("update_tasks", set()).add(task)
-            task.add_done_callback(self._update_finished)
+            task.add_done_callback(partial(self._update_finished, update))
         return task
 
-    def _update_finished(self, task):
+    def _update_finished(self, update, task):
         self.bot_data["update_tasks"].discard(task)
-        if task.cancelled() or task.exception() is not None:
-            self.bot_data["incomplete_updates"] = True
+        if not task.cancelled() and task.exception() is None:
+            return
+        # A failed command reply or poll update cannot hide a newer photo.
+        # An edit can remove the attachment, so also count text-only edits.
+        message = update.message or update.channel_post
+        if (
+            update.my_chat_member
+            or update.edited_message
+            or update.edited_channel_post
+            or (message and (message.effective_attachment or message.media_group_id))
+        ):
+            self.bot_data["incomplete_media_updates"] = True
 
     async def stop(self):
         # run_polling has stopped the updater. PTB's stop() flips running
@@ -312,7 +323,9 @@ class PollingApplication(Application):
         if self.running:
             await self.update_queue.join()
             while pending := self.bot_data.get("update_tasks"):
-                await asyncio.gather(*pending, return_exceptions=True)
+                # wait schedules completion callbacks even for finished tasks.
+                # gather can return synchronously, starving _update_finished.
+                await asyncio.wait(pending)
         await super().stop()
 
 
@@ -342,7 +355,7 @@ async def start_storage(application):
 
 
 async def polling_stopped(application):
-    if application.bot_data.get("incomplete_updates") or application.bot_data.get("pending_albums"):
+    if application.bot_data.get("incomplete_media_updates") or application.bot_data.get("pending_albums"):
         return
     await application.bot_data["chat_store"].mark_polling_stopped()
 
@@ -588,7 +601,7 @@ def main(argv: list[str] | None = None) -> None:
     if application.bot_data.get(STORAGE_STOPPED):
         # A database error or a takeover (another process, sector-ai-erase-chat)
         # stopped the bot: exit non-zero so restart-on-failure policies apply.
-        raise SystemExit("Stopped by the chat database (write failure or takeover); see the log above.")
+        raise SystemExit("Stopped by the chat database (database error or takeover); see the log above.")
 
 
 if __name__ == "__main__":

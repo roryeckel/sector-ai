@@ -1723,6 +1723,9 @@ If the selected photo was replaced while the request waited, reply to the
 updated photo. Telegram timestamps and update IDs determine the order.
 When editing is enabled, standalone videos, video notes, live photos,
 stories and paid media leave only their latest message ID as a boundary.
+An edit to a bot-delivered image also sets this boundary. For example, a
+channel administrator can replace an image without changing its message ID.
+Reply to the updated image to select the current version from Telegram.
 Telegram's still preview of a live photo cannot be selected for editing.
 Earlier releases stored those previews as ordinary photos, so photos from
 before the upgrade require a direct reply or a new upload.
@@ -2468,10 +2471,12 @@ still running instead of letting the two overwrite each other's diff baselines.
 Because the fence is a row-locking `UPDATE`, a claim waits for a write already in
 flight and then reads its result (`test_takeover_waits_for_an_in_flight_write`).
 With SQL-backed image editing, `PollingApplication` drains updates and the
-album tasks their handlers create before stopping. Only a successful drain
-allows the current owner to leave `polling-stopped` for the next process.
-Otherwise the next owner invalidates automatic image selection for previous
-history, keeping the conversation itself intact.
+album tasks their handlers create before stopping. A failed media, edit or
+membership handler prevents the owner from leaving `polling-stopped` for
+the next process. Failures sending unrelated replies, such as `/help`, do
+not interrupt image tracking.
+Without that marker, the next owner invalidates automatic image selection
+for previous history, keeping the conversation itself intact.
 `sector-ai-erase-chat` fences by replacing owners the same way. On PostgreSQL it
 first takes `LOCK TABLE sector_owners IN SHARE ROW EXCLUSIVE MODE`: its `UPDATE`
 cannot see an owner row that a first claim commits after the statement starts,
