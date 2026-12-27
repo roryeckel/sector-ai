@@ -645,6 +645,7 @@ async def _run_turn(
         indicator = contextlib.AsyncExitStack()
         executions = {}
         image_edit_failed = False
+        image_outputs: set[int] = set()
         pending_message = None
         # Tool requests and results recorded before the turn's first visible
         # effect: a turn cancelled before it had none, so they are dropped.
@@ -1601,6 +1602,8 @@ async def _run_turn(
                     reference = result.get("telegram") or {}
                     if reference.get("message_id"):
                         kwargs[IMAGE_REFERENCE] = reference
+                        image_outputs.add(reference["message_id"])
+                        context.conversation_data["last_image_outputs"] = sorted(image_outputs)
                     if reference.get("file_id"):
                         result = {**result, "telegram": {k: v for k, v in reference.items() if k != "file_id"}}
                 record = ToolMessage(

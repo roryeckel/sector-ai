@@ -1702,6 +1702,12 @@ read all group messages. Otherwise, reply to the image or attach it to the
 request: the bot may have missed a more recent photo. An explicit ID can
 select a member of the attached album. If a previous turn delivers an image
 while this request is waiting, the bot asks which version to use.
+When editing is enabled, standalone videos, video notes, live photos,
+stories and paid media leave only their latest message ID as a boundary.
+Reply directly to edit a photo from before that boundary. The bot also
+keeps the message IDs from its last image delivery turn. If compaction
+removed a delivery receipt, those IDs keep the bot from silently choosing
+the input or a surviving variant. `/clear` forgets both sets of IDs.
 
 The bot retains Telegram file references for delivered images in private
 message metadata so a follow-up can fetch the image even after a restart

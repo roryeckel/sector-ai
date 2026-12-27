@@ -6,12 +6,22 @@ from dataclasses import dataclass
 from telegram.constants import ChatType, MessageAttachmentType
 
 from .chat_metadata import IMAGE_REFERENCE, receipt_matches
+from .debounce import saved_together
 from .documents import DocumentTooLarge, document_record, download_telegram_file
+from .history import conversation_event
 from .image_generation import MAX_IMAGE_BYTES, ImageGenerationError
 from .images import image_record, message_photos
 
 NO_IMAGE = "Reply to the image you want to edit or send it again."
 AMBIGUOUS = "There are multiple images. Reply to the one you want to edit."
+
+
+@conversation_event
+async def record_unhandled_media(update, context):
+    """Remember only the ID, in arrival order. No caption, media, or agent turn."""
+    if context.accept_update(update):
+        data = context.conversation_data
+        data["unhandled_media_id"] = max(data.get("unhandled_media_id", 0), update.effective_message.message_id)
 
 
 @dataclass(frozen=True)
@@ -169,12 +179,17 @@ def resolve_image(context, update, message_id: int | None = None) -> ImageSource
             raise ImageGenerationError("That message has changed. Reply to the updated image.")
         if record := _live_image(reply, reply=True):
             return _live_source(reply, record, message_id)
-    if getattr(message, "media_group_id", None):
+    if group := getattr(message, "media_group_id", None):
         if message_id is None:
             raise ImageGenerationError(AMBIGUOUS)
         for member in getattr(message, "album_messages", None) or [message]:
             if member.message_id == message_id and (record := _live_image(member)):
                 return _live_source(member, record, message_id)
+        # A late caption can refer to a sibling that was flushed separately.
+        if saved_together(context, group, current_id, message_id):
+            for entry in reversed(context.chat_message_history):
+                if entry.type == "human" and (record := _history_images(entry, implicit=False).get(message_id)):
+                    return _source(message_id, record)
         raise ImageGenerationError("Select an image from the attached album.")
     if record := _live_image(message):
         return _live_source(message, record, message_id)
@@ -191,6 +206,11 @@ def resolve_image(context, update, message_id: int | None = None) -> ImageSource
     # The request can wait behind a previous turn that is still sending.
     # Only a verified output of this turn (above) can be selected after it.
     if message_id is not None and type(current_id) is int and message_id >= current_id:
+        raise ImageGenerationError(NO_IMAGE)
+    # A standalone video or story leaves no transcript entry. Never treat
+    # a photo from before it as the user's choice, even if the model guesses its ID.
+    boundary = context.conversation_data.get("unhandled_media_id", 0)
+    if message_id is not None and message_id <= boundary:
         raise ImageGenerationError(NO_IMAGE)
     candidates = {}
     for entry in reversed(context.chat_message_history):
@@ -223,5 +243,18 @@ def resolve_image(context, update, message_id: int | None = None) -> ImageSource
     if len(candidates) > 1:
         raise ImageGenerationError(AMBIGUOUS)
     if candidates:
-        return _source(*next(iter(candidates.items())))
+        source = _source(*next(iter(candidates.items())))
+        if message_id is None:
+            if source.message_id <= boundary:
+                raise ImageGenerationError(NO_IMAGE)
+            # Compaction can keep a pending input or just the last variant
+            # while evicting earlier tool receipts. IDs alone cannot fetch
+            # pixels, but they tell us when this apparent choice is unsafe.
+            outputs = context.conversation_data.get("last_image_outputs", ())
+            if outputs and source.message_id <= max(outputs):
+                if len(outputs) > 1:
+                    raise ImageGenerationError(AMBIGUOUS)
+                if source.message_id != outputs[0]:
+                    raise ImageGenerationError(NO_IMAGE)
+        return source
     raise ImageGenerationError(NO_IMAGE)

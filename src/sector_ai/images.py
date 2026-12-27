@@ -864,6 +864,10 @@ async def handle_video(update, context) -> None:
     """
     if album_group(update.effective_message):
         await handle_album_item(update, context)
+    elif context.settings.image_edit_enabled:
+        from .image_editing import record_unhandled_media
+
+        await record_unhandled_media(update, context)
 
 
 async def _join_flushed_album(update, context, turn) -> None:

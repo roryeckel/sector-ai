@@ -712,6 +712,24 @@ def test_main_validates_comfyui_workflow_before_polling(tmp_path, monkeypatch, c
     assert "image_generator" in application.bot_data
 
 
+def test_image_editing_observes_unsupported_visual_media(tmp_path, monkeypatch):
+    from telegram import Update
+
+    monkeypatch.setenv("SECTOR_AI_IMAGE_GENERATION_PROVIDER", "openai")
+    monkeypatch.setenv("SECTOR_AI_IMAGE_GENERATION_BASE_URL", "http://desktop:8000")
+    monkeypatch.setenv("SECTOR_AI_IMAGE_GENERATION_MODEL", "local")
+    monkeypatch.setenv("SECTOR_AI_IMAGE_EDIT_OPENAI_ENABLED", "true")
+    application = _run_main(tmp_path, monkeypatch)
+    message = {
+        "message_id": 5,
+        "date": 1234,
+        "chat": {"type": "group", "id": -1},
+        "video_note": {"file_id": "v", "file_unique_id": "v", "length": 40, "duration": 3},
+    }
+    update = Update.de_json({"update_id": 3, "message": message}, None)
+    assert [h.callback for h in application.handlers if h.check_update(update)] == [entrypoint.handle_video]
+
+
 def test_main_wires_the_speech_endpoint(tmp_path, monkeypatch):
     monkeypatch.setenv("SECTOR_AI_SPEECH_BASE_URL", "https://speak.example/v1")
     monkeypatch.setenv("SECTOR_AI_SPEECH_MODEL", "tts-1")

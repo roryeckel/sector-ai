@@ -879,6 +879,11 @@ def _albums_of_group(context, group: str) -> list:
     return albums
 
 
+def saved_together(context, group: str, first: int, second: int) -> bool:
+    """Both items must belong to one saved album, even if its group ID was reused."""
+    return any({first, second} <= album_items(album) for album in _albums_of_group(context, group))
+
+
 def saved_album_version(context, group: str, message_id: int) -> str | None:
     """The digest of the version of an album item the conversation holds, whether or not its turn has finished."""
     for album in _albums_of_group(context, group):

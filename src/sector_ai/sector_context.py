@@ -1313,6 +1313,7 @@ class SectorContext(CallbackContext):
         kwargs = {"telegram": metadata}
         if image_reference:
             kwargs[IMAGE_REFERENCE] = image_reference
+            self.conversation_data["last_image_outputs"] = [image_reference["message_id"]]
         if artifact is not None:
             kwargs[ARTIFACT_SOURCE] = artifact
         self.append_history_message(AIMessage(content=content, additional_kwargs=kwargs))
@@ -1690,6 +1691,8 @@ class SectorContext(CallbackContext):
         # delayed intermediate snapshot must not recreate cleared content.
         for key in (
             "message_history",
+            "last_image_outputs",
+            "unhandled_media_id",
             "context_summary",
             "context_compaction",
             "artifact_compaction_pending",

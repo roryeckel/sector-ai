@@ -31,6 +31,8 @@ TOPIC_FIELDS = (
     "interaction_generation",
     "sent_message_ids",
     "ingested_messages",
+    "last_image_outputs",
+    "unhandled_media_id",
     "processed_updates",
     "album_expiries",
     # Write-ahead markers, used only to close incomplete tool groups on recovery.

@@ -107,7 +107,12 @@ async def _read(client: httpx.AsyncClient, method: str, path: str, limit: int, *
         if not response.is_success:
             raise ImageGenerationError(
                 f"Image provider returned HTTP {response.status_code}.",
-                uncertain=response.is_server_error or response.status_code == 408 or path.startswith("history/"),
+                # A redirect after POST can point to the result of an accepted job.
+                # Never follow it, and never assume it is safe to submit again.
+                uncertain=response.is_server_error
+                or response.status_code == 408
+                or path.startswith("history/")
+                or (response.is_redirect and method == "POST" and awaiting_result),
             )
         if response.headers.get("content-encoding", "").strip().lower() not in {"", "identity"}:
             raise ImageGenerationError("Compressed image provider response.", uncertain=awaiting_result)
