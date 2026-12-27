@@ -410,6 +410,22 @@ def test_comfyui_output_names_do_not_reach_http_logs(isolated_root):
     assert '/proxy/view?<redacted> "HTTP/1.1 200 OK"' in stream.getvalue()
 
 
+def test_transport_debug_headers_do_not_reveal_image_names(isolated_root):
+    stream = io.StringIO()
+    isolated_root.addHandler(logging.StreamHandler(stream))
+    parent, child = logging.getLogger("httpcore"), logging.getLogger("httpcore.http11")
+    saved = parent.level, child.level
+    try:
+        child.setLevel(logging.DEBUG)
+        configure_logging(Settings(telegram_bot_token=TOKEN, log_level="DEBUG", log_prompts=False, _env_file=None))
+        child.debug("receive_response_headers.complete return_value=%r", [(b"Content-Disposition", b"private.png")])
+        assert "private.png" not in stream.getvalue()
+        assert min(parent.getEffectiveLevel(), child.getEffectiveLevel()) >= logging.INFO
+    finally:
+        parent.setLevel(saved[0])
+        child.setLevel(saved[1])
+
+
 def test_only_user_facing_errors_are_shown_verbatim():
     from sector_ai.errors import UserFacingError
     from sector_ai.logging_utils import user_error_text

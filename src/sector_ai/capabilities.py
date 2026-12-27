@@ -1137,10 +1137,10 @@ def _sent_audio_duration(message) -> float | None:
 
 async def generate_and_deliver_image(prompt: str, update, context, *, command: bool = False) -> dict:
     try:
-        image = await image_generator(context.bot_data).generate(prompt)
+        async with image_generator(context.bot_data).generate(prompt) as image:
+            return await _deliver_image(image, update, context, command)
     except ImageGenerationError as error:
         return {"status": "execution_uncertain" if error.uncertain else "error", "error": str(error)}
-    return await _deliver_image(image, update, context, command)
 
 
 async def _deliver_image(image: GeneratedImage, update, context, command: bool, source_id: int | None = None) -> dict:
@@ -1164,10 +1164,11 @@ async def edit_and_deliver_image(
 ) -> dict:
     try:
         source = source or resolve_image(context, update)
-        image = await image_generator(context.bot_data).edit(prompt, lambda: source.download(context.bot), strength)
+        generator = image_generator(context.bot_data)
+        async with generator.edit(prompt, lambda: source.download(context.bot), strength) as image:
+            return await _deliver_image(image, update, context, command, source.message_id)
     except ImageGenerationError as error:
         return {"status": "execution_uncertain" if error.uncertain else "error", "error": str(error)}
-    return await _deliver_image(image, update, context, command, source.message_id)
 
 
 def edit_image_tool(update, context) -> AgentTool:

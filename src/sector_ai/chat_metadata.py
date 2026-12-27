@@ -537,10 +537,29 @@ def render_metadata(message):
     lines = []
     if metadata:
         lines.append("[telegram " + json.dumps(metadata, ensure_ascii=False, separators=(",", ":")) + "]")
-    lines.extend(media_markers(message_images(message)))
-    lines.extend(audio_markers(message_audio_records(message)))
     records = message_document_records(message)
-    lines.extend(document_markers(records))
+    markers = {
+        "images": media_markers(message_images(message)),
+        "audio": audio_markers(message_audio_records(message)),
+        "documents": document_markers(records),
+    }
+    # Markers are grouped by kind, while Telegram IDs are in album order.
+    # Only pair them when the retained mapping accounts for every member.
+    ids = (metadata or {}).get("album_message_ids")
+    slots = message.additional_kwargs.get("album_media")
+    if (
+        ids
+        and slots
+        and len(ids) == len(slots)
+        and all(kind in markers for kind in slots)
+        and all(slots.count(k) == len(v) for k, v in markers.items())
+    ):
+        ordered = {kind: iter(group) for kind, group in markers.items()}
+        for mid, kind in zip(ids, slots, strict=True):
+            lines.append(f"[message_id={mid}] {next(ordered[kind])}")
+    else:
+        for group in markers.values():
+            lines.extend(group)
     lines.extend(sticker_markers(message_sticker_records(message)))
     suffix = document_text_blocks(records)
     if not lines and not suffix:

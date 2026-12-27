@@ -1688,10 +1688,12 @@ Otherwise a message ID can select a retained photo, image document, album
 member or previously delivered image in the current chat and topic. This
 includes the PNG render of an SVG; editing that render leaves the SVG source intact.
 Without an ID the bot looks back to the preceding exchange, skipping passive
-events such as reactions. Variants requested together use the same implicit
-source. Select an album member by ID or by replying to it, including when
-Telegram delivered it late. A reply to an individual photo also works
-after compaction because Telegram supplies
+events such as reactions. Multiple versions or an unconfirmed delivery require
+an explicit selection. A reply to unsupported media stops the edit. Variants
+requested together use the same implicit source. Select an album member by ID
+or by replying to it, including when Telegram delivered it late. The prompt
+labels media with their individual message IDs in mixed albums. A reply to
+an individual photo also works after compaction because Telegram supplies
 the source again. `/clear` removes history references. External replies,
 arbitrary file IDs, paths and URLs cannot be used as inputs.
 
@@ -1719,7 +1721,7 @@ workflow or API parameters. The provider may retain the input and result.
 
 `SECTOR_AI_DISABLED_TOOLS=edit_image` hides the tool and guidance while
 keeping the direct command available. Disabling editing leaves generation
-available. A failed edit never falls back to a fresh generation.
+available. A failed edit blocks `generate_image` for the rest of the turn.
 
 ### Shared limits and delivery
 
@@ -1729,7 +1731,9 @@ includes waiting for a slot, source download and upload for edits, generation,
 polling, result download and decoding. The bot requests uncompressed HTTP
 responses so it can enforce size limits before decoding. A conversion already
 running in a worker keeps its slot until it finishes, even after cancellation.
-The tool deadline is at least this long plus 30 seconds for upload. The
+A successful job keeps the slot through the Telegram upload so queued jobs
+cannot accumulate PNG buffers. The tool deadline includes at least 30 seconds
+beyond the generation timeout for delivery. The
 overall `SECTOR_AI_AGENT_TIMEOUT` still applies to the entire agent turn;
 raise it as well for slow workflows. The direct command has no agent deadline.
 

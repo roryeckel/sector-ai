@@ -644,6 +644,7 @@ async def _run_turn(
         # Typing starts once the turn has committed to responding.
         indicator = contextlib.AsyncExitStack()
         executions = {}
+        image_edit_failed = False
         pending_message = None
         # Tool requests and results recorded before the turn's first visible
         # effect: a turn cancelled before it had none, so they are dropped.
@@ -1415,7 +1416,7 @@ async def _run_turn(
 
         async def tool_node(state):
             nonlocal pending_message, delivered_any, text_reply, press_answered
-            nonlocal needs_post_tool_check
+            nonlocal needs_post_tool_check, image_edit_failed
             calls = state.get("calls", 0)
             delivered = state.get("delivered", False)
             blocked = state.get("tools_blocked", False)
@@ -1440,6 +1441,11 @@ async def _run_turn(
                     result = executions[signature]
                 elif blocked:
                     result = {"status": "error", "error": "Further tools are blocked after an uncertain side effect."}
+                elif image_edit_failed and call["name"] == "generate_image":
+                    result = {
+                        "status": "error",
+                        "error": "Do not replace a failed edit with a new image. Ask the user.",
+                    }
                 elif calls >= context.settings.agent_max_tool_calls:
                     result = {"status": "error", "error": "Tool call limit reached; do not request more tools."}
                 else:
@@ -1582,6 +1588,8 @@ async def _run_turn(
                 if result.get("status") == "delivered" and call["name"] not in PRESS_NEUTRAL_TOOLS:
                     press_answered = True
                 blocked = blocked or result.get("status") in {"execution_uncertain", "delivery_uncertain"}
+                if call["name"] == "edit_image" and result.get("status") != "delivered":
+                    image_edit_failed = True
                 kwargs = {"telegram": {"kind": "tool_result", "at": utc_now()}}
                 if artifact is not None:
                     kwargs[ARTIFACT_SOURCE] = artifact

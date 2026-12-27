@@ -7,7 +7,8 @@ import json
 import logging
 import re
 import secrets
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from io import BytesIO
@@ -139,7 +140,7 @@ def _openai_image(data: bytearray) -> bytes:
     try:
         return base64.b64decode(encoded, validate=True)
     except (ValueError, binascii.Error):
-        raise ImageGenerationError("Invalid base64 image from provider.") from None
+        raise ImageGenerationError("Invalid base64 image from provider.", uncertain=True) from None
 
 
 async def _openai(
@@ -281,12 +282,12 @@ class ImageGenerator:
         else:
             raise ValueError("Image generation is disabled")
 
-    async def generate(self, prompt: str) -> GeneratedImage:
-        return await self._run(prompt)
+    def generate(self, prompt: str) -> AbstractAsyncContextManager[GeneratedImage]:
+        return self._run(prompt)
 
-    async def edit(
+    def edit(
         self, prompt: str, download: Callable[[], Awaitable[bytes]], strength: float | None = None
-    ) -> GeneratedImage:
+    ) -> AbstractAsyncContextManager[GeneratedImage]:
         if not self.settings.image_edit_enabled:
             raise ImageGenerationError("Image editing is disabled.")
         if not callable(download):
@@ -296,11 +297,13 @@ class ImageGenerator:
                 raise ImageGenerationError("This image editor does not support strength.")
             if type(strength) not in (float, int) or not 0.05 <= strength <= 0.95:
                 raise ImageGenerationError("Edit strength must be a number from 0.05 to 0.95.")
-        return await self._run(prompt, download, strength)
+        return self._run(prompt, download, strength)
 
+    @asynccontextmanager
     async def _run(
         self, prompt: str, download: Callable[[], Awaitable[bytes]] | None = None, strength: float | None = None
-    ) -> GeneratedImage:
+    ) -> AsyncIterator[GeneratedImage]:
+        """Hold a slot from source preparation through the caller's upload to Telegram."""
         if not isinstance(prompt, str) or not prompt.strip() or "\0" in prompt or len(prompt) > 16000:
             raise ImageGenerationError("Provide an image prompt of 1 to 16,000 characters without NULs.")
         try:
@@ -350,7 +353,11 @@ class ImageGenerator:
                     else:
                         started = True
                         data = await process(_openai_image, await _openai(client, self.settings, prompt, source))
-                return await process(_clean_image, data)
+                try:
+                    image = await process(_clean_image, data)
+                except ImageGenerationError as error:
+                    # The provider may have billed us even for an unusable result.
+                    raise ImageGenerationError(str(error), uncertain=True) from None
         except ImageGenerationError:
             raise
         except (TimeoutError, httpx.TimeoutException):
@@ -363,6 +370,11 @@ class ImageGenerator:
             # No exception strings, response bodies, URLs or workflow details in receipts.
             logger.warning("Image generation failed (%s)", type(error).__name__)
             raise ImageGenerationError("Image generation request failed.", uncertain=started) from None
+        else:
+            # Delivery has its own deadlines and error handling. Drop the raw
+            # result and source before waiting on the Telegram connection.
+            del source, data
+            yield image
         finally:
             # A timeout or /clear can cancel the await, but the thread still
             # owns its pixel buffers. Keep its slot until it actually stops.

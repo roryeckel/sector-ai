@@ -40,25 +40,38 @@ def _live_image(message) -> dict | None:
     if photos:
         return image_record(photos[-1])
     document = document_record(message)
-    return document if document and _image_document(document) else None
+    if document and _image_document(document):
+        return document
+    if any(getattr(message, kind, None) for kind in ("document", "animation", "sticker", "video", "video_note")):
+        raise ImageGenerationError("Provide a still PNG, JPEG or WebP image.")
+    return None
 
 
-def _delivered_image(entry) -> dict | None:
+def _delivered_image(entry, *, implicit: bool) -> dict | None:
     """New deliveries keep file IDs outside model-visible text. Accept older complete tool receipts too."""
     reference = entry.additional_kwargs.get(IMAGE_REFERENCE)
     if reference:
         return reference
-    if entry.type == "tool" and entry.name in {"generate_image", "generate_svg"} and isinstance(entry.content, str):
+    if (
+        entry.type == "tool"
+        and entry.name in {"generate_image", "edit_image", "generate_svg"}
+        and isinstance(entry.content, str)
+    ):
         try:
             receipt = json.loads(entry.content)
         except ValueError:
             return None
-        if (
-            isinstance(receipt, dict)
-            and receipt.get("status") == "delivered"
-            and receipt.get("kind") == ("svg" if entry.name == "generate_svg" else "image")
-            and isinstance(receipt.get("telegram"), dict)
+        if not isinstance(receipt, dict):
+            return None
+        if implicit and receipt.get("status") in {"delivery_uncertain", "execution_uncertain"}:
+            raise ImageGenerationError("Image delivery was uncertain. Reply to the version you want to edit.")
+        if receipt.get("status") == "delivered" and receipt.get("kind") == (
+            "svg" if entry.name == "generate_svg" else "image"
         ):
+            if not isinstance(receipt.get("telegram"), dict) or not receipt["telegram"].get("message_id"):
+                if implicit:
+                    raise ImageGenerationError(NO_IMAGE)
+                return None
             if receipt.get("truncated"):
                 # A shortened file ID isn't usable. Still mark the delivery so
                 # an implicit edit cannot fall back to the original input.
@@ -67,10 +80,10 @@ def _delivered_image(entry) -> dict | None:
     return None
 
 
-def _history_images(entry) -> dict[int, dict]:
+def _history_images(entry, *, implicit: bool) -> dict[int, dict]:
     extra = entry.additional_kwargs
     if entry.type in {"ai", "tool"}:
-        ref = _delivered_image(entry)
+        ref = _delivered_image(entry, implicit=implicit)
         return {ref["message_id"]: ref} if ref and type(ref.get("message_id")) is int else {}
     meta = extra.get("telegram", {})
     if entry.type != "human" or meta.get("kind") == "chat_event":
@@ -153,18 +166,20 @@ def resolve_image(context, update, message_id: int | None = None) -> ImageSource
     if not getattr(message, "media_group_id", None):
         if record := _live_image(message):
             return _live_source(message, record, message_id)
-        if any(getattr(message, kind, None) for kind in ("document", "animation", "sticker", "video", "video_note")):
-            raise ImageGenerationError("Provide a still PNG, JPEG or WebP image.")
     elif message_id is None:
         raise ImageGenerationError(AMBIGUOUS)
     if (reply is not None or message is None) and message_id is None:
         raise ImageGenerationError(NO_IMAGE)
     candidates = {}
     for entry in reversed(context.chat_message_history):
-        images = _history_images(entry)
+        images = _history_images(entry, implicit=message_id is None)
         if message_id is not None:
             if message_id in images:
-                return _source(message_id, images[message_id])
+                # Vision can restore a smaller rendition under the same ID.
+                # Prefer a confirmed delivery over that preview.
+                if entry.type in {"ai", "tool"} and images[message_id].get("file_id"):
+                    return _source(message_id, images[message_id])
+                candidates.setdefault(message_id, images[message_id])
             continue
         if entry.type == "human":
             extra = entry.additional_kwargs
