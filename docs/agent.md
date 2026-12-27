@@ -1693,8 +1693,9 @@ Without an ID the bot looks back to the preceding exchange, skipping passive
 events such as reactions. Multiple versions or an unconfirmed delivery require
 an explicit selection. A reply to unsupported media stops the edit. Variants
 requested together use the same implicit source. Select an album member by ID
-or by replying to it, including when Telegram delivered it late. The prompt
-labels media with their individual message IDs in mixed albums. A reply to
+or by replying to it, including when Telegram delivered it late. A sibling
+saved separately is subject to the same visibility checks as other history.
+The prompt labels media with their individual message IDs in mixed albums. A reply to
 an individual photo also works after compaction because Telegram supplies
 the source again. `/clear` removes history references. External replies,
 arbitrary file IDs, paths and URLs cannot be used as inputs.
@@ -1713,6 +1714,9 @@ a gap of 24 hours between observations in a topic, since Telegram expires
 pending updates after at most a day.
 For earlier images, including those from before tracking began, reply to the
 image or upload it again. This applies even if the model supplies an ID.
+The bot checks access to a saved image again before downloading it from
+Telegram and before uploading it to the provider. A change of membership
+while a request waits can therefore stop an edit.
 On a button press, a selected history image must already have been visible
 when the keyboard was posted. Within one turn the model can also select a
 confirmed output of that turn for another edit. An explicit ID can
@@ -1721,6 +1725,9 @@ turn delivers an image while this request is waiting, the bot asks which
 version to use. This also applies when a message edit restarts the request.
 If the selected photo was replaced while the request waited, reply to the
 updated photo. Telegram timestamps and update IDs determine the order.
+When the bot missed a replacement, the edit time on a direct reply must
+be later than the previous recorded edit and earlier than the request
+to resolve a conflict with the saved version.
 When editing is enabled, standalone videos, video notes, live photos,
 stories and paid media leave only their latest message ID as a boundary.
 An edit to a bot-delivered image also sets this boundary. For example, a

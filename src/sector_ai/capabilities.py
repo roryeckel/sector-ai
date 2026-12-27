@@ -1188,7 +1188,9 @@ async def edit_and_deliver_image(
     try:
         source = source or resolve_image(context, update)
         generator = image_generator(context.bot_data)
-        async with generator.edit(prompt, lambda: source.download(context.bot), strength) as image:
+        async with generator.edit(
+            prompt, lambda: source.download(context.bot), strength, check_access=source.check_access
+        ) as image:
             return await _deliver_image(image, update, context, command, source.message_id)
     except ImageGenerationError as error:
         return {"status": "execution_uncertain" if error.uncertain else "error", "error": str(error)}

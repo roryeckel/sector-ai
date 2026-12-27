@@ -1327,6 +1327,51 @@ async def test_channel_membership_gaps_invalidate_history_independently_of_group
     assert resolve_image(restored, request) == ImageSource(10, "before")
 
 
+@pytest.mark.parametrize("when", ["model", "download", "slot"])
+async def test_history_source_loses_eligibility_before_provider_upload(
+    when, make_update, restart_editor, photo, simulate
+):
+    context = await restart_editor()
+    original = make_update(text=None, photos=[photo("original")], message_id=10)
+    request = make_update(text="turn it blue", message_id=11)
+    for update in (original, request):
+        update.message.chat.type = update.effective_chat.type = "supergroup"
+    context.save_user_message(original.message)
+    assert resolve_image(context, request) == ImageSource(10, "original")
+    tool = edit_image_tool(request, context)
+    requests = simulate()
+    generator = image_generator(context.bot_data)
+
+    async def change():
+        for sequence, (old, new) in enumerate([("member", "left"), ("left", "member")], 100):
+            await handle_bot_membership(membership_update(member(old), member(new), update_id=sequence), context)
+
+    async def download(*args, **kwargs):
+        await change()
+        return context.bot.get_file.return_value
+
+    if when == "model":
+        await change()
+    elif when == "download":
+        context.bot.get_file.side_effect = download
+    else:
+        await generator._slots.acquire()
+    task = asyncio.create_task(tool.invoke({"prompt": "blue"}))
+    if when == "slot":
+        try:
+            await asyncio.sleep(0)
+            assert not task.done()
+            await change()
+        finally:
+            generator._slots.release()
+    result = await asyncio.wait_for(task, 5)
+    assert result["status"] == "error" and "Reply to" in result["error"]
+    assert context.bot.get_file.await_count == int(when == "download")
+    assert not requests
+    request.message.reply_to_message = original.message
+    assert resolve_image(context, request) == ImageSource(10, "original")
+
+
 @pytest.mark.parametrize("queued", [True, False])
 async def test_membership_transition_invalidates_all_topics_at_admission(
     queued, make_update, restart_editor, photo, simulate
@@ -1626,6 +1671,41 @@ async def test_replaced_channel_delivery_cannot_upload_the_original(
     assert not requests
 
 
+@pytest.mark.parametrize("clear", [False, True])
+async def test_live_reply_can_prove_a_newer_version_after_a_missed_replacement(
+    clear, make_update, restart_editor, photo, simulate
+):
+    context = await restart_editor()
+    at = datetime(2026, 1, 1, tzinfo=UTC)
+    original = make_update(text=None, photos=[photo("original")], message_id=10, date=at)
+    context.save_user_message(original.message)
+    edited = make_update(text=None, photos=[photo("observed")], message_id=10, date=at)
+    edited.edited_message, edited.message = edited.message, None
+    edited.edited_message.edit_date = at + timedelta(seconds=1)
+    edited.update_id = 101
+    await handle_edited_message(edited, context)
+    restored = await restart_editor(crashed=True)
+    if clear:
+        restored.clear_history()
+    assert 10 in restored.conversation_data["message_edits"]
+    # The bot missed one replacement, but Telegram provides it on a direct reply.
+    target = make_update(text=None, photos=[photo("current")], message_id=10, date=at).message
+    request = make_update(
+        text="/edit-image blue", message_id=11, reply_to_message=target, date=at + timedelta(seconds=3)
+    )
+    for seconds in (0, 1, 3, 4):
+        target.edit_date = at + timedelta(seconds=seconds)
+        with pytest.raises(ImageGenerationError, match="changed"):
+            resolve_image(restored, request)
+    target.edit_date = at + timedelta(seconds=2)
+    assert resolve_image(restored, request, 10) == ImageSource(10, "current")
+    request.message.reply_photo = AsyncMock(return_value=make_update(message_id=12, photos=[photo("blue")]).message)
+    requests = simulate(openai_response())
+    await edit_image_cmd(request, restored)
+    restored.bot.get_file.assert_awaited_once_with("current", read_timeout=30, connect_timeout=30)
+    assert len(requests) == 1
+
+
 @pytest.mark.parametrize("queued", [True, False])
 @pytest.mark.parametrize("replacement", ["video", "live_photo", "photo"])
 async def test_replacing_a_photo_while_an_edit_is_pending(
@@ -1763,7 +1843,7 @@ async def test_compaction_cannot_turn_an_input_or_variant_into_an_implicit_choic
     assert "last_image_outputs" not in restored.conversation_data
 
 
-@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("restart", ["none", "clean", "crash"])
 async def test_late_album_item_can_select_an_earlier_member(restart, make_update, restart_editor, photo, simulate):
     call = tool_call("edit_image")
     call.tool_calls[0]["args"] = {"message_id": 10, "prompt": "blue"}
@@ -1779,12 +1859,19 @@ async def test_late_album_item_can_select_an_earlier_member(restart, make_update
     await asyncio.gather(*tasks)
     context.chat_autoreply_mode = True
     assert not model.received
-    if restart:
+    if restart != "none":
         await persist(context)
-        context = await restart_editor(model, album_wait=0)
+        context = await restart_editor(model, album_wait=0, crashed=restart == "crash")
     late.message.reply_photo = AsyncMock(return_value=make_update(message_id=12, photos=[photo("blue")]).message)
     requests = simulate(openai_response())
     await handle_photo(late, context)
+    if restart == "crash":
+        context.bot.get_file.assert_not_awaited()
+        assert not requests
+        with pytest.raises(ImageGenerationError):
+            resolve_image(context, late, 10)
+        assert resolve_image(context, late, 11) == ImageSource(11, "late")
+        return
     context.bot.get_file.assert_awaited_once_with("first", read_timeout=30, connect_timeout=30)
     assert len(requests) == 1
     with pytest.raises(ImageGenerationError):

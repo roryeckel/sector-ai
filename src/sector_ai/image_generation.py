@@ -294,7 +294,12 @@ class ImageGenerator:
         return self._run(prompt)
 
     def edit(
-        self, prompt: str, download: Callable[[], Awaitable[bytes]], strength: float | None = None
+        self,
+        prompt: str,
+        download: Callable[[], Awaitable[bytes]],
+        strength: float | None = None,
+        *,
+        check_access: Callable[[], None] | None = None,
     ) -> AbstractAsyncContextManager[GeneratedImage]:
         if not self.settings.image_edit_enabled:
             raise ImageGenerationError("Image editing is disabled.")
@@ -305,11 +310,16 @@ class ImageGenerator:
                 raise ImageGenerationError("This image editor does not support strength.")
             if type(strength) not in (float, int) or not 0.05 <= strength <= 0.95:
                 raise ImageGenerationError("Edit strength must be a number from 0.05 to 0.95.")
-        return self._run(prompt, download, strength)
+        return self._run(prompt, download, strength, check_access=check_access)
 
     @asynccontextmanager
     async def _run(
-        self, prompt: str, download: Callable[[], Awaitable[bytes]] | None = None, strength: float | None = None
+        self,
+        prompt: str,
+        download: Callable[[], Awaitable[bytes]] | None = None,
+        strength: float | None = None,
+        *,
+        check_access: Callable[[], None] | None = None,
     ) -> AsyncIterator[GeneratedImage]:
         """Hold a slot from source preparation through the caller's upload to Telegram."""
         if not isinstance(prompt, str) or not prompt.strip() or "\0" in prompt or len(prompt) > 16000:
@@ -342,11 +352,16 @@ class ImageGenerator:
                 acquired = True
                 source = None
                 if download is not None:
+                    if check_access is not None:
+                        check_access()
                     source = await process(_clean_image, await download(), source=True)
                 # Never route a local workflow, source photo or key through an ambient proxy.
                 async with httpx.AsyncClient(
                     base_url=self._base_url, headers=headers, timeout=timeout, trust_env=False
                 ) as client:
+                    # Permissions can change during download or decoding.
+                    if check_access is not None:
+                        check_access()
                     if self._workflow is not None:
                         if source is None:
                             graph = _render_workflow(self._workflow, prompt, self.settings.image_generation_size)
