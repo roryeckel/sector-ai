@@ -9,12 +9,12 @@ from telegram.constants import ChatType, MessageAttachmentType
 from telegram.error import TelegramError
 
 from .chat_metadata import IMAGE_REFERENCE, receipt_matches, utc_now, utc_timestamp
-from .debounce import saved_together
+from .debounce import batch_members, saved_together
 from .documents import DocumentTooLarge, document_record, download_telegram_file, is_image_document
 from .errors import StoreStopped
 from .history import conversation_event
 from .image_generation import MAX_IMAGE_BYTES, ImageGenerationError
-from .images import image_record, message_photos, remember_incoming_media
+from .images import has_visual_media, image_record, message_photos, remember_incoming_media
 
 NO_IMAGE = "Reply to the image you want to edit or send it again."
 AMBIGUOUS = "There are multiple images. Reply to the one you want to edit."
@@ -330,6 +330,17 @@ def _check_reply_version(context, update, reply) -> None:
 
 def _history_source(context, update, message_id: int, record: dict) -> ImageSource:
     """Freeze the file for sibling variants, but recheck access after any wait."""
+    # A clarification can take over an unanswered request while someone
+    # else's photo enters history. Earlier selections constrain history;
+    # only a fresh reply or attachment can override them.
+    for turn in batch_members(context):
+        previous = getattr(turn.filed_update, "effective_message", None)
+        target = getattr(previous, "reply_to_message", None)
+        if has_visual_media(target):
+            if target.message_id != message_id:
+                raise ImageGenerationError(AMBIGUOUS)
+        elif has_visual_media(previous) and message_id not in turn.message_ids:
+            raise ImageGenerationError(AMBIGUOUS)
     chat = getattr(update, "effective_chat", None)
     group = getattr(chat, "type", None) in {ChatType.GROUP, ChatType.SUPERGROUP}
     if group:
@@ -431,6 +442,11 @@ def resolve_image(
     if message_id is not None and image_outputs and message_id in image_outputs:
         return _source(context, update, message_id, image_outputs[message_id])
     reply = getattr(message, "reply_to_message", None)
+    original_reply_id = getattr(update, "original_reply_id", None)
+    if original_reply_id is not None and original_reply_id != getattr(reply, "message_id", None):
+        # A corrected instruction can omit a deleted or inaccessible target.
+        # Its original snapshot cannot establish which version is current.
+        raise ImageGenerationError(CHANGED)
     if getattr(reply, "forum_topic_created", None) and reply.message_id == context._message_thread_id:
         reply = None  # Telegram's automatic topic anchor.
     if reply is not None:

@@ -3250,6 +3250,9 @@ class SectorContext(CallbackContext):
             if item.type != "human" or metadata.get("kind") == "chat_event":
                 continue
             member_ids = item.additional_kwargs.get("album_message_ids") or [metadata.get("message_id")]
+            slots = item.additional_kwargs.get("album_media")
+            if slots and len(slots) == len(member_ids):
+                member_ids = [mid for mid, slot in zip(member_ids, slots, strict=True) if slot == "images"]
             if identifier not in member_ids:
                 continue
             images = message_images(item)
@@ -3265,21 +3268,28 @@ class SectorContext(CallbackContext):
             # a different image_max_side at restart can select another size of
             # the same photo. Older records without either ID can only match by kind.
             stored_id = target.get("id") or target.get("file_id")
-            if stored_id and not any(
+            replaced = stored_id and not any(
                 stored_id in (getattr(media, "file_unique_id", None), getattr(media, "file_id", None))
                 for media in quoted
-            ):
-                return False
-            if target.get("description") or record_data(target):
+            )
+            if replaced:
+                # A live reply can be the first sight of a replacement. Only
+                # advance a cached photo on positive evidence of a newer edit.
+                edited = utc_timestamp(getattr(reply, "edit_date", None))
+                receipt = self.conversation_data.get("message_edits", {}).get(identifier, {})
+                known = max(target.get("edited_at", ""), receipt.get("at", ""))
+                if not self.settings.image_edit_enabled or animation is not None or not edited or edited <= known:
+                    return False
+            elif target.get("description") or record_data(target):
                 return True
             if animation is not None:
                 records = await load_animations([reply], self.settings, image_mode(self.settings))
             else:
                 siblings = images[:position] + images[position + 1 :]
                 records = await load_photos([reply], self.settings, retained=siblings)
-            if not records or not any(record_data(record) for record in records):
+            if not records or (not replaced and not any(record_data(record) for record in records)):
                 # A failed/off-mode refresh must not overwrite a usable still or
-                # description with an empty failure marker.
+                # description. Superseded pixels, however, must never be shown.
                 return False
             updated = with_images(item, [*images[:position], *records, *images[position + 1 :]])
             updated.additional_kwargs["media_pending"] = True

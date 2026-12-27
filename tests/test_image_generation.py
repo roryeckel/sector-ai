@@ -1943,6 +1943,44 @@ async def test_correction_cannot_move_the_original_request_past_a_replacement(
     context.bot.get_file.assert_not_awaited()
 
 
+@pytest.mark.parametrize("selection", [None, 10])
+async def test_correction_missing_the_original_reply_cannot_select_another_photo(
+    selection, make_update, edit_context, photo, simulate
+):
+    gate = asyncio.Event()
+    edit = tool_call("edit_image", "red")
+    if selection is not None:
+        edit.tool_calls[0]["args"]["message_id"] = selection
+    model = GatedModel(
+        responses=[(AIMessage(content="stale"), gate), (edit, None), (AIMessage(content="Please reply."), None)]
+    )
+    context = edit_context(model, **OPENAI, image_edit_openai_enabled=True)
+    context.bot.can_read_all_group_messages = True
+    requested = make_update(text=None, photos=[photo("requested")], message_id=9)
+    other = make_update(text=None, photos=[photo("other")], message_id=10)
+    request = make_update(text="@testbot blue", message_id=11, reply_to_message=requested.message)
+    correction = make_update(text="@testbot red", message_id=11)
+    for update in (requested, other, request, correction):
+        update.effective_chat.type = update.message.chat.type = "supergroup"
+    context.save_user_message(requested.message)
+    context.save_user_message(other.message)
+    correction.update_id = 102
+    correction.edited_message, correction.message = correction.message, None
+    correction.edited_message.edit_date = correction.edited_message.date
+    requests = simulate(openai_response())
+    asking = asyncio.create_task(run_agent(request, context, debounce=True))
+    try:
+        await until(lambda: len(model.received) == 1)
+        await finish(handle_edited_message(correction, type(context)(context.application, chat_id=1, user_id=99)))
+    finally:
+        gate.set()
+        await finish(asking)
+    [receipt] = [json.loads(m.content) for m in context.chat_message_history if isinstance(m, ToolMessage)]
+    assert not requests
+    context.bot.get_file.assert_not_awaited()
+    assert receipt["status"] == "error" and "Reply to" in receipt["error"]
+
+
 async def test_restarted_edit_cannot_upload_another_users_later_photo(make_update, edit_context, photo, simulate):
     gate = asyncio.Event()
     model = GatedModel(
@@ -2224,6 +2262,36 @@ async def test_new_reply_snapshot_retires_the_superseded_image(kind, make_update
     assert len(requests) == 1
     followup.message.reply_to_message = current
     assert resolve_image(restored, followup, 11) == ImageSource(11, "replacement")
+
+
+@pytest.mark.parametrize("failed", [False, True])
+async def test_agent_never_sees_old_pixels_while_editing_a_new_reply_snapshot(
+    failed, make_update, make_photo, edit_context, photo, simulate
+):
+    model = ToolModel(responses=[tool_call("edit_image", "blue"), AIMessage(content="")])
+    context = edit_context(model, **OPENAI, image_edit_openai_enabled=True, default_model_vision=True)
+    at = datetime.now(UTC) - timedelta(seconds=10)
+    original = make_update(text=None, photos=[photo("old")], message_id=10, date=at)
+    await run_agent(original, context, photos=[original.message], engage=False)
+    assert context.chat_message_history[0].additional_kwargs["images"][0]["data"]
+    updated = make_photo(file_unique_id="unique-new", data=b"new pixels", fail=failed)
+    updated.file_id = "new"
+    target = make_update(text=None, photos=[updated], message_id=10, date=at).message
+    target.edit_date = at + timedelta(seconds=3)
+    request = make_update(text="Turn this blue", message_id=11, reply_to_message=target)
+    request.message.reply_photo = AsyncMock(return_value=make_update(message_id=12, photos=[photo("blue")]).message)
+    requests = simulate(openai_response())
+    await run_agent(request, context, force=True)
+    inputs = [
+        block["base64"]
+        for m in model.received[0]
+        if isinstance(m.content, list)
+        for block in m.content
+        if block.get("type") == "image"
+    ]
+    assert inputs == ([] if failed else [base64.b64encode(b"new pixels").decode()])
+    context.bot.get_file.assert_awaited_once_with("new", read_timeout=30, connect_timeout=30)
+    assert len(requests) == 1
 
 
 @pytest.mark.parametrize("clear", [False, True])
@@ -2824,6 +2892,55 @@ async def test_svg_render_is_the_followup_image_after_restart(make_update, resta
     simulate(openai_response())
     await edit_image_cmd(followup, context)
     context.bot.get_file.assert_awaited_once_with("render", read_timeout=30, connect_timeout=30)
+
+
+@pytest.mark.parametrize("selection", [None, 12])
+@pytest.mark.parametrize("source", ["reply", "document_reply", "attachment"])
+async def test_clarification_cannot_redirect_an_edit_to_an_intervening_photo(
+    source, selection, make_update, edit_context, photo, simulate
+):
+    gate = asyncio.Event()
+    edit = tool_call("edit_image", "pale blue")
+    if selection is not None:
+        edit.tool_calls[0]["args"]["message_id"] = selection
+    model = GatedModel(
+        responses=[(AIMessage(content="stale"), gate), (edit, None), (AIMessage(content="Please reply."), None)]
+    )
+    context = edit_context(model, **OPENAI, image_edit_openai_enabled=True, default_model_vision=False)
+    context.bot.can_read_all_group_messages = True
+    other = type(context)(context.application, chat_id=1, user_id=100)
+    clarification = type(context)(context.application, chat_id=1, user_id=99)
+    cabin = make_update(text=None, photos=[photo("cabin")], message_id=10).message
+    cabin.chat.type = "supergroup"
+    if source == "document_reply":
+        cabin.photo = []
+        cabin.document = SimpleNamespace(file_id="cabin", file_name="cabin.png", mime_type="image/png")
+    context.remember_sent(cabin)
+    context.save_assistant_message("Delivered.", cabin, image_reference={"message_id": 10, "file_id": "cabin"})
+    if source == "attachment":
+        alice = make_update(text=None, caption="@testbot paint this blue", photos=[photo("house")], message_id=11)
+    else:
+        alice = make_update(text="@testbot paint this blue", reply_to_message=cabin, message_id=11)
+    bob = make_update(text=None, photos=[photo("unrelated")], message_id=12)
+    bob.effective_user.id = bob.message.from_user.id = 100
+    detail = make_update(text="A very pale blue, please", message_id=13)
+    for update in (alice, bob, detail):
+        update.effective_chat.type = update.message.chat.type = "supergroup"
+    requests = simulate(openai_response())
+    photos = [alice.message] if source == "attachment" else None
+    pending = asyncio.create_task(run_agent(alice, context, photos=photos, debounce=True))
+    try:
+        await until(lambda: len(model.received) == 1)
+        incoming = asyncio.create_task(run_agent(bob, other, photos=[bob.message], debounce=True, engage=False))
+        await until(lambda: len(context.conversation_data["turns"]) == 2)
+        await finish(run_agent(detail, clarification, debounce=True), incoming)
+    finally:
+        gate.set()
+        await finish(pending)
+    [receipt] = [json.loads(m.content) for m in context.chat_message_history if isinstance(m, ToolMessage)]
+    assert not requests
+    context.bot.get_file.assert_not_awaited()
+    assert receipt["status"] == "error" and "Reply to" in receipt["error"]
 
 
 async def test_takeover_edits_new_participants_attachment(make_update, edit_context, photo, simulate):

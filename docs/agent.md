@@ -1690,6 +1690,10 @@ The `edit_image` agent tool takes `prompt` and an optional positive Telegram
 An explicit image reply wins, then a single image attached to the request.
 A conflicting ID stops the edit unless it identifies an image the bot just
 delivered in the same turn, allowing a second edit of that result.
+When the bot combines a clarification with an unanswered request, a
+history selection must agree with the earlier reply or attachment. If
+Telegram omits the original reply target from a correction, the bot asks
+for a fresh reply before editing.
 Otherwise a message ID can select a retained photo, image document, album
 member or previously delivered image in the current chat and topic. This
 includes the PNG render of an SVG; editing that render leaves the SVG source intact.
@@ -1768,6 +1772,8 @@ precede the original request, even if the bot has no edit receipt. It must
 also be later than any conflicting saved version. If a reply reveals an
 unrecognized media edit, the bot retires history through that message ID
 so a later request cannot select a cached copy of the replaced file.
+When a reply shows a newer replacement photo, the bot refreshes the
+photo for vision. If the download fails, it omits the old pixels.
 When editing is enabled, standalone videos, video notes, live photos,
 stories and paid media leave only their latest message ID as a boundary.
 An edit to a bot-delivered image also sets this boundary. For example, a

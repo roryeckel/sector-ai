@@ -2010,6 +2010,8 @@ class _WithMessage:
         self.message = message
         # A correction may even move the caption to a different album member.
         self.original_message_date = getattr(self._update.effective_message, "date", None)
+        original_reply = getattr(self._update.effective_message, "reply_to_message", None)
+        self.original_reply_id = getattr(original_reply, "message_id", None)
 
     def __getattr__(self, name):
         return getattr(self._update, name)
