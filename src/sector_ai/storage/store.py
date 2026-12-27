@@ -39,6 +39,10 @@ from .migrate import check_schema, engine_for
 
 logger = logging.getLogger(__name__)
 
+# A live owner is a random hex string. Only a poller that drained all its
+# updates can leave this value for the next owner to consume.
+POLLING_STOPPED = "polling-stopped"
+
 
 class OwnershipLost(RuntimeError):
     """A newer process claimed this bot's database; this one must not write again."""
@@ -137,8 +141,10 @@ class ChatStore:
             # Writing first also lets SQLite wait for a running writer instead of
             # refusing a read lock's upgrade with SQLITE_BUSY, and the upsert
             # lets two simultaneous first starts both succeed (the later wins).
-            await self._claim_owner(conn)
-            await self._reset_image_history_starts(conn, settings.image_edit_enabled, can_read_all_group_messages)
+            drained = await self._claim_owner(conn)
+            await self._reset_image_history_starts(
+                conn, editing=settings.image_edit_enabled and drained, full_visibility=can_read_all_group_messages
+            )
             rows = await conn.execute(
                 sa.select(schema.bindings).where(schema.bindings.c.bot_id == self.bot_id).order_by(schema.bindings.c.id)
             )
@@ -341,8 +347,32 @@ class ChatStore:
                 raise StoreStopped("Chat database write refused: another process now owns it.") from None
             raise StoreStopped("Chat database write failed; restart the bot.") from None
 
-    async def _claim_owner(self, conn):
+    async def _claim_owner(self, conn) -> bool:
+        # Claim a cleanly stopped poller in one write. A live owner, a
+        # takeover, or a crash may have acknowledged unprocessed updates.
+        owners = schema.owners
+        result = await conn.execute(
+            owners.update()
+            .where(owners.c.bot_id == self.bot_id, owners.c.owner == POLLING_STOPPED)
+            .values(owner=self.owner)
+        )
+        if result.rowcount == 1:
+            return True
         await conn.execute(_claim(conn.dialect.name, self.bot_id, self.owner))
+        return False
+
+    async def mark_polling_stopped(self):
+        """Release our claim only after PTB has drained the update queue and handlers."""
+        async with self.lock:
+            if self.failed:
+                return
+            owners = schema.owners
+            async with self.engine.begin() as conn:
+                await conn.execute(
+                    owners.update()
+                    .where(owners.c.bot_id == self.bot_id, owners.c.owner == self.owner)
+                    .values(owner=POLLING_STOPPED)
+                )
 
     async def _fence(self, conn):
         """Lock this bot's owner row for the transaction and confirm it still names this process."""

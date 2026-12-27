@@ -320,6 +320,10 @@ class FakeBuilder:
         self.application.post_init_callback = callback
         return self
 
+    def post_stop(self, callback):
+        self.application.post_stop_callback = callback
+        return self
+
     def post_shutdown(self, callback):
         self.application.post_shutdown_callback = callback
         return self
@@ -343,6 +347,7 @@ def test_main_exits_non_zero_after_the_chat_store_stops_polling(tmp_path, monkey
     with pytest.raises(SystemExit) as stopped:
         entrypoint.main([])
     assert stopped.value.code not in (0, None)
+    assert application.post_stop_callback is entrypoint.polling_stopped
     assert application.post_shutdown_callback is entrypoint.stop_storage
 
 

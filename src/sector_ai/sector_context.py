@@ -109,6 +109,9 @@ MAX_COMPACTION_SPLITS = 3
 # Full artifact sources are not in normal prompts, so token pressure cannot
 # bound their memory use.
 MAX_RETAINED_ARTIFACT_CHARS = 1_000_000
+# Telegram retains pending updates for at most a day. After a silent
+# interval that long the transcript alone cannot establish continuity.
+IMAGE_HISTORY_IDLE_LIMIT = 24 * 60 * 60
 
 
 #: Per label field, the update that last set it: ``{field: {"at", "sequence"}}``.
@@ -1469,16 +1472,24 @@ class SectorContext(CallbackContext):
 
     def _membership_version(self):
         membership = self.chat_data.get("bot_membership", {})
-        return [membership.get("changed_at"), membership.get("sequence")]
+        saved = [membership.get("changed_at", ""), membership.get("sequence", -1)]
+        return max(saved, self.chat_data.get("image_membership_version", saved))
+
+    def mark_image_membership_change(self, at: str, sequence: int | None) -> None:
+        """Invalidate every topic before the membership event waits for the root topic's lock."""
+        version = [at, sequence if type(sequence) is int else -1]
+        if version > self._membership_version():
+            self.chat_data["image_membership_version"] = version
+            self.chat_data["image_membership_cutoff"] = self.chat_data.get(ARRIVALS, 0)
 
     def image_history_start(self, *, group: bool) -> int | None:
-        if not group:
-            return self.conversation_data.get("image_history_start")
-        # The bot may have left and rejoined while this topic was idle.
-        start = self.conversation_data.get("group_image_history_start", {})
-        if start.get("membership") == self._membership_version():
-            return start["message_id"]
-        return None
+        key = "group_image_history_start" if group else "image_history_start"
+        start = self.conversation_data.get(key)
+        if not isinstance(start, dict) or not 0 <= time() - start.get("seen", 0) < IMAGE_HISTORY_IDLE_LIMIT:
+            return None
+        if group and start.get("membership") != self._membership_version():
+            return None
+        return start["message_id"]
 
     def observe_image_history(self, message) -> None:
         """Only select images since the start of uninterrupted media observation."""
@@ -1486,16 +1497,19 @@ class SectorContext(CallbackContext):
         if type(identifier) is not int or identifier <= 0 or not self.settings.image_edit_enabled:
             return
         group = getattr(getattr(message, "chat", None), "type", None) in {ChatType.GROUP, ChatType.SUPERGROUP}
-        if group and getattr(self.bot, "can_read_all_group_messages", None) is not True:
-            self.conversation_data.pop("group_image_history_start", None)
-            return
-        if not group:
-            self.conversation_data.setdefault("image_history_start", identifier)
-        elif self.image_history_start(group=True) is None:
-            self.conversation_data["group_image_history_start"] = {
-                "membership": self._membership_version(),
-                "message_id": identifier,
-            }
+        key = "group_image_history_start" if group else "image_history_start"
+        if group:
+            if getattr(self.bot, "can_read_all_group_messages", None) is not True:
+                self.conversation_data.pop(key, None)
+                return
+            # A photo queued before removal can finish ingestion after the bot rejoins.
+            arrival = ARRIVAL.get()
+            if arrival is not None and arrival <= self.chat_data.get("image_membership_cutoff", 0):
+                return
+        start = {"message_id": self.image_history_start(group=group) or identifier, "seen": time()}
+        if group:
+            start["membership"] = self._membership_version()
+        self.conversation_data[key] = start
 
     def remember_sent(self, message) -> None:
         """Record a message the bot sent, independent of retained history."""

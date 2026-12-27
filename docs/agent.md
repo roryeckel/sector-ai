@@ -1081,7 +1081,7 @@ conversation lock, as do commands, controls and events. A turn is *committed* fr
 the moment it starts its first Telegram write (reply text, an error or
 notice, reaction, poll, image, page, file, sticker, voice, a poll closed), or
 starts a tool that may change something outside the chat. Each tool says
-  which it is: an external tool (`generate_image`, `edit_image`, an MCP tool, or any tool not known to be
+which it is: an external tool (`generate_image`, `edit_image`, an MCP tool, or any tool not known to be
 otherwise) commits the turn as it starts, so nothing outside is ever done
 twice or left unrecorded. Its call is recorded first, in the same save that
 records the album its answer covers as answered (see Albums under
@@ -1092,9 +1092,9 @@ write commits it right before that write, after its own checks (a poll it
 refuses sends nothing and commits nothing); a lookup (the SVG font list, a
 sticker's description, staging buttons) never does. The flag is set before
 the request goes out. Until then the turn has had no visible effect, so a
-newer message, or a `/clear` (rule 1), can still cancel it, a built-in tool
-still generating (a poll, a picture) included; the tool requests and results
-it recorded, which had no effect either, are dropped. An answer already
+newer message, or a `/clear` (rule 1), can still cancel it, including while
+preparing a poll or SVG. Cancellation drops that turn's tool requests and
+results, which had no effect either. An answer already
 sending finishes, an error reply included:
 
 
@@ -1705,6 +1705,11 @@ request: the bot may have missed a more recent photo. The bot remembers
 when it started tracking media in each topic. Starting with editing disabled
 resets that record. Starting without full group visibility resets it for
 groups, and a change to the bot's group membership also starts a new range.
+The SQL store marks a clean stop only after Telegram polling has stopped
+and the application has finished handling queued updates. A crash or a
+takeover can lose an acknowledged update. Either resets the range, as does
+a gap of 24 hours between observations in a topic, since Telegram expires
+pending updates after at most a day.
 For earlier images, including those from before tracking began, reply to the
 image or upload it again. This applies even if the model supplies an ID.
 On a button press, a selected history image must already have been visible

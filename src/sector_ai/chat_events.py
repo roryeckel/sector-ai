@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+from functools import partial
 from hashlib import sha256
 
 from langchain_core.messages import HumanMessage
@@ -1497,7 +1498,20 @@ def membership_state(member):
     return result
 
 
-@conversation_event
+def _admit_membership(update, context):
+    change = getattr(update, "my_chat_member", None)
+    if change is None or change.new_chat_member.user.id != context.bot.id or not context.settings.image_edit_enabled:
+        return
+    if membership_state(change.old_chat_member) != membership_state(change.new_chat_member):
+        context.mark_image_membership_change(
+            utc_timestamp(change.date) or utc_now(), getattr(update, "update_id", None)
+        )
+
+
+_membership_event = partial(conversation_event, after_bind=_admit_membership)
+
+
+@_membership_event
 async def handle_bot_membership(update, context):
     change = getattr(update, "my_chat_member", None)
     if change is None or change.new_chat_member.user.id != context.bot.id:

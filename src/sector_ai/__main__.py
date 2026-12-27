@@ -312,6 +312,11 @@ async def start_storage(application):
     await schedule_bot_profile(application)
 
 
+async def polling_stopped(application):
+    # PTB runs post_stop only after its update queue and handler tasks have drained.
+    await application.bot_data["chat_store"].mark_polling_stopped()
+
+
 async def stop_storage(application):
     store = application.bot_data.pop("chat_store", None)
     if store is not None:
@@ -368,7 +373,7 @@ def main(argv: list[str] | None = None) -> None:
         .rate_limiter(OutboundRateLimiter())
     )
     if settings.database_url.get_secret_value():
-        builder.post_init(start_storage).post_shutdown(stop_storage)
+        builder.post_init(start_storage).post_stop(polling_stopped).post_shutdown(stop_storage)
     else:
         builder.post_init(schedule_bot_profile)
     application = builder.build()

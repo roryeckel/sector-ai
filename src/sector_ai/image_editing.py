@@ -146,7 +146,14 @@ def _check_version(context, update, message_id: int) -> None:
         # Telegram dates have one-second precision. Only a known ordering
         # within that second establishes that the requester saw this version.
         sequence, request_id = receipt.get("sequence"), getattr(update, "update_id", None)
-        if edited == requested and type(sequence) is int and type(request_id) is int and 0 <= sequence < request_id:
+        # A tap's update ID orders the tap, never the creation of its keyboard.
+        if (
+            edited == requested
+            and not getattr(update, "callback_query", None)
+            and type(sequence) is int
+            and type(request_id) is int
+            and 0 <= sequence < request_id
+        ):
             return
     raise ImageGenerationError("That message has changed. Reply to the updated image.")
 

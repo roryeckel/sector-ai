@@ -19,11 +19,11 @@ from telegram import Update
 from telegram.error import BadRequest, NetworkError, TelegramError
 
 from sector_ai import image_generation as generation
-from sector_ai.__main__ import ImageCommandHandler
+from sector_ai.__main__ import ImageCommandHandler, polling_stopped
 from sector_ai.admin import clear_cmd
 from sector_ai.agent import run_agent
 from sector_ai.capabilities import builtin_tools, edit_image_tool, generate_image_tool
-from sector_ai.chat_events import handle_edited_message, handle_message_edit
+from sector_ai.chat_events import handle_bot_membership, handle_edited_message, handle_message_edit
 from sector_ai.chat_metadata import IMAGE_REFERENCE
 from sector_ai.coding import edit_image_cmd, image_cmd, svg_cmd
 from sector_ai.debounce import AlbumMessage
@@ -36,6 +36,7 @@ from sector_ai.storage.codec import decode_message, decode_topic, encode_message
 from sector_ai.storage.hooks import load_topic, persist
 from sector_ai.storage.migrate import upgrade
 from sector_ai.storage.store import ChatStore
+from tests.test_additional_events import member, membership_update
 from tests.test_agent import SVG, ToolModel, tool_call
 from tests.test_debounce import GatedModel, finish, until
 from tests.test_images import capture_tasks
@@ -756,23 +757,25 @@ def edit_context(make_context, make_settings, tmp_path):
 async def restart_editor(tmp_path, edit_context):
     url = f"sqlite:///{tmp_path / 'image-chat.db'}"
     await upgrade(url)
-    stores = []
+    applications = []
 
-    async def boot(model=None, *, editing=True, full_visibility=True, **options):
-        if stores:
-            await stores[-1].engine.dispose()
+    async def boot(model=None, *, editing=True, full_visibility=True, crashed=False, **options):
+        if applications:
+            if not crashed:
+                await polling_stopped(applications[-1])
+            await applications[-1].bot_data["chat_store"].engine.dispose()
         context = edit_context(model, **OPENAI, image_edit_openai_enabled=editing, **options)
         context.bot.can_read_all_group_messages = full_visibility
         store = ChatStore(url, context.bot.id)
-        stores.append(store)
         await store.start(context.bot_data, can_read_all_group_messages=full_visibility)
         context.bot_data["chat_store"] = store
+        applications.append(context.application)
         await load_topic(context, 0)
         return context
 
     yield boot
-    for store in stores:
-        await store.engine.dispose()
+    for application in applications:
+        await application.bot_data["chat_store"].engine.dispose()
 
 
 def test_edit_configuration_is_explicit_and_provider_specific(make_settings, comfy, editor, tmp_path):
@@ -1230,6 +1233,90 @@ async def test_private_chat_edits_survive_group_privacy_but_require_continuous_t
     for mid in (None, 10):
         with pytest.raises(ImageGenerationError):
             resolve_image(restored, make_update(message_id=12), mid)
+
+
+@pytest.mark.parametrize("gap", ["crash", "expired", "clean"])
+async def test_polling_gap_never_falls_back_to_a_stale_photo(
+    gap, make_update, restart_editor, photo, simulate, monkeypatch
+):
+    clock = 1_800_000_000
+    monkeypatch.setattr("sector_ai.sector_context.time", lambda: clock)
+    context = await restart_editor()
+    original = make_update(text=None, photos=[photo("alice")], message_id=10)
+    original.effective_chat.type = original.message.chat.type = "supergroup"
+    await run_agent(original, context, photos=[original.message], debounce=True, engage=False)
+    # Bob's #11 was acknowledged before the process died, or expired at Telegram.
+    clock += 86400 if gap == "expired" else 30
+    restored = await restart_editor(crashed=gap == "crash")
+    request = make_update(text="/edit-image blue", message_id=12)
+    request.effective_chat.type = request.message.chat.type = "supergroup"
+    request.effective_user.id = request.message.from_user.id = 100
+    if gap == "clean":
+        assert resolve_image(restored, request) == ImageSource(10, "alice")
+        return
+    requests = simulate()
+    await edit_image_cmd(request, restored)
+    assert "Reply to the image" in request.message.last_text()
+    result = await edit_image_tool(request, restored).invoke({"prompt": "blue", "message_id": 10})
+    assert result["status"] == "error"
+    restored.bot.get_file.assert_not_awaited()
+    assert not requests
+    request.message.reply_to_message = original.message
+    assert resolve_image(restored, request) == ImageSource(10, "alice")
+
+
+@pytest.mark.parametrize("queued", [True, False])
+async def test_membership_transition_invalidates_all_topics_at_admission(
+    queued, make_update, restart_editor, photo, simulate
+):
+    root = await restart_editor()
+
+    def handler():
+        return type(root)(root.application, chat_id=1, user_id=99)
+
+    topic = handler()
+    await load_topic(topic, 7)
+    topic.bind_topic(7)
+    original = make_update(text=None, photos=[photo("before")], message_id=10, thread_id=7)
+    original.effective_chat.type = original.message.chat.type = "supergroup"
+    request = make_update(text="/edit-image blue", message_id=12, thread_id=7)
+    request.effective_chat.type = request.message.chat.type = "supergroup"
+    changes = [
+        membership_update(member("member"), member("left"), update_id=100),
+        membership_update(member("left"), member("member"), update_id=101),
+    ]
+    requests = simulate()
+    if queued:
+        async with topic.conversation_lock:
+            incoming = asyncio.create_task(
+                run_agent(original, handler(), photos=[original.message], debounce=True, engage=False)
+            )
+            await until(lambda: topic.conversation_data.get("turns"))
+            for change in changes:
+                await handle_bot_membership(change, handler())
+        await finish(incoming)
+        root = await restart_editor()
+        await load_topic(root, 7)
+        topic = root
+        topic.bind_topic(7)
+        await edit_image_cmd(request, topic)
+    else:
+        await run_agent(original, handler(), photos=[original.message], debounce=True, engage=False)
+        assert resolve_image(topic, request) == ImageSource(10, "before")
+        async with root.conversation_lock:
+            pending = []
+            for change in changes:
+                pending.append(asyncio.create_task(handle_bot_membership(change, handler())))
+                await until(lambda: len(root.conversation_data.get("turns", ())) == len(pending))
+            await edit_image_cmd(request, topic)
+            result = await edit_image_tool(request, topic).invoke({"prompt": "blue", "message_id": 10})
+        await finish(*pending)
+        assert result["status"] == "error"
+    assert "Reply to the image" in request.message.last_text()
+    assert not requests
+    root.bot.get_file.assert_not_awaited()
+    with pytest.raises(ImageGenerationError):
+        resolve_image(topic, request, 10)
 
 
 def test_group_can_edit_a_current_album_member_only(make_update, edit_context, photo):
@@ -1758,6 +1845,21 @@ def test_inherited_reply_and_callback_are_not_user_selections(make_update, edit_
     with pytest.raises(ImageGenerationError):
         resolve_image(context, click, 4)
     assert resolve_image(context, click, 4, image_outputs={4: late}) == ImageSource(4, "sent-after-click")
+
+
+def test_click_sequence_does_not_prove_which_photo_was_visible_when_keyboard_was_posted(
+    make_update, edit_context, photo
+):
+    context = edit_context(**OPENAI, image_edit_openai_enabled=True)
+    at = datetime(2026, 3, 1, tzinfo=UTC)
+    context.save_user_message(make_update(text=None, photos=[photo("changed")], message_id=10, date=at).message)
+    context.record_edit_version(10, {"at": "2026-03-01T00:00:00Z", "sequence": 21, "digest": "updated"})
+    click = make_update(callback_data="sector:button", message_id=11, date=at)
+    click.update_id = 22
+    with pytest.raises(ImageGenerationError, match="updated image"):
+        resolve_image(context, click, 10)
+    click.message.date += timedelta(seconds=1)
+    assert resolve_image(context, click, 10) == ImageSource(10, "changed")
 
 
 @pytest.mark.parametrize("reply", [True, False])
