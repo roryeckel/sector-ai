@@ -750,6 +750,10 @@ def edit_context(make_context, make_settings, tmp_path):
         path.write_bytes(png())
         context = make_context(model=model, settings=make_settings(context_length=16384, **settings))
         context.bot.get_file = AsyncMock(return_value=SimpleNamespace(file_path=str(path)))
+        context.bot.get_chat = AsyncMock(return_value=SimpleNamespace(id=1, has_protected_content=None))
+        context.bot.get_me = AsyncMock(
+            return_value=SimpleNamespace(username="testbot", can_read_all_group_messages=True)
+        )
         return context
 
     return make
@@ -1102,6 +1106,47 @@ async def test_protected_images_cannot_be_sent_to_the_editor(kind, make_update, 
     assert not requests
 
 
+@pytest.mark.parametrize("when", ["before", "during", "lookup_failed"])
+@pytest.mark.parametrize("live", [False, True])
+async def test_chat_protection_is_checked_before_sending_pixels(when, live, make_update, edit_context, photo, simulate):
+    context = edit_context(**OPENAI, image_edit_openai_enabled=True)
+    original = make_update(text=None, photos=[photo("original")], message_id=10)
+    request = make_update(text="/edit-image red", message_id=11, reply_to_message=original.message if live else None)
+    context.save_user_message(original.message)
+    protected = SimpleNamespace(id=1, has_protected_content=True)
+    if when == "during":
+        context.bot.get_chat.side_effect = [context.bot.get_chat.return_value, protected]
+    elif when == "lookup_failed":
+        context.bot.get_chat.side_effect = NetworkError("private Telegram URL")
+    else:
+        context.bot.get_chat.return_value = protected
+    requests = simulate()
+    await edit_image_cmd(request, context)
+    assert not requests
+    assert context.bot.get_file.await_count == int(when == "during")
+    assert "private Telegram URL" not in request.message.last_text()
+    assert ("verify" if when == "lookup_failed" else "protected") in request.message.last_text()
+
+
+async def test_protected_reply_retires_older_unprotected_reference(make_update, restart_editor, photo, simulate):
+    context = await restart_editor()
+    original = make_update(text=None, photos=[photo("original")], message_id=10)
+    context.save_user_message(original.message)
+    protected = make_update(text=None, photos=[photo("original")], message_id=10).message
+    protected.has_protected_content = True
+    request = make_update(text="/edit-image red", message_id=11, reply_to_message=protected)
+    requests = simulate()
+    await edit_image_cmd(request, context)
+    assert "protected" in request.message.last_text()
+    for restart in (False, True):
+        current = await restart_editor() if restart else context
+        followup = make_update(text="make it red", message_id=12)
+        result = await edit_image_tool(followup, current).invoke({"prompt": "red", "message_id": 10})
+        assert result["status"] == "error"
+        current.bot.get_file.assert_not_awaited()
+    assert not requests
+
+
 def test_image_document_marker_follows_configuration(make_update, edit_context):
     doc = SimpleNamespace(file_id="private", file_name="cabin.png", mime_type="image/png")
     context = edit_context(**OPENAI)
@@ -1206,6 +1251,83 @@ async def test_incomplete_group_history_requires_a_user_selection(group, make_up
     context.bot.can_read_all_group_messages = True
     with pytest.raises(ImageGenerationError):
         resolve_image(context, bob)
+
+
+@pytest.mark.parametrize("when", ["join", "failed_join", "before", "during", "lookup_failed", "full"])
+async def test_stale_profile_cannot_authorize_group_history(when, make_update, restart_editor, photo, simulate):
+    context = await restart_editor()
+    # The startup getMe result still says the bot can see every message.
+    assert context.bot.can_read_all_group_messages
+    full = context.bot.get_me.return_value
+    hidden = SimpleNamespace(username="testbot", can_read_all_group_messages=False)
+    error = NetworkError("private Telegram URL")
+    if when in {"join", "failed_join"}:
+        context.bot.get_me.side_effect = [hidden if when == "join" else error]
+    await handle_bot_membership(membership_update(member("left"), member("member")), context)
+    context.bot.get_me.side_effect = None
+    original = make_update(text=None, photos=[photo("visible")], message_id=10)
+    request = make_update(text="/edit_image red", message_id=12)
+    for update in (original, request):
+        update.effective_chat.type = update.message.chat.type = "supergroup"
+    context.save_user_message(original.message)
+    if when in {"join", "failed_join"}:
+        # A later profile refresh cannot recover a hidden photo from this interval.
+        await persist(context)
+        context = await restart_editor()
+    if when == "before":
+        context.bot.get_me.return_value = hidden
+    elif when == "during":
+        context.bot.get_me.side_effect = [full, hidden]
+    elif when == "lookup_failed":
+        context.bot.get_me.side_effect = error
+    request.message.reply_photo = AsyncMock(return_value=make_update(message_id=13, photos=[photo("blue")]).message)
+    requests = simulate(openai_response())
+    await edit_image_cmd(request, context)
+    assert len(requests) == int(when == "full")
+    assert context.bot.get_file.await_count == int(when in {"during", "full"})
+    if when != "full":
+        assert "private Telegram URL" not in request.message.last_text()
+        assert "Reply to" in request.message.last_text()
+        request.message.reply_to_message = original.message
+        assert resolve_image(context, request) == ImageSource(10, "visible")
+
+
+async def test_membership_refresh_cannot_certify_a_later_join(make_update, restart_editor, photo):
+    context = await restart_editor()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def profile():
+        started.set()
+        await release.wait()
+        return context.bot.get_me.return_value
+
+    context.bot.get_me.side_effect = profile
+    joining = asyncio.create_task(
+        handle_bot_membership(membership_update(member("left"), member("member"), update_id=100), context)
+    )
+    other = type(context)(context.application, chat_id=1, user_id=99)
+    topic = type(context)(context.application, chat_id=1, user_id=99)
+    await load_topic(topic, 7)
+    topic.bind_topic(7)
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        leaving = asyncio.create_task(
+            handle_bot_membership(membership_update(member("member"), member("left"), update_id=101), other)
+        )
+        await until(lambda: len(context.conversation_data["turns"]) == 2)
+    finally:
+        release.set()
+    await finish(joining, leaving)
+    assert not topic.group_images_visible()
+    context.bot.get_me.side_effect = None
+    await handle_bot_membership(membership_update(member("left"), member("member"), update_id=102), other)
+    assert topic.group_images_visible()
+    fresh = make_update(text=None, photos=[photo("after")], message_id=10, thread_id=7)
+    fresh.message.chat.type = "supergroup"
+    topic.save_user_message(fresh.message)
+    followup = make_update(message_id=11, thread_id=7)
+    followup.effective_chat.type = "supergroup"
+    assert resolve_image(topic, followup) == ImageSource(10, "after")
 
 
 @pytest.mark.parametrize("gap", ["privacy", "editing_off", "legacy", "no_visible_update", "rejoined", "uninterrupted"])

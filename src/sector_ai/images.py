@@ -888,7 +888,7 @@ def remember_incoming_media(context, message) -> None:
         and any(getattr(message, kind, None) for kind in _UNHANDLED_VISUAL)
     ):
         # Standalone unsupported media has no transcript entry to guide an explicit selection.
-        data["unhandled_media_id"] = max(data.get("unhandled_media_id", 0), identifier)
+        context.retire_image_history_through(identifier)
 
 
 async def handle_video(update, context) -> None:

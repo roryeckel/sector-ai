@@ -472,8 +472,7 @@ def _guard_unstored_media(context, turn, updates):
         edited = turn.edits.get(identifier) if turn is not None else None
         if not any(has_visual_media(item) or getattr(item, "media_group_id", None) for item in (message, edited)):
             continue
-        data = context.conversation_data
-        data["unhandled_media_id"] = max(data.get("unhandled_media_id", 0), identifier)
+        context.retire_image_history_through(identifier)
         # No save is guaranteed after the failure, even for a superseded turn.
         context.bot_data["incomplete_media_updates"] = True
 

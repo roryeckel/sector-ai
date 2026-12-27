@@ -155,7 +155,9 @@ With SQL storage, automatic selection survives a normal restart. After a crash, 
 
 If a channel administrator edits an image the bot posted, reply directly to select that image or an earlier one. Telegram can keep the message ID when the administrator replaces the picture.
 
-Images marked as protected by Telegram cannot be sent to the image editor. If Telegram delivered a large result as a document over 20 MiB, resize it and upload a smaller copy before editing it again.
+The bot checks Telegram's current chat protection before downloading and uploading an edit source. A protected chat or image blocks editing. Automatic selection in groups also requires Telegram to confirm that the bot can read all messages. If you change privacy mode in BotFather, remove and re-add the bot to the group before relying on automatic selection.
+
+If Telegram delivered a large result as a document over 20 MiB, resize it and upload a smaller copy before editing it again.
 
 #### ComfyUI on your desktop
 

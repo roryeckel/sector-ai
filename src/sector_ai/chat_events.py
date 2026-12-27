@@ -7,6 +7,7 @@ from functools import partial
 from hashlib import sha256
 
 from langchain_core.messages import HumanMessage
+from telegram.constants import ChatType
 from telegram.ext import filters
 
 from .audio import audio_record, message_audio_records
@@ -947,8 +948,7 @@ async def _apply_edit(update, context, version) -> bool:
         # A channel admin can replace a delivered photo or document without
         # changing its ID. The receipt describes what we sent, not the current
         # media. Keep the boundary even after edit receipts are evicted.
-        data = context.conversation_data
-        data["unhandled_media_id"] = max(data.get("unhandled_media_id", 0), message_id)
+        context.retire_image_history_through(message_id)
     if draft_edit:
         event["draft_omitted"] = True
     else:
@@ -1514,7 +1514,9 @@ def _admit_membership(update, context):
         return
     if membership_state(change.old_chat_member) != membership_state(change.new_chat_member):
         context.mark_image_membership_change(
-            utc_timestamp(change.date) or utc_now(), getattr(update, "update_id", None)
+            utc_timestamp(change.date) or utc_now(),
+            getattr(update, "update_id", None),
+            group=change.chat.type in {ChatType.GROUP, ChatType.SUPERGROUP},
         )
 
 
@@ -1553,3 +1555,9 @@ async def handle_bot_membership(update, context):
         event["restriction_until_changed"] = {"old": old.get("until_date"), "new": new.get("until_date")}
     context.chat_data["bot_membership"] = {**new, "changed_at": at, "sequence": sequence}
     context.record_shared_chat_event(observed_event(event, {"at": at, "source": "my_chat_member"}))
+    if (
+        context.settings.image_edit_enabled
+        and change.chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}
+        and new["status"] not in {"left", "kicked"}
+    ):
+        await context.verify_group_image_visibility(membership=[at, sequence])

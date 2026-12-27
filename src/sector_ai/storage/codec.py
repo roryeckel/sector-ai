@@ -15,6 +15,7 @@ CHAT_FIELDS = (
     "chat_labels_seen",
     "bot_membership",
     "image_membership_version",
+    "image_visibility_lost",
     "chat_event_sequence",
     "svg_size",
     "draft_message_ids",

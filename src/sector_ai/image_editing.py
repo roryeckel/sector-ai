@@ -1,11 +1,12 @@
 """Resolve editable Telegram media within the bound conversation."""
 
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from functools import wraps
 
 from telegram.constants import ChatType, MessageAttachmentType
+from telegram.error import TelegramError
 
 from .chat_metadata import IMAGE_REFERENCE, receipt_matches, utc_timestamp
 from .debounce import saved_together
@@ -18,6 +19,8 @@ NO_IMAGE = "Reply to the image you want to edit or send it again."
 AMBIGUOUS = "There are multiple images. Reply to the one you want to edit."
 UNCONFIRMED = "Image delivery was uncertain. Reply to the version you want to edit."
 CHANGED = "That message has changed. Reply to the updated image."
+PROTECTED = "I can’t send a protected image to the image editor."
+LIMITED_VISIBILITY = "Reply to the image you want to edit. I may not see every message in this group."
 
 
 def track_source_edits(handler):
@@ -52,7 +55,7 @@ class ImageSource:
     message_id: int
     file_id: str
     # A replacement can arrive while any source is waiting for a slot or downloading.
-    check_access: Callable[[], None] | None = field(default=None, compare=False, repr=False)
+    check_access: Callable[[], Awaitable[None]] | None = field(default=None, compare=False, repr=False)
 
     async def download(self, bot) -> bytes:
         try:
@@ -154,14 +157,14 @@ def _history_images(entry, *, implicit: bool) -> dict[int, dict]:
     return result
 
 
-def _source(context, message_id, record: dict, *, check_history=None) -> ImageSource:
+def _source(context, message_id, record: dict, *, check_history=None, group_history=False) -> ImageSource:
     if record.get("has_protected_content"):
-        raise ImageGenerationError("I can’t send a protected image to the image editor.")
+        raise ImageGenerationError(PROTECTED)
     file_id = record.get("file_id")
     if type(message_id) is not int or message_id <= 0 or not isinstance(file_id, str) or not file_id:
         raise ImageGenerationError(NO_IMAGE)
 
-    def check_access():
+    def check_state():
         # Once accepted, the saved version governs selection, including for
         # an agent restarted by the very handler that registered this edit.
         for change in context.chat_data.get("pending_source_edits", {}).values():
@@ -170,7 +173,24 @@ def _source(context, message_id, record: dict, *, check_history=None) -> ImageSo
         if check_history is not None:
             check_history()
 
-    check_access()
+    async def check_access():
+        check_state()
+        if group_history and not await context.verify_group_image_visibility():
+            raise ImageGenerationError(LIMITED_VISIBILITY)
+        try:
+            chat = await context.bot.get_chat(context._chat_id)
+        except TelegramError:
+            # Exceptions can contain a Telegram file URL or bot token.
+            raise ImageGenerationError("Could not verify chat protection with Telegram. Try again later.") from None
+        if chat.id != context._chat_id:
+            raise ImageGenerationError("Could not verify chat protection with Telegram. Try again later.")
+        if chat.has_protected_content:
+            context.retire_image_history_through(message_id)
+            raise ImageGenerationError(PROTECTED)
+        # A membership change or replacement may have arrived during either lookup.
+        check_state()
+
+    check_state()
     return ImageSource(message_id, file_id, check_access)
 
 
@@ -235,16 +255,14 @@ def _history_source(context, update, message_id: int, record: dict) -> ImageSour
     group = getattr(chat, "type", None) in {ChatType.GROUP, ChatType.SUPERGROUP}
 
     def check_history():
-        if group and getattr(context.bot, "can_read_all_group_messages", None) is not True:
-            raise ImageGenerationError(
-                "Reply to the image you want to edit. I may not see every message in this group."
-            )
+        if group and not context.group_images_visible():
+            raise ImageGenerationError(LIMITED_VISIBILITY)
         start = context.image_history_start(group=group)
         if not start or message_id < start or message_id <= context.conversation_data.get("unhandled_media_id", 0):
             raise ImageGenerationError(NO_IMAGE)
         _check_version(context, update, message_id)
 
-    return _source(context, message_id, record, check_history=check_history)
+    return _source(context, message_id, record, check_history=check_history, group_history=group)
 
 
 def resolve_image(
@@ -253,6 +271,8 @@ def resolve_image(
     """Prefer a live reply or attachment. Only resolve IDs from trusted records in this topic."""
     if message_id is not None and (type(message_id) is not int or message_id <= 0):
         raise ImageGenerationError("message_id must be a positive integer.")
+    if getattr(update.effective_message, "has_protected_content", None) is True:
+        raise ImageGenerationError(PROTECTED)
     # A callback's message belongs to the bot. Its reply and any reply a
     # superseded turn left in reply_target are context, not user selections.
     message = None if getattr(update, "callback_query", None) else update.effective_message

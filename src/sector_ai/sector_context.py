@@ -19,7 +19,7 @@ from langchain_ollama.chat_models import ChatOllama
 from langchain_openai import ChatOpenAI
 from telegram import Chat, Message
 from telegram.constants import ChatType, MessageLimit
-from telegram.error import BadRequest, NetworkError
+from telegram.error import BadRequest, NetworkError, TelegramError
 from telegram.ext import Application, CallbackContext
 
 from .arrival import (
@@ -477,6 +477,16 @@ class SectorContext(CallbackContext):
     def observe_update(self, update) -> None:
         """Publish observed metadata only after a handler accepts this update."""
         self._observe_chat_labels(update)
+        message = getattr(update, "effective_message", None)
+        reply = getattr(message, "reply_to_message", None)
+        if (
+            self.settings.image_edit_enabled
+            and getattr(reply, "has_protected_content", None) is True
+            and self.in_conversation(reply)
+        ):
+            # A newer Telegram snapshot can revoke an earlier, unprotected
+            # reference, even when we never received an edit of the original.
+            self.retire_image_history_through(reply.message_id)
         if not is_message_edit(update):
             # An edit of a message sent before /clear must not recreate a route
             # that /clear removed. An applied correction remains findable in
@@ -1475,12 +1485,46 @@ class SectorContext(CallbackContext):
         saved = [membership.get("changed_at", ""), membership.get("sequence", -1)]
         return max(saved, self.chat_data.get("image_membership_version", saved))
 
-    def mark_image_membership_change(self, at: str, sequence: int | None) -> None:
+    def retire_image_history_through(self, message_id: int) -> None:
+        """Require a new live selection for this and earlier sources, even after compaction."""
+        data = self.conversation_data
+        data["unhandled_media_id"] = max(data.get("unhandled_media_id", 0), message_id)
+
+    def mark_image_membership_change(self, at: str, sequence: int | None, *, group: bool) -> None:
         """Invalidate every topic before the membership event waits for the root topic's lock."""
         version = [at, sequence if type(sequence) is int else -1]
         if version > self._membership_version():
             self.chat_data["image_membership_version"] = version
             self.chat_data["image_membership_cutoff"] = self.chat_data.get(ARRIVALS, 0)
+            if group:
+                # No topic may start tracking under the previous cached getMe.
+                # Startup also refreshes the profile before accepting updates.
+                self.chat_data["image_visibility_pending"] = True
+
+    def group_images_visible(self) -> bool:
+        return (
+            not self.chat_data.get("image_visibility_pending")
+            and self.chat_data.get("image_visibility_lost") != self._membership_version()
+            and getattr(self.bot, "can_read_all_group_messages", None) is True
+        )
+
+    async def verify_group_image_visibility(self, *, membership=None) -> bool:
+        """Recheck BotFather privacy mode. Never certify a later membership with an older lookup."""
+        version = self._membership_version()
+        if membership is not None and membership != version:
+            return False
+        try:
+            profile = await self.bot.get_me()
+        except TelegramError:
+            return False
+        if version != self._membership_version():
+            return False
+        if membership is not None:
+            self.chat_data.pop("image_visibility_pending", None)
+        if getattr(profile, "can_read_all_group_messages", None) is not True:
+            # A later global profile change can't fill a gap in this chat.
+            self.chat_data["image_visibility_lost"] = version
+        return self.group_images_visible()
 
     def image_history_start(self, *, group: bool) -> int | None:
         key = "group_image_history_start" if group else "image_history_start"
@@ -1498,7 +1542,7 @@ class SectorContext(CallbackContext):
             return
         group = getattr(getattr(message, "chat", None), "type", None) in {ChatType.GROUP, ChatType.SUPERGROUP}
         key = "group_image_history_start" if group else "image_history_start"
-        if group and getattr(self.bot, "can_read_all_group_messages", None) is not True:
+        if group and not self.group_images_visible():
             self.conversation_data.pop(key, None)
             return
         # A photo queued before removal can finish ingestion after the bot

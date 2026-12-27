@@ -1707,6 +1707,11 @@ when it started tracking media in each topic. Starting with editing disabled
 resets that record. Starting without full group visibility resets it for
 groups. A change to the bot's membership, including in a channel, also
 starts a new range in every topic of that chat.
+On joining a group the bot calls `getMe` again. Until that succeeds with
+full visibility, incoming messages cannot start a new range. A failed join
+lookup can be retried by restarting the bot. If Telegram confirms privacy
+mode, automatic selection stays off for that membership. After disabling
+privacy mode in BotFather, remove and re-add the bot to the group.
 The SQL store marks a clean stop only after Telegram polling has stopped
 and the application has finished handling queued updates. A crash or a
 takeover can lose an acknowledged update. Either resets the range, as does
@@ -1714,9 +1719,10 @@ a gap of 24 hours between observations in a topic, since Telegram expires
 pending updates after at most a day.
 For earlier images, including those from before tracking began, reply to the
 image or upload it again. This applies even if the model supplies an ID.
-The bot checks access to a saved image again before downloading it from
-Telegram and before uploading it to the provider. A change of membership
-while a request waits can therefore stop an edit.
+Before downloading the source and again before uploading it to the provider,
+the bot checks current chat protection with `getChat`. For group history it
+also checks visibility with `getMe`. Failed lookups stop the edit. The bot
+rechecks pending source edits and membership after the network calls.
 On a button press, a selected history image must already have been visible
 when the keyboard was posted. Within one turn the model can also select a
 confirmed output of that turn for another edit. An explicit ID can
@@ -1758,8 +1764,10 @@ message metadata so a follow-up can fetch the image even after a restart
 with SQL storage. A photo selected from user history uses the rendition
 retained for vision, which can be smaller than the one available in a direct
 reply. Telegram can compress photos; send a PNG as a file for lossless input.
-The editor rejects sources Telegram marks as protected, including attachments,
-replies and bot deliveries. This restriction applies to the image editor only;
+The editor rejects protected chats and sources Telegram marks as protected,
+including attachments, replies and bot deliveries. A protected reply target
+also invalidates history selection through that message ID, even if the
+original entry was unprotected. These checks apply to the image editor only;
 the chat model's vision settings still govern chat inputs. Telegram does not
 report ordinary message deletions to the bot.
 The bot downloads at most 20 MiB. A larger generated PNG may be delivered
