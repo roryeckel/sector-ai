@@ -168,24 +168,29 @@ class UnsupportedConversationGate(TypeHandler):
         return isinstance(update, Update) and is_unsupported_conversation(update)
 
 
-EDIT_IMAGE_COMMAND = re.compile(r"^/edit[-_]image(?:@(\w+))?(?=\s|$)", re.IGNORECASE)
-CHAT_TEXT = filters.TEXT & ~filters.COMMAND & ~filters.Regex(EDIT_IMAGE_COMMAND)
+IMAGE_COMMAND = re.compile(r"^/(image|edit[-_]image)(?:@([a-z0-9_]+))?(?=\s|$)", re.IGNORECASE | re.ASCII)
+CHAT_TEXT = filters.TEXT & ~filters.COMMAND & ~filters.Regex(re.compile(r"^/(?:edit[-_]image|image)\b", re.IGNORECASE))
 QUOTED_COMMAND = {MessageEntity.CODE, MessageEntity.PRE, MessageEntity.BLOCKQUOTE, MessageEntity.EXPANDABLE_BLOCKQUOTE}
 
 
-class EditImageCommandHandler(CommandHandler):
-    """Telegram permits /edit_image in menus but tokenizes /edit-image as /edit or plain text."""
+class ImageCommandHandler(CommandHandler):
+    """Match the whole command token. Telegram can end a command entity at a hyphen."""
 
     def check_update(self, update: object):
         if not isinstance(update, Update) or not (message := update.message):
             return None
         # Captions always belong to the ordinary media/album turn.
         text = message.text or ""
-        match = EDIT_IMAGE_COMMAND.match(text)
-        if not match or (match[1] and match[1].lower() != message.get_bot().username.lower()):
+        match = IMAGE_COMMAND.match(text)
+        if not match or match[1].lower().replace("-", "_") not in self.commands:
+            return None
+        if match[2] and match[2].lower() != message.get_bot().username.lower():
             return None
         if any(entity.offset < match.end() and entity.type in QUOTED_COMMAND for entity in message.entities):
             return None
+        if match[1].lower() == "image":
+            # Preserve the normal command-entity requirement for generation.
+            return super().check_update(update)
         return text.split()[1:], True
 
 
@@ -485,8 +490,8 @@ def main(argv: list[str] | None = None) -> None:
     application.add_handler(CommandHandler("emoji", emoji_cmd, block=False))
     application.add_handler(CommandHandler("code", code_cmd, block=False))
     application.add_handler(CommandHandler("svg", svg_cmd, block=False))
-    application.add_handler(CommandHandler("image", image_cmd, block=False))
-    application.add_handler(EditImageCommandHandler("edit_image", edit_image_cmd, block=False))
+    application.add_handler(ImageCommandHandler("image", image_cmd, block=False))
+    application.add_handler(ImageCommandHandler("edit_image", edit_image_cmd, block=False))
     application.add_handler(CommandHandler("html", html_cmd, block=False))
     application.add_handler(CommandHandler("speak", speak_cmd, block=False))
     application.add_handler(CommandHandler("decide", decide_cmd, block=False))

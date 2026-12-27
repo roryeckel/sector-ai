@@ -18,7 +18,7 @@ from telegram import Update
 from telegram.error import BadRequest, NetworkError, TelegramError
 
 from sector_ai import image_generation as generation
-from sector_ai.__main__ import EditImageCommandHandler
+from sector_ai.__main__ import ImageCommandHandler
 from sector_ai.agent import run_agent
 from sector_ai.capabilities import builtin_tools, edit_image_tool, generate_image_tool
 from sector_ai.chat_events import handle_message_edit
@@ -465,13 +465,18 @@ async def test_direct_image_needs_no_chat_model_and_keeps_only_receipt(
     context = make_context(model=ToolModel(responses=[]), settings=settings)
     update = make_update(text="/image@bot a blue sky", message_id=45)
     update.update_id = 92
+    media = SimpleNamespace(file_id="sky")
+    sent = SimpleNamespace(message_id=46, **({"photo": [media]} if method == "reply_photo" else {"document": media}))
+    delivery = AsyncMock(return_value=sent)
+    setattr(update.message, method, delivery)
     requests = simulate(openai_response(png(size)))
     await image_cmd(update, context)
     await image_cmd(update, context)  # Telegram redelivery.
     assert not context.bot_llm.received
     assert len(requests) == 1
     assert json.loads(requests[0].content)["prompt"] == "a blue sky"
-    [(_, kwargs)] = update.message.calls_to(method)
+    delivery.assert_awaited_once()
+    kwargs = delivery.await_args.kwargs
     if method == "reply_document":
         assert kwargs["filename"] == "Image.png"
     assert not update.message.shown()
@@ -518,18 +523,21 @@ async def test_agent_exposes_image_and_svg_and_caches_delivery(make_context, mak
     )
     context = make_context(model=model, settings=settings)
     update = make_update(text="paint a boat", message_id=61)
+    update.message.reply_photo = AsyncMock(
+        return_value=SimpleNamespace(message_id=62, photo=[SimpleNamespace(file_id="boat")])
+    )
     requests = simulate(openai_response())
     await run_agent(update, context, force=True)
     names = {tool["function"]["name"] for tool in model.received_kwargs[0]["tools"]}
     assert {"generate_image", "generate_svg"} <= names
     assert any("generate_image" in m.content for m in model.received[0] if isinstance(m, SystemMessage))
     assert generate_image_tool(update, context).timeout > settings.image_generation_timeout
-    assert len(requests) == len(update.message.calls_to("reply_photo")) == 1
+    assert len(requests) == update.message.reply_photo.await_count == 1
     first, second = [json.loads(m.content) for m in context.chat_message_history if isinstance(m, ToolMessage)]
     assert first == second
     assert first["status"] == "delivered" and first["kind"] == "image"
     assert (first["width"], first["height"]) == (32, 24)
-    assert first["telegram"]["message_id"] == 61
+    assert first["telegram"]["message_id"] == 62
     assert not {"png", "prompt", "workflow", "b64_json", "revised_prompt"} & first.keys()
     assert "private prompt" not in str(first)
 
@@ -585,13 +593,17 @@ async def test_uncertain_telegram_send_does_not_fall_back_to_a_document(
     assert len(requests) == 1
 
 
-@pytest.mark.parametrize("error", [TelegramError("Invalid server response"), KeyError("result")])
+@pytest.mark.parametrize(
+    "error", [TelegramError("Invalid server response"), KeyError("result"), True, SimpleNamespace(message_id=12)]
+)
 async def test_unreadable_send_ack_blocks_another_billable_call(make_update, edit_context, simulate, error):
     calls = tool_call("generate_image", "boat")
     calls.tool_calls.extend(tool_call("generate_image", "ship", identifier="different").tool_calls)
     context = edit_context(ToolModel(responses=[calls, AIMessage(content="Check the chat.")]), **OPENAI)
     update = make_update(text="draw a boat", message_id=10)
-    update.message.reply_photo = AsyncMock(side_effect=error)
+    update.message.reply_photo = (
+        AsyncMock(side_effect=error) if isinstance(error, Exception) else AsyncMock(return_value=error)
+    )
     requests = simulate(openai_response())
     await run_agent(update, context, force=True)
     assert len(requests) == 1
@@ -766,7 +778,7 @@ async def test_openai_multipart_edit(make_update, edit_context, simulate):
 
 @pytest.mark.parametrize("command", ["/edit-image", "/edit_image", "/EDIT-IMAGE@TestBot", "/edit_image@testbot"])
 def test_edit_command_routing(command):
-    handler = EditImageCommandHandler("edit_image", edit_image_cmd)
+    handler = ImageCommandHandler("edit_image", edit_image_cmd)
     bot = SimpleNamespace(username="TestBot")
 
     def check(text, **values):
@@ -832,6 +844,7 @@ async def test_history_round_trip_and_iterative_edits(make_update, edit_context,
     assert all(IMAGE_REFERENCE not in m.additional_kwargs for messages in model.received for m in messages)
     context.chat_message_history = [decode_message(encode_message(m)) for m in context.chat_message_history]
     next_update = make_update(text="/edit_image snowy", message_id=5)
+    next_update.message.reply_photo = AsyncMock(return_value=make_update(message_id=6, photos=[photo("snowy")]).message)
     assert resolve_image(context, next_update, 2) == ImageSource(2, "original")
     await edit_image_cmd(next_update, context)
     assert [call.args[0] for call in context.bot.get_file.await_args_list] == ["original", "blue-id"]
@@ -968,6 +981,7 @@ async def test_svg_render_is_the_followup_image_after_restart(make_update, edit_
     [receipt] = [m for m in context.chat_message_history if isinstance(m, ToolMessage)]
     assert "file_id" not in json.loads(receipt.content)["telegram"]
     followup = make_update(text="/edit-image yellow", message_id=12)
+    followup.message.reply_photo = AsyncMock(return_value=make_update(message_id=13, photos=[photo("yellow")]).message)
     assert resolve_image(context, followup, 11) == ImageSource(11, "render")
     simulate(openai_response())
     await edit_image_cmd(followup, context)
@@ -984,6 +998,7 @@ async def test_takeover_edits_new_participants_attachment(make_update, edit_cont
     old = make_update(text=None, photos=[photo("old")], message_id=1).message
     alice = make_update(text="@testbot what is this?", message_id=2, reply_to_message=old)
     bob = make_update(text=None, caption="@testbot paint this blue", photos=[photo("new")], message_id=3)
+    bob.message.reply_photo = AsyncMock(return_value=make_update(message_id=4, photos=[photo("blue")]).message)
     bob.message.from_user.id = bob.effective_user.id = 100
     simulate(openai_response())
     pending = asyncio.create_task(run_agent(alice, first, debounce=True))

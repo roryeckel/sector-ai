@@ -399,9 +399,23 @@ def test_entityless_image_commands_do_not_fall_through_to_chat(tmp_path, monkeyp
         ("/edit-image@OtherBot red", []),
         ("/edit_image@OtherBot red", []),
         ("/edit-image@TestBot red", [entrypoint.edit_image_cmd]),
+        ("/image-to-text@OtherBot example", []),
+        ("/image@OtherBot red", []),
         ("discuss /edit-image", [entrypoint.handle_message]),
     ):
         message = {"message_id": 1, "chat": {"id": 1, "type": "group"}, "date": 1234, "text": text}
+        update = Update.de_json({"update_id": 1, "message": message}, SimpleNamespace(username="TestBot"))
+        assert [handler.callback for handler in application.handlers if handler.check_update(update)] == expected
+    for token, entity, expected in (
+        ("/image", "/image", [entrypoint.image_cmd]),
+        ("/image@TestBot", "/image@TestBot", [entrypoint.image_cmd]),
+        ("/image@OtherBot", "/image@OtherBot", []),
+        ("/image-gen", "/image", []),
+        ("/image-to-text@OtherBot", "/image", []),
+        ("/image@TestBot-extra", "/image@TestBot", []),
+    ):
+        message["text"] = token + " example"
+        message["entities"] = [{"type": "bot_command", "offset": 0, "length": len(entity)}]
         update = Update.de_json({"update_id": 1, "message": message}, SimpleNamespace(username="TestBot"))
         assert [handler.callback for handler in application.handlers if handler.check_update(update)] == expected
 

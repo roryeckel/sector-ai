@@ -699,6 +699,7 @@ async def deliver_output(output: GeneratedOutput, update, context, *, history_te
     # Its first Telegram write: from here the turn is no longer cancelled
     # (a /clear or a newer message before it stops it here, rule 1).
     await commit_durably(context)
+    image_reference = None
     try:
         message = update.effective_message
         as_png_document = kind in PNG_FILENAMES and output.png is not None and not _png_fits_photo(output.png)
@@ -714,6 +715,10 @@ async def deliver_output(output: GeneratedOutput, update, context, *, history_te
                 sent = await message.reply_document(document=output.png, filename=result["filename"])
             else:
                 sent = await message.reply_photo(photo=output.png)
+            if kind == "image":
+                image_reference = telegram_references(sent)
+                if image_reference.get("message_id", 0) <= 0 or not image_reference.get("file_id"):
+                    raise TelegramError("Missing image delivery reference")
         elif output.kind == "html":
             sent = await message.reply_document(
                 filename=result["filename"],
@@ -785,7 +790,7 @@ async def deliver_output(output: GeneratedOutput, update, context, *, history_te
             if output.kind == "poll":
                 track_delivered_poll(sent, update, context)
             context.remember_sent(sent)
-            result["telegram"] = telegram_references(sent)
+            result["telegram"] = image_reference or telegram_references(sent)
             if history_text:
                 reference = result["telegram"] if kind == "image" else None
                 if reference and reference.get("message_id"):
