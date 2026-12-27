@@ -295,7 +295,10 @@ async def start_storage(application):
     try:
         store = ChatStore(url, application.bot.id)
         try:
-            await store.start(application.bot_data)
+            await store.start(
+                application.bot_data,
+                can_read_all_group_messages=getattr(application.bot, "can_read_all_group_messages", None),
+            )
         except BaseException:
             await store.engine.dispose()
             raise

@@ -45,7 +45,7 @@ from .chat_metadata import (
     render_prompt_message,
     strip_internal_envelope,
 )
-from .debounce import commit_durably
+from .debounce import commit_before_external_effect, commit_durably
 from .documents import flatten_name_text
 from .errors import UserFacingError
 from .gifs import find_ffmpeg
@@ -697,9 +697,6 @@ async def deliver_output(output: GeneratedOutput, update, context, *, history_te
             logger.warning("Telegram %s delivery failed: %s", output.kind, error)
             result.update(status="delivery_failed", error=f"Could not deliver the generated {kind.upper()}.")
             return result
-    # Its first Telegram write: from here the turn is no longer cancelled
-    # (a /clear or a newer message before it stops it here, rule 1).
-    await commit_durably(context)
     # SVG has its own delivery contract when raster editing is disabled.
     track_image = kind == "image" or (kind == "svg" and context.settings.image_edit_enabled)
     if track_image:
@@ -708,7 +705,17 @@ async def deliver_output(output: GeneratedOutput, update, context, *, history_te
         # compaction can drop the tool receipt. Direct commands have no tool receipt.
         previously_unconfirmed = context.conversation_data.get("unconfirmed_image_delivery")
         context.conversation_data["unconfirmed_image_delivery"] = True
-        await persist(context)
+        try:
+            # Include the marker in the last cancellable save. No await
+            # between winning the turn and starting the Telegram write.
+            await commit_before_external_effect(context)
+        except asyncio.CancelledError:
+            if not previously_unconfirmed:
+                context.conversation_data.pop("unconfirmed_image_delivery", None)
+                await persist(context)
+            raise
+    else:
+        await commit_durably(context)
     image_reference = None
     try:
         message = update.effective_message
@@ -801,6 +808,8 @@ async def deliver_output(output: GeneratedOutput, update, context, *, history_te
                 track_delivered_poll(sent, update, context)
             context.remember_sent(sent)
             result["telegram"] = image_reference or telegram_references(sent)
+            if image_reference and not history_text:
+                context.observe_image_history(sent)
             if history_text:
                 reference = result["telegram"] if kind == "image" else None
                 if reference and reference.get("message_id"):

@@ -162,7 +162,7 @@ def resolve_image(
     message = None if getattr(update, "callback_query", None) else update.effective_message
     if getattr(message, "external_reply", None) is not None or getattr(message, "reply_to_story", None) is not None:
         raise ImageGenerationError("Please send the image in this conversation.")
-    current_id = getattr(message, "message_id", None)
+    current_id = getattr(update.effective_message, "message_id", None)
     if message_id is not None and image_outputs and message_id in image_outputs:
         return _source(message_id, image_outputs[message_id])
     reply = getattr(message, "reply_to_message", None)
@@ -193,25 +193,31 @@ def resolve_image(
         raise ImageGenerationError("Select an image from the attached album.")
     if record := _live_image(message):
         return _live_source(message, record, message_id)
-    if (reply is not None or message is None) and message_id is None:
+    # A button press has no message ID of its own. The keyboard's creation
+    # is the latest point at which we can prove an image was already visible.
+    if message is None:
+        if message_id is None or type(current_id) is not int or message_id > current_id:
+            raise ImageGenerationError(NO_IMAGE)
+    elif reply is not None and message_id is None:
+        raise ImageGenerationError(NO_IMAGE)
+    elif message_id is not None and type(current_id) is int and message_id >= current_id:
+        # A previous turn may have delivered after this request arrived.
         raise ImageGenerationError(NO_IMAGE)
     if message_id is None and context.conversation_data.get("unconfirmed_image_delivery"):
         raise ImageGenerationError(UNCONFIRMED)
     # With group privacy enabled, Telegram may have hidden a newer image.
     # A model-selected ID alone cannot establish which photo the user saw.
     chat = getattr(update, "effective_chat", None)
-    if (
-        getattr(chat, "type", None) in {ChatType.GROUP, ChatType.SUPERGROUP}
-        and getattr(context.bot, "can_read_all_group_messages", None) is not True
-    ):
+    group_chat = getattr(chat, "type", None) in {ChatType.GROUP, ChatType.SUPERGROUP}
+    if group_chat and getattr(context.bot, "can_read_all_group_messages", None) is not True:
         raise ImageGenerationError("Reply to the image you want to edit. I may not see every message in this group.")
-    # The request can wait behind a previous turn that is still sending.
-    # Only a verified output of this turn (above) can be selected after it.
-    if message_id is not None and type(current_id) is int and message_id >= current_id:
+    # Permission today does not establish that this part of history was
+    # observed with editing and (in groups) full visibility enabled.
+    start = context.image_history_start(group=group_chat)
+    if not start:
         raise ImageGenerationError(NO_IMAGE)
-    # A standalone video or story leaves no transcript entry. Never treat
-    # a photo from before it as the user's choice, even if the model guesses its ID.
-    boundary = context.conversation_data.get("unhandled_media_id", 0)
+    # Standalone videos and stories leave no transcript entry.
+    boundary = max(start - 1, context.conversation_data.get("unhandled_media_id", 0))
     if message_id is not None and message_id <= boundary:
         raise ImageGenerationError(NO_IMAGE)
     candidates = {}

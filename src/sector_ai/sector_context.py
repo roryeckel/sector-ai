@@ -18,7 +18,7 @@ from langchain_core.prompts import ChatPromptTemplate, SystemMessagePromptTempla
 from langchain_ollama.chat_models import ChatOllama
 from langchain_openai import ChatOpenAI
 from telegram import Chat, Message
-from telegram.constants import MessageLimit
+from telegram.constants import ChatType, MessageLimit
 from telegram.error import BadRequest, NetworkError
 from telegram.ext import Application, CallbackContext
 
@@ -1314,6 +1314,7 @@ class SectorContext(CallbackContext):
         kwargs = {"telegram": metadata}
         if image_reference:
             kwargs[IMAGE_REFERENCE] = image_reference
+            self.observe_image_history(message)
             self.conversation_data["last_image_outputs"] = [image_reference["message_id"]]
         if artifact is not None:
             kwargs[ARTIFACT_SOURCE] = artifact
@@ -1465,6 +1466,36 @@ class SectorContext(CallbackContext):
             message_id in item.additional_kwargs.get("album_message_ids", ())
             for item in self.conversation_data.get("message_history", ())
         )
+
+    def _membership_version(self):
+        membership = self.chat_data.get("bot_membership", {})
+        return [membership.get("changed_at"), membership.get("sequence")]
+
+    def image_history_start(self, *, group: bool) -> int | None:
+        if not group:
+            return self.conversation_data.get("image_history_start")
+        # The bot may have left and rejoined while this topic was idle.
+        start = self.conversation_data.get("group_image_history_start", {})
+        if start.get("membership") == self._membership_version():
+            return start["message_id"]
+        return None
+
+    def observe_image_history(self, message) -> None:
+        """Only select images since the start of uninterrupted media observation."""
+        identifier = getattr(message, "message_id", None)
+        if type(identifier) is not int or identifier <= 0 or not self.settings.image_edit_enabled:
+            return
+        group = getattr(getattr(message, "chat", None), "type", None) in {ChatType.GROUP, ChatType.SUPERGROUP}
+        if group and getattr(self.bot, "can_read_all_group_messages", None) is not True:
+            self.conversation_data.pop("group_image_history_start", None)
+            return
+        if not group:
+            self.conversation_data.setdefault("image_history_start", identifier)
+        elif self.image_history_start(group=True) is None:
+            self.conversation_data["group_image_history_start"] = {
+                "membership": self._membership_version(),
+                "message_id": identifier,
+            }
 
     def remember_sent(self, message) -> None:
         """Record a message the bot sent, independent of retained history."""
@@ -1692,6 +1723,8 @@ class SectorContext(CallbackContext):
         # delayed intermediate snapshot must not recreate cleared content.
         for key in (
             "message_history",
+            "image_history_start",
+            "group_image_history_start",
             "latest_media_id",
             "last_image_outputs",
             "unconfirmed_image_delivery",
@@ -3212,6 +3245,11 @@ class SectorContext(CallbackContext):
             self.remember_message_route(getattr(item, "message_id", None))
         if type(message_id) is int and message_id in seen:
             return True
+        # Only newly received messages start a range. A later caption edit
+        # or a restored reply target cannot certify an older part of history.
+        if self.settings.image_edit_enabled:
+            first = min(album, key=lambda item: getattr(item, "message_id", 0)) if album else message
+            self.observe_image_history(first)
         for item in album or [message]:
             identifier = getattr(item, "message_id", None)
             if type(identifier) is int and identifier not in seen:

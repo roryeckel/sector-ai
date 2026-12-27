@@ -20,11 +20,12 @@ from telegram.error import BadRequest, NetworkError, TelegramError
 
 from sector_ai import image_generation as generation
 from sector_ai.__main__ import ImageCommandHandler
+from sector_ai.admin import clear_cmd
 from sector_ai.agent import run_agent
 from sector_ai.capabilities import builtin_tools, edit_image_tool, generate_image_tool
 from sector_ai.chat_events import handle_edited_message, handle_message_edit
 from sector_ai.chat_metadata import IMAGE_REFERENCE
-from sector_ai.coding import edit_image_cmd, image_cmd
+from sector_ai.coding import edit_image_cmd, image_cmd, svg_cmd
 from sector_ai.debounce import AlbumMessage
 from sector_ai.documents import document_record
 from sector_ai.image_editing import ImageSource, resolve_image
@@ -757,13 +758,14 @@ async def restart_editor(tmp_path, edit_context):
     await upgrade(url)
     stores = []
 
-    async def boot(model=None, **options):
+    async def boot(model=None, *, editing=True, full_visibility=True, **options):
         if stores:
             await stores[-1].engine.dispose()
-        context = edit_context(model, **OPENAI, image_edit_openai_enabled=True, **options)
+        context = edit_context(model, **OPENAI, image_edit_openai_enabled=editing, **options)
+        context.bot.can_read_all_group_messages = full_visibility
         store = ChatStore(url, context.bot.id)
         stores.append(store)
-        await store.start(context.bot_data)
+        await store.start(context.bot_data, can_read_all_group_messages=full_visibility)
         context.bot_data["chat_store"] = store
         await load_topic(context, 0)
         return context
@@ -1145,10 +1147,11 @@ async def test_incomplete_group_history_requires_a_user_selection(group, make_up
     context = edit_context(**OPENAI, image_edit_openai_enabled=True)
     context.bot.can_read_all_group_messages = False
     original = make_update(text=None, photos=[photo("alice")], message_id=11).message
+    original.chat.type = group
     context.save_user_message(original)
     # Telegram hid Bob's intervening photo from the bot in privacy mode.
     bob = make_update(text="/edit_image@TestBot blue", message_id=13)
-    bob.effective_chat.type = group
+    bob.effective_chat.type = bob.message.chat.type = group
     bob.message.from_user.id = bob.effective_user.id = 100
     requests = simulate()
     await edit_image_cmd(bob, context)
@@ -1162,7 +1165,71 @@ async def test_incomplete_group_history_requires_a_user_selection(group, make_up
     assert resolve_image(context, bob) == ImageSource(11, "alice")
     bob.message.reply_to_message = None
     context.bot.can_read_all_group_messages = True
-    assert resolve_image(context, bob) == ImageSource(11, "alice")
+    with pytest.raises(ImageGenerationError):
+        resolve_image(context, bob)
+
+
+@pytest.mark.parametrize("gap", ["privacy", "editing_off", "legacy", "no_visible_update", "rejoined", "uninterrupted"])
+async def test_only_continuously_observed_images_can_be_selected_after_restart(
+    gap, make_update, restart_editor, photo, simulate
+):
+    context = await restart_editor(editing=gap != "editing_off", full_visibility=gap != "privacy")
+    original = make_update(text=None, photos=[photo("alice")], message_id=10)
+    original.effective_chat.type = original.message.chat.type = "supergroup"
+    await run_agent(original, context, photos=[original.message], debounce=True, engage=False)
+    if gap == "legacy":
+        context.conversation_data.pop("group_image_history_start", None)
+        await persist(context)
+    if gap == "no_visible_update":
+        # During a whole privacy-mode run, Telegram may deliver nothing in this topic.
+        await restart_editor(full_visibility=False)
+    if gap == "rejoined":
+        context.chat_data["bot_membership"] = {"changed_at": "2026-12-01T00:00:00Z", "sequence": 44}
+        await persist(context)
+    if gap == "editing_off":
+        other = make_update(text=None, message_id=11)
+        other.effective_chat.type = other.message.chat.type = "supergroup"
+        other.message.video = SimpleNamespace(file_id="bob")
+        await handle_video(other, context)
+    restored = await restart_editor()
+    bob = make_update(text="/edit-image blue", message_id=12)
+    bob.effective_chat.type = bob.message.chat.type = "supergroup"
+    bob.message.from_user.id = bob.effective_user.id = 100
+    if gap == "uninterrupted":
+        assert resolve_image(restored, bob) == resolve_image(restored, bob, 10) == ImageSource(10, "alice")
+        return
+    requests = simulate()
+    await edit_image_cmd(bob, restored)
+    result = await edit_image_tool(bob, restored).invoke({"prompt": "blue", "message_id": 10})
+    assert result["status"] == "error" and "Reply to" in result["error"]
+    restored.bot.get_file.assert_not_awaited()
+    assert not requests
+    bob.message.reply_to_message = original.message
+    assert resolve_image(restored, bob) == ImageSource(10, "alice")
+    fresh = make_update(text=None, photos=[photo("bob")], message_id=13)
+    fresh.effective_chat.type = fresh.message.chat.type = "supergroup"
+    await run_agent(fresh, restored, photos=[fresh.message], debounce=True, engage=False)
+    followup = make_update(message_id=14)
+    followup.effective_chat.type = "supergroup"
+    assert resolve_image(restored, followup) == ImageSource(13, "bob")
+    with pytest.raises(ImageGenerationError):
+        resolve_image(restored, followup, 10)
+
+
+async def test_private_chat_edits_survive_group_privacy_but_require_continuous_tracking(
+    make_update, restart_editor, photo
+):
+    context = await restart_editor()
+    original = make_update(text=None, photos=[photo("input")], message_id=10)
+    context.save_user_message(original.message)
+    await persist(context)
+    private = await restart_editor(full_visibility=False)
+    assert resolve_image(private, make_update(message_id=11)) == ImageSource(10, "input")
+    await restart_editor(editing=False)
+    restored = await restart_editor()
+    for mid in (None, 10):
+        with pytest.raises(ImageGenerationError):
+            resolve_image(restored, make_update(message_id=12), mid)
 
 
 def test_group_can_edit_a_current_album_member_only(make_update, edit_context, photo):
@@ -1215,7 +1282,9 @@ async def test_restarted_edit_cannot_upload_another_users_later_photo(make_updat
     )
     context = edit_context(model, **OPENAI, image_edit_openai_enabled=True)
     context.bot.can_read_all_group_messages = True
-    context.save_user_message(make_update(text=None, photos=[photo("alice")], message_id=10).message)
+    previous = make_update(text=None, photos=[photo("alice")], message_id=10).message
+    previous.chat.type = "supergroup"
+    context.save_user_message(previous)
     alice = make_update(text="@testbot paint it blue", message_id=11)
     bob = make_update(text=None, photos=[photo("bob")], message_id=12)
     bob.effective_user.id = bob.message.from_user.id = 100
@@ -1224,7 +1293,7 @@ async def test_restarted_edit_cannot_upload_another_users_later_photo(make_updat
     revised.edited_message.edit_date = revised.edited_message.date
     revised.update_id = 25
     for update in (alice, bob, revised):
-        update.effective_chat.type = "supergroup"
+        update.effective_chat.type = update.effective_message.chat.type = "supergroup"
     other = type(context)(context.application, chat_id=1, user_id=100)
     restart = type(context)(context.application, chat_id=1, user_id=99)
     requests = simulate()
@@ -1265,7 +1334,7 @@ async def test_compaction_cannot_make_a_pending_photo_newer_than_an_evicted_phot
     revised.edited_message.edit_date = revised.edited_message.date
     revised.update_id = 25
     for update in (alice, bob, revised):
-        update.effective_chat.type = "supergroup"
+        update.effective_chat.type = update.effective_message.chat.type = "supergroup"
     other = type(context)(context.application, chat_id=1, user_id=100)
     restart = type(context)(context.application, chat_id=1, user_id=99)
     monkeypatch.setattr(restart, "_compact_chunks", AsyncMock(return_value=("Compacted.", 1)))
@@ -1281,6 +1350,7 @@ async def test_compaction_cannot_make_a_pending_photo_newer_than_an_evicted_phot
     restored = await restart_editor()
     restored.bot.can_read_all_group_messages = True
     assert restored.context_summary == "Compacted."
+    assert restored.image_history_start(group=True) == 10
     assert [
         m.additional_kwargs["telegram"]["message_id"]
         for m in restored.chat_message_history
@@ -1340,7 +1410,9 @@ async def test_replacing_a_photo_while_an_edit_is_pending(
     context.chat_autoreply_mode = False
     context.bot.can_read_all_group_messages = True
     at = datetime(2026, 1, 1, tzinfo=UTC)
-    context.save_user_message(make_update(text=None, photos=[photo("alice")], message_id=10).message)
+    previous = make_update(text=None, photos=[photo("alice")], message_id=10).message
+    previous.chat.type = "supergroup"
+    context.save_user_message(previous)
     original = make_update(text=None, photos=[photo("bob")], message_id=11, date=at)
     changed = make_update(
         text=None, photos=[photo("changed")] if replacement != "video" else [], message_id=11, date=at
@@ -1352,7 +1424,7 @@ async def test_replacing_a_photo_while_an_edit_is_pending(
     command = make_update(text="/edit_image blue", message_id=12, date=changed.edited_message.edit_date)
     for sequence, update in enumerate((original, command, changed), start=100):
         update.update_id = sequence
-        update.effective_chat.type = "supergroup"
+        update.effective_chat.type = update.effective_message.chat.type = "supergroup"
     for update in (original, changed):
         update.effective_user.id = update.effective_message.from_user.id = 100
     handler = type(context)(context.application, chat_id=1, user_id=100)
@@ -1380,6 +1452,7 @@ async def test_replacing_a_photo_while_an_edit_is_pending(
             resolve_image(restored, command, 11)
         # Telegram timestamps have second precision; update order breaks ties.
         later = make_update(message_id=13, date=changed.edited_message.edit_date)
+        later.effective_chat.type = "supergroup"
         with pytest.raises(ImageGenerationError):
             resolve_image(restored, later, 11)
         later.update_id = 103
@@ -1402,6 +1475,7 @@ async def test_unsupported_visual_media_stops_older_image_selection(kind, make_u
     context = edit_context(**OPENAI, image_edit_openai_enabled=True)
     context.bot.can_read_all_group_messages = True
     original = make_update(text=None, photos=[photo("alice")], message_id=10).message
+    original.chat.type = "supergroup"
     context.save_user_message(original)
     unsupported = make_update(text=None, caption="private caption", message_id=11)
     unsupported.effective_chat.type = "supergroup"
@@ -1541,6 +1615,75 @@ async def test_queued_photo_after_lost_ack_requires_selection_even_after_restart
     assert "unconfirmed_image_delivery" not in restored.conversation_data
 
 
+@pytest.mark.parametrize("handler", [image_cmd, svg_cmd])
+async def test_clear_cancels_the_image_during_the_pre_upload_save(
+    handler, restart_editor, make_update, simulate, monkeypatch
+):
+    context = await restart_editor(ToolModel(responses=[AIMessage(content=SVG)]))
+    store = context.bot_data["chat_store"]
+    reached, release = asyncio.Event(), asyncio.Event()
+    fence = store._fence
+
+    async def slow_fence(connection):
+        await fence(connection)
+        if context.conversation_data.get("unconfirmed_image_delivery") and not reached.is_set():
+            reached.set()
+            await release.wait()
+
+    monkeypatch.setattr(store, "_fence", slow_fence)
+    simulate(openai_response())
+    update = make_update(text="/svg boat" if handler == svg_cmd else "/image boat", message_id=10)
+    update.message.reply_photo = AsyncMock()
+    clear = make_update(text="/clear", message_id=11)
+    tasks = [asyncio.create_task(handler(update, context))]
+    try:
+        await asyncio.wait_for(reached.wait(), 5)
+        other = type(context)(context.application, chat_id=1, user_id=99)
+        tasks.append(asyncio.create_task(clear_cmd(clear, other)))
+        await until(lambda: context.conversation_data.get("pending_history_resets"))
+    finally:
+        release.set()
+        await finish(*tasks)
+    update.message.reply_photo.assert_not_awaited()
+    assert "Cleared" in clear.message.last_text()
+    restored = await restart_editor()
+    assert "unconfirmed_image_delivery" not in restored.conversation_data
+    assert "image_history_start" not in restored.conversation_data
+
+
+@pytest.mark.parametrize("previously_uncertain", [True, False])
+async def test_cancel_before_upload_restores_the_previous_delivery_state(
+    previously_uncertain, restart_editor, make_update, simulate, monkeypatch
+):
+    context = await restart_editor()
+    if previously_uncertain:
+        context.conversation_data["unconfirmed_image_delivery"] = True
+    store = context.bot_data["chat_store"]
+    save = store.save
+    reached = asyncio.Event()
+
+    async def slow_save(target, **kwargs):
+        await save(target, **kwargs)
+        if target._turn and target.conversation_data.get("unconfirmed_image_delivery") and not reached.is_set():
+            reached.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(store, "save", slow_save)
+    simulate(openai_response())
+    update = make_update(text="/image boat", message_id=10)
+    update.message.reply_photo = AsyncMock()
+    task = asyncio.create_task(image_cmd(update, context))
+    try:
+        await asyncio.wait_for(reached.wait(), 5)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    update.message.reply_photo.assert_not_awaited()
+    restored = await restart_editor()
+    assert restored.conversation_data.get("unconfirmed_image_delivery", False) is previously_uncertain
+
+
 async def test_upload_interrupted_before_receipt_keeps_uncertainty_across_restart(
     restart_editor, make_update, photo, simulate
 ):
@@ -1610,6 +1753,11 @@ def test_inherited_reply_and_callback_are_not_user_selections(make_update, edit_
     assert resolve_image(context, click, 2) == ImageSource(2, "new")
     with pytest.raises(ImageGenerationError):
         resolve_image(context, click)
+    late = {"message_id": 4, "file_id": "sent-after-click"}
+    context.save_assistant_message("delivered", make_update(message_id=4).message, image_reference=late)
+    with pytest.raises(ImageGenerationError):
+        resolve_image(context, click, 4)
+    assert resolve_image(context, click, 4, image_outputs={4: late}) == ImageSource(4, "sent-after-click")
 
 
 @pytest.mark.parametrize("reply", [True, False])

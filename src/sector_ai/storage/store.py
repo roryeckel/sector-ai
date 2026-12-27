@@ -120,7 +120,7 @@ class ChatStore:
         self.binding_rows = {}
         self.failed = False
 
-    async def start(self, bot_data):
+    async def start(self, bot_data, *, can_read_all_group_messages=False):
         settings = bot_data["settings"]
         # Absolute timestamps: TTL includes time spent offline.
         registry = InteractionRegistry(
@@ -138,6 +138,7 @@ class ChatStore:
             # refusing a read lock's upgrade with SQLITE_BUSY, and the upsert
             # lets two simultaneous first starts both succeed (the later wins).
             await self._claim_owner(conn)
+            await self._reset_image_history_starts(conn, settings.image_edit_enabled, can_read_all_group_messages)
             rows = await conn.execute(
                 sa.select(schema.bindings).where(schema.bindings.c.bot_id == self.bot_id).order_by(schema.bindings.c.id)
             )
@@ -163,6 +164,28 @@ class ChatStore:
             bot_data["tracked_polls"] = polls
             bot_data["delete_receipts"] = receipts
             self.binding_rows = await self._save_bindings(conn, _binding_snapshot(bot_data))
+
+    async def _reset_image_history_starts(self, conn, editing, full_visibility):
+        """Invalidate affected ranges before polling, even in topics with no visible updates this run."""
+        if editing and full_visibility is True:
+            return
+        keys = ["group_image_history_start"]
+        if not editing:
+            keys.append("image_history_start")
+        # Read only topic metadata with a marker, never the message history.
+        topics = schema.topics
+        rows = await conn.execute(
+            sa.select(topics).where(
+                topics.c.bot_id == self.bot_id,
+                sa.or_(*(topics.c.body.contains(f'"{key}":', autoescape=True) for key in keys)),
+            )
+        )
+        for row in rows:
+            data = unpack(row.body)
+            for key in keys:
+                data.pop(key, None)
+            scope = dict(bot_id=self.bot_id, chat_id=row.chat_id, topic_id=row.topic_id)
+            await _save_body(conn, topics, scope, row.body, pack(data))
 
     def check(self):
         if self.failed:

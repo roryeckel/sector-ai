@@ -1701,7 +1701,15 @@ arbitrary file IDs, paths and URLs cannot be used as inputs.
 
 In groups, history selection requires Telegram to report that the bot can
 read all group messages. Otherwise, reply to the image or attach it to the
-request: the bot may have missed a more recent photo. An explicit ID can
+request: the bot may have missed a more recent photo. The bot remembers
+when it started tracking media in each topic. Starting with editing disabled
+resets that record. Starting without full group visibility resets it for
+groups, and a change to the bot's group membership also starts a new range.
+For earlier images, including those from before tracking began, reply to the
+image or upload it again. This applies even if the model supplies an ID.
+On a button press, a selected history image must already have been visible
+when the keyboard was posted. Within one turn the model can also select a
+confirmed output of that turn for another edit. An explicit ID can
 select a member of the attached album. If someone posts a photo or a previous
 turn delivers an image while this request is waiting, the bot asks which
 version to use. This also applies when a message edit restarts the request.
