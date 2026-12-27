@@ -3,13 +3,13 @@
 import json
 from dataclasses import dataclass
 
-from .chat_metadata import receipt_matches
+from .chat_metadata import IMAGE_REFERENCE, receipt_matches
 from .documents import DocumentTooLarge, document_record, download_telegram_file
 from .image_generation import MAX_IMAGE_BYTES, ImageGenerationError
 from .images import image_record, message_photos
 
-IMAGE_REFERENCE = "image_reference"
 NO_IMAGE = "Reply to the image you want to edit or send it again."
+AMBIGUOUS = "There are multiple images. Reply to the one you want to edit."
 
 
 @dataclass(frozen=True)
@@ -101,13 +101,16 @@ def resolve_image(context, update, message_id: int | None = None) -> ImageSource
     """Prefer a live reply or attachment. Only resolve IDs from trusted records in this topic."""
     if message_id is not None and (type(message_id) is not int or message_id <= 0):
         raise ImageGenerationError("message_id must be a positive integer.")
-    message = update.effective_message
+    # A callback's message belongs to the bot. Its reply and any reply a
+    # superseded turn left in reply_target are context, not user selections.
+    message = None if getattr(update, "callback_query", None) else update.effective_message
     if getattr(message, "external_reply", None) is not None:
         raise ImageGenerationError("Please send the image in this conversation.")
-    reply = getattr(message, "reply_to_message", None) or context.conversation_data.get("reply_target")
+    reply = getattr(message, "reply_to_message", None)
+    if getattr(reply, "forum_topic_created", None) and reply.message_id == context._message_thread_id:
+        reply = None  # Telegram's automatic topic anchor.
     if reply is not None:
-        topic = getattr(reply, "message_thread_id", None) if getattr(reply, "is_topic_message", False) else 0
-        if getattr(reply, "chat_id", context._chat_id) != context._chat_id or topic != context._message_thread_id:
+        if not context.in_conversation(reply):
             raise ImageGenerationError("Please send the image in this conversation.")
         receipt = context.conversation_data.get("message_edits", {}).get(reply.message_id)
         if receipt and not receipt_matches(receipt, reply):
@@ -115,9 +118,14 @@ def resolve_image(context, update, message_id: int | None = None) -> ImageSource
         if record := _live_image(reply):
             return _source(reply.message_id, record)
     current_id = getattr(message, "message_id", None)
-    if not getattr(message, "media_group_id", None) and (record := _live_image(message)):
-        return _source(current_id, record)
-    if reply is not None and message_id is None:
+    if not getattr(message, "media_group_id", None):
+        if record := _live_image(message):
+            return _source(current_id, record)
+        if any(getattr(message, kind, None) for kind in ("document", "animation", "sticker", "video", "video_note")):
+            raise ImageGenerationError("Provide a still PNG, JPEG or WebP image.")
+    elif message_id is None:
+        raise ImageGenerationError(AMBIGUOUS)
+    if (reply is not None or message is None) and message_id is None:
         raise ImageGenerationError(NO_IMAGE)
     candidates = {}
     for entry in reversed(context.chat_message_history):
@@ -127,15 +135,22 @@ def resolve_image(context, update, message_id: int | None = None) -> ImageSource
                 return _source(message_id, images[message_id])
             continue
         if entry.type == "human":
+            extra = entry.additional_kwargs
+            meta = extra.get("telegram", {})
+            if meta.get("kind") == "chat_event" and not extra.get("interaction"):
+                continue
             # The output of the last edit takes precedence over its input.
             if not candidates:
+                # A late album member may have been saved in its own entry.
+                if extra.get("album_item") or extra.get("album_message_ids"):
+                    raise ImageGenerationError(AMBIGUOUS)
                 candidates.update(images)
-            if images or entry.additional_kwargs.get("telegram", {}).get("message_id") != current_id:
+            if images or meta.get("message_id") != current_id:
                 break
         else:
             candidates.update(images)
     if len(candidates) > 1:
-        raise ImageGenerationError("There are multiple images. Reply to the one you want to edit.")
+        raise ImageGenerationError(AMBIGUOUS)
     if candidates:
         return _source(*next(iter(candidates.items())))
     raise ImageGenerationError(NO_IMAGE)

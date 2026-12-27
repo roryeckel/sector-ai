@@ -387,6 +387,25 @@ def test_every_kind_of_album_item_reaches_a_handler(tmp_path, monkeypatch, media
     assert matches[:1] == [callback]
 
 
+def test_entityless_image_commands_do_not_fall_through_to_chat(tmp_path, monkeypatch):
+    from telegram import Update
+
+    application = FakeApplication()
+    monkeypatch.setattr(entrypoint, "Application", SimpleNamespace(builder=lambda: FakeBuilder(application)))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    entrypoint.main([])
+    for text, expected in (
+        ("/edit-image@OtherBot red", []),
+        ("/edit_image@OtherBot red", []),
+        ("/edit-image@TestBot red", [entrypoint.edit_image_cmd]),
+        ("discuss /edit-image", [entrypoint.handle_message]),
+    ):
+        message = {"message_id": 1, "chat": {"id": 1, "type": "group"}, "date": 1234, "text": text}
+        update = Update.de_json({"update_id": 1, "message": message}, SimpleNamespace(username="TestBot"))
+        assert [handler.callback for handler in application.handlers if handler.check_update(update)] == expected
+
+
 def test_main_registers_every_command(tmp_path, monkeypatch):
     application = FakeApplication()
     monkeypatch.setattr(entrypoint, "Application", SimpleNamespace(builder=lambda: FakeBuilder(application)))

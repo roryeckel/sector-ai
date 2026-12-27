@@ -1683,7 +1683,10 @@ The `edit_image` agent tool takes `prompt` and an optional positive Telegram
 An explicit image reply wins, then a single image attached to the request.
 Otherwise a message ID can select a retained photo, image document, album
 member or previously delivered image in the current chat and topic.
-Without an ID the bot only looks back to the preceding exchange. A reply
+Without an ID the bot looks back to the preceding exchange, skipping passive
+events such as reactions. Variants requested together use the same implicit
+source. Select an album member by ID or by replying to it, including when
+Telegram delivered it late. A reply
 to an individual photo also works after compaction because Telegram supplies
 the source again. `/clear` removes history references. External replies,
 arbitrary file IDs, paths and URLs cannot be used as inputs.
@@ -1693,7 +1696,7 @@ message metadata so a follow-up can fetch the image even after a restart
 with SQL storage. A photo may have undergone Telegram compression; send a
 PNG as a file for lossless input. The bot downloads at most 20 MiB, checks
 the same pixel and format limits as for output, applies EXIF orientation,
-strips metadata and sends a PNG. No other conversation content goes to the
+strips metadata and sends a PNG (up to 50 MiB after conversion). No other conversation content goes to the
 image server. The provider may retain the input and result.
 
 - **ComfyUI:** Set `SECTOR_AI_IMAGE_EDIT_WORKFLOW` to a second API export.
@@ -1718,7 +1721,9 @@ available. A failed edit never falls back to a fresh generation.
 The application shares `SECTOR_AI_IMAGE_GENERATION_MAX_CONCURRENT` slots
 (default 1). `SECTOR_AI_IMAGE_GENERATION_TIMEOUT` (default 180 seconds)
 includes waiting for a slot, source download and upload for edits, generation,
-polling, result download and decoding.
+polling, result download and decoding. The bot requests uncompressed HTTP
+responses so it can enforce size limits before decoding. A conversion already
+running in a worker keeps its slot until it finishes, even after cancellation.
 The tool deadline is at least this long plus 30 seconds for upload. The
 overall `SECTOR_AI_AGENT_TIMEOUT` still applies to the entire agent turn;
 raise it as well for slow workflows. The direct command has no agent deadline.

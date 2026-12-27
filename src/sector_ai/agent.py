@@ -26,6 +26,7 @@ from .autoreply import should_respond
 from .capabilities import builtin_tools
 from .chat_events import accept_queued_edits, flush_deferred_poll_events
 from .chat_metadata import (
+    IMAGE_REFERENCE,
     is_message_edit,
     is_skill_draft_message,
     is_unsupported_conversation,
@@ -37,7 +38,6 @@ from .engagement import album_addresses_bot
 from .errors import ModelResponseError, StoreStopped, UserFacingError, is_model_parse_error
 from .generation import closing_stream
 from .gifs import message_animation
-from .image_editing import IMAGE_REFERENCE
 from .images import describe_pending_images, remember_ingested_album
 from .interactions import (
     clear_pending_actions,
@@ -695,7 +695,7 @@ async def _run_turn(
             has_reply_media = reply is not None and (
                 message_animation(reply) is not None or bool(getattr(reply, "photo", None))
             )
-            if has_reply_media and not command:
+            if has_reply_media and not command and interaction is None and context.in_conversation(reply):
                 # Keep the target even if it was already compacted out of
                 # history; ensure_reply_target() refreshes or inserts it only
                 # once the engagement decision actually answers. A slash

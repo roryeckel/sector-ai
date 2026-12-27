@@ -375,15 +375,17 @@ def configure_logging(settings: Settings) -> None:
     # update at DEBUG. Approval cards contain unapproved skill drafts, and
     # replies or updates can quote them, so never let the library's payload
     # loggers run below INFO even when the application log level is DEBUG.
-    telegram_logger = logging.getLogger("telegram")
-    if telegram_logger.getEffectiveLevel() < logging.INFO:
-        telegram_logger.setLevel(logging.INFO)
+    # Pillow also logs EXIF fields (including camera and artist data) at DEBUG.
+    for name in ("telegram", "PIL"):
+        library = logging.getLogger(name)
+        if library.getEffectiveLevel() < logging.INFO:
+            library.setLevel(logging.INFO)
     # A child logger with an explicit DEBUG level does not inherit the parent's
-    # INFO cap, so raise existing telegram.* loggers below INFO too.
+    # INFO cap, so raise existing child loggers below INFO too.
     for name, logger_obj in list(logging.root.manager.loggerDict.items()):
         if (
             isinstance(logger_obj, logging.Logger)
-            and name.startswith("telegram.")
+            and name.startswith(("telegram.", "PIL."))
             and logger_obj.getEffectiveLevel() < logging.INFO
         ):
             logger_obj.setLevel(logging.INFO)

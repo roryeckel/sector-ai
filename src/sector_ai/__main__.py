@@ -168,6 +168,10 @@ class UnsupportedConversationGate(TypeHandler):
         return isinstance(update, Update) and is_unsupported_conversation(update)
 
 
+EDIT_IMAGE_COMMAND = re.compile(r"^/edit[-_]image(?:@(\w+))?(?=\s|$)", re.IGNORECASE)
+CHAT_TEXT = filters.TEXT & ~filters.COMMAND & ~filters.Regex(EDIT_IMAGE_COMMAND)
+
+
 class EditImageCommandHandler(CommandHandler):
     """Telegram permits /edit_image in menus but tokenizes /edit-image as /edit or plain text."""
 
@@ -176,7 +180,7 @@ class EditImageCommandHandler(CommandHandler):
             return None
         # Captions always belong to the ordinary media/album turn.
         text = message.text or ""
-        match = re.match(r"^/edit[-_]image(?:@(\w+))?(?=\s|$)", text, re.IGNORECASE)
+        match = EDIT_IMAGE_COMMAND.match(text)
         if not match or (match[1] and match[1].lower() != message.get_bot().username.lower()):
             return None
         return text.split()[1:], True
@@ -499,7 +503,7 @@ def main(argv: list[str] | None = None) -> None:
     application.add_handler(CommandHandler("autoreply", autoreply_cmd, block=False))
 
     # Add message handler
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message, block=False))
+    application.add_handler(MessageHandler(CHAT_TEXT, handle_message, block=False))
     # Photos join the same agent turn as text; albums become one turn.
     application.add_handler(MessageHandler(filters.PHOTO, handle_photo, block=False))
     # A video has no pipeline of its own, but an album's video item is part of

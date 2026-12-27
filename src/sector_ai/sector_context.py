@@ -37,6 +37,7 @@ from .artifacts import ARTIFACT_SOURCE, ArtifactSource, with_reply_artifact
 from .audio import audio_record, duration_text
 from .chat_metadata import (
     DRAFT_TEXT_OMITTED,
+    IMAGE_REFERENCE,
     actor_metadata,
     context_message,
     context_messages,
@@ -68,7 +69,6 @@ from .errors import UserFacingError
 from .generation import GenerationRequest
 from .gifs import animation_record, is_gif, record_data
 from .history import history_groups, history_text, plain_history, prompt_history_text, safe_cut
-from .image_editing import IMAGE_REFERENCE
 from .images import (
     album_group,
     attach_images,
@@ -390,11 +390,21 @@ class SectorContext(CallbackContext):
 
     @staticmethod
     def update_topic(update) -> int:
-        message = update.effective_message
+        return SectorContext._message_topic(update.effective_message)
+
+    @staticmethod
+    def _message_topic(message) -> int:
         # Replies in ordinary supergroups carry a thread ID too, naming the
         # reply chain. Only a forum (or private-chat) topic is a conversation.
         thread = getattr(message, "message_thread_id", None)
         return thread if type(thread) is int and getattr(message, "is_topic_message", False) is True else 0
+
+    def in_conversation(self, message) -> bool:
+        """Check a quoted message before importing its media into this topic."""
+        return (
+            getattr(message, "chat_id", self._chat_id) == self._chat_id
+            and self._message_topic(message) == self._message_thread_id
+        )
 
     def bind_update(self, update) -> None:
         self.bind_topic(self.update_topic(update))
@@ -3035,7 +3045,7 @@ class SectorContext(CallbackContext):
         """Whether a message still has at least one pixel block after a cap pass."""
         for item in self.chat_message_history:
             metadata = item.additional_kwargs.get("telegram") or {}
-            if metadata.get("kind") == "chat_event":
+            if item.type != "human" or metadata.get("kind") == "chat_event":
                 continue
             album_ids = item.additional_kwargs.get("album_message_ids") or []
             images = message_images(item)
@@ -3059,13 +3069,14 @@ class SectorContext(CallbackContext):
 
         reply = self.conversation_data.get("reply_target")
         identifier = getattr(reply, "message_id", None)
-        if reply is None or type(identifier) is not int:
+        if reply is None or type(identifier) is not int or not self.in_conversation(reply):
             return False
         history = self.chat_message_history
         saw_media_entry = False
         for item in history:
             metadata = item.additional_kwargs.get("telegram") or {}
-            if metadata.get("kind") == "chat_event":
+            # An assistant delivery receipt shares the ID but has no media to refresh.
+            if item.type != "human" or metadata.get("kind") == "chat_event":
                 continue
             album_ids = item.additional_kwargs.get("album_message_ids") or []
             if metadata.get("message_id") == identifier or identifier in album_ids:
@@ -3115,12 +3126,12 @@ class SectorContext(CallbackContext):
         from .images import load_photos, message_photos
 
         identifier = getattr(reply, "message_id", None)
-        if type(identifier) is not int:
+        if type(identifier) is not int or not self.in_conversation(reply):
             return False
         history = self.chat_message_history
         for index, item in enumerate(history):
             metadata = item.additional_kwargs.get("telegram") or {}
-            if metadata.get("kind") == "chat_event":
+            if item.type != "human" or metadata.get("kind") == "chat_event":
                 continue
             member_ids = item.additional_kwargs.get("album_message_ids") or [metadata.get("message_id")]
             if identifier not in member_ids:

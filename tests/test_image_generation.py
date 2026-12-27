@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import re
+import threading
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -14,19 +15,22 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from PIL import Image, PngImagePlugin
 from pydantic import ValidationError
 from telegram import Update
-from telegram.error import NetworkError
+from telegram.error import BadRequest, NetworkError, TelegramError
 
 from sector_ai import image_generation as generation
 from sector_ai.__main__ import EditImageCommandHandler
 from sector_ai.agent import run_agent
 from sector_ai.capabilities import builtin_tools, edit_image_tool, generate_image_tool
+from sector_ai.chat_events import handle_message_edit
+from sector_ai.chat_metadata import IMAGE_REFERENCE, render_prompt_message
 from sector_ai.coding import edit_image_cmd, image_cmd
 from sector_ai.documents import document_record
-from sector_ai.image_editing import IMAGE_REFERENCE, ImageSource, resolve_image
+from sector_ai.image_editing import ImageSource, resolve_image
 from sector_ai.image_generation import ImageGenerationError, ImageGenerator, image_generator
 from sector_ai.logging_utils import settings_secrets
 from sector_ai.storage.codec import decode_message, encode_message
 from tests.test_agent import ToolModel, tool_call
+from tests.test_debounce import GatedModel, finish, until
 
 OPENAI = {
     "image_generation_provider": "openai",
@@ -137,6 +141,10 @@ def test_invalid_or_mixed_settings(make_settings, override):
         "broken",
         '{"nodes": [], "links": []}',
         '{"a": {"class_type":"X","inputs":{},"_meta":{"title":"%prompt%"}}}',
+        *(
+            '{"a":{"class_type":"X","inputs":{"text":"%prompt%","v":' + literal + "}}}"
+            for literal in ("NaN", "Infinity", "1e1000", r'"\ud800"')
+        ),
     ],
 )
 def test_bad_workflow_refused_at_startup(tmp_path, make_settings, comfy, contents):
@@ -223,6 +231,8 @@ async def test_failed_comfy_job_never_fetches_a_preview(make_settings, comfy, si
         ({"prompt_id": "../queue"},),
         ({"error": {"message": "private workflow"}},),
         ({"prompt_id": "job"}, {"job": {"status": "bad status"}}),
+        ({"prompt_id": "job"}, {"job": {"status": {"completed": "false"}}}),
+        ({"prompt_id": "job"}, {"job": {}}),
         ({"prompt_id": "job"}, httpx.Response(404, text="private response")),
     ],
 )
@@ -255,6 +265,7 @@ async def test_openai_uses_only_its_own_settings(make_settings, simulate, format
     [request] = requests
     assert str(request.url) == "https://images.example/v1/images/generations"
     assert request.method == "POST"
+    assert request.headers["Accept-Encoding"] == "identity"
     assert request.headers.get("Authorization") == ("Bearer image-only" if format_option else None)
     assert json.loads(request.content) == expected
 
@@ -308,6 +319,39 @@ def test_orientation_is_applied_before_removing_exif():
         assert not clean.info
 
 
+def test_sixteen_bit_grayscale_preserves_dynamic_range():
+    buf = BytesIO()
+    image = Image.new("I;16", (5, 1))
+    image.putdata([0, 255, 1000, 32768, 65535])
+    image.save(buf, format="PNG")
+    with Image.open(generation._clean_image(buf.getvalue(), source=True).png) as clean:
+        assert [clean.getpixel((x, 0))[0] for x in range(5)] == [0, 1, 4, 128, 255]
+
+
+def test_normalized_source_has_separate_upload_budget(monkeypatch):
+    buf = BytesIO()
+    Image.effect_noise((128, 128), 60).convert("RGB").save(buf, format="JPEG", quality=65)
+    data = buf.getvalue()
+    monkeypatch.setattr(generation, "MAX_IMAGE_BYTES", len(data))
+    assert len(generation._clean_image(data, source=True).png.getvalue()) > len(data)
+    monkeypatch.setattr(generation, "MAX_SOURCE_UPLOAD_BYTES", len(data))
+    with pytest.raises(ImageGenerationError, match="too large to upload"):
+        generation._clean_image(data, source=True)
+
+
+async def test_refuse_compressed_provider_response_before_read(make_settings, simulate):
+    class Unreadable(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            pytest.fail("compressed payload was read")
+            yield b""
+
+    requests = simulate(httpx.Response(200, headers={"content-encoding": "gzip"}, stream=Unreadable()))
+    with pytest.raises(ImageGenerationError, match="Compressed") as error:
+        await ImageGenerator(make_settings(**OPENAI)).generate("boat")
+    assert requests[0].headers["Accept-Encoding"] == "identity"
+    assert error.value.uncertain
+
+
 def test_animated_output_is_refused():
     data = BytesIO()
     frames = [Image.new("RGB", (32, 24), color) for color in ("blue", "white")]
@@ -336,6 +380,31 @@ async def test_cancellation_releases_slot_without_interrupting_other_comfy_jobs(
     with pytest.raises(ImageGenerationError, match="HTTP 400"):
         await asyncio.wait_for(second, timeout=5)
     assert [r.url.path for r in requests] == ["/local/prompt", "/local/history/job", "/local/prompt"]
+
+
+async def test_cancellation_during_conversion_keeps_slot_until_worker_finishes(make_settings, editor, monkeypatch):
+    generator = ImageGenerator(make_settings(**editor))
+    loop = asyncio.get_running_loop()
+    converting = asyncio.Event()
+    finish = threading.Event()
+
+    def slow_conversion(data, *, source):
+        loop.call_soon_threadsafe(converting.set)
+        finish.wait(timeout=5)
+        raise ImageGenerationError("abandoned")
+
+    monkeypatch.setattr(generation, "_clean_image", slow_conversion)
+    task = asyncio.create_task(generator.edit("red", AsyncMock(return_value=png())))
+    try:
+        await asyncio.wait_for(converting.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert generator._slots.locked()
+    finally:
+        finish.set()
+    await asyncio.wait_for(generator._slots.acquire(), timeout=5)
+    generator._slots.release()
 
 
 async def test_timeout_covers_queue_and_history_and_never_reposts(make_settings, comfy, simulate):
@@ -451,16 +520,25 @@ async def test_disabled_tool_is_removed_from_instructions(make_context, make_set
     assert not any("generate_image" in m.content for m in model.received[0] if isinstance(m, SystemMessage))
 
 
-async def test_uncertain_provider_blocks_another_generation(make_context, make_settings, make_update, simulate):
-    settings = make_settings(**OPENAI, context_length=16384)
+@pytest.mark.parametrize("failure", ["timeout", "queued", "history"])
+async def test_uncertain_provider_blocks_another_generation(
+    make_context, make_settings, make_update, simulate, comfy, monkeypatch, failure
+):
+    settings = make_settings(**(comfy if failure == "history" else OPENAI), context_length=16384)
     calls = tool_call("generate_image", "boat")
     calls.tool_calls.extend(tool_call("generate_image", "ship", identifier="different").tool_calls)
     context = make_context(
         model=ToolModel(responses=[calls, AIMessage(content="The job may still run.")]), settings=settings
     )
-    requests = simulate(httpx.ReadTimeout("private"))
+    if failure == "history":
+        monkeypatch.setattr(generation, "MAX_JSON_BYTES", 100)
+        requests = simulate({"prompt_id": "job"}, {"job": {"output": "x" * 100}})
+    elif failure == "queued":
+        requests = simulate(httpx.Response(202, json={"id": "abc", "status": "queued"}))
+    else:
+        requests = simulate(httpx.ReadTimeout("private"))
     await run_agent(make_update(text="paint a boat"), context, force=True)
-    assert len(requests) == 1
+    assert sum(r.method == "POST" for r in requests) == 1
     first, second = [json.loads(m.content) for m in context.chat_message_history if isinstance(m, ToolMessage)]
     assert first["status"] == "execution_uncertain"
     assert "blocked" in second["error"]
@@ -478,6 +556,30 @@ async def test_uncertain_telegram_send_does_not_fall_back_to_a_document(
     update.message.reply_photo.assert_awaited_once()
     assert not update.message.calls_to("reply_document")
     assert len(requests) == 1
+
+
+@pytest.mark.parametrize("error", [TelegramError("Invalid server response"), KeyError("result")])
+async def test_unreadable_send_ack_blocks_another_billable_call(make_update, edit_context, simulate, error):
+    calls = tool_call("generate_image", "boat")
+    calls.tool_calls.extend(tool_call("generate_image", "ship", identifier="different").tool_calls)
+    context = edit_context(ToolModel(responses=[calls, AIMessage(content="Check the chat.")]), **OPENAI)
+    update = make_update(text="draw a boat", message_id=10)
+    update.message.reply_photo = AsyncMock(side_effect=error)
+    requests = simulate(openai_response())
+    await run_agent(update, context, force=True)
+    assert len(requests) == 1
+    first, second = [json.loads(m.content) for m in context.chat_message_history if isinstance(m, ToolMessage)]
+    assert first["status"] == "delivery_uncertain"
+    assert "blocked" in second["error"]
+
+
+async def test_rejected_photo_is_a_confirmed_failure(make_update, edit_context, simulate):
+    context = edit_context(**OPENAI)
+    update = make_update(text="draw")
+    update.message.reply_photo = AsyncMock(side_effect=BadRequest("rejected"))
+    simulate(openai_response())
+    result = await generate_image_tool(update, context).invoke({"prompt": "cat"})
+    assert result["status"] == "delivery_failed"
 
 
 @pytest.fixture
@@ -697,6 +799,7 @@ async def test_history_round_trip_and_iterative_edits(make_update, edit_context,
     [receipt] = [m for m in context.chat_message_history if isinstance(m, ToolMessage)]
     assert json.loads(receipt.content)["source_message_id"] == 2
     assert "blue-id" not in receipt.content
+    assert all(IMAGE_REFERENCE not in m.additional_kwargs for messages in model.received for m in messages)
     context.chat_message_history = [decode_message(encode_message(m)) for m in context.chat_message_history]
     next_update = make_update(text="/edit_image snowy", message_id=5)
     assert resolve_image(context, next_update, 2) == ImageSource(2, "original")
@@ -794,6 +897,130 @@ def test_multiple_outputs_need_an_explicit_choice(make_update, edit_context):
     with pytest.raises(ImageGenerationError, match="multiple"):
         resolve_image(context, update)
     assert resolve_image(context, update, 2) == ImageSource(2, "photo-2")
+
+
+def test_inherited_reply_and_callback_are_not_user_selections(make_update, edit_context, photo):
+    context = edit_context(**OPENAI, image_edit_openai_enabled=True)
+    old = make_update(text=None, photos=[photo("old")], message_id=1).message
+    new = make_update(text=None, photos=[photo("new")], message_id=2)
+    context.save_user_message(new.message)
+    context.conversation_data["reply_target"] = old
+    assert resolve_image(context, new, 2) == ImageSource(2, "new")
+    click = make_update(callback_data="sector:button", reply_to_message=old, message_id=3)
+    assert resolve_image(context, click, 2) == ImageSource(2, "new")
+    with pytest.raises(ImageGenerationError):
+        resolve_image(context, click)
+
+
+async def test_takeover_edits_new_participants_attachment(make_update, edit_context, photo, simulate):
+    gate = asyncio.Event()
+    edit = tool_call("edit_image", "blue")
+    edit.tool_calls[0]["args"]["message_id"] = 3
+    model = GatedModel(responses=[(AIMessage(content="stale"), gate), (edit, None), (AIMessage(content=""), None)])
+    first = edit_context(model, **OPENAI, image_edit_openai_enabled=True)
+    second = type(first)(first.application, chat_id=1, user_id=100)
+    old = make_update(text=None, photos=[photo("old")], message_id=1).message
+    alice = make_update(text="@testbot what is this?", message_id=2, reply_to_message=old)
+    bob = make_update(text=None, caption="@testbot paint this blue", photos=[photo("new")], message_id=3)
+    bob.message.from_user.id = bob.effective_user.id = 100
+    simulate(openai_response())
+    pending = asyncio.create_task(run_agent(alice, first, debounce=True))
+    try:
+        await until(lambda: len(model.received) == 1)
+        await finish(run_agent(bob, second, photos=[bob.message], debounce=True))
+    finally:
+        gate.set()
+        await finish(pending)
+    assert not alice.message.shown()
+    first.bot.get_file.assert_awaited_once_with("new", read_timeout=30, connect_timeout=30)
+
+
+async def test_unsupported_current_media_never_edits_old_photo(make_update, edit_context, photo):
+    context = edit_context(**OPENAI, image_edit_openai_enabled=True)
+    context.save_user_message(make_update(text=None, photos=[photo("old")], message_id=1).message)
+    doc = SimpleNamespace(file_id="new", file_name="new.heic", mime_type="image/heic")
+    update = make_update(text=None, caption="paint this", document=doc, message_id=2)
+    context.save_user_message(update.message)
+    tool = edit_image_tool(update, context)
+    for args in ({}, {"message_id": 1}):
+        assert "still PNG" in (await tool.invoke({"prompt": "paint", **args}))["error"]
+    context.bot.get_file.assert_not_awaited()
+
+
+async def test_reply_to_direct_image_restores_pixels_in_topic_only(make_update, edit_context, photo):
+    context = edit_context(**OPENAI, image_edit_openai_enabled=True)
+    reply = make_update(text=None, photos=[photo("sent")], message_id=2).message
+    context.save_assistant_message("delivered", reply, image_reference={"message_id": 2, "file_id": "sent"})
+    context.save_user_message(make_update(text="what is this?", reply_to_message=reply, message_id=3).message)
+    context.conversation_data["reply_target"] = reply
+    assert await context.ensure_reply_target()
+    assert await context.ensure_reply_target()
+    assert len(context.chat_message_history) == 3
+    assert context.media_available(2)
+    context.bind_topic(7)
+    context.conversation_data["reply_target"] = reply
+    assert not await context.ensure_reply_target()
+    assert not context.chat_message_history
+
+
+async def test_split_album_requires_selection_after_restart(make_update, edit_context, photo):
+    context = edit_context(**OPENAI, image_edit_openai_enabled=True)
+    for mid in (10, 11):
+        item = make_update(text=None, photos=[photo(str(mid))], message_id=mid).message
+        item.media_group_id = "group"
+        context.save_user_message(item)
+    context.chat_message_history = [decode_message(encode_message(m)) for m in context.chat_message_history]
+    update = make_update(text="/edit-image red", message_id=12)
+    await edit_image_cmd(update, context)
+    context.bot.get_file.assert_not_awaited()
+    assert "multiple" in update.message.shown()[0]
+    assert resolve_image(context, update, 11) == ImageSource(11, "11")
+
+
+async def test_album_ids_survive_caption_edit(make_update, edit_context, photo):
+    context = edit_context(**OPENAI, image_edit_openai_enabled=True)
+    album = [make_update(text=None, photos=[photo(str(mid))], message_id=mid).message for mid in (10, 15)]
+    context.save_user_message(album[0], album=album)
+    edit = make_update(text=None, caption="new caption", photos=[photo("10")], message_id=10)
+    edit.edited_message = edit.message
+    edit.message.edit_date = edit.message.date
+    assert await handle_message_edit(edit, context)
+    restored = decode_message(encode_message(context.chat_message_history[0]))
+    extra = restored.additional_kwargs
+    assert extra["telegram"]["album_message_ids"] == extra["album_message_ids"] == [10, 15]
+    assert '"album_message_ids":[10,15]' in render_prompt_message(restored).content
+
+
+def test_topic_anchor_and_observations_do_not_hide_previous_image(make_update, edit_context, photo):
+    context = edit_context(**OPENAI, image_edit_openai_enabled=True)
+    context.bind_topic(7)
+    anchor = make_update(text=None, message_id=7).message
+    anchor.forum_topic_created = SimpleNamespace(name="Photos")
+    context.save_user_message(make_update(text=None, photos=[photo("p")], message_id=8, thread_id=7).message)
+    event = HumanMessage(content="reaction", additional_kwargs={"telegram": {"kind": "chat_event"}})
+    context.chat_message_history.append(event)
+    update = make_update(text="paint it", reply_to_message=anchor, message_id=9, thread_id=7)
+    assert resolve_image(context, update) == ImageSource(8, "p")
+    event.additional_kwargs["interaction"] = {"action": "explain"}
+    with pytest.raises(ImageGenerationError):
+        resolve_image(context, update)
+
+
+async def test_sibling_variants_use_same_input_unless_explicit(make_update, edit_context, photo, simulate):
+    calls = tool_call("edit_image", "blue")
+    calls.tool_calls.extend(tool_call("edit_image", "red", identifier="second").tool_calls)
+    chain = tool_call("edit_image", "yellow", identifier="third")
+    chain.tool_calls[0]["args"]["message_id"] = 3
+    model = ToolModel(responses=[calls, chain, AIMessage(content="")])
+    context = edit_context(model, **OPENAI, image_edit_openai_enabled=True)
+    context.save_user_message(make_update(text=None, photos=[photo("original")], message_id=1).message)
+    update = make_update(text="make blue and red versions; then edit the blue one", message_id=2)
+    update.message.reply_photo = AsyncMock(
+        side_effect=[make_update(message_id=i, photos=[photo(str(i))]).message for i in (3, 4, 5)]
+    )
+    simulate(openai_response(), openai_response(), openai_response())
+    await run_agent(update, context, force=True)
+    assert [call.args[0] for call in context.bot.get_file.await_args_list] == ["original", "original", "3"]
 
 
 async def test_edit_schema_only_exposes_workflow_capabilities(make_update, edit_context, editor, tmp_path):

@@ -912,6 +912,8 @@ async def _apply_edit(update, context, version) -> bool:
             )
         if album_ids:
             replacement.additional_kwargs["album_message_ids"] = album_ids
+            if context.settings.image_edit_enabled:
+                replacement.additional_kwargs["telegram"]["album_message_ids"] = album_ids
             if edited_slots is not None:
                 replacement.additional_kwargs["album_media"] = edited_slots
             # Rebuilt from this item alone: put back every other caption (an

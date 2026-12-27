@@ -375,6 +375,31 @@ def test_configure_logging_suppresses_telegram_payload_debug_records(isolated_ro
         telegram_logger.setLevel(saved_level)
 
 
+def test_debug_logging_does_not_expose_image_metadata(isolated_root):
+    from PIL import Image
+
+    from sector_ai.image_generation import _clean_image
+
+    stream = io.StringIO()
+    isolated_root.addHandler(logging.StreamHandler(stream))
+    parent, child = logging.getLogger("PIL"), logging.getLogger("PIL.TiffImagePlugin")
+    saved = parent.level, child.level
+    try:
+        child.setLevel(logging.DEBUG)
+        configure_logging(Settings(telegram_bot_token=TOKEN, log_level="DEBUG", log_prompts=False, _env_file=None))
+        assert min(parent.getEffectiveLevel(), child.getEffectiveLevel()) >= logging.INFO
+        data = io.BytesIO()
+        exif = Image.Exif()
+        exif[270] = "private description"
+        exif[315] = "private photographer"
+        Image.new("RGB", (8, 8)).save(data, format="JPEG", exif=exif)
+        _clean_image(data.getvalue(), source=True)
+        assert "private" not in stream.getvalue()
+    finally:
+        parent.setLevel(saved[0])
+        child.setLevel(saved[1])
+
+
 def test_only_user_facing_errors_are_shown_verbatim():
     from sector_ai.errors import UserFacingError
     from sector_ai.logging_utils import user_error_text

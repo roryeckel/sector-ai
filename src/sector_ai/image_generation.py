@@ -9,6 +9,7 @@ import re
 import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from .settings import MAX_GENERATED_PIXELS, Settings
 logger = logging.getLogger(__name__)
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_SOURCE_UPLOAD_BYTES = 50 * 1024 * 1024
 MAX_JSON_BYTES = 8 * 1024 * 1024
 POLL_INTERVAL = 1.0
 
@@ -68,6 +70,8 @@ def _load_workflow(path: str, *, edit: bool = False) -> tuple[dict, bool]:
     setting = "SECTOR_AI_IMAGE_EDIT_WORKFLOW" if edit else "SECTOR_AI_IMAGE_GENERATION_WORKFLOW"
     try:
         graph = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        # Match the strict UTF-8 JSON that httpx will send, before accepting any photos.
+        json.dumps({"prompt": graph}, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (OSError, ValueError, RecursionError):
         raise ValueError(f"Cannot read {setting} as UTF-8 JSON") from None
     if (
@@ -95,16 +99,21 @@ def _load_workflow(path: str, *, edit: bool = False) -> tuple[dict, bool]:
 
 async def _read(client: httpx.AsyncClient, method: str, path: str, limit: int, **kwargs) -> bytearray:
     """Stream even JSON responses: a base64 image can be large."""
+    awaiting_result = path == "prompt" or path.startswith(("history/", "images/"))
     async with client.stream(method, path, **kwargs) as response:
+        if response.status_code == 202 and path.startswith("images/"):
+            raise ImageGenerationError("The image server accepted an asynchronous job.", uncertain=True)
         if not response.is_success:
             raise ImageGenerationError(
                 f"Image provider returned HTTP {response.status_code}.",
-                uncertain=response.is_server_error or path.startswith("history/"),
+                uncertain=response.is_server_error or response.status_code == 408 or path.startswith("history/"),
             )
+        if response.headers.get("content-encoding", "").strip().lower() not in {"", "identity"}:
+            raise ImageGenerationError("Compressed image provider response.", uncertain=awaiting_result)
         data = bytearray()
-        async for block in response.aiter_bytes():
+        async for block in response.aiter_bytes(chunk_size=64 * 1024):
             if len(data) + len(block) > limit:
-                raise ImageGenerationError("Image provider response was too large.", uncertain=path == "prompt")
+                raise ImageGenerationError("Image provider response was too large.", uncertain=awaiting_result)
             data.extend(block)
         return data
 
@@ -122,7 +131,7 @@ def _json_object(data: bytearray) -> dict:
 def _openai_image(data: bytearray) -> bytes:
     entries = _json_object(data).get("data")
     if not isinstance(entries, list) or not entries or not isinstance(entries[0], dict):
-        raise ImageGenerationError("Image provider returned no images.")
+        raise ImageGenerationError("Image provider returned no images.", uncertain=True)
     # Never follow a provider-supplied URL or send our credentials to it.
     encoded = entries[0].get("b64_json")
     if not isinstance(encoded, str) or not encoded:
@@ -133,7 +142,9 @@ def _openai_image(data: bytearray) -> bytes:
         raise ImageGenerationError("Invalid base64 image from provider.") from None
 
 
-async def _openai(client: httpx.AsyncClient, settings: Settings, prompt: str, source: GeneratedImage | None) -> bytes:
+async def _openai(
+    client: httpx.AsyncClient, settings: Settings, prompt: str, source: GeneratedImage | None
+) -> bytearray:
     payload = {"model": settings.image_generation_model, "prompt": prompt}
     if settings.image_generation_size and source is None:
         payload["size"] = settings.image_generation_size
@@ -144,7 +155,7 @@ async def _openai(client: httpx.AsyncClient, settings: Settings, prompt: str, so
     else:
         files = {"image": ("source.png", source.png, "image/png")}
         data = await _read(client, "POST", "images/edits", 28 * 1024 * 1024, data=payload, files=files)
-    return await asyncio.to_thread(_openai_image, data)
+    return data
 
 
 async def _upload_image(client: httpx.AsyncClient, source: GeneratedImage) -> str:
@@ -199,7 +210,10 @@ async def _comfyui(client: httpx.AsyncClient, graph: dict) -> bytearray:
             status = record.get("status", {})
             if status.get("status_str") == "error":
                 raise ImageGenerationError("ComfyUI could not run the workflow. Check the ComfyUI log.")
-            if status.get("completed", True):
+            completed = status.get("completed", "outputs" in record or None)
+            if type(completed) is not bool:
+                raise ImageGenerationError("Invalid ComfyUI job status.", uncertain=True)
+            if completed:
                 return await _read(client, "GET", "view", MAX_IMAGE_BYTES, params=_saved_image(record))
         await asyncio.sleep(POLL_INTERVAL)
 
@@ -215,7 +229,11 @@ def _clean_image(data: bytes | bytearray, *, source: bool = False) -> GeneratedI
             if image.width * image.height > MAX_GENERATED_PIXELS or getattr(image, "is_animated", False):
                 raise ImageGenerationError(f"The {label} image is too large or animated.")
             ImageOps.exif_transpose(image, in_place=True)
-            pixels = image.convert("RGBA" if image.has_transparency_data else "RGB")
+            if image.mode == "I;16":
+                # Direct RGB conversion clips every grayscale sample above 255.
+                pixels = image.point(lambda value: value / 257 + 0.5).convert("RGB")
+            else:
+                pixels = image.convert("RGBA" if image.has_transparency_data else "RGB")
             pixels.info.clear()
             pixels.save(png, format="PNG")
     except ImageGenerationError:
@@ -224,7 +242,7 @@ def _clean_image(data: bytes | bytearray, *, source: bool = False) -> GeneratedI
         if source:
             raise ImageGenerationError("Provide a still PNG, JPEG or WebP image.") from None
         raise ImageGenerationError("Image provider returned an invalid image.") from None
-    if png.tell() > (MAX_IMAGE_BYTES if source else FileSizeLimit.FILESIZE_UPLOAD):
+    if png.tell() > (MAX_SOURCE_UPLOAD_BYTES if source else FileSizeLimit.FILESIZE_UPLOAD):
         raise ImageGenerationError(f"The {label} image is too large to upload.")
     png.seek(0)
     return GeneratedImage(png, pixels.width, pixels.height)
@@ -277,15 +295,30 @@ class ImageGenerator:
         except UnicodeEncodeError:
             raise ImageGenerationError("Provide a valid UTF-8 image prompt.") from None
         key = self.settings.image_generation_api_key.get_secret_value().strip()
-        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        headers = {"Accept-Encoding": "identity"}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
         timeout = self.settings.image_generation_timeout
         acquired = started = False
+        worker = None
+
+        async def process(function, data, **kwargs):
+            nonlocal worker
+            worker = asyncio.get_running_loop().run_in_executor(None, partial(function, data, **kwargs))
+            return await asyncio.shield(worker)
+
+        def release_after_worker(future):
+            self._slots.release()
+            if not future.cancelled():
+                future.exception()  # Observe failures even if the caller has gone away.
+
         try:
-            async with asyncio.timeout(timeout), self._slots:
+            async with asyncio.timeout(timeout):
+                await self._slots.acquire()
                 acquired = True
                 source = None
                 if download is not None:
-                    source = await asyncio.to_thread(_clean_image, await download(), source=True)
+                    source = await process(_clean_image, await download(), source=True)
                 async with httpx.AsyncClient(base_url=self._base_url, headers=headers, timeout=timeout) as client:
                     if self._workflow is not None:
                         if source is None:
@@ -303,8 +336,8 @@ class ImageGenerator:
                         data = await _comfyui(client, graph)
                     else:
                         started = True
-                        data = await _openai(client, self.settings, prompt, source)
-                return await asyncio.to_thread(_clean_image, data)
+                        data = await process(_openai_image, await _openai(client, self.settings, prompt, source))
+                return await process(_clean_image, data)
         except ImageGenerationError:
             raise
         except (TimeoutError, httpx.TimeoutException):
@@ -317,6 +350,13 @@ class ImageGenerator:
             # No exception strings, response bodies, URLs or workflow details in receipts.
             logger.warning("Image generation failed (%s)", type(error).__name__)
             raise ImageGenerationError("Image generation request failed.", uncertain=started) from None
+        finally:
+            # A timeout or /clear can cancel the await, but the thread still
+            # owns its pixel buffers. Keep its slot until it actually stops.
+            if worker is not None and not worker.done():
+                worker.add_done_callback(release_after_worker)
+            elif acquired:
+                self._slots.release()
 
 
 def image_generator(bot_data: dict) -> ImageGenerator:

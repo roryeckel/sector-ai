@@ -16,7 +16,16 @@ from PIL import Image
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from telegram import Poll
 from telegram.constants import FileSizeLimit, PollLimit
-from telegram.error import BadRequest, NetworkError
+from telegram.error import (
+    BadRequest,
+    ChatMigrated,
+    Conflict,
+    Forbidden,
+    InvalidToken,
+    NetworkError,
+    RetryAfter,
+    TelegramError,
+)
 
 from .artifacts import (
     ARTIFACT_SOURCE,
@@ -41,7 +50,7 @@ from .documents import flatten_name_text
 from .errors import UserFacingError
 from .gifs import find_ffmpeg
 from .history import plain_history
-from .image_editing import resolve_image
+from .image_editing import ImageSource, resolve_image
 from .image_generation import GeneratedImage, ImageGenerationError, image_generator
 from .images import image_mode
 from .interactions import reply_delivered, request_attach_to_delivered
@@ -726,15 +735,12 @@ async def deliver_output(output: GeneratedOutput, update, context, *, history_te
             "result": result,
         }
         raise
-    except BadRequest as error:
+    except (BadRequest, ChatMigrated, Conflict, Forbidden, InvalidToken, RetryAfter) as error:
         logger.warning("Telegram %s delivery failed: %s", output.kind, error)
         result.update(status="delivery_failed", error=f"Telegram rejected the generated {kind.upper()}.")
-    except NetworkError as error:
-        logger.warning(
-            "Telegram %s delivery was uncertain: %s",
-            output.kind,
-            error,
-        )
+    except TelegramError as error:
+        # Includes a lost connection and PTB's unreadable success response.
+        logger.warning("Telegram %s delivery was uncertain (%s)", output.kind, type(error).__name__)
         result.update(status="delivery_uncertain", error="Telegram delivery is uncertain; do not automatically resend.")
     except ValidationError as error:
         # A validation failure is ours, not Telegram's; the raw pydantic dump
@@ -744,8 +750,15 @@ async def deliver_output(output: GeneratedOutput, update, context, *, history_te
     except UserFacingError as error:
         result.update(status="delivery_failed", error=str(error))
     except Exception as error:
-        logger.warning("Telegram %s delivery failed: %s", output.kind, error)
-        result.update(status="delivery_failed", error=f"Could not deliver the generated {kind.upper()}.")
+        if kind == "image" and "side_effect_started" in context.conversation_data:
+            # Missing result fields can also fail during deserialization after HTTP success.
+            logger.warning("Telegram image delivery was uncertain (%s)", type(error).__name__)
+            result.update(
+                status="delivery_uncertain", error="Telegram delivery is uncertain; do not automatically resend."
+            )
+        else:
+            logger.warning("Telegram %s delivery failed: %s", output.kind, error)
+            result.update(status="delivery_failed", error=f"Could not deliver the generated {kind.upper()}.")
     else:
         # Telegram accepted it. Bookkeeping must never turn that into a
         # reported failure, which could make the model send it again.
@@ -1136,10 +1149,16 @@ async def _deliver_image(image: GeneratedImage, update, context, command: bool, 
 
 
 async def edit_and_deliver_image(
-    prompt: str, update, context, *, message_id: int | None = None, strength: float | None = None, command: bool = False
+    prompt: str,
+    update,
+    context,
+    *,
+    source: ImageSource | None = None,
+    strength: float | None = None,
+    command: bool = False,
 ) -> dict:
     try:
-        source = resolve_image(context, update, message_id)
+        source = source or resolve_image(context, update)
         image = await image_generator(context.bot_data).edit(prompt, lambda: source.download(context.bot), strength)
     except ImageGenerationError as error:
         return {"status": "execution_uncertain" if error.uncertain else "error", "error": str(error)}
@@ -1147,12 +1166,27 @@ async def edit_and_deliver_image(
 
 
 def edit_image_tool(update, context) -> AgentTool:
+    # An implicit source belongs to the request. Sibling tool calls may add
+    # receipts before the next variant runs; only an explicit ID selects one.
+    try:
+        implicit = resolve_image(context, update)
+    except ImageGenerationError as error:
+        implicit = str(error)
+
     async def invoke(arguments):
+        source = implicit
+        if arguments.get("message_id") is not None:
+            try:
+                source = resolve_image(context, update, arguments["message_id"])
+            except ImageGenerationError as error:
+                return {"status": "error", "error": str(error)}
+        if isinstance(source, str):
+            return {"status": "error", "error": source}
         return await edit_and_deliver_image(
             arguments.get("prompt"),
             update,
             context,
-            message_id=arguments.get("message_id"),
+            source=source,
             strength=arguments.get("strength"),
         )
 
