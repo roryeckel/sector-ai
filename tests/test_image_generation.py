@@ -1,0 +1,812 @@
+"""Exercise image generation through the HTTP and Telegram boundaries, without a GPU."""
+
+import asyncio
+import base64
+import json
+import re
+from io import BytesIO
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from PIL import Image, PngImagePlugin
+from pydantic import ValidationError
+from telegram import Update
+from telegram.error import NetworkError
+
+from sector_ai import image_generation as generation
+from sector_ai.__main__ import EditImageCommandHandler
+from sector_ai.agent import run_agent
+from sector_ai.capabilities import builtin_tools, edit_image_tool, generate_image_tool
+from sector_ai.coding import edit_image_cmd, image_cmd
+from sector_ai.documents import document_record
+from sector_ai.image_editing import IMAGE_REFERENCE, ImageSource, resolve_image
+from sector_ai.image_generation import ImageGenerationError, ImageGenerator, image_generator
+from sector_ai.logging_utils import settings_secrets
+from sector_ai.storage.codec import decode_message, encode_message
+from tests.test_agent import ToolModel, tool_call
+
+OPENAI = {
+    "image_generation_provider": "openai",
+    "image_generation_base_url": "https://images.example/v1/",
+    "image_generation_model": "local-painter",
+}
+
+
+@pytest.fixture
+def comfy(tmp_path):
+    path = tmp_path / "example.json"
+    path.write_text(
+        json.dumps(
+            {
+                "node:42": {
+                    "class_type": "AnyCustomEncoder",
+                    "inputs": {"text": "Art: %prompt%", "checkpoint": "my-network.safetensors", "steps": 13},
+                    "_meta": {"title": "%prompt%"},
+                },
+                "other": {
+                    "class_type": "CustomSampler",
+                    "inputs": {
+                        "link": ["node:42", 0],
+                        "config": [{"seed": "%seed%", "size": ["%width%", "%height%"]}],
+                        "seed": "%seed%",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return {
+        "image_generation_provider": " ComfyUI ",
+        "image_generation_base_url": "http://desktop:8188/local/",
+        "image_generation_workflow": str(path),
+    }
+
+
+def png(size=(32, 24)):
+    data = BytesIO()
+    metadata = PngImagePlugin.PngInfo()
+    metadata.add_text("prompt", "secret graph")
+    metadata.add_text("workflow", "private path")
+    Image.new("RGBA", size, (1, 2, 3, 200)).save(data, "PNG", pnginfo=metadata)
+    return data.getvalue()
+
+
+def openai_response(data=None):
+    encoded = base64.b64encode(png() if data is None else data).decode()
+    return httpx.Response(200, json={"data": [{"b64_json": encoded, "revised_prompt": "private prompt"}]})
+
+
+@pytest.fixture
+def simulate(monkeypatch):
+    """Run the real httpx client against a sequence of responses or async handlers."""
+    monkeypatch.setattr(generation, "POLL_INTERVAL", 0)
+
+    def install(*responses):
+        requests = []
+        replies = iter(responses)
+
+        async def handle(self, request):
+            requests.append(request)
+            response = next(replies)
+            if isinstance(response, Exception):
+                raise response
+            if callable(response):
+                return await response(request)
+            if isinstance(response, dict):
+                return httpx.Response(200, json=response)
+            return response
+
+        monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+        return requests
+
+    return install
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"image_generation_provider": "comfyui,openai"},
+        {"image_generation_provider": "comfyui", "image_generation_workflow": "workflow.json"},
+        {"image_generation_provider": "comfyui", "image_generation_model": ""},
+        {"image_generation_model": "  "},
+        {"image_generation_workflow": "workflow.json"},
+        {"image_generation_response_format": "url"},
+        {"image_generation_base_url": ""},
+        {"image_generation_base_url": "https://key@images.example/v1"},
+        {"image_generation_base_url": "https://images.example/v1?token=key"},
+        {"image_generation_base_url": "file:///foo"},
+        {"image_generation_base_url": "http://example:99999"},
+        {"image_generation_size": "512x0"},
+        {"image_generation_size": "4096x4097"},
+        {"image_generation_timeout": 0},
+        {"image_generation_max_concurrent": 0},
+    ],
+)
+def test_invalid_or_mixed_settings(make_settings, override):
+    with pytest.raises(ValidationError):
+        make_settings(**{**OPENAI, **override})
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        None,
+        "broken",
+        '{"nodes": [], "links": []}',
+        '{"a": {"class_type":"X","inputs":{},"_meta":{"title":"%prompt%"}}}',
+    ],
+)
+def test_bad_workflow_refused_at_startup(tmp_path, make_settings, comfy, contents):
+    path = tmp_path / "example.json"
+    if contents is None:
+        path.unlink()
+    else:
+        path.write_text(contents, encoding="utf-8")
+    with pytest.raises(ValueError, match="SECTOR_AI_IMAGE_GENERATION_WORKFLOW"):
+        ImageGenerator(make_settings(**comfy))
+
+
+async def test_comfyui_end_to_end(make_settings, comfy, simulate, tmp_path):
+    settings = make_settings(**comfy, image_generation_size="832X1216", image_generation_api_key="  image-secret\n")
+    assert {"image-secret", "  image-secret\n"} <= settings_secrets(settings)
+    generator = ImageGenerator(settings)
+    (tmp_path / "example.json").unlink()  # Startup took a snapshot of the operator's template.
+    final = {"type": "output", "filename": "result 2.png", "subfolder": "nested/folder"}
+    record = {
+        "status": {"completed": True, "status_str": "success"},
+        "outputs": {
+            "preview": {"images": [{"type": "temp", "filename": "preview.png"}]},
+            "arbitrary": {"images": [final, {"type": "output", "filename": "ignored.png"}]},
+        },
+    }
+    requests = simulate(
+        {"prompt_id": "job-2"},
+        {"unrelated": record},
+        {"job-2": {"status": {"completed": False}}},
+        {"job-2": record},
+        httpx.Response(200, content=png()),
+    )
+    prompt = 'a "moon"\n%seed% %width% %prompt% 🌙'
+    image = await generator.generate(prompt)
+    assert [(r.method, r.url.path) for r in requests] == [
+        ("POST", "/local/prompt"),
+        ("GET", "/local/history/job-2"),
+        ("GET", "/local/history/job-2"),
+        ("GET", "/local/history/job-2"),
+        ("GET", "/local/view"),
+    ]
+    assert all(r.url.host == "desktop" and r.headers["Authorization"] == "Bearer image-secret" for r in requests)
+    assert dict(requests[-1].url.params) == final
+    graph = json.loads(requests[0].content)["prompt"]
+    assert graph["node:42"] == {
+        "class_type": "AnyCustomEncoder",
+        "inputs": {"text": "Art: " + prompt, "checkpoint": "my-network.safetensors", "steps": 13},
+        "_meta": {"title": "%prompt%"},
+    }
+    inputs = graph["other"]["inputs"]
+    assert inputs["link"] == ["node:42", 0]
+    assert type(inputs["seed"]) is int
+    assert inputs["config"] == [{"seed": inputs["seed"], "size": [832, 1216]}]
+    assert image.png.tell() == 0
+    assert b"secret graph" not in image.png.getvalue()
+    with Image.open(image.png) as clean:
+        assert clean.info == {}
+        assert clean.getpixel((0, 0)) == (1, 2, 3, 200)
+    second = simulate(httpx.Response(400))
+    with pytest.raises(ImageGenerationError, match="HTTP 400"):
+        await generator.generate("other text")
+    assert json.loads(second[0].content)["prompt"]["node:42"]["inputs"]["text"] == "Art: other text"
+
+
+@pytest.mark.parametrize(
+    "record,reason",
+    [
+        ({"status": {"status_str": "error", "completed": False, "messages": ["private"]}}, "could not run"),
+        ({"outputs": {"1": {"images": [{"type": "temp", "filename": "p.png"}]}}}, "no saved image"),
+        ({"outputs": {"2": {"images": [{"type": "output", "filename": "../a.png"}]}}}, "no saved image"),
+    ],
+)
+async def test_failed_comfy_job_never_fetches_a_preview(make_settings, comfy, simulate, record, reason):
+    requests = simulate({"prompt_id": "job"}, {"job": record})
+    with pytest.raises(ImageGenerationError, match=reason) as error:
+        await ImageGenerator(make_settings(**comfy)).generate("hello")
+    assert "private" not in str(error.value)
+    assert [r.method for r in requests] == ["POST", "GET"]
+
+
+@pytest.mark.parametrize(
+    "responses",
+    [
+        ({"prompt_id": "../queue"},),
+        ({"error": {"message": "private workflow"}},),
+        ({"prompt_id": "job"}, {"job": {"status": "bad status"}}),
+        ({"prompt_id": "job"}, httpx.Response(404, text="private response")),
+    ],
+)
+async def test_unknown_job_state_blocks_retries(make_settings, comfy, simulate, responses):
+    requests = simulate(*responses)
+    with pytest.raises(ImageGenerationError) as error:
+        await ImageGenerator(make_settings(**comfy)).generate("hello")
+    assert error.value.uncertain
+    assert "private" not in str(error.value)
+    assert len(requests) == len(responses)
+    assert sum(r.method == "POST" for r in requests) == 1
+
+
+@pytest.mark.parametrize("format_option", ["", "b64_json"])
+async def test_openai_uses_only_its_own_settings(make_settings, simulate, format_option):
+    config = dict(OPENAI)
+    expected = {"prompt": "draw a tree", "model": "local-painter"}
+    if format_option:
+        config.update(
+            image_generation_base_url="https://images.example",
+            image_generation_response_format=format_option,
+            image_generation_size="512x512",
+            image_generation_api_key="image-only",
+        )
+        expected.update(response_format=format_option, size="512x512")
+    settings = make_settings(**config, llm_provider="openai", openai_api_key="chat-only", speech_api_key="speech-only")
+    requests = simulate(openai_response())
+    image = await ImageGenerator(settings).generate("draw a tree")
+    assert (image.width, image.height) == (32, 24)
+    [request] = requests
+    assert str(request.url) == "https://images.example/v1/images/generations"
+    assert request.method == "POST"
+    assert request.headers.get("Authorization") == ("Bearer image-only" if format_option else None)
+    assert json.loads(request.content) == expected
+
+
+@pytest.mark.parametrize(
+    "response,reason",
+    [
+        (httpx.Response(401, text="private response"), "HTTP 401"),
+        (httpx.Response(503, text="private response"), "HTTP 503"),
+        (httpx.Response(307, headers={"location": "https://private.example"}), "HTTP 307"),
+        (httpx.ReadError("private URL"), "request failed"),
+        (httpx.Response(200, text="private response"), "Invalid"),
+        ({"data": []}, "no images"),
+        ({"data": [{"url": "http://private.example"}]}, "b64_json"),
+        ({"data": [{"b64_json": "!garbage"}]}, "base64"),
+        (openai_response(b"private"), "invalid image"),
+    ],
+)
+async def test_provider_errors_are_sanitized_and_never_retried(make_settings, simulate, response, reason):
+    requests = simulate(response)
+    with pytest.raises(ImageGenerationError, match=reason) as error:
+        await ImageGenerator(make_settings(**OPENAI)).generate("hello")
+    assert len(requests) == 1
+    assert "private" not in str(error.value)
+    assert "images.example" not in str(error.value)
+
+
+async def test_response_and_pixel_limits(make_settings, simulate, monkeypatch, comfy):
+    saved = {"outputs": {"save": {"images": [{"type": "output", "filename": "p.png"}]}}}
+    simulate({"prompt_id": "job"}, {"job": saved}, httpx.Response(200, content=png()))
+    monkeypatch.setattr(generation, "MAX_IMAGE_BYTES", 50)
+    with pytest.raises(ImageGenerationError, match="too large"):
+        await ImageGenerator(make_settings(**comfy)).generate("hello")
+    monkeypatch.setattr(generation, "MAX_IMAGE_BYTES", 10000)
+    monkeypatch.setattr(generation, "MAX_GENERATED_PIXELS", 10)
+    with pytest.raises(ImageGenerationError, match="too large"):
+        generation._clean_image(png())
+
+
+def test_orientation_is_applied_before_removing_exif():
+    data = BytesIO()
+    exif = Image.Exif()
+    exif[274] = 6  # Rotate 90 degrees clockwise.
+    exif[270] = "private description"
+    Image.new("RGB", (100, 50)).save(data, format="JPEG", exif=exif)
+    result = generation._clean_image(data.getvalue())
+    assert (result.width, result.height) == (50, 100)
+    with Image.open(result.png) as clean:
+        assert clean.format == "PNG"
+        assert not clean.getexif()
+        assert not clean.info
+
+
+def test_animated_output_is_refused():
+    data = BytesIO()
+    frames = [Image.new("RGB", (32, 24), color) for color in ("blue", "white")]
+    frames[0].save(data, "PNG", save_all=True, append_images=frames[1:])
+    with pytest.raises(ImageGenerationError, match="animated"):
+        generation._clean_image(data.getvalue())
+
+
+async def test_cancellation_releases_slot_without_interrupting_other_comfy_jobs(make_settings, comfy, simulate):
+    polling = asyncio.Event()
+
+    async def wait(request):
+        polling.set()
+        await asyncio.Future()
+
+    requests = simulate({"prompt_id": "job"}, wait, httpx.Response(400))
+    generator = ImageGenerator(make_settings(**comfy))
+    task = asyncio.create_task(generator.generate("first"))
+    await asyncio.wait_for(polling.wait(), timeout=5)
+    second = asyncio.create_task(generator.generate("second"))
+    await asyncio.sleep(0)
+    assert len(requests) == 2
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with pytest.raises(ImageGenerationError, match="HTTP 400"):
+        await asyncio.wait_for(second, timeout=5)
+    assert [r.url.path for r in requests] == ["/local/prompt", "/local/history/job", "/local/prompt"]
+
+
+async def test_timeout_covers_queue_and_history_and_never_reposts(make_settings, comfy, simulate):
+    async def wait(request):
+        await asyncio.Future()
+
+    requests = simulate({"prompt_id": "job"}, wait)
+    generator = ImageGenerator(make_settings(**comfy, image_generation_timeout=0.3))
+    async with generator._slots:
+        with pytest.raises(ImageGenerationError, match="busy") as error:
+            await generator.generate("waiting")
+        assert not error.value.uncertain
+        assert not requests
+    with pytest.raises(ImageGenerationError, match="timed out") as error:
+        await generator.generate("hello")
+    assert error.value.uncertain
+    assert [r.method for r in requests] == ["POST", "GET"]
+
+
+async def test_disabled_by_default_and_svg_stays_available(make_context, make_update):
+    context = make_context("unused")
+    update = make_update(text="/image a sunset")
+    names = {tool.name for tool in builtin_tools(update, context, context.bot_llm)}
+    assert "generate_image" not in names
+    assert "generate_svg" in names
+    await image_cmd(update, context)
+    assert "SECTOR_AI_IMAGE_GENERATION_PROVIDER" in update.message.shown()[0]
+
+
+@pytest.mark.parametrize("size,method", [((32, 24), "reply_photo"), ((100, 2), "reply_document")])
+async def test_direct_image_needs_no_chat_model_and_keeps_only_receipt(
+    make_settings, make_context, make_update, simulate, size, method
+):
+    settings = make_settings(**OPENAI, agent_tools_enabled=False, disabled_tools=["generate_image"])
+    context = make_context(model=ToolModel(responses=[]), settings=settings)
+    update = make_update(text="/image@bot a blue sky", message_id=45)
+    update.update_id = 92
+    requests = simulate(openai_response(png(size)))
+    await image_cmd(update, context)
+    await image_cmd(update, context)  # Telegram redelivery.
+    assert not context.bot_llm.received
+    assert len(requests) == 1
+    assert json.loads(requests[0].content)["prompt"] == "a blue sky"
+    [(_, kwargs)] = update.message.calls_to(method)
+    if method == "reply_document":
+        assert kwargs["filename"] == "Image.png"
+    assert not update.message.shown()
+    user, receipt = context.chat_message_history
+    assert isinstance(user, HumanMessage) and "/image" in user.content
+    assert isinstance(receipt, AIMessage) and f"{size[0]}x{size[1]}" in receipt.content
+    assert "secret graph" not in str(encode_message(receipt))
+    assert image_generator(context.bot_data) is image_generator(context.bot_data)
+
+
+async def test_image_usage_and_invalid_prompts(make_settings, make_context, make_update, simulate):
+    context = make_context("unused", settings=make_settings(**OPENAI))
+    update = make_update(text="/image  ")
+    requests = simulate()
+    await image_cmd(update, context)
+    assert "Usage: /image" in update.message.shown()[0]
+    tool = generate_image_tool(update, context)
+    for value in (None, " ", "\0", "\ud800", "x" * 16001):
+        result = await tool.invoke({"prompt": value})
+        assert result["status"] == "error"
+    assert not requests
+
+
+async def test_direct_generation_error_is_safe_for_chat(make_settings, make_context, make_update, simulate):
+    context = make_context("unused", settings=make_settings(**OPENAI))
+    update = make_update(text="/image blue moon")
+    requests = simulate(httpx.Response(400, text="private backend detail"))
+    await image_cmd(update, context)
+    [message] = update.message.shown()
+    assert "400" in message
+    assert "private" not in message
+    assert not update.message.calls_to("reply_photo")
+    assert len(requests) == 1
+
+
+async def test_agent_exposes_image_and_svg_and_caches_delivery(make_context, make_settings, make_update, simulate):
+    settings = make_settings(**OPENAI, context_length=16384, default_model_vision=False)
+    model = ToolModel(
+        responses=[
+            tool_call("generate_image", "a boat"),
+            tool_call("generate_image", "a boat", identifier="duplicate"),
+            AIMessage(content=""),
+        ]
+    )
+    context = make_context(model=model, settings=settings)
+    update = make_update(text="paint a boat", message_id=61)
+    requests = simulate(openai_response())
+    await run_agent(update, context, force=True)
+    names = {tool["function"]["name"] for tool in model.received_kwargs[0]["tools"]}
+    assert {"generate_image", "generate_svg"} <= names
+    assert any("generate_image" in m.content for m in model.received[0] if isinstance(m, SystemMessage))
+    assert generate_image_tool(update, context).timeout > settings.image_generation_timeout
+    assert len(requests) == len(update.message.calls_to("reply_photo")) == 1
+    first, second = [json.loads(m.content) for m in context.chat_message_history if isinstance(m, ToolMessage)]
+    assert first == second
+    assert first["status"] == "delivered" and first["kind"] == "image"
+    assert (first["width"], first["height"]) == (32, 24)
+    assert first["telegram"]["message_id"] == 61
+    assert not {"png", "prompt", "workflow", "b64_json", "revised_prompt"} & first.keys()
+    assert "private prompt" not in str(first)
+
+
+async def test_disabled_tool_is_removed_from_instructions(make_context, make_settings, make_update):
+    settings = make_settings(**OPENAI, context_length=16384, disabled_tools=["generate_image"])
+    model = ToolModel(responses=[AIMessage(content="ok")])
+    context = make_context(model=model, settings=settings)
+    await run_agent(make_update(text="hello"), context, force=True)
+    assert "generate_image" not in str(model.received_kwargs[0]["tools"])
+    assert not any("generate_image" in m.content for m in model.received[0] if isinstance(m, SystemMessage))
+
+
+async def test_uncertain_provider_blocks_another_generation(make_context, make_settings, make_update, simulate):
+    settings = make_settings(**OPENAI, context_length=16384)
+    calls = tool_call("generate_image", "boat")
+    calls.tool_calls.extend(tool_call("generate_image", "ship", identifier="different").tool_calls)
+    context = make_context(
+        model=ToolModel(responses=[calls, AIMessage(content="The job may still run.")]), settings=settings
+    )
+    requests = simulate(httpx.ReadTimeout("private"))
+    await run_agent(make_update(text="paint a boat"), context, force=True)
+    assert len(requests) == 1
+    first, second = [json.loads(m.content) for m in context.chat_message_history if isinstance(m, ToolMessage)]
+    assert first["status"] == "execution_uncertain"
+    assert "blocked" in second["error"]
+
+
+async def test_uncertain_telegram_send_does_not_fall_back_to_a_document(
+    make_context, make_settings, make_update, simulate
+):
+    context = make_context("unused", settings=make_settings(**OPENAI))
+    update = make_update(text="draw")
+    update.message.reply_photo = AsyncMock(side_effect=NetworkError("lost acknowledgement"))
+    requests = simulate(openai_response())
+    result = await generate_image_tool(update, context).invoke({"prompt": "cat"})
+    assert result["status"] == "delivery_uncertain"
+    update.message.reply_photo.assert_awaited_once()
+    assert not update.message.calls_to("reply_document")
+    assert len(requests) == 1
+
+
+@pytest.fixture
+def editor(comfy, tmp_path):
+    path = tmp_path / "edit.json"
+    inputs = {"text": "Scene: %prompt%", "file": "%image%", "args": ["%strength%", "%width%", "%height%"]}
+    path.write_text(json.dumps({"any": {"class_type": "MyEditor", "inputs": inputs}}), encoding="utf-8")
+    return {**comfy, "image_edit_workflow": str(path), "image_edit_strength": 0.65}
+
+
+@pytest.fixture
+def photo(make_photo):
+    def make(name):
+        size = make_photo(file_unique_id=f"unique-{name}")
+        size.file_id = name
+        return size
+
+    return make
+
+
+@pytest.fixture
+def edit_context(make_context, make_settings, tmp_path):
+    def make(model=None, **settings):
+        path = tmp_path / "telegram.png"
+        path.write_bytes(png())
+        context = make_context(model=model, settings=make_settings(context_length=16384, **settings))
+        context.bot.get_file = AsyncMock(return_value=SimpleNamespace(file_path=str(path)))
+        return context
+
+    return make
+
+
+def test_edit_configuration_is_explicit_and_provider_specific(make_settings, comfy, editor, tmp_path):
+    for options in (
+        {"image_edit_openai_enabled": True},
+        {**OPENAI, "image_edit_workflow": "x"},
+        {**comfy, "image_edit_openai_enabled": True},
+        {**editor, "image_edit_strength": 0.0},
+    ):
+        with pytest.raises(ValidationError):
+            make_settings(**options)
+    assert not make_settings(**comfy).image_edit_enabled
+    with pytest.raises(ValueError, match="cannot contain edit"):
+        ImageGenerator(make_settings(**{**comfy, "image_generation_workflow": editor["image_edit_workflow"]}))
+    for text in ("bad json", '{"x":{"class_type":"Custom","inputs":{"x":"%prompt%", "y":"file-%image%"}}}'):
+        (tmp_path / "edit.json").write_text(text)
+        with pytest.raises(ValueError, match="IMAGE_EDIT_WORKFLOW"):
+            ImageGenerator(make_settings(**editor))
+
+
+async def test_edit_requires_explicit_opt_in(make_update, edit_context, simulate):
+    context = edit_context(**OPENAI)
+    update = make_update(text="/edit-image paint", message_id=51)
+    requests = simulate()
+    assert "edit_image" not in {tool.name for tool in builtin_tools(update, context, context.bot_llm)}
+    await edit_image_cmd(update, context)
+    assert "disabled" in update.message.shown()[0]
+    with pytest.raises(ImageGenerationError, match="disabled"):
+        await image_generator(context.bot_data).edit("image", AsyncMock())
+    assert not requests
+
+
+async def uploaded(request):
+    body = await request.aread()
+    assert b"secret graph" not in body and b"private path" not in body
+    assert b"image/png" in body and b"\x89PNG" in body
+    name = re.search(rb'filename="(sector-[a-f0-9]{32}\.png)"', body)[1].decode()
+    return httpx.Response(200, json={"name": name, "type": "input", "subfolder": ""})
+
+
+def edit_responses():
+    record = {"outputs": {"xyz": {"images": [{"type": "output", "filename": "edited.png"}]}}}
+    return uploaded, {"prompt_id": "edit"}, {"edit": record}, httpx.Response(200, content=png())
+
+
+@pytest.mark.parametrize("strength", [None, 0.4])
+async def test_edit_comfy_upload_and_substitution(strength, make_settings, editor, simulate, tmp_path):
+    gen = ImageGenerator(make_settings(**editor, image_generation_size="512x512", image_generation_api_key="key"))
+    (tmp_path / "edit.json").unlink()
+    requests = simulate(*edit_responses())
+    result = await gen.edit("%image% and %strength%", AsyncMock(return_value=png((40, 64))), strength)
+    assert result.width == 32 and not Image.open(result.png).info
+    assert [r.url.path for r in requests] == [
+        "/local/upload/image",
+        "/local/prompt",
+        "/local/history/edit",
+        "/local/view",
+    ]
+    assert all(r.headers["Authorization"] == "Bearer key" for r in requests)
+    inputs = json.loads(requests[1].content)["prompt"]["any"]["inputs"]
+    assert inputs["file"].encode() in requests[0].content
+    assert inputs["args"] == [strength or 0.65, 40, 64]
+    assert inputs["text"] == "Scene: %image% and %strength%"
+
+
+@pytest.mark.parametrize("strength", [0, 1, True, "0.4", float("nan"), 0.00001])
+async def test_refuse_bad_strength_before_download(make_settings, editor, strength):
+    download = AsyncMock()
+    with pytest.raises(ImageGenerationError, match="strength"):
+        await ImageGenerator(make_settings(**editor)).edit("prompt", download, strength)
+    download.assert_not_awaited()
+
+
+async def test_source_and_upload_failures_never_submit(make_settings, editor, simulate):
+    gen = ImageGenerator(make_settings(**editor))
+    for source in (None, AsyncMock(return_value=b"bad")):
+        requests = simulate()
+        with pytest.raises(ImageGenerationError):
+            await gen.edit("red", source)
+        assert not requests
+    for failure in (
+        {"name": "../danger", "type": "input"},
+        httpx.ReadTimeout("file URL"),
+        httpx.Response(400),
+        httpx.Response(503),
+        httpx.Response(200, content=b"bad"),
+    ):
+        requests = simulate(failure)
+        with pytest.raises(ImageGenerationError) as error:
+            await gen.edit("red", AsyncMock(return_value=png()))
+        assert not error.value.uncertain and "file URL" not in str(error.value)
+        assert [r.url.path for r in requests] == ["/local/upload/image"]
+
+
+async def test_edit_and_generation_share_slots(make_settings, editor):
+    gen = ImageGenerator(make_settings(**editor, image_generation_timeout=0.1))
+    download = AsyncMock()
+    async with gen._slots:
+        with pytest.raises(ImageGenerationError, match="busy"):
+            await gen.edit("red", download)
+    download.assert_not_awaited()
+
+
+async def test_openai_multipart_edit(make_update, edit_context, simulate):
+    context = edit_context(
+        **OPENAI,
+        image_edit_openai_enabled=True,
+        image_generation_size="512x512",
+        image_generation_response_format="b64_json",
+        image_generation_api_key="edit-key",
+    )
+    assert "strength" not in edit_image_tool(make_update(), context).parameters["properties"]
+    gen = image_generator(context.bot_data)
+    requests = simulate(openai_response())
+    with pytest.raises(ImageGenerationError, match="support strength"):
+        await gen.edit("paint", AsyncMock(), 0.3)
+    await gen.edit("paint it blue", AsyncMock(return_value=png()))
+    [request] = requests
+    assert request.method == "POST" and str(request.url) == "https://images.example/v1/images/edits"
+    assert request.headers["Authorization"] == "Bearer edit-key"
+    body = await request.aread()
+    assert all(
+        v in body for v in [b"image/png", b'filename="source.png"', b"local-painter", b"paint it blue", b"b64_json"]
+    )
+    assert b"secret graph" not in body and b"512x512" not in body
+
+
+@pytest.mark.parametrize("command", ["/edit-image", "/edit_image", "/EDIT-IMAGE@TestBot", "/edit_image@testbot"])
+def test_edit_command_routing(command):
+    handler = EditImageCommandHandler("edit_image", edit_image_cmd)
+    bot = SimpleNamespace(username="TestBot")
+
+    def check(text, **values):
+        message = {"message_id": 1, "chat": {"id": 1, "type": "private"}, "date": 1234, "text": text, **values}
+        return handler.check_update(Update.de_json({"update_id": 1, "message": message}, bot))
+
+    assert check(command + " frost", entities=[{"type": "bot_command", "offset": 0, "length": 5}]) == (["frost"], True)
+    assert check(command) == ([], True)
+    for invalid in ["/edit", "/edit-image@OtherBot hi", "/edit-imagery", "discuss /edit-image"]:
+        assert not check(invalid)
+    assert not check(
+        None, caption=command, photo=[{"file_id": "p", "file_unique_id": "uid", "width": 20, "height": 20}]
+    )
+
+
+@pytest.mark.parametrize("text", ["/edit-image", "/edit-image --strength high blue", "/edit-image --strength 0.3"])
+async def test_edit_command_usage(text, make_update, edit_context, editor):
+    update = make_update(text=text, message_id=1)
+    await edit_image_cmd(update, edit_context(**editor))
+    assert "Usage: /edit-image" in update.message.shown()[0]
+
+
+async def test_edit_command_prefers_reply_and_records_result(editor, make_update, edit_context, photo, simulate):
+    context = edit_context(**editor, agent_tools_enabled=False, disabled_tools=["edit_image"])
+    reply = make_update(text=None, message_id=1, photos=[photo("small"), photo("large")]).message
+    update = make_update(text="/edit-image --strength 0.8 ice", message_id=4, reply_to_message=reply)
+    update.update_id = 55
+    sent = make_update(text=None, photos=[photo("result")], message_id=5).message
+    update.message.reply_photo = AsyncMock(return_value=sent)
+    requests = simulate(*edit_responses())
+    await edit_image_cmd(update, context)
+    await edit_image_cmd(update, context)
+    context.bot.get_file.assert_awaited_once_with("large", read_timeout=30, connect_timeout=30)
+    assert len(requests) == 4
+    inputs = json.loads(requests[1].content)["prompt"]["any"]["inputs"]
+    assert inputs["args"][0] == 0.8 and inputs["text"] == "Scene: ice"
+    receipt = context.chat_message_history[-1]
+    assert "message_id=5" in receipt.content and "result" not in receipt.content
+    assert receipt.additional_kwargs[IMAGE_REFERENCE]["file_id"] == "result"
+    assert resolve_image(context, make_update(message_id=6)) == ImageSource(5, "result")
+
+
+async def test_history_round_trip_and_iterative_edits(make_update, edit_context, photo, simulate):
+    call = tool_call("edit_image")
+    call.tool_calls[0]["args"] = {"message_id": 2, "prompt": "blue"}
+    model = ToolModel(responses=[call, AIMessage(content="")])
+    context = edit_context(model, **OPENAI, image_edit_openai_enabled=True)
+    first = make_update(text="/image a house", message_id=1)
+    first.message.reply_photo = AsyncMock(return_value=make_update(message_id=2, photos=[photo("original")]).message)
+    requests = simulate(openai_response(), openai_response(), openai_response())
+    await image_cmd(first, context)
+    update = make_update(text="make it blue", message_id=3)
+    update.message.reply_photo = AsyncMock(return_value=make_update(message_id=4, photos=[photo("blue-id")]).message)
+    await run_agent(update, context, force=True)
+    assert any("edit_image" in m.content for m in model.received[0] if isinstance(m, SystemMessage))
+    assert any("message_id=2" in m.content for m in model.received[0] if isinstance(m, AIMessage))
+    [receipt] = [m for m in context.chat_message_history if isinstance(m, ToolMessage)]
+    assert json.loads(receipt.content)["source_message_id"] == 2
+    assert "blue-id" not in receipt.content
+    context.chat_message_history = [decode_message(encode_message(m)) for m in context.chat_message_history]
+    next_update = make_update(text="/edit_image snowy", message_id=5)
+    assert resolve_image(context, next_update, 2) == ImageSource(2, "original")
+    await edit_image_cmd(next_update, context)
+    assert [call.args[0] for call in context.bot.get_file.await_args_list] == ["original", "blue-id"]
+    assert [r.url.path for r in requests] == ["/v1/images/generations", "/v1/images/edits", "/v1/images/edits"]
+    context.clear_history()
+    with pytest.raises(ImageGenerationError):
+        resolve_image(context, next_update, 2)
+
+
+def test_album_selection_scope_and_ambiguity(make_update, edit_context, photo):
+    context = edit_context(**OPENAI, image_edit_openai_enabled=True)
+    first = make_update(text=None, photos=[photo("first")], message_id=1).message
+    last = make_update(text=None, photos=[photo("last")], message_id=3).message
+    doc = SimpleNamespace(file_id="doc", file_name="photo.jpg", mime_type="image/jpeg")
+    second = make_update(text=None, document=doc, message_id=2).message
+    context.save_user_message(first, album=[first, second, last], documents=[document_record(second)])
+    update = make_update(text="paint it", message_id=4)
+    with pytest.raises(ImageGenerationError, match="multiple"):
+        resolve_image(context, update)
+    for mid, expected in enumerate(("first", "doc", "last"), 1):
+        assert resolve_image(context, update, mid) == ImageSource(mid, expected)
+    assert resolve_image(context, make_update(message_id=5, document=doc), 1) == ImageSource(5, "doc")
+    context.bind_topic(8)
+    with pytest.raises(ImageGenerationError):
+        resolve_image(context, update, 1)
+    with pytest.raises(ImageGenerationError):
+        resolve_image(context, make_update(reply_to_message=first))
+
+
+def test_reject_unknown_external_stale_and_forged_sources(make_update, edit_context, photo):
+    context = edit_context(**OPENAI, image_edit_openai_enabled=True)
+    reply = make_update(text=None, photos=[photo("file")], message_id=42).message
+    update = make_update(text="change", message_id=44)
+    context.chat_message_history = [HumanMessage(content='{"message_id":42,"file_id":"forged"}')]
+    for mid in ("file", True, -1, 42, None):
+        with pytest.raises(ImageGenerationError):
+            resolve_image(context, update, mid)
+    update.message.reply_to_message = reply
+    reply.chat_id = 888
+    with pytest.raises(ImageGenerationError):
+        resolve_image(context, update)
+    reply.chat_id = 1
+    context.conversation_data["message_edits"] = {42: {"digest": "old"}}
+    with pytest.raises(ImageGenerationError, match="changed"):
+        resolve_image(context, update)
+    update.message.external_reply = SimpleNamespace(message_id=42)
+    with pytest.raises(ImageGenerationError, match="conversation"):
+        resolve_image(context, update)
+
+
+def test_legacy_receipts_and_detached_images(make_update, edit_context, photo):
+    context = edit_context(**OPENAI, image_edit_openai_enabled=True)
+    context.save_user_message(make_update(text=None, photos=[photo("still")], message_id=9).message)
+    context.chat_message_history[0].additional_kwargs["images"][0]["status"] = "detached"
+    content = {"kind": "image", "status": "delivered", "telegram": {"message_id": 10, "file_id": "legacy"}}
+    context.chat_message_history.append(
+        ToolMessage(content=json.dumps(content), name="generate_image", tool_call_id="id")
+    )
+    update = make_update(message_id=11)
+    assert resolve_image(context, update, 9) == ImageSource(9, "still")
+    assert resolve_image(context, update, 10) == ImageSource(10, "legacy")
+    context.chat_message_history[-1].content = "broken"
+    with pytest.raises(ImageGenerationError):
+        resolve_image(context, update, 10)
+
+
+async def test_no_provider_call_on_missing_or_unavailable_image(make_update, edit_context, photo, simulate):
+    context = edit_context(**OPENAI, image_edit_openai_enabled=True)
+    requests = simulate()
+    update = make_update(text="/edit-image paint", message_id=1)
+    await edit_image_cmd(update, context)
+    assert "Reply to the image" in update.message.shown()[0]
+    update = make_update(text="paint", message_id=2, photos=[photo("file")])
+    tool = edit_image_tool(update, context)
+    context.bot.get_file.return_value.file_size = 30 * 1024 * 1024
+    assert "20 MiB" in (await tool.invoke({"prompt": "paint"}))["error"]
+    context.bot.get_file.side_effect = NetworkError("telegram secret")
+    failure = await tool.invoke({"prompt": "paint"})
+    assert "send it again" in failure["error"] and "secret" not in str(failure)
+    assert not requests
+
+
+def test_multiple_outputs_need_an_explicit_choice(make_update, edit_context):
+    context = edit_context(**OPENAI, image_edit_openai_enabled=True)
+    context.save_user_message(make_update(text="two pictures", message_id=1).message)
+    for mid in (2, 3):
+        context.save_assistant_message(
+            "delivered",
+            make_update(message_id=mid).message,
+            image_reference={"message_id": mid, "file_id": f"photo-{mid}"},
+        )
+    update = make_update(text="paint it", message_id=4)
+    with pytest.raises(ImageGenerationError, match="multiple"):
+        resolve_image(context, update)
+    assert resolve_image(context, update, 2) == ImageSource(2, "photo-2")
+
+
+async def test_edit_schema_only_exposes_workflow_capabilities(make_update, edit_context, editor, tmp_path):
+    update = make_update(message_id=1)
+    context = edit_context(**editor)
+    params = edit_image_tool(update, context).parameters
+    assert set(params["properties"]) == {"strength", "message_id", "prompt"}
+    assert "finished scene" in params["properties"]["prompt"]["description"]
+    (tmp_path / "edit.json").write_text('{"z":{"class_type":"Any","inputs":{"f":"%image%","p":"%prompt%"}}}')
+    fixed = edit_image_tool(update, edit_context(**editor))
+    assert set(fixed.parameters["properties"]) == {"message_id", "prompt"}
+    model = ToolModel(responses=[AIMessage(content="ok")])
+    context = edit_context(model, **editor, disabled_tools=["edit_image"])
+    await run_agent(make_update(text="hello", message_id=9), context, force=True)
+    assert "edit_image" not in str(model.received_kwargs[0]["tools"])
+    assert not any("edit_image" in m.content for m in model.received[0] if isinstance(m, SystemMessage))

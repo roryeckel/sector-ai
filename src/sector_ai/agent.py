@@ -37,6 +37,7 @@ from .engagement import album_addresses_bot
 from .errors import ModelResponseError, StoreStopped, UserFacingError, is_model_parse_error
 from .generation import closing_stream
 from .gifs import message_animation
+from .image_editing import IMAGE_REFERENCE
 from .images import describe_pending_images, remember_ingested_album
 from .interactions import (
     clear_pending_actions,
@@ -1584,6 +1585,12 @@ async def _run_turn(
                 kwargs = {"telegram": {"kind": "tool_result", "at": utc_now()}}
                 if artifact is not None:
                     kwargs[ARTIFACT_SOURCE] = artifact
+                if call["name"] in {"generate_image", "edit_image"} and result.get("status") == "delivered":
+                    # Keep the full reference even when model-visible tool text is truncated.
+                    reference = result.get("telegram") or {}
+                    if reference.get("file_id"):
+                        kwargs[IMAGE_REFERENCE] = reference
+                        result = {**result, "telegram": {k: v for k, v in reference.items() if k != "file_id"}}
                 record = ToolMessage(
                     name=call["name"],
                     tool_call_id=call["id"],

@@ -68,6 +68,7 @@ from .errors import UserFacingError
 from .generation import GenerationRequest
 from .gifs import animation_record, is_gif, record_data
 from .history import history_groups, history_text, plain_history, prompt_history_text, safe_cut
+from .image_editing import IMAGE_REFERENCE
 from .images import (
     album_group,
     attach_images,
@@ -1175,9 +1176,10 @@ class SectorContext(CallbackContext):
         album_ids = [item.message_id for item in album or [] if type(getattr(item, "message_id", None)) is int]
         if len(album_ids) > 1:
             # Every item of an album, in member order, so an edit of any of them
-            # can be matched to this entry. Kept out of the "telegram" envelope:
-            # it is internal routing, not something the model should read.
+            # can be matched to this entry. Image editing can target a specific member.
             additional_kwargs["album_message_ids"] = album_ids
+            if self.settings.image_edit_enabled:
+                additional_kwargs["telegram"]["album_message_ids"] = album_ids
             if len(album_ids) == len(album):
                 # Each item's caption, so an edit of one keeps the others.
                 additional_kwargs["album_captions"] = [
@@ -1284,6 +1286,7 @@ class SectorContext(CallbackContext):
         message=None,
         *,
         artifact: ArtifactSource | None = None,
+        image_reference: dict | None = None,
         kind: str | None = None,
         filename: str | None = None,
         source_truncated: bool = False,
@@ -1300,6 +1303,8 @@ class SectorContext(CallbackContext):
         if message is not None:
             self.remember_message_route(getattr(message, "message_id", None))
         kwargs = {"telegram": metadata}
+        if image_reference:
+            kwargs[IMAGE_REFERENCE] = image_reference
         if artifact is not None:
             kwargs[ARTIFACT_SOURCE] = artifact
         self.append_history_message(AIMessage(content=content, additional_kwargs=kwargs))
@@ -2983,6 +2988,8 @@ class SectorContext(CallbackContext):
             SystemMessage(
                 content=agent_system_prompt(
                     speech=bool(getattr(self.settings, "speech_base_url", "").strip()),
+                    image_generation="generate_image" in names and bool(self.settings.image_generation_provider),
+                    image_editing="edit_image" in names and self.settings.image_edit_enabled,
                     describe=image_mode(self.settings) != "off",
                     source="inspect_source" in names,
                     skills=skills_on and "use_skill" in names,

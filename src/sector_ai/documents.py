@@ -315,8 +315,7 @@ def document_record(message) -> dict | None:
     identifier = getattr(document, "file_unique_id", None) or getattr(document, "file_id", None)
     if isinstance(identifier, str) and identifier:
         record["id"] = identifier
-    # Kept with the record like photos' and GIFs' file_id; nothing re-fetches
-    # it yet (the extracted text, not the original bytes, is what matters).
+    # A later edit can fetch a still image sent as a file.
     file_id = getattr(document, "file_id", None)
     if isinstance(file_id, str) and file_id:
         record["file_id"] = file_id
@@ -1404,6 +1403,11 @@ async def download_document(document, *, timeout: float = 30.0, max_bytes: int |
     file = await document.get_file(read_timeout=timeout, connect_timeout=timeout)
     if max_bytes is None:
         return bytes(await file.download_as_bytearray())
+    return await download_telegram_file(file, timeout=timeout, max_bytes=max_bytes)
+
+
+async def download_telegram_file(file, *, timeout: float = 30.0, max_bytes: int) -> bytes:
+    """Download a resolved Telegram file with a hard byte limit."""
     server_size = getattr(file, "file_size", None)
     if type(server_size) is int and server_size > max_bytes:
         raise DocumentTooLarge("document exceeds the byte limit")

@@ -88,7 +88,7 @@ def safe_cut(messages: list[BaseMessage], index: int) -> int:
 def record_content_command(function):
     """Give legacy content commands the same ingestion/serialization boundary.
 
-    A content command (``/code``, ``/emoji``, ``/decide``, ``/speak``) adds to
+    A content command (``/code``, ``/emoji``, ``/decide``, ``/speak``, ``/image``, ``/edit-image``) adds to
     the conversation: its text is stored, and its answer. It keeps arrival
     order (the reset barrier, then its place among the topic's turns, behind
     every earlier one), a reset after it forgets it, and a /clear arriving

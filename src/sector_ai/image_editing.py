@@ -1,0 +1,141 @@
+"""Resolve editable Telegram media within the bound conversation."""
+
+import json
+from dataclasses import dataclass
+
+from .chat_metadata import receipt_matches
+from .documents import DocumentTooLarge, document_record, download_telegram_file
+from .image_generation import MAX_IMAGE_BYTES, ImageGenerationError
+from .images import image_record, message_photos
+
+IMAGE_REFERENCE = "image_reference"
+NO_IMAGE = "Reply to the image you want to edit or send it again."
+
+
+@dataclass(frozen=True)
+class ImageSource:
+    message_id: int
+    file_id: str
+
+    async def download(self, bot) -> bytes:
+        try:
+            file = await bot.get_file(self.file_id, read_timeout=30, connect_timeout=30)
+            return await download_telegram_file(file, max_bytes=MAX_IMAGE_BYTES)
+        except DocumentTooLarge:
+            raise ImageGenerationError("The source image exceeds 20 MiB.") from None
+        except Exception:
+            # A Telegram exception can include a file URL with the bot token.
+            raise ImageGenerationError("Could not retrieve that image from Telegram. Please send it again.") from None
+
+
+def _image_document(record: dict) -> bool:
+    return record.get("status") == "unsupported" and (
+        record.get("mime_type", "").lower() in {"image/png", "image/jpeg", "image/webp"}
+        or record.get("file_name", "").lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
+    )
+
+
+def _live_image(message) -> dict | None:
+    photos = message_photos(message)
+    if photos:
+        return image_record(photos[-1])
+    document = document_record(message)
+    return document if document and _image_document(document) else None
+
+
+def _delivered_image(entry) -> dict | None:
+    """New deliveries keep file IDs outside model-visible text. Accept older complete tool receipts too."""
+    reference = entry.additional_kwargs.get(IMAGE_REFERENCE)
+    if reference:
+        return reference
+    if entry.type == "tool" and entry.name == "generate_image" and isinstance(entry.content, str):
+        try:
+            receipt = json.loads(entry.content)
+        except ValueError:
+            return None
+        if (
+            isinstance(receipt, dict)
+            and receipt.get("status") == "delivered"
+            and receipt.get("kind") == "image"
+            and not receipt.get("truncated")
+            and isinstance(receipt.get("telegram"), dict)
+        ):
+            return receipt["telegram"]
+    return None
+
+
+def _history_images(entry) -> dict[int, dict]:
+    extra = entry.additional_kwargs
+    if entry.type in {"ai", "tool"}:
+        ref = _delivered_image(entry)
+        return {ref["message_id"]: ref} if ref and type(ref.get("message_id")) is int else {}
+    meta = extra.get("telegram", {})
+    if entry.type != "human" or meta.get("kind") == "chat_event":
+        return {}
+    ids = extra.get("album_message_ids") or [meta.get("message_id")]
+    # Mixed albums store their records in separate lists, each in member order.
+    # Older records with missing slots cannot be safely attributed by index.
+    slots = extra.get("album_media") or ["images" if extra.get("images") else "documents"] * len(ids)
+    if len(slots) != len(ids):
+        return {}
+    result = {}
+    for kind in ("images", "documents"):
+        records = extra.get(kind, [])
+        member_ids = [mid for mid, slot in zip(ids, slots, strict=True) if slot == kind]
+        if len(member_ids) != len(records):
+            continue
+        for mid, record in zip(member_ids, records, strict=True):
+            if (kind == "images" and not record.get("type")) or (kind == "documents" and _image_document(record)):
+                result[mid] = record
+    return result
+
+
+def _source(message_id, record: dict) -> ImageSource:
+    file_id = record.get("file_id")
+    if type(message_id) is not int or message_id <= 0 or not isinstance(file_id, str) or not file_id:
+        raise ImageGenerationError(NO_IMAGE)
+    return ImageSource(message_id, file_id)
+
+
+def resolve_image(context, update, message_id: int | None = None) -> ImageSource:
+    """Prefer a live reply or attachment. Only resolve IDs from trusted records in this topic."""
+    if message_id is not None and (type(message_id) is not int or message_id <= 0):
+        raise ImageGenerationError("message_id must be a positive integer.")
+    message = update.effective_message
+    if getattr(message, "external_reply", None) is not None:
+        raise ImageGenerationError("Please send the image in this conversation.")
+    reply = getattr(message, "reply_to_message", None) or context.conversation_data.get("reply_target")
+    if reply is not None:
+        topic = getattr(reply, "message_thread_id", None) if getattr(reply, "is_topic_message", False) else 0
+        if getattr(reply, "chat_id", context._chat_id) != context._chat_id or topic != context._message_thread_id:
+            raise ImageGenerationError("Please send the image in this conversation.")
+        receipt = context.conversation_data.get("message_edits", {}).get(reply.message_id)
+        if receipt and not receipt_matches(receipt, reply):
+            raise ImageGenerationError("That message has changed. Reply to the updated image.")
+        if record := _live_image(reply):
+            return _source(reply.message_id, record)
+    current_id = getattr(message, "message_id", None)
+    if not getattr(message, "media_group_id", None) and (record := _live_image(message)):
+        return _source(current_id, record)
+    if reply is not None and message_id is None:
+        raise ImageGenerationError(NO_IMAGE)
+    candidates = {}
+    for entry in reversed(context.chat_message_history):
+        images = _history_images(entry)
+        if message_id is not None:
+            if message_id in images:
+                return _source(message_id, images[message_id])
+            continue
+        if entry.type == "human":
+            # The output of the last edit takes precedence over its input.
+            if not candidates:
+                candidates.update(images)
+            if images or entry.additional_kwargs.get("telegram", {}).get("message_id") != current_id:
+                break
+        else:
+            candidates.update(images)
+    if len(candidates) > 1:
+        raise ImageGenerationError("There are multiple images. Reply to the one you want to edit.")
+    if candidates:
+        return _source(*next(iter(candidates.items())))
+    raise ImageGenerationError(NO_IMAGE)

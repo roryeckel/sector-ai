@@ -1,6 +1,7 @@
 import argparse
 import logging
 import os
+import re
 import warnings
 from urllib.parse import urlsplit
 
@@ -58,13 +59,14 @@ from .chat_events import (
     handle_poll_result,
 )
 from .chat_metadata import is_unsupported_conversation
-from .coding import code_cmd, html_cmd, svg_cmd
+from .coding import code_cmd, edit_image_cmd, html_cmd, image_cmd, svg_cmd
 from .decision import decide_cmd
 from .documents import handle_document
 from .emoji import emoji_cmd
 from .errors import StoreStopped
 from .gifs import find_ffmpeg, handle_animation
 from .history import scoped_control
+from .image_generation import image_generator
 from .images import handle_photo, handle_video, image_mode
 from .interactions import handle_interaction_callback
 from .logging_utils import configure_logging, user_error_text
@@ -164,6 +166,20 @@ class UnsupportedConversationGate(TypeHandler):
 
     def check_update(self, update: object) -> bool:
         return isinstance(update, Update) and is_unsupported_conversation(update)
+
+
+class EditImageCommandHandler(CommandHandler):
+    """Telegram permits /edit_image in menus but tokenizes /edit-image as /edit or plain text."""
+
+    def check_update(self, update: object):
+        if not isinstance(update, Update) or not (message := update.message):
+            return None
+        # Captions always belong to the ordinary media/album turn.
+        text = message.text or ""
+        match = re.match(r"^/edit[-_]image(?:@(\w+))?(?=\s|$)", text, re.IGNORECASE)
+        if not match or (match[1] and match[1].lower() != message.get_bot().username.lower()):
+            return None
+        return text.split()[1:], True
 
 
 # Message handler for non-command messages
@@ -342,6 +358,16 @@ def main(argv: list[str] | None = None) -> None:
         builder.post_init(schedule_bot_profile)
     application = builder.build()
     application.bot_data["settings"] = settings
+    if settings.image_generation_provider:
+        try:
+            image_generator(application.bot_data)
+        except ValueError as error:
+            parser.exit(2, f"{parser.prog}: {error}\n")
+        logger.info("Image generation: /image and generate_image use %s", settings.image_generation_provider)
+        if settings.image_edit_enabled:
+            logger.info("Image editing: /edit-image and edit_image use %s", settings.image_generation_provider)
+    else:
+        logger.info("Image generation: disabled")
     if registry is not None:
         application.bot_data["mcp_registry"] = registry
 
@@ -452,6 +478,8 @@ def main(argv: list[str] | None = None) -> None:
     application.add_handler(CommandHandler("emoji", emoji_cmd, block=False))
     application.add_handler(CommandHandler("code", code_cmd, block=False))
     application.add_handler(CommandHandler("svg", svg_cmd, block=False))
+    application.add_handler(CommandHandler("image", image_cmd, block=False))
+    application.add_handler(EditImageCommandHandler("edit_image", edit_image_cmd, block=False))
     application.add_handler(CommandHandler("html", html_cmd, block=False))
     application.add_handler(CommandHandler("speak", speak_cmd, block=False))
     application.add_handler(CommandHandler("decide", decide_cmd, block=False))

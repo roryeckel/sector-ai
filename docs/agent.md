@@ -6,7 +6,7 @@ agents, durable checkpoints, or separate long-term memory database.
 
 ## Commands and conversation history
 
-The model may select `generate_svg`, `generate_html`, `create_poll`, `stop_poll`,
+The model may select `generate_image`, `edit_image`, `generate_svg`, `generate_html`, `create_poll`, `stop_poll`,
 `react_to_message`, `send_file`, `send_sticker`, `generate_sticker`, `describe_sticker`, `search_svg_fonts`,
 `inspect_source`, `send_voice`, or `offer_actions`
 without a slash command. `inspect_source` reads the bot's own source code and changes nothing; see
@@ -24,7 +24,8 @@ note must not be repeated, quoted or re-listed by the model, so the same poll, a
 sent twice in text. The voice receipt says the audio is delivered and that the spoken text need not be repeated. A
 quiz delivery receipt additionally forbids revealing the correct answers in the reply. Results from other tools,
 including MCP tools, were not delivered to the chat; the model is told to relay what matters from them unless their
-result says otherwise. `/svg`, `/html`, and `/poll`
+result says otherwise. `/image` sends a description to the configured [image provider](#generated-images).
+`/svg`, `/html`, and `/poll`
 select the generators directly; `/quiz` selects the poll generator with quiz
 mode forced;
 `/stoppoll` closes the newest open poll (or a message ID) without a model call;
@@ -188,9 +189,9 @@ Reaction changes made by users are recorded as context events only where Telegra
 delivers them: in groups and channels where the bot is an administrator, and
 never for reactions set by bots.
 
-`/code`, `/emoji`, `/decide`, `/summarize`, and `/speak` also record content
-requests and responses, but are not autonomous tools. `/speak` delivers a voice
-note directly and needs no model. Administrative controls are not tools.
+`/code`, `/emoji`, `/decide`, `/summarize`, `/image`, `/edit-image` and `/speak` also record content
+requests and responses. `/image`, `/edit-image` and `/speak` use their respective providers
+directly, without a chat model call. Administrative controls are not tools.
 History is shared within a chat/forum topic, not across topics or chats.
 Long replies and their continuation messages stay in the originating forum
 topic. Replies in ordinary supergroups also carry a thread ID, but it names a
@@ -1080,7 +1081,7 @@ conversation lock, as do commands, controls and events. A turn is *committed* fr
 the moment it starts its first Telegram write (reply text, an error or
 notice, reaction, poll, image, page, file, sticker, voice, a poll closed), or
 starts a tool that may change something outside the chat. Each tool says
-which it is: an external tool (an MCP tool, or any tool not known to be
+  which it is: an external tool (`generate_image`, `edit_image`, an MCP tool, or any tool not known to be
 otherwise) commits the turn as it starts, so nothing outside is ever done
 twice or left unrecorded. Its call is recorded first, in the same save that
 records the album its answer covers as answered (see Albums under
@@ -1257,7 +1258,7 @@ sending finishes, an error reply included:
   message. An edit of a message not yet stored becomes part of it instead.
 - What a reset forgets. Rule 1's "everything sent before it" is everything
   that adds to the conversation history: messages; content-producing commands
-  (`/chat`, `/summarize`, `/topic`, `/poll`, `/quiz`, `/svg`, `/html`,
+  (`/chat`, `/summarize`, `/topic`, `/poll`, `/quiz`, `/svg`, `/image`, `/edit-image`, `/html`,
   `/code`, `/emoji`, `/decide`, `/speak`, any command whose text or result is
   saved as conversation); chat events and chat-wide events (the bot's
   membership); poll votes and results; button presses and their follow-ups;
@@ -1632,6 +1633,103 @@ a matching snapshot is restored (a receipt saved before an upgrade matches
 the version edited at the time it records). Without a receipt, Telegram's quoted
 snapshot is used. Very old pending media with no explicit reply can still be summarized
 away, so the explicit reply is the durable recovery path.
+
+## Generated images
+
+Choose one [image provider](../README.md#image-generation) for the bot.
+When `SECTOR_AI_IMAGE_GENERATION_PROVIDER` is empty, the model receives
+neither the `generate_image` schema nor its instructions. `/image` gives a
+configuration hint. `SECTOR_AI_DISABLED_TOOLS=generate_image` leaves the
+direct command available. Incoming photos, SVG and stickers are independent.
+
+`/image <description>` passes the description directly to the provider.
+`generate_image` accepts one `prompt` string (up to 16,000 characters).
+The agent writes that description from the conversation. The provider
+receives no conversation history or input images. The model cannot select
+a URL, credentials, workflow, file path, model, dimensions or node IDs.
+
+- **ComfyUI:** At startup the bot reads the operator's API export and checks
+  the node structure and required `%prompt%` input. ComfyUI validates the
+  actual models, links and node classes on submission. Each request gets a
+  fresh copy of the node inputs. Substitution works in nested lists and
+  objects. A `%prompt%` within a string is replaced literally, once, so text
+  supplied by the user cannot introduce new placeholders or modify JSON
+  structure. Whole-string `%seed%`, `%width%` and `%height%` inputs become
+  integers. All seed placeholders share one random value per request. Fixed
+  numbers stay fixed. The bot posts `{"prompt": <graph>}` to `/prompt`,
+  checks `/history/{prompt_id}` once a second for that job and fetches the
+  first saved `type=output` image from `/view` by filename and subfolder.
+  Temporary previews and failed jobs are skipped.
+- **OpenAI:** The bot posts `model` and `prompt` to `/v1/images/generations`.
+  It adds `size` and `response_format` only when configured. The first
+  response item must contain `b64_json`; the bot never downloads a URL
+  supplied by the provider or follows redirects.
+
+The bot accepts a still PNG, JPEG or WebP up to 20 MiB and 16,777,216 pixels.
+It applies EXIF orientation and re-encodes the pixels as PNG without embedded
+workflow, prompt or camera metadata. It chooses a photo or `Image.png`
+document before sending, using the same Telegram limits as `/svg`. An
+uncertain send is never repeated as a document. The command stores the
+original request and a short delivery receipt with dimensions. The tool
+call retains its prompt and its result records dimensions, delivery status
+and Telegram references. Neither path attaches the generated pixels,
+provider response or workflow to history.
+
+### Editing images
+
+`/edit-image` (Telegram menu: `/edit_image`) sends a description directly.
+The `edit_image` agent tool takes `prompt` and an optional positive Telegram
+`message_id`. The agent should ask for clarification if the source is ambiguous.
+An explicit image reply wins, then a single image attached to the request.
+Otherwise a message ID can select a retained photo, image document, album
+member or previously delivered image in the current chat and topic.
+Without an ID the bot only looks back to the preceding exchange. A reply
+to an individual photo also works after compaction because Telegram supplies
+the source again. `/clear` removes history references. External replies,
+arbitrary file IDs, paths and URLs cannot be used as inputs.
+
+The bot retains Telegram file references for delivered images in private
+message metadata so a follow-up can fetch the image even after a restart
+with SQL storage. A photo may have undergone Telegram compression; send a
+PNG as a file for lossless input. The bot downloads at most 20 MiB, checks
+the same pixel and format limits as for output, applies EXIF orientation,
+strips metadata and sends a PNG. No other conversation content goes to the
+image server. The provider may retain the input and result.
+
+- **ComfyUI:** Set `SECTOR_AI_IMAGE_EDIT_WORKFLOW` to a second API export.
+  Validation requires `%prompt%` and a whole-string `%image%` input. The bot
+  uploads to `/upload/image` with a random PNG filename, checks the returned
+  name, directory and type, and substitutes that filename. `%width%` and
+  `%height%` use the oriented input dimensions. A whole `%strength%` input
+  enables the optional `strength` argument and `/edit-image --strength 0.7 ...`
+  (0.05–0.95, default `SECTOR_AI_IMAGE_EDIT_STRENGTH`). The graph determines
+  how much is preserved. Installed model and node names never enable editing
+  automatically.
+- **OpenAI:** Enable `SECTOR_AI_IMAGE_EDIT_OPENAI_ENABLED` to send a multipart
+  `image`, `prompt`, `model` and optional `response_format` to `/v1/images/edits`.
+  The provider chooses dimensions. No strength argument is advertised.
+
+`SECTOR_AI_DISABLED_TOOLS=edit_image` hides the tool and guidance while
+keeping the direct command available. Disabling editing leaves generation
+available. A failed edit never falls back to a fresh generation.
+
+### Shared limits and delivery
+
+The application shares `SECTOR_AI_IMAGE_GENERATION_MAX_CONCURRENT` slots
+(default 1). `SECTOR_AI_IMAGE_GENERATION_TIMEOUT` (default 180 seconds)
+includes waiting for a slot, source download and upload for edits, generation,
+polling, result download and decoding.
+The tool deadline is at least this long plus 30 seconds for upload. The
+overall `SECTOR_AI_AGENT_TIMEOUT` still applies to the entire agent turn;
+raise it as well for slow workflows. The direct command has no agent deadline.
+
+`generate_image` and `edit_image` count as external actions: submitting work can queue a
+GPU job or incur a charge. A new message cannot restart the tool once it has
+begun. Identical calls within a turn reuse the receipt. Lost acknowledgements
+and timeouts after submission are treated as uncertain and block further
+tools for that turn. `/clear` can cancel a direct `/image` or `/edit-image` before delivery.
+Cancellation or timeout stops the bot waiting; it never interrupts other
+ComfyUI users or resubmits a job. Accepted jobs may finish on the server.
 
 ## GIFs
 
@@ -2158,7 +2256,7 @@ both are collected, so a disabled tool is absent from the tool schemas, cannot
 be called (a model that names it anyway gets "not permitted"), and is not
 described in the tool instructions. Tools the base instructions always
 describe (such as `generate_svg` or `send_file`) are instead listed there as
-switched off. The built-in names are `generate_svg`, `generate_html`,
+switched off. The built-in names are `generate_image`, `edit_image`, `generate_svg`, `generate_html`,
 `create_poll`, `stop_poll`, `react_to_message`, `send_file`, `send_sticker`,
 `generate_sticker`, `describe_sticker`, `search_svg_fonts`, `inspect_source`,
 `send_voice`, `offer_actions`, `use_skill` and `propose_skill_change`.
@@ -2170,7 +2268,7 @@ uploaded `SKILL.md` imports continue to work. To turn the whole feature off,
 including the `/skill` command and imports, set `SECTOR_AI_SKILLS_ENABLED=false`.
 
 The list removes a tool from the model only. Explicit commands keep working, as
-they do with `SECTOR_AI_AGENT_TOOLS_ENABLED=false`: `/svg`, `/html`, `/poll`,
+they do with `SECTOR_AI_AGENT_TOOLS_ENABLED=false`: `/image`, `/edit-image`, `/svg`, `/html`, `/poll`,
 `/quiz`, `/topic` and `/stoppoll` are a person's direct request, not the
 model's choice. A name that matches no tool disables nothing and is not an
 error, because MCP tool names are only known per chat; the startup log repeats
@@ -2918,7 +3016,7 @@ Invariants:
   An answer that was asked for, owed to a mention, or passed along records no decision.
   When a tool commits its turn follows its `AgentTool.effects`
   (`tools.EXTERNAL`, the default, `TELEGRAM` or `NONE`). For an `EXTERNAL`
-  tool (every MCP tool, and any tool not marked otherwise) the tool node
+  tool (`generate_image`, `edit_image`, every MCP tool, and any tool not marked otherwise) the tool node
   records the call's write-ahead record (`active_tool_call_id`,
   `started_tool_call_ids`) and commits the turn as the tool starts
   (`debounce.commit_before_external_effect`): one save holds the record and
@@ -2927,7 +3025,7 @@ Invariants:
   during that save stops there, its record is dropped with its others and
   its marks taken back. Every Telegram write later in the turn (the answer
   after the tool's result, or the failure notice when the tool outlasts the
-  agent deadline) finds the album already saved. For a `TELEGRAM` tool (images,
+  agent deadline) finds the album already saved. For a `TELEGRAM` tool (SVG,
   pages, polls, files, voice, stickers, reactions, closing a poll) or a
   `NONE` one (`describe_sticker`, `search_svg_fonts`, `inspect_source`, `offer_actions`) the
   record is saved (`persist`) and the tool node only refuses to start for a

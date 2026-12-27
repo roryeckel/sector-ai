@@ -52,6 +52,7 @@ def settings_secrets(settings: Settings | None) -> set[str]:
     secrets = {
         settings.telegram_bot_token.get_secret_value(),
         settings.openai_api_key.get_secret_value(),
+        settings.image_generation_api_key.get_secret_value(),
         settings.transcription_api_key.get_secret_value(),
         settings.speech_api_key.get_secret_value(),
         settings.database_url.get_secret_value(),
@@ -67,16 +68,9 @@ def settings_secrets(settings: Settings | None) -> set[str]:
             if value.lower().startswith("bearer "):
                 value = value.split(None, 1)[1]
             secrets.add(value)
-    # The transcription key is sent stripped, so a value with stray whitespace
-    # (a copied secret with a trailing newline) must be redacted in that form
-    # too, or the key goes out while only the padded version is masked.
-    transcription_key = settings.transcription_api_key.get_secret_value().strip()
-    if transcription_key:
-        secrets.add(transcription_key)
-    # The speech key is sent stripped too, so both forms must be redacted.
-    speech_key = settings.speech_api_key.get_secret_value().strip()
-    if speech_key:
-        secrets.add(speech_key)
+    # These keys are sent stripped. Redact both forms of a pasted secret.
+    for key in (settings.transcription_api_key, settings.speech_api_key, settings.image_generation_api_key):
+        secrets.add(key.get_secret_value().strip())
     # An explicitly configured key is redacted even when it is short; only
     # empty values are ignored.
     return {secret for secret in secrets if secret}

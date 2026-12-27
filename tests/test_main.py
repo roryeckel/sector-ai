@@ -35,6 +35,8 @@ EXPECTED_COMMANDS = {
     "emoji",
     "code",
     "svg",
+    "image",
+    "edit_image",
     "html",
     "speak",
     "decide",
@@ -662,6 +664,19 @@ def test_main_cli_overrides_environment(tmp_path, monkeypatch):
     assert settings.log_level == "DEBUG"
     assert settings.llm_provider == "openai"
     assert settings.openai_base_url == "http://lmstudio:1234/v1"
+
+
+def test_main_validates_comfyui_workflow_before_polling(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("SECTOR_AI_IMAGE_GENERATION_PROVIDER", "comfyui")
+    monkeypatch.setenv("SECTOR_AI_IMAGE_GENERATION_BASE_URL", "http://desktop:8188")
+    monkeypatch.setenv("SECTOR_AI_IMAGE_GENERATION_WORKFLOW", "workflow.json")
+    with pytest.raises(SystemExit) as stopped:
+        _run_main(tmp_path, monkeypatch)
+    assert stopped.value.code == 2
+    assert "SECTOR_AI_IMAGE_GENERATION_WORKFLOW" in capsys.readouterr().err
+    (tmp_path / "workflow.json").write_text('{"1":{"class_type":"Custom","inputs":{"text":"%prompt%"}}}')
+    application = _run_main(tmp_path, monkeypatch)
+    assert "image_generator" in application.bot_data
 
 
 def test_main_wires_the_speech_endpoint(tmp_path, monkeypatch):
