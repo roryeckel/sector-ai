@@ -512,15 +512,15 @@ def main(argv: list[str] | None = None) -> None:
 
     # Add message handler
     application.add_handler(MessageHandler(CHAT_TEXT, handle_message, block=False))
-    # Photos join the same agent turn as text; albums become one turn.
-    application.add_handler(MessageHandler(filters.PHOTO, handle_photo, block=False))
     # A video has no pipeline of its own, but an album's video item is part of
     # the album (its caption may be the only one): it joins the collector.
     video = filters.VIDEO
     if settings.image_edit_enabled:
-        # Unhandled visual media still matters when resolving "edit that".
+        # Live photos also match PHOTO through Telegram's compatibility preview.
         video |= filters.VIDEO_NOTE | filters.STORY | filters.PAID_MEDIA | filters.LIVE_PHOTO
     application.add_handler(MessageHandler(video, handle_video, block=False))
+    # Photos join the same agent turn as text; albums become one turn.
+    application.add_handler(MessageHandler(filters.PHOTO, handle_photo, block=False))
     application.add_handler(MessageHandler(filters.ANIMATION, handle_animation, block=False))
     # Documents (PDF, DOCX and text-like files) join the same agent turn as
     # text; a GIF document is routed to the animation handler inside

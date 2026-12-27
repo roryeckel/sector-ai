@@ -51,7 +51,20 @@ _INPUTS = {"photo": photo_inputs, "gif": animation_inputs, "audio": audio_inputs
 #: What a record states of the message itself: the current version's, whatever was loaded.
 #: Everything else in a record is what its load, or the conversation since, made of it.
 _METADATA = frozenset(
-    {"type", "id", "file_id", "width", "height", "duration", "mime_type", "file_name", "format", "size", "source"}
+    {
+        "type",
+        "id",
+        "file_id",
+        "width",
+        "height",
+        "duration",
+        "mime_type",
+        "file_name",
+        "format",
+        "size",
+        "source",
+        "live_photo",
+    }
 )
 #: A batch-wide load bound ran out before the item's loading ended: not a failure of the item itself.
 _BATCH_TIMEOUTS = frozenset({"document load timed out", "media load timed out"})
@@ -87,9 +100,9 @@ def media_version(message, settings, rendition: str | None = None) -> Version | 
 
     ``rendition``: the one of a photo's to take, by its ID, if the photo has it.
     """
-    size = photo_rendition(message, settings.image_max_side, rendition)
+    size = photo_rendition(message, settings, rendition)
     if size is not None:
-        return Version("photo", image_record(size), photo_source(size))
+        return Version("photo", image_record(size, message), photo_source(size))
     if record := animation_record(message):
         return Version("gif", record, animation_source(message))
     if record := audio_record(message):
@@ -137,7 +150,7 @@ def _unchanged(stored: dict | None, version: Version, settings) -> bool:
     A record saved before sources were kept says too little to compare: its
     file is all there is to go by. So it is of one never loaded, its feature off.
     """
-    if not stored:
+    if not stored or stored.get("live_photo") != version.record.get("live_photo"):
         return False
     source = document_source(stored) if version.kind == "document" else stored.get("source")
     if not isinstance(source, dict) or stored.get("status") == "unavailable":

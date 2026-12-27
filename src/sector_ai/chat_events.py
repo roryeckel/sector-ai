@@ -247,7 +247,7 @@ def _edit_status(update, context, version, *, waiting=None):
     if (
         waiting is None
         and not version["text"]
-        and not message_photos(message)
+        and not message_photos(message, context.settings)
         and not _in_history(context, message.message_id)
         and message.message_id not in context.conversation_data.get("ingested_messages", ())
     ):

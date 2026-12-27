@@ -87,8 +87,11 @@ def select_photo_size(sizes, max_side: int):
     return min(sizes, key=rank)
 
 
-def image_record(size) -> dict:
+def image_record(size, message=None) -> dict:
     record = {}
+    if getattr(message, "live_photo", None):
+        # A preview ingested for vision must stay ineligible if editing is enabled later.
+        record["live_photo"] = True
     identifier = getattr(size, "file_unique_id", None)
     if isinstance(identifier, str) and identifier:
         record["id"] = identifier
@@ -103,33 +106,36 @@ def image_record(size) -> dict:
     return record
 
 
-def message_photos(message):
+def message_photos(message, settings=None):
+    """Still photos, plus Telegram's live-photo preview for vision when editing is off."""
+    if getattr(message, "live_photo", None) and (settings is None or settings.image_edit_enabled):
+        return None
     photos = getattr(message, "photo", None)
     return photos if isinstance(photos, (list, tuple)) and photos else None
 
 
-def photo_records(messages, max_side: int) -> list[dict]:
+def photo_records(messages, settings) -> list[dict]:
     """Metadata-only records, enough to render markers without downloading."""
     records = []
     for message in messages or []:
-        size = select_photo_size(message_photos(message), max_side)
+        size = photo_rendition(message, settings)
         if size is not None:
-            records.append(image_record(size))
+            records.append(image_record(size, message))
     return records
 
 
-def photo_rendition(message, max_side: int, identifier: str | None = None):
+def photo_rendition(message, settings, identifier: str | None = None):
     """The rendition of a message's photo to load, or the one ``identifier`` names if the photo has it.
 
     An earlier record's rendition was chosen under the ``image_max_side`` of
     its time: any rendition of the message's photo identifies the same picture.
     """
-    sizes = message_photos(message)
+    sizes = message_photos(message, settings)
     if identifier:
         for size in sizes or ():
             if getattr(size, "file_unique_id", None) == identifier:
                 return size
-    return select_photo_size(sizes, max_side)
+    return select_photo_size(sizes, settings.image_max_side)
 
 
 def photo_source(size) -> dict:
@@ -178,10 +184,10 @@ async def load_photos(messages, settings, *, kept=(), retained=()) -> list[dict]
     mode = image_mode(settings)
     batch = []
     for message, old in zip_longest(messages or [], kept):
-        size = photo_rendition(message, settings.image_max_side, old.get("id") if old else None)
+        size = photo_rendition(message, settings, old.get("id") if old else None)
         if size is None:
             continue
-        record = {**image_record(size), "source": photo_source(size)}
+        record = {**image_record(size, message), "source": photo_source(size)}
         if old and "measured_size" in old:
             record["measured_size"] = old["measured_size"]
         batch.append((record, size, None if old is None or awaits_room(old) else old))

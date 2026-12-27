@@ -140,7 +140,7 @@ def _edit_text(message) -> str | None:
 
 
 #: Attachments no media record describes, which a version still holds: compared by kind and ``file_unique_id``.
-_UNRECORDED_ATTACHMENTS = ("video", "video_note")
+_UNRECORDED_ATTACHMENTS = ("video", "video_note", "live_photo")
 
 
 def _attachment_identity(message, *, released: bool = False) -> list | None:

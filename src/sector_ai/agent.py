@@ -38,7 +38,7 @@ from .engagement import album_addresses_bot
 from .errors import ModelResponseError, StoreStopped, UserFacingError, is_model_parse_error
 from .generation import closing_stream
 from .gifs import message_animation
-from .images import describe_pending_images, remember_ingested_album
+from .images import describe_pending_images, message_photos, remember_ingested_album
 from .interactions import (
     clear_pending_actions,
     interaction_answered_instruction,
@@ -695,7 +695,7 @@ async def _run_turn(
             message = update.effective_message
             reply = getattr(message, "reply_to_message", None)
             has_reply_media = reply is not None and (
-                message_animation(reply) is not None or bool(getattr(reply, "photo", None))
+                message_animation(reply) is not None or bool(message_photos(reply, context.settings))
             )
             if has_reply_media and not command and interaction is None and context.in_conversation(reply):
                 # Keep the target even if it was already compacted out of

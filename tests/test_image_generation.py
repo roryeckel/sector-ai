@@ -21,7 +21,7 @@ from sector_ai import image_generation as generation
 from sector_ai.__main__ import ImageCommandHandler
 from sector_ai.agent import run_agent
 from sector_ai.capabilities import builtin_tools, edit_image_tool, generate_image_tool
-from sector_ai.chat_events import handle_message_edit
+from sector_ai.chat_events import handle_edited_message, handle_message_edit
 from sector_ai.chat_metadata import IMAGE_REFERENCE
 from sector_ai.coding import edit_image_cmd, image_cmd
 from sector_ai.debounce import AlbumMessage
@@ -1107,6 +1107,46 @@ async def test_command_waiting_for_prior_turn_cannot_select_a_later_delivery(
     assert resolve_image(context, update, 10) == ImageSource(10, "input")
     context.bot.get_file.assert_not_awaited()
     assert not requests
+
+
+async def test_restarted_edit_cannot_upload_another_users_later_photo(make_update, edit_context, photo, simulate):
+    gate = asyncio.Event()
+    model = GatedModel(
+        responses=[
+            (AIMessage(content="superseded"), gate),
+            (tool_call("edit_image", "red"), None),
+            (AIMessage(content="Please reply to the photo."), None),
+        ]
+    )
+    context = edit_context(model, **OPENAI, image_edit_openai_enabled=True)
+    context.bot.can_read_all_group_messages = True
+    context.save_user_message(make_update(text=None, photos=[photo("alice")], message_id=10).message)
+    alice = make_update(text="@testbot paint it blue", message_id=11)
+    bob = make_update(text=None, photos=[photo("bob")], message_id=12)
+    bob.effective_user.id = bob.message.from_user.id = 100
+    revised = make_update(text="@testbot paint it red", message_id=11)
+    revised.edited_message, revised.message = revised.message, None
+    revised.edited_message.edit_date = revised.edited_message.date
+    revised.update_id = 25
+    for update in (alice, bob, revised):
+        update.effective_chat.type = "supergroup"
+    other = type(context)(context.application, chat_id=1, user_id=100)
+    restart = type(context)(context.application, chat_id=1, user_id=99)
+    requests = simulate()
+    pending = asyncio.create_task(run_agent(alice, context, debounce=True))
+    try:
+        await until(lambda: len(model.received) == 1)
+        incoming = asyncio.create_task(run_agent(bob, other, photos=[bob.message], debounce=True, engage=False))
+        await until(lambda: len(context.conversation_data.get("turns", ())) == 2)
+        await finish(handle_edited_message(revised, restart))
+        await finish(incoming)
+    finally:
+        gate.set()
+        await finish(pending)
+    [receipt] = [json.loads(m.content) for m in context.chat_message_history if isinstance(m, ToolMessage)]
+    assert receipt["status"] == "error" and "Reply to the image" in receipt["error"]
+    assert not requests
+    context.bot.get_file.assert_not_awaited()
 
 
 @pytest.mark.parametrize("kind", ["video", "video_note", "story", "paid_media", "live_photo"])

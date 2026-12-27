@@ -117,7 +117,9 @@ def _history_images(entry, *, implicit: bool) -> dict[int, dict]:
         if len(member_ids) != len(records):
             continue
         for mid, record in zip(member_ids, records, strict=True):
-            if (kind == "images" and not record.get("type")) or (kind == "documents" and _image_document(record)):
+            if kind == "images" and not record.get("type") and not record.get("live_photo"):
+                result[mid] = record
+            elif kind == "documents" and _image_document(record):
                 result[mid] = record
     return result
 
@@ -223,6 +225,10 @@ def resolve_image(context, update, message_id: int | None = None) -> ImageSource
                     return _source(message_id, images[message_id])
                 candidates.setdefault(message_id, images[message_id])
             continue
+        # A restarted request can see a newer participant's attachment as
+        # well as later deliveries. Neither was present when the user asked.
+        if type(current_id) is int and any(type(mid) is int and mid >= current_id for mid in images):
+            raise ImageGenerationError(NO_IMAGE)
         if entry.type == "human":
             extra = entry.additional_kwargs
             meta = extra.get("telegram", {})
@@ -237,8 +243,6 @@ def resolve_image(context, update, message_id: int | None = None) -> ImageSource
             if images or meta.get("message_id") != current_id:
                 break
         else:
-            if type(current_id) is int and any(mid >= current_id for mid in images):
-                raise ImageGenerationError(NO_IMAGE)
             candidates.update(images)
     if len(candidates) > 1:
         raise ImageGenerationError(AMBIGUOUS)

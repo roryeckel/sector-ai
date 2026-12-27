@@ -330,7 +330,7 @@ def album_slot(member, settings) -> str:
     placeholder slot; else ``audio`` or ``documents``. The same order as the
     loader's (``agent._load_turn_media``) and the entry's own derivation.
     """
-    if photo_records([member], settings.image_max_side) or animation_record(member):
+    if photo_records([member], settings) or animation_record(member):
         return "images"
     if audio_record(member):
         return "audio"
@@ -1137,7 +1137,7 @@ class SectorContext(CallbackContext):
         if not images:
             images = []
             for member in album or [message]:
-                photos = photo_records([member], self.settings.image_max_side)
+                photos = photo_records([member], self.settings)
                 if photos:
                     images.extend(photos)
                 elif animation := animation_record(member):
@@ -3143,7 +3143,7 @@ class SectorContext(CallbackContext):
             position = member_ids.index(identifier)
             target = images[position]
             animation = message_animation(reply)
-            quoted = [animation] if animation is not None else message_photos(reply)
+            quoted = [animation] if animation is not None else message_photos(reply, self.settings)
             if not quoted or target.get("type") == "non_image" or is_gif(target) != (animation is not None):
                 return False
             # The reply can predate a media edit. Match any quoted rendition:

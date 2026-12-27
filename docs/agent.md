@@ -1700,10 +1700,12 @@ arbitrary file IDs, paths and URLs cannot be used as inputs.
 In groups, history selection requires Telegram to report that the bot can
 read all group messages. Otherwise, reply to the image or attach it to the
 request: the bot may have missed a more recent photo. An explicit ID can
-select a member of the attached album. If a previous turn delivers an image
-while this request is waiting, the bot asks which version to use.
+select a member of the attached album. If someone posts a photo or a previous
+turn delivers an image while this request is waiting, the bot asks which
+version to use. This also applies when a message edit restarts the request.
 When editing is enabled, standalone videos, video notes, live photos,
 stories and paid media leave only their latest message ID as a boundary.
+Telegram's still preview of a live photo cannot be selected for editing.
 Reply directly to edit a photo from before that boundary. The bot also
 keeps the message IDs from its last image delivery turn. If compaction
 removed a delivery receipt, those IDs keep the bot from silently choosing

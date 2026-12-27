@@ -712,8 +712,14 @@ def test_main_validates_comfyui_workflow_before_polling(tmp_path, monkeypatch, c
     assert "image_generator" in application.bot_data
 
 
-def test_image_editing_observes_unsupported_visual_media(tmp_path, monkeypatch):
+async def test_image_editing_observes_unsupported_visual_media(tmp_path, monkeypatch, make_context, make_update):
     from telegram import Update
+
+    from sector_ai.image_editing import resolve_image
+    from sector_ai.image_generation import ImageGenerationError
+    from sector_ai.images import photo_records
+    from sector_ai.media import media_version
+    from sector_ai.storage.codec import decode_message, encode_message
 
     monkeypatch.setenv("SECTOR_AI_IMAGE_GENERATION_PROVIDER", "openai")
     monkeypatch.setenv("SECTOR_AI_IMAGE_GENERATION_BASE_URL", "http://desktop:8000")
@@ -728,6 +734,48 @@ def test_image_editing_observes_unsupported_visual_media(tmp_path, monkeypatch):
     }
     update = Update.de_json({"update_id": 3, "message": message}, None)
     assert [h.callback for h in application.handlers if h.check_update(update)] == [entrypoint.handle_video]
+    # For backward compatibility Telegram includes a top-level photo, too.
+    still = [{"file_id": "preview", "file_unique_id": "frame", "width": 320, "height": 240}]
+    message.pop("video_note")
+    message.update(
+        photo=still,
+        live_photo={
+            "file_id": "clip",
+            "file_unique_id": "movie",
+            "width": 320,
+            "height": 240,
+            "duration": 3,
+            "photo": still,
+        },
+        caption="private live photo",
+    )
+    update = Update.de_json({"update_id": 4, "message": message}, None)
+    matches = [h.callback for h in application.handlers if h.check_update(update)]
+    assert matches[0] == entrypoint.handle_video
+    context = make_context(settings=application.bot_data["settings"], chat_id=-1)
+    await matches[0](update, context)
+    assert not context.chat_message_history
+    assert context.conversation_data["unhandled_media_id"] == 5
+    assert media_version(update.message, context.settings) is None
+    assert not photo_records([update.message], context.settings)
+    context.conversation_data["reply_target"] = update.message
+    assert not await context.ensure_reply_target()
+    assert not context.chat_message_history
+    followup = make_update(message_id=6)
+    with pytest.raises(ImageGenerationError):
+        resolve_image(context, followup)
+    followup.message.reply_to_message = update.message
+    with pytest.raises(ImageGenerationError, match="still PNG"):
+        resolve_image(context, followup)
+    # Vision can still use the preview when editing is off, but its record
+    # must not become an editable still if the operator enables editing later.
+    before = make_context(chat_id=-1)
+    before.save_user_message(update.message)
+    assert before.chat_message_history[0].additional_kwargs["images"][0]["file_id"] == "preview"
+    context.clear_history()
+    context.chat_message_history = [decode_message(encode_message(before.chat_message_history[0]))]
+    with pytest.raises(ImageGenerationError):
+        resolve_image(context, make_update(message_id=7), 5)
 
 
 def test_main_wires_the_speech_endpoint(tmp_path, monkeypatch):
