@@ -8,7 +8,7 @@ from functools import wraps
 from telegram.constants import ChatType, MessageAttachmentType
 from telegram.error import TelegramError
 
-from .chat_metadata import IMAGE_REFERENCE, receipt_matches, utc_timestamp
+from .chat_metadata import IMAGE_REFERENCE, receipt_matches, utc_now, utc_timestamp
 from .debounce import saved_together
 from .documents import DocumentTooLarge, document_record, download_telegram_file, is_image_document
 from .errors import StoreStopped
@@ -172,6 +172,17 @@ def _active_member(status, is_member) -> bool:
     return status in {"member", "administrator", "creator"} or (status == "restricted" and is_member is True)
 
 
+def _inactive_since(context, version):
+    lost = context.chat_data.get("image_membership_lost")
+    if isinstance(lost, dict) and lost["membership"] == version:
+        return lost["at"]
+    saved = context.chat_data.get("bot_membership", {})
+    if saved and [saved.get("changed_at", ""), saved.get("sequence", -1)] == version:
+        if not _active_member(saved.get("status"), saved.get("permissions", {}).get("is_member")):
+            return saved["changed_at"]
+    return None
+
+
 async def _check_membership(context, version):
     try:
         member = await context.bot.get_chat_member(context._chat_id, context.bot.id)
@@ -182,20 +193,30 @@ async def _check_membership(context, version):
     if not _active_member(member.status, getattr(member, "is_member", None)):
         if version == context.image_membership_version():
             # A subsequent successful lookup alone cannot account for the gap.
-            context.chat_data["image_membership_lost"] = version
+            context.chat_data["image_membership_lost"] = {"membership": version, "at": utc_now()}
         raise ImageGenerationError(MEMBERSHIP_UNKNOWN)
 
 
-def _source(context, update, message_id, record: dict, *, check_history=None, group_history=False) -> ImageSource:
+def _source(
+    context, update, message_id, record: dict, *, live=False, check_history=None, group_history=False
+) -> ImageSource:
     if record.get("has_protected_content"):
         raise ImageGenerationError(PROTECTED)
     file_id = record.get("file_id")
     if type(message_id) is not int or message_id <= 0 or not isinstance(file_id, str) or not file_id:
         raise ImageGenerationError(NO_IMAGE)
     membership = context.image_membership_version()
+    requested = _request_time(update)
+    sequence = getattr(update, "update_id", None)
+    recovering = _inactive_since(context, membership)
+    if recovering and not live:
+        raise ImageGenerationError(NO_IMAGE)
+    if recovering and (not requested or requested <= recovering):
+        raise ImageGenerationError(MEMBERSHIP_UNKNOWN)
     # Arrival tickets cover in-flight handlers. Telegram ordering also covers
     # an older request redelivered after the membership update was persisted.
-    if membership[0] and not _before_request(update, *membership):
+    same_request = type(sequence) is int and membership == [requested, sequence]
+    if membership[0] and not same_request and not _before_request(update, *membership):
         raise ImageGenerationError(NO_IMAGE)
     chat_type = getattr(getattr(update, "effective_chat", None), "type", None)
 
@@ -205,12 +226,7 @@ def _source(context, update, message_id, record: dict, *, check_history=None, gr
             store.check()
         if membership != context.image_membership_version() or context.image_request_predates_membership():
             raise ImageGenerationError(NO_IMAGE)
-        saved = context.chat_data.get("bot_membership", {})
-        if (
-            context.chat_data.get("image_access_failed")
-            or context.chat_data.get("image_membership_lost") == membership
-            or (saved and not _active_member(saved.get("status"), saved.get("permissions", {}).get("is_member")))
-        ):
+        if context.chat_data.get("image_access_failed") or _inactive_since(context, membership) != recovering:
             raise ImageGenerationError(MEMBERSHIP_UNKNOWN)
         # Once accepted, the saved version governs selection, including for
         # an agent restarted by the very handler that registered this edit.
@@ -223,6 +239,7 @@ def _source(context, update, message_id, record: dict, *, check_history=None, gr
             check_history()
 
     async def check_access():
+        nonlocal membership, recovering
         check_state()
         if group_history and not await context.verify_group_image_visibility():
             raise ImageGenerationError(LIMITED_VISIBILITY)
@@ -240,6 +257,16 @@ def _source(context, update, message_id, record: dict, *, check_history=None, gr
             raise ImageGenerationError(PROTECTED)
         # A membership change or replacement may have arrived during the lookups.
         check_state()
+        if recovering:
+            # Telegram may have expired the rejoin update. Only a fresh live
+            # request, verified above, can start a new range across all topics.
+            group = chat_type in {ChatType.GROUP, ChatType.SUPERGROUP}
+            context.mark_image_membership_change(requested, sequence, group=group, resumed_by_request=True)
+            membership = context.image_membership_version()
+            recovering = None
+            if group:
+                await context.verify_group_image_visibility(membership=membership)
+            check_state()
 
     check_state()
     return ImageSource(message_id, file_id, check_access)
@@ -251,7 +278,7 @@ def _live_source(context, update, message, record, requested_id) -> ImageSource:
         raise ImageGenerationError(
             "The selected image conflicts with the reply or attachment. Ask which image to edit."
         )
-    return _source(context, update, identifier, record)
+    return _source(context, update, identifier, record, live=True)
 
 
 def _request_time(update):

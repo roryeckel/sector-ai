@@ -1643,6 +1643,10 @@ configuration hint. `SECTOR_AI_DISABLED_TOOLS=generate_image` leaves the
 direct command available. Incoming photos, SVG and stickers are independent.
 
 `/image <description>` passes the description directly to the provider.
+Both `/image` and `/edit-image` run in the chat or channel where the
+command was posted. The command handlers skip forwards, including Telegram's
+automatic copies in a channel's discussion group. Those automatic copies
+also have neither raster tool available to the agent.
 `generate_image` accepts one `prompt` string (up to 16,000 characters).
 The agent writes that description from the conversation. The provider
 receives no conversation history or input images. The model cannot select
@@ -1735,7 +1739,10 @@ recorded, the bot suspends editing in that chat until restart.
 An incoming bot membership update blocks edits in every topic before its
 handler starts loading the chat from SQL. A change of membership also
 invalidates earlier requests, including queued replies and corrections.
-Send a fresh request after the bot rejoins.
+If Telegram expired the rejoin update while the bot was offline, reply to
+an image or attach one to a fresh request. After confirming access, the
+bot uses that request as the start of a new membership period for image
+selection. Earlier history in every topic still requires a reply or upload.
 On a button press, a selected history image must already have been visible
 when the keyboard was posted. Within one turn the model can also select a
 confirmed output of that turn for another edit. An explicit ID can

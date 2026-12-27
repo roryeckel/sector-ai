@@ -953,6 +953,14 @@ def test_edit_command_routing(command):
     )
 
 
+def test_automatic_discussion_mirrors_cannot_trigger_raster_tools(edit_context, make_update):
+    context = edit_context(**OPENAI, image_edit_openai_enabled=True)
+    mirrored = make_update(text="@testbot make it blue", message_id=11)
+    mirrored.message.is_automatic_forward = True
+    names = {tool.name for tool in builtin_tools(mirrored, context, context.bot_llm)}
+    assert names.isdisjoint({"generate_image", "edit_image"})
+
+
 def test_story_reply_never_selects_an_older_photo(edit_context, make_update, photo):
     context = edit_context(**OPENAI, image_edit_openai_enabled=True)
     context.save_user_message(make_update(text=None, photos=[photo("old")], message_id=10).message)
@@ -998,15 +1006,16 @@ async def test_edit_command_prefers_reply_and_records_result(editor, make_update
     assert resolve_image(context, make_update(message_id=6)) == ImageSource(5, "result")
 
 
-async def test_history_round_trip_and_iterative_edits(make_update, edit_context, photo, simulate):
+async def test_history_round_trip_and_iterative_edits(make_update, restart_editor, photo, simulate):
     call = tool_call("edit_image")
     call.tool_calls[0]["args"] = {"message_id": 2, "prompt": "blue"}
     model = ToolModel(responses=[call, AIMessage(content="")])
-    context = edit_context(model, **OPENAI, image_edit_openai_enabled=True)
+    context = await restart_editor()
     first = make_update(text="/image a house", message_id=1)
     first.message.reply_photo = AsyncMock(return_value=make_update(message_id=2, photos=[photo("original")]).message)
     requests = simulate(openai_response(), openai_response(), openai_response())
     await image_cmd(first, context)
+    context = await restart_editor(model)
     update = make_update(text="make it blue", message_id=3)
     update.message.reply_photo = AsyncMock(return_value=make_update(message_id=4, photos=[photo("blue-id")]).message)
     await run_agent(update, context, force=True)
@@ -1016,12 +1025,13 @@ async def test_history_round_trip_and_iterative_edits(make_update, edit_context,
     assert json.loads(receipt.content)["source_message_id"] == 2
     assert "blue-id" not in receipt.content
     assert all(IMAGE_REFERENCE not in m.additional_kwargs for messages in model.received for m in messages)
-    context.chat_message_history = [decode_message(encode_message(m)) for m in context.chat_message_history]
+    context.bot.get_file.assert_awaited_once_with("original", read_timeout=30, connect_timeout=30)
+    context = await restart_editor()
     next_update = make_update(text="/edit_image snowy", message_id=5)
     next_update.message.reply_photo = AsyncMock(return_value=make_update(message_id=6, photos=[photo("snowy")]).message)
     assert resolve_image(context, next_update, 2) == ImageSource(2, "original")
     await edit_image_cmd(next_update, context)
-    assert [call.args[0] for call in context.bot.get_file.await_args_list] == ["original", "blue-id"]
+    context.bot.get_file.assert_awaited_once_with("blue-id", read_timeout=30, connect_timeout=30)
     assert [r.url.path for r in requests] == ["/v1/images/generations", "/v1/images/edits", "/v1/images/edits"]
     context.clear_history()
     with pytest.raises(ImageGenerationError):
@@ -1634,6 +1644,17 @@ async def test_live_selection_rechecks_membership(group, status, make_update, re
     else:
         with pytest.raises(ImageGenerationError, match="membership"):
             resolve_image(restored, request)
+        fresh = make_update(
+            text="/edit_image red",
+            reply_to_message=original,
+            message_id=13,
+            date=datetime.now(UTC) + timedelta(seconds=2),
+        )
+        fresh.message.chat.type = fresh.effective_chat.type = group
+        fresh.message.reply_photo = AsyncMock(return_value=make_update(message_id=14, photos=[photo("red")]).message)
+        await edit_image_cmd(fresh, restored)
+        assert len(requests) == 1
+        assert restored.bot.get_chat_member.await_count == 2
 
 
 async def test_redelivered_request_must_follow_the_latest_join(make_update, restart_editor, photo):
@@ -1656,6 +1677,34 @@ async def test_redelivered_request_must_follow_the_latest_join(make_update, rest
         resolve_image(restored, request)
     request.update_id = 103
     assert resolve_image(restored, request) == ImageSource(10, "old")
+
+
+@pytest.mark.parametrize("group", ["supergroup", "channel"])
+async def test_fresh_reply_can_recover_after_a_missed_rejoin(group, make_update, restart_editor, photo, simulate):
+    context = await restart_editor()
+    departed = int(datetime.now(UTC).timestamp()) - 3 * 86400
+    removal = membership_update(member("member"), member("left"), date=departed, update_id=500).to_dict()
+    removal["my_chat_member"]["chat"]["type"] = group
+    await handle_bot_membership(Update.de_json(removal, None), context)
+    restored = await restart_editor()
+    original = make_update(text=None, photos=[photo("fresh")], message_id=10).message
+    request = make_update(text="/edit_image red", reply_to_message=original, message_id=11)
+    original.chat.type = request.message.chat.type = request.effective_chat.type = group
+    request.update_id = 505
+    restored.save_user_message(original)
+    sent = make_update(message_id=12, photos=[photo("red")]).message
+    sent.chat.type = group
+    request.message.reply_photo = AsyncMock(return_value=sent)
+    requests = simulate(openai_response())
+    await edit_image_cmd(request, restored)
+    assert len(requests) == 1
+    assert restored.bot.get_chat_member.await_count == 2
+    recovered = await restart_editor()
+    followup = make_update(message_id=13, date=request.message.date + timedelta(seconds=1))
+    followup.effective_chat.type = group
+    assert resolve_image(recovered, followup) == ImageSource(12, "red")
+    with pytest.raises(ImageGenerationError):
+        resolve_image(recovered, followup, 10)
 
 
 @pytest.mark.parametrize("when", ["membership_read", "download", "permission_lookup"])
@@ -2619,14 +2668,14 @@ async def test_conflicting_selection_never_submits_another_participants_photo(ma
     context.bot.get_file.assert_not_awaited()
 
 
-async def test_svg_render_is_the_followup_image_after_restart(make_update, edit_context, photo, simulate):
+async def test_svg_render_is_the_followup_image_after_restart(make_update, restart_editor, photo, simulate):
     model = ToolModel(responses=[tool_call("generate_svg"), AIMessage(content=SVG), AIMessage(content="")])
-    context = edit_context(model, **OPENAI, image_edit_openai_enabled=True)
+    context = await restart_editor(model)
     update = make_update(text=None, caption="trace this", photos=[photo("input")], message_id=10)
     sent = make_update(text=None, photos=[photo("render")], message_id=11).message
     update.message.reply_photo = AsyncMock(return_value=sent)
     await run_agent(update, context, force=True, photos=[update.message])
-    context.chat_message_history = [decode_message(encode_message(m)) for m in context.chat_message_history]
+    context = await restart_editor()
     [receipt] = [m for m in context.chat_message_history if isinstance(m, ToolMessage)]
     assert "file_id" not in json.loads(receipt.content)["telegram"]
     followup = make_update(text="/edit-image yellow", message_id=12)

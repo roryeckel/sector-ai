@@ -178,8 +178,17 @@ QUOTED_COMMAND = {MessageEntity.CODE, MessageEntity.PRE, MessageEntity.BLOCKQUOT
 class ImageCommandHandler(CommandHandler):
     """Match the whole command token. Telegram can end a command entity at a hyphen."""
 
+    def __init__(self, command, callback, *, block=True):
+        super().__init__(
+            command, callback, filters=filters.UpdateType.MESSAGE | filters.UpdateType.CHANNEL_POST, block=block
+        )
+
     def check_update(self, update: object):
-        if not isinstance(update, Update) or not (message := update.message):
+        if not isinstance(update, Update) or not (message := update.message or update.channel_post):
+            return None
+        # A channel command belongs only to its original conversation. Its
+        # discussion-group copy can have an unrelated preceding photo.
+        if message.is_automatic_forward or message.forward_origin:
             return None
         # Captions always belong to the ordinary media/album turn.
         text = message.text or ""

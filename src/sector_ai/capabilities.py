@@ -1924,7 +1924,9 @@ def builtin_tools(update, context, model, *, topic=False, image_outputs=None) ->
         tools.append(inspect_source_tool(context, root))
     if image_mode(context.settings) != "off":
         tools.append(describe_sticker_tool(update, context, model))
-    if context.settings.image_generation_provider:
+    if context.settings.image_generation_provider and not getattr(
+        update.effective_message, "is_automatic_forward", None
+    ):
         tools.append(generate_image_tool(update, context))
         if context.settings.image_edit_enabled:
             tools.append(edit_image_tool(update, context, image_outputs=image_outputs))

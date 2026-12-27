@@ -155,7 +155,7 @@ With SQL storage, automatic selection survives a normal restart. After a crash, 
 
 If a channel administrator edits an image the bot posted, reply directly to select that image or an earlier one. Telegram can keep the message ID when the administrator replaces the picture.
 
-The bot checks Telegram's current chat protection and, in groups and channels, its membership before downloading an image and again before sending it to the editor. A protected chat or image blocks editing. After the bot leaves and rejoins, send a new request.
+The bot checks Telegram's current chat protection and, in groups and channels, its membership before downloading an image and again before sending it to the editor. A protected chat or image blocks editing. After the bot leaves and rejoins, send a new request. If the bot was offline and missed the rejoin, reply directly to the image or attach it again so the bot can verify access and resume tracking.
 
 Group history selection requires privacy mode to be off. Even then, [Telegram can omit other bots' posts](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get). If the topic history can't account for every message ID between the image and your request, reply directly or attach the image. Activity in another forum topic can also cause a gap. If you change privacy mode in BotFather, remove and re-add the bot to the group before relying on automatic selection.
 
@@ -464,6 +464,7 @@ Below is a summary of each command:
 ### Generate an Image (`/image`)
 - **Usage**: `/image <description>`
 - **Output**: One photo, or a PNG document if it exceeds Telegram's photo limits. Requires [image generation](#image-generation). Works with autoreply and agent tools switched off.
+- **Channels**: Post `/image` or `/edit-image` directly in a channel where the bot can post. Forwarded commands, including automatic copies in a linked discussion group, are ignored.
 
 ### Edit an Image (`/edit-image`)
 - **Usage**: `/edit-image <description>` or `/edit-image --strength 0.75 <description>` with an adjustable ComfyUI workflow. Telegram's command menu uses `/edit_image` because Telegram disallows hyphens in menu names. Both spellings work when the bot receives the text. In groups with privacy mode, reply directly to the image with `/edit_image@YourBot <description>` so the bot can identify the source.

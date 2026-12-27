@@ -311,7 +311,7 @@ def document_record(message) -> dict | None:
         file_name if isinstance(file_name, str) else "",
         mime_type if isinstance(mime_type, str) else "",
     )
-    record = {"type": "document", **attachment_access(message)}
+    record = {"type": "document"}
     if fmt is not None:
         record["format"] = fmt
     identifier = getattr(document, "file_unique_id", None) or getattr(document, "file_id", None)
@@ -338,6 +338,8 @@ def document_record(message) -> dict | None:
     # A supported file stays "pending" until its turn downloads and extracts
     # it; an unsupported one is final, so no download is ever attempted.
     record["status"] = "pending" if fmt is not None else "unsupported"
+    if is_image_document(record):
+        record.update(attachment_access(message))
     return record
 
 

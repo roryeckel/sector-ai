@@ -1492,9 +1492,11 @@ class SectorContext(CallbackContext):
         saved = [membership.get("changed_at", ""), membership.get("sequence", -1)]
         return max(saved, self.chat_data.get("image_membership_version", saved))
 
+    def _image_request_arrival(self) -> int | None:
+        return (self._turn.original_ticket if self._turn is not None else None) or ARRIVAL.get()
+
     def image_request_predates_membership(self) -> bool:
-        arrival = self._turn.original_ticket if self._turn is not None else None
-        arrival = arrival or ARRIVAL.get()
+        arrival = self._image_request_arrival()
         return arrival is not None and arrival <= self.chat_data.get("image_membership_cutoff", 0)
 
     def retire_image_history_through(self, message_id: int) -> None:
@@ -1502,12 +1504,17 @@ class SectorContext(CallbackContext):
         data = self.conversation_data
         data["unhandled_media_id"] = max(data.get("unhandled_media_id", 0), message_id)
 
-    def mark_image_membership_change(self, at: str, sequence: int | None, *, group: bool) -> None:
+    def mark_image_membership_change(
+        self, at: str, sequence: int | None, *, group: bool, resumed_by_request: bool = False
+    ) -> None:
         """Invalidate every topic before the membership event waits for the root topic's lock."""
         version = [at, sequence if type(sequence) is int else -1]
         if version > self.image_membership_version():
             self.chat_data["image_membership_version"] = version
-            self.chat_data["image_membership_cutoff"] = self.chat_data.get(ARRIVALS, 0)
+            # A verified live selection can establish the first known point
+            # after a missed rejoin. Earlier queued requests remain ineligible.
+            arrival = self._image_request_arrival() if resumed_by_request else None
+            self.chat_data["image_membership_cutoff"] = arrival - 1 if arrival else self.chat_data.get(ARRIVALS, 0)
             if group:
                 # No topic may start tracking under the previous cached getMe.
                 # Startup also refreshes the profile before accepting updates.

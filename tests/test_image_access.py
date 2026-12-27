@@ -14,7 +14,7 @@ from telegram.request import HTTPXRequest
 
 from sector_ai.__main__ import CHAT_TEXT, ImageCommandHandler, PollingApplication, handle_message
 from sector_ai.chat_events import handle_bot_membership
-from sector_ai.coding import edit_image_cmd
+from sector_ai.coding import edit_image_cmd, image_cmd
 from sector_ai.sector_context import SectorContext
 from sector_ai.storage.hooks import load_topic, persist
 from sector_ai.storage.migrate import upgrade
@@ -25,6 +25,65 @@ from tests.test_agent import ToolModel, tool_call
 from tests.test_image_generation import OPENAI, openai_response, png, simulate
 
 FIXTURES = (simulate,)
+
+
+@pytest.mark.parametrize("command", ["/image", "/edit-image", "/edit_image"])
+@pytest.mark.parametrize("mirror", [False, True])
+async def test_image_commands_only_run_in_the_originating_channel(
+    command, mirror, make_settings, monkeypatch, tmp_path, simulate
+):
+    application = Application.builder().token(TEST_TOKEN).context_types(ContextTypes(context=SectorContext)).build()
+    application.bot_data["settings"] = make_settings(**OPENAI, image_edit_openai_enabled=True)
+    application.add_handler(ImageCommandHandler("image", image_cmd))
+    application.add_handler(ImageCommandHandler("edit_image", edit_image_cmd))
+    application.add_handler(MessageHandler(CHAT_TEXT, handle_message))
+    errors = AsyncMock()
+    application.add_error_handler(errors)
+    channel = {"id": -1001, "type": "channel", "title": "News"}
+    chat = CHAT if mirror else channel
+    path = tmp_path / "source.png"
+    path.write_bytes(png())
+    download = AsyncMock(return_value=SimpleNamespace(file_path=str(path)))
+    calls = []
+
+    async def api(self, url, *args, **kwargs):
+        method = url.rsplit("/", 1)[1]
+        calls.append(method)
+        result = True
+        if method == "getMe":
+            result = {**BOT, "can_read_all_group_messages": True}
+        elif method == "getChatMember":
+            result = member("administrator", can_post_messages=True)
+        elif method == "getChat":
+            result = {**chat, "accent_color_id": 1, "max_reaction_count": 3}
+        elif method == "sendPhoto":
+            result = {
+                "message_id": 12,
+                "date": int(time.time()),
+                "chat": chat,
+                "photo": [{"file_id": "sent", "file_unique_id": "sent", "width": 32, "height": 24}],
+            }
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+    monkeypatch.setattr(HTTPXRequest, "do_request", api)
+    monkeypatch.setattr(type(application.bot), "get_file", download)
+    requests = simulate(openai_response())
+    async with application:
+        topic = SectorContext(application, chat_id=chat["id"])
+        photo = text_update(None, chat=chat).to_dict()
+        photo["message"]["date"] = int(time.time()) - 1
+        photo["message"]["photo"] = [{"file_id": "source", "file_unique_id": "photo", "width": 32, "height": 24}]
+        topic.save_user_message(Update.de_json(photo, application.bot).message)
+        post = text_update(f"{command} blue", message_id=11, chat=chat).to_dict()["message"]
+        post.update(date=int(time.time()), sender_chat=channel)
+        post.pop("from")
+        if mirror:
+            post["is_automatic_forward"] = True
+        envelope = {"update_id": 502, "message" if mirror else "channel_post": post}
+        await application.process_update(Update.de_json(envelope, application.bot))
+        errors.assert_not_awaited()
+        assert len(requests) == calls.count("sendPhoto") == int(not mirror)
+        assert download.await_count == int(not mirror and command != "/image")
 
 
 @pytest.mark.parametrize("agent", [False, True])
