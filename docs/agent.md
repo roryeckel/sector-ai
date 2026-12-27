@@ -1697,10 +1697,18 @@ an individual photo also works after compaction because Telegram supplies
 the source again. `/clear` removes history references. External replies,
 arbitrary file IDs, paths and URLs cannot be used as inputs.
 
+In groups, history selection requires Telegram to report that the bot can
+read all group messages. Otherwise, reply to the image or attach it to the
+request: the bot may have missed a more recent photo. An explicit ID can
+select a member of the attached album. If a previous turn delivers an image
+while this request is waiting, the bot asks which version to use.
+
 The bot retains Telegram file references for delivered images in private
 message metadata so a follow-up can fetch the image even after a restart
-with SQL storage. A photo may have undergone Telegram compression; send a
-PNG as a file for lossless input. The bot downloads at most 20 MiB, checks
+with SQL storage. A photo selected from user history uses the rendition
+retained for vision, which can be smaller than the one available in a direct
+reply. Telegram can compress photos; send a PNG as a file for lossless input.
+The bot downloads at most 20 MiB, checks
 the same pixel and format limits as for output, applies EXIF orientation,
 strips metadata and sends a PNG (up to 50 MiB after conversion). Only the
 selected image and prompt go to the image server along with the configured

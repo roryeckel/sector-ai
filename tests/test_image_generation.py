@@ -24,6 +24,7 @@ from sector_ai.capabilities import builtin_tools, edit_image_tool, generate_imag
 from sector_ai.chat_events import handle_message_edit
 from sector_ai.chat_metadata import IMAGE_REFERENCE
 from sector_ai.coding import edit_image_cmd, image_cmd
+from sector_ai.debounce import AlbumMessage
 from sector_ai.documents import document_record
 from sector_ai.image_editing import ImageSource, resolve_image
 from sector_ai.image_generation import ImageGenerationError, ImageGenerator, image_generator
@@ -1011,6 +1012,70 @@ def test_multiple_outputs_need_an_explicit_choice(make_update, edit_context):
     assert resolve_image(context, update, 2) == ImageSource(2, "photo-2")
 
 
+@pytest.mark.parametrize("group", ["group", "supergroup"])
+async def test_incomplete_group_history_requires_a_user_selection(group, make_update, edit_context, photo, simulate):
+    context = edit_context(**OPENAI, image_edit_openai_enabled=True)
+    context.bot.can_read_all_group_messages = False
+    original = make_update(text=None, photos=[photo("alice")], message_id=11).message
+    context.save_user_message(original)
+    # Telegram hid Bob's intervening photo from the bot in privacy mode.
+    bob = make_update(text="/edit_image@TestBot blue", message_id=13)
+    bob.effective_chat.type = group
+    bob.message.from_user.id = bob.effective_user.id = 100
+    requests = simulate()
+    await edit_image_cmd(bob, context)
+    assert "Reply to the image" in bob.message.shown()[0]
+    # A model-selected ID is still a guess when messages may be missing.
+    result = await edit_image_tool(bob, context).invoke({"prompt": "blue", "message_id": 11})
+    assert result["status"] == "error"
+    context.bot.get_file.assert_not_awaited()
+    assert not requests
+    bob.message.reply_to_message = original
+    assert resolve_image(context, bob) == ImageSource(11, "alice")
+    bob.message.reply_to_message = None
+    context.bot.can_read_all_group_messages = True
+    assert resolve_image(context, bob) == ImageSource(11, "alice")
+
+
+def test_group_can_edit_a_current_album_member_only(make_update, edit_context, photo):
+    context = edit_context(**OPENAI, image_edit_openai_enabled=True)
+    context.save_user_message(make_update(text=None, photos=[photo("old")], message_id=1).message)
+    updates = [make_update(text=None, photos=[photo(str(i))], message_id=i) for i in (2, 3)]
+    members = [u.message for u in updates]
+    for message in members:
+        message.media_group_id = "album"
+    update = updates[0]
+    update.effective_chat.type = "supergroup"
+    update.effective_message = AlbumMessage(members[0], members)
+    context.save_user_message(members[0], album=members)
+    with pytest.raises(ImageGenerationError, match="multiple"):
+        resolve_image(context, update)
+    assert resolve_image(context, update, 3) == ImageSource(3, "3")
+    with pytest.raises(ImageGenerationError):
+        resolve_image(context, update, 1)
+
+
+async def test_command_waiting_for_prior_turn_cannot_select_a_later_delivery(
+    make_update, edit_context, photo, simulate
+):
+    context = edit_context(**OPENAI, image_edit_openai_enabled=True)
+    context.save_user_message(make_update(text=None, photos=[photo("input")], message_id=10).message)
+    update = make_update(text="/edit_image red", message_id=11)
+    # The earlier turn finished delivery after the command arrived, but
+    # before it could enter the serialized conversation.
+    context.save_assistant_message(
+        "delivered", make_update(message_id=12).message, image_reference={"message_id": 12, "file_id": "late"}
+    )
+    requests = simulate()
+    await edit_image_cmd(update, context)
+    assert "Reply to the image" in update.message.shown()[0]
+    with pytest.raises(ImageGenerationError):
+        resolve_image(context, update, 12)
+    assert resolve_image(context, update, 10) == ImageSource(10, "input")
+    context.bot.get_file.assert_not_awaited()
+    assert not requests
+
+
 @pytest.mark.parametrize("confirmed_first", [False, True])
 async def test_uncertain_edit_requires_selection_on_followup(
     confirmed_first, make_update, edit_context, photo, simulate
@@ -1116,7 +1181,9 @@ async def test_unsupported_current_media_never_edits_old_photo(make_update, edit
     context.bot.get_file.assert_not_awaited()
 
 
-@pytest.mark.parametrize("kind", ["document", "animation", "video", "sticker", "video_note"])
+@pytest.mark.parametrize(
+    "kind", ["document", "animation", "video", "sticker", "video_note", "voice", "audio", "paid_media", "story"]
+)
 async def test_unsupported_reply_never_edits_another_participants_image(kind, make_update, edit_context, photo):
     context = edit_context(**OPENAI, image_edit_openai_enabled=True)
     context.save_user_message(make_update(text=None, photos=[photo("alice")], message_id=1).message)
@@ -1127,6 +1194,14 @@ async def test_unsupported_reply_never_edits_another_participants_image(kind, ma
     result = await edit_image_tool(update, context).invoke({"prompt": "blue", "message_id": 1})
     assert result["status"] == "error" and "still PNG" in result["error"]
     context.bot.get_file.assert_not_awaited()
+
+
+@pytest.mark.parametrize("kind", ["voice", "audio"])
+def test_spoken_request_can_still_refer_to_a_photo(kind, make_update, edit_context, photo):
+    context = edit_context(**OPENAI, image_edit_openai_enabled=True)
+    context.save_user_message(make_update(text=None, photos=[photo("original")], message_id=1).message)
+    update = make_update(text=None, message_id=2, **{kind: SimpleNamespace(file_id="recording")})
+    assert resolve_image(context, update, 1) == ImageSource(1, "original")
 
 
 @pytest.mark.parametrize("same_batch", [False, True])

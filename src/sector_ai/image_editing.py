@@ -3,6 +3,8 @@
 import json
 from dataclasses import dataclass
 
+from telegram.constants import ChatType, MessageAttachmentType
+
 from .chat_metadata import IMAGE_REFERENCE, receipt_matches
 from .documents import DocumentTooLarge, document_record, download_telegram_file
 from .image_generation import MAX_IMAGE_BYTES, ImageGenerationError
@@ -35,14 +37,18 @@ def _image_document(record: dict) -> bool:
     )
 
 
-def _live_image(message) -> dict | None:
+def _live_image(message, *, reply: bool = False) -> dict | None:
     photos = message_photos(message)
     if photos:
         return image_record(photos[-1])
     document = document_record(message)
     if document and _image_document(document):
         return document
-    if any(getattr(message, kind, None) for kind in ("document", "animation", "sticker", "video", "video_note")):
+    # A spoken request can describe an edit. A reply to someone else's
+    # recording, or to any other unsupported attachment, cannot select a photo.
+    if not reply and (getattr(message, "voice", None) or getattr(message, "audio", None)):
+        return None
+    if any(getattr(message, kind, None) for kind in MessageAttachmentType):
         raise ImageGenerationError("Provide a still PNG, JPEG or WebP image.")
     return None
 
@@ -161,14 +167,30 @@ def resolve_image(context, update, message_id: int | None = None) -> ImageSource
         receipt = context.conversation_data.get("message_edits", {}).get(reply.message_id)
         if receipt and not receipt_matches(receipt, reply):
             raise ImageGenerationError("That message has changed. Reply to the updated image.")
-        if record := _live_image(reply):
+        if record := _live_image(reply, reply=True):
             return _live_source(reply, record, message_id)
-    if not getattr(message, "media_group_id", None):
-        if record := _live_image(message):
-            return _live_source(message, record, message_id)
-    elif message_id is None:
-        raise ImageGenerationError(AMBIGUOUS)
+    if getattr(message, "media_group_id", None):
+        if message_id is None:
+            raise ImageGenerationError(AMBIGUOUS)
+        for member in getattr(message, "album_messages", None) or [message]:
+            if member.message_id == message_id and (record := _live_image(member)):
+                return _live_source(member, record, message_id)
+        raise ImageGenerationError("Select an image from the attached album.")
+    if record := _live_image(message):
+        return _live_source(message, record, message_id)
     if (reply is not None or message is None) and message_id is None:
+        raise ImageGenerationError(NO_IMAGE)
+    # With group privacy enabled, Telegram may have hidden a newer image.
+    # A model-selected ID alone cannot establish which photo the user saw.
+    chat = getattr(update, "effective_chat", None)
+    if (
+        getattr(chat, "type", None) in {ChatType.GROUP, ChatType.SUPERGROUP}
+        and getattr(context.bot, "can_read_all_group_messages", None) is not True
+    ):
+        raise ImageGenerationError("Reply to the image you want to edit. I may not see every message in this group.")
+    # The request can wait behind a previous turn that is still sending.
+    # Only a verified output of this turn (above) can be selected after it.
+    if message_id is not None and type(current_id) is int and message_id >= current_id:
         raise ImageGenerationError(NO_IMAGE)
     candidates = {}
     for entry in reversed(context.chat_message_history):
@@ -195,6 +217,8 @@ def resolve_image(context, update, message_id: int | None = None) -> ImageSource
             if images or meta.get("message_id") != current_id:
                 break
         else:
+            if type(current_id) is int and any(mid >= current_id for mid in images):
+                raise ImageGenerationError(NO_IMAGE)
             candidates.update(images)
     if len(candidates) > 1:
         raise ImageGenerationError(AMBIGUOUS)
