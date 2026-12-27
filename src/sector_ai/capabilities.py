@@ -725,7 +725,7 @@ async def deliver_output(output: GeneratedOutput, update, context, *, history_te
                 sent = await message.reply_document(document=output.png, filename=result["filename"])
             else:
                 sent = await message.reply_photo(photo=output.png)
-            if kind == "image":
+            if track_image:
                 image_reference = telegram_references(sent)
                 if image_reference.get("message_id", 0) <= 0 or not image_reference.get("file_id"):
                     raise TelegramError("Missing image delivery reference")

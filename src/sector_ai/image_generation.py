@@ -35,7 +35,7 @@ class ImageGenerationError(UserFacingError):
     def __init__(self, message: str, *, uncertain: bool = False):
         self.uncertain = uncertain
         if uncertain:
-            message += " The job may still run. Do not automatically retry."
+            message += " The provider may have processed the job. Do not automatically retry."
         super().__init__(message)
 
 
@@ -100,7 +100,10 @@ def _load_workflow(path: str, *, edit: bool = False) -> tuple[dict, bool]:
 
 async def _read(client: httpx.AsyncClient, method: str, path: str, limit: int, **kwargs) -> bytearray:
     """Stream even JSON responses: a base64 image can be large."""
-    awaiting_result = path == "prompt" or path.startswith(("history/", "images/"))
+    # An accepted job may already have consumed GPU time or incurred a charge,
+    # even if retrieving its history or saved output fails.
+    retrieving = path.startswith("history/") or path == "view"
+    awaiting_result = retrieving or path == "prompt" or path.startswith("images/")
     async with client.stream(method, path, **kwargs) as response:
         if response.status_code == 202 and path.startswith("images/"):
             raise ImageGenerationError("The image server accepted an asynchronous job.", uncertain=True)
@@ -111,7 +114,7 @@ async def _read(client: httpx.AsyncClient, method: str, path: str, limit: int, *
                 # Never follow it, and never assume it is safe to submit again.
                 uncertain=response.is_server_error
                 or response.status_code == 408
-                or path.startswith("history/")
+                or retrieving
                 or (response.is_redirect and method == "POST" and awaiting_result),
             )
         if response.headers.get("content-encoding", "").strip().lower() not in {"", "identity"}:
@@ -199,7 +202,7 @@ def _saved_image(record: dict) -> dict:
                     and ".." not in re.split(r"[/\\]", folder)
                 ):
                     return {"type": "output", "filename": filename, "subfolder": folder}
-    raise ImageGenerationError("ComfyUI returned no saved image. Check the workflow's image output.")
+    raise ImageGenerationError("ComfyUI returned no saved image. Check the workflow's image output.", uncertain=True)
 
 
 async def _comfyui(client: httpx.AsyncClient, graph: dict) -> bytearray:
@@ -340,7 +343,10 @@ class ImageGenerator:
                 source = None
                 if download is not None:
                     source = await process(_clean_image, await download(), source=True)
-                async with httpx.AsyncClient(base_url=self._base_url, headers=headers, timeout=timeout) as client:
+                # Never route a local workflow, source photo or key through an ambient proxy.
+                async with httpx.AsyncClient(
+                    base_url=self._base_url, headers=headers, timeout=timeout, trust_env=False
+                ) as client:
                     if self._workflow is not None:
                         if source is None:
                             graph = _render_workflow(self._workflow, prompt, self.settings.image_generation_size)

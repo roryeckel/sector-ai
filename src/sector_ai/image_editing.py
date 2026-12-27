@@ -10,7 +10,7 @@ from .debounce import saved_together
 from .documents import DocumentTooLarge, document_record, download_telegram_file, is_image_document
 from .history import conversation_event
 from .image_generation import MAX_IMAGE_BYTES, ImageGenerationError
-from .images import image_record, message_photos, remember_unhandled_media
+from .images import image_record, message_photos, remember_incoming_media
 
 NO_IMAGE = "Reply to the image you want to edit or send it again."
 AMBIGUOUS = "There are multiple images. Reply to the one you want to edit."
@@ -21,7 +21,7 @@ UNCONFIRMED = "Image delivery was uncertain. Reply to the version you want to ed
 async def record_unhandled_media(update, context):
     """Remember only the ID, in arrival order. No caption, media, or agent turn."""
     if context.accept_update(update):
-        remember_unhandled_media(context, update.effective_message)
+        remember_incoming_media(context, update.effective_message)
 
 
 @dataclass(frozen=True)
@@ -250,7 +250,7 @@ def resolve_image(
         source = _source(*next(iter(candidates.items())))
         _check_version(context, update, source.message_id)
         if message_id is None:
-            if source.message_id <= boundary:
+            if source.message_id <= boundary or source.message_id < context.conversation_data.get("latest_media_id", 0):
                 raise ImageGenerationError(NO_IMAGE)
             # Compaction can keep a pending input or just the last variant
             # while evicting earlier tool receipts. IDs alone cannot fetch

@@ -31,6 +31,7 @@ TOPIC_FIELDS = (
     "interaction_generation",
     "sent_message_ids",
     "ingested_messages",
+    "latest_media_id",
     "last_image_outputs",
     "unconfirmed_image_delivery",
     "unhandled_media_id",

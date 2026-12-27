@@ -81,6 +81,7 @@ from .images import (
     message_image_tokens,
     message_images,
     photo_records,
+    remember_incoming_media,
     with_images,
 )
 from .logging_utils import register_secrets
@@ -1691,6 +1692,7 @@ class SectorContext(CallbackContext):
         # delayed intermediate snapshot must not recreate cleared content.
         for key in (
             "message_history",
+            "latest_media_id",
             "last_image_outputs",
             "unconfirmed_image_delivery",
             "unhandled_media_id",
@@ -3198,6 +3200,10 @@ class SectorContext(CallbackContext):
             documents=documents,
             stickers=stickers,
         )
+        # This is the final version, including a queued replacement that left
+        # neither a photo nor a caption and therefore produced no history entry.
+        for member in album or [message]:
+            remember_incoming_media(self, member)
         if event is None:
             return False
         seen = self.conversation_data.setdefault("ingested_messages", [])

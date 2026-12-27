@@ -1647,6 +1647,8 @@ direct command available. Incoming photos, SVG and stickers are independent.
 The agent writes that description from the conversation. The provider
 receives no conversation history or input images. The model cannot select
 a URL, credentials, workflow, file path, model, dimensions or node IDs.
+The image client connects directly to the configured endpoint. It ignores
+environment proxy settings and HTTPX's environment overrides for CA certificates.
 
 - **ComfyUI:** At startup the bot reads the operator's API export and checks
   the node structure and required `%prompt%` input. ComfyUI validates the
@@ -1711,9 +1713,10 @@ Telegram's still preview of a live photo cannot be selected for editing.
 Earlier releases stored those previews as ordinary photos, so photos from
 before the upgrade require a direct reply or a new upload.
 Reply directly to edit a photo from before that boundary. The bot also
-keeps the message IDs from its last image delivery turn. If compaction
-removed a delivery receipt, those IDs keep the bot from silently choosing
-the input or a surviving variant. Before uploading a photo or PNG, the bot
+keeps the newest incoming visual attachment ID and the message IDs from its
+last image delivery turn. If compaction removes a newer photo or a delivery
+receipt, those IDs prevent the bot from silently choosing an older input or
+a surviving variant. Before uploading a photo or PNG, the bot
 records that delivery is pending. If Telegram never confirms the upload,
 implicit history selection pauses until a confirmed image delivery or
 `/clear`. Reply to an image, attach it, or select a specific retained ID

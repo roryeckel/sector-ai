@@ -862,13 +862,20 @@ async def handle_photo(update, context) -> None:
     await handle_album_item(update, context)
 
 
-def remember_unhandled_media(context, message) -> None:
-    """A standalone visual attachment can replace a photo without leaving any history entry."""
-    if not context.settings.image_edit_enabled or album_group(message):
+def remember_incoming_media(context, message) -> None:
+    """Track the newest visual input independently of pending items that compaction must keep."""
+    identifier = getattr(message, "message_id", None)
+    if type(identifier) is not int:
         return
-    if any(getattr(message, kind, None) for kind in ("video", "video_note", "story", "paid_media", "live_photo")):
-        data = context.conversation_data
-        data["unhandled_media_id"] = max(data.get("unhandled_media_id", 0), message.message_id)
+    data = context.conversation_data
+    unhandled = any(
+        getattr(message, kind, None) for kind in ("video", "video_note", "story", "paid_media", "live_photo")
+    )
+    if unhandled or any(getattr(message, kind, None) for kind in ("photo", "animation", "document", "sticker")):
+        data["latest_media_id"] = max(data.get("latest_media_id", 0), identifier)
+    if unhandled and context.settings.image_edit_enabled and not album_group(message):
+        # Standalone unsupported media has no transcript entry to guide an explicit selection.
+        data["unhandled_media_id"] = max(data.get("unhandled_media_id", 0), identifier)
 
 
 async def handle_video(update, context) -> None:

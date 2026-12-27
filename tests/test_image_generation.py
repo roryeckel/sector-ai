@@ -566,14 +566,27 @@ async def test_disabled_tool_is_removed_from_instructions(make_context, make_set
 
 @pytest.mark.parametrize(
     "failure",
-    ["timeout", "queued", "history", "empty_item", "partial", "malformed", "invalid_png", "redirect", "comfy_redirect"],
+    [
+        "timeout",
+        "queued",
+        "history",
+        "empty_item",
+        "partial",
+        "malformed",
+        "invalid_png",
+        "redirect",
+        "comfy_redirect",
+        "view_missing",
+        "view_oversized",
+        "view_compressed",
+        "view_no_output",
+    ],
 )
 async def test_uncertain_provider_blocks_another_generation(
     make_context, make_settings, make_update, simulate, comfy, monkeypatch, failure
 ):
-    settings = make_settings(
-        **(comfy if failure in {"history", "partial", "comfy_redirect"} else OPENAI), context_length=16384
-    )
+    use_comfy = failure in {"history", "partial", "comfy_redirect"} or failure.startswith("view_")
+    settings = make_settings(**(comfy if use_comfy else OPENAI), context_length=16384)
     calls = tool_call("generate_image", "boat")
     calls.tool_calls.extend(tool_call("generate_image", "ship", identifier="different").tool_calls)
     context = make_context(
@@ -582,6 +595,15 @@ async def test_uncertain_provider_blocks_another_generation(
     if failure == "history":
         monkeypatch.setattr(generation, "MAX_JSON_BYTES", 100)
         requests = simulate({"prompt_id": "job"}, {"job": {"output": "x" * 100}})
+    elif failure.startswith("view_"):
+        monkeypatch.setattr(generation, "MAX_IMAGE_BYTES", 100)
+        outputs = {} if failure == "view_no_output" else {"save": {"images": [{"type": "output", "filename": "x.png"}]}}
+        response = {
+            "view_missing": httpx.Response(404),
+            "view_oversized": httpx.Response(200, content=b"x" * 101),
+            "view_compressed": httpx.Response(200, headers={"content-encoding": "gzip"}),
+        }.get(failure)
+        requests = simulate({"prompt_id": "job"}, {"job": {"outputs": outputs}}, response)
     elif failure == "queued":
         requests = simulate(httpx.Response(202, json={"id": "abc", "status": "queued"}))
     elif failure == "empty_item":
@@ -645,6 +667,26 @@ async def test_rejected_photo_is_a_confirmed_failure(make_update, edit_context, 
     result = await generate_image_tool(update, context).invoke({"prompt": "cat"})
     assert result["status"] == "delivery_failed"
     assert "unconfirmed_image_delivery" not in context.conversation_data
+
+
+@pytest.mark.parametrize(
+    "response",
+    [True, SimpleNamespace(message_id=0, document=SimpleNamespace(file_id="id")), SimpleNamespace(message_id=12)],
+)
+async def test_unconfirmed_svg_delivery_blocks_followup_generation(response, make_update, edit_context, simulate):
+    calls = tool_call("generate_svg", "boat")
+    calls.tool_calls.extend(tool_call("generate_image", "ship", identifier="second").tool_calls)
+    model = ToolModel(responses=[calls, AIMessage(content=SVG), AIMessage(content="Check chat.")])
+    context = edit_context(model, **OPENAI, image_edit_openai_enabled=True)
+    update = make_update(text="draw a boat", message_id=10)
+    update.message.reply_photo = AsyncMock(return_value=response)
+    requests = simulate()
+    await run_agent(update, context, force=True)
+    first, second = [json.loads(m.content) for m in context.chat_message_history if isinstance(m, ToolMessage)]
+    assert first["status"] == "delivery_uncertain"
+    assert "blocked" in second["error"]
+    assert context.conversation_data["unconfirmed_image_delivery"] is True
+    assert not requests
 
 
 async def test_provider_slot_is_held_until_telegram_finishes(make_update, edit_context, simulate):
@@ -830,6 +872,28 @@ async def test_edit_and_generation_share_slots(make_settings, editor):
         with pytest.raises(ImageGenerationError, match="busy"):
             await render(gen.edit("red", download))
     download.assert_not_awaited()
+
+
+@pytest.mark.parametrize("use_comfy", [False, True])
+async def test_local_image_edits_ignore_environment_proxies(use_comfy, editor, make_settings, simulate, monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:8080")
+    monkeypatch.setenv("NO_PROXY", "")
+    proxies = []
+    init = httpx.AsyncHTTPTransport.__init__
+
+    def capture_transport(self, *args, **kwargs):
+        if kwargs.get("proxy") is not None:
+            proxies.append(kwargs["proxy"])
+        init(self, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "__init__", capture_transport)
+    options = editor if use_comfy else {**OPENAI, "image_edit_openai_enabled": True}
+    url = "http://127.0.0.1:8188" if use_comfy else "http://host.docker.internal:8000"
+    settings = make_settings(**{**options, "image_generation_base_url": url, "image_generation_api_key": "local-key"})
+    requests = simulate(*(edit_responses() if use_comfy else [openai_response()]))
+    await render(ImageGenerator(settings).edit("paint it", AsyncMock(return_value=png())))
+    assert requests and all(str(r.url).startswith(url + "/") for r in requests)
+    assert not proxies
 
 
 async def test_openai_multipart_edit(make_update, edit_context, simulate):
@@ -1178,6 +1242,66 @@ async def test_restarted_edit_cannot_upload_another_users_later_photo(make_updat
     assert receipt["status"] == "error" and "Reply to the image" in receipt["error"]
     assert not requests
     context.bot.get_file.assert_not_awaited()
+
+
+async def test_compaction_cannot_make_a_pending_photo_newer_than_an_evicted_photo(
+    make_update, restart_editor, photo, simulate, monkeypatch
+):
+    gate = asyncio.Event()
+    model = GatedModel(
+        responses=[
+            (AIMessage(content="superseded"), gate),
+            (tool_call("react_to_message", emoji="👍"), None),
+            (AIMessage(content=""), None),
+        ]
+    )
+    context = await restart_editor(model, compaction_max_messages=6, compaction_keep_messages=2)
+    context.bot.can_read_all_group_messages = True
+    alice = make_update(text=None, caption="@testbot nice?", photos=[photo("alice")], message_id=10)
+    bob = make_update(text=None, photos=[photo("bob")], message_id=11)
+    bob.effective_user.id = bob.message.from_user.id = 100
+    revised = make_update(text=None, caption="@testbot react please", photos=alice.message.photo, message_id=10)
+    revised.edited_message, revised.message = revised.message, None
+    revised.edited_message.edit_date = revised.edited_message.date
+    revised.update_id = 25
+    for update in (alice, bob, revised):
+        update.effective_chat.type = "supergroup"
+    other = type(context)(context.application, chat_id=1, user_id=100)
+    restart = type(context)(context.application, chat_id=1, user_id=99)
+    monkeypatch.setattr(restart, "_compact_chunks", AsyncMock(return_value=("Compacted.", 1)))
+    pending = asyncio.create_task(run_agent(alice, context, photos=[alice.message], debounce=True))
+    try:
+        await until(lambda: len(model.received) == 1)
+        incoming = asyncio.create_task(run_agent(bob, other, photos=[bob.message], debounce=True, engage=False))
+        await until(lambda: len(context.conversation_data.get("turns", ())) == 2)
+        await finish(handle_edited_message(revised, restart), incoming)
+    finally:
+        gate.set()
+        await finish(pending)
+    restored = await restart_editor()
+    restored.bot.can_read_all_group_messages = True
+    assert restored.context_summary == "Compacted."
+    assert [
+        m.additional_kwargs["telegram"]["message_id"]
+        for m in restored.chat_message_history
+        if m.additional_kwargs.get("images")
+    ] == [10]
+    followup = make_update(
+        text="/edit_image blue", message_id=13, date=revised.edited_message.date + timedelta(seconds=1)
+    )
+    followup.update_id = 26
+    followup.effective_chat.type = "supergroup"
+    requests = simulate()
+    await edit_image_cmd(followup, restored)
+    assert not requests
+    assert "Reply to the image" in followup.message.shown()[0]
+    result = await edit_image_tool(followup, restored).invoke({"prompt": "blue"})
+    assert result["status"] == "error"
+    restored.bot.get_file.assert_not_awaited()
+    followup.message.reply_to_message = bob.message
+    assert resolve_image(restored, followup) == ImageSource(11, "bob")
+    restored.clear_history()
+    assert "latest_media_id" not in restored.conversation_data
 
 
 async def test_legacy_photo_without_still_provenance_requires_a_fresh_reply(
