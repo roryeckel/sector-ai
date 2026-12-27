@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import logging
 import os
 import re
@@ -287,6 +288,34 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
 STORAGE_STOPPED = "chat_store_stopped"
 
 
+class PollingApplication(Application):
+    """Drain update handlers and the album tasks they create before PTB stops tracking new tasks."""
+
+    __slots__ = ()
+
+    def create_task(self, coroutine, update=None, *, name=None):
+        task = super().create_task(coroutine, update=update, name=name)
+        if update is not None:
+            self.bot_data.setdefault("update_tasks", set()).add(task)
+            task.add_done_callback(self._update_finished)
+        return task
+
+    def _update_finished(self, task):
+        self.bot_data["update_tasks"].discard(task)
+        if task.cancelled() or task.exception() is not None:
+            self.bot_data["incomplete_updates"] = True
+
+    async def stop(self):
+        # run_polling has stopped the updater. PTB's stop() flips running
+        # to false before draining the queue, so handlers created during
+        # that drain, and any album flushes they spawn, would be untracked.
+        if self.running:
+            await self.update_queue.join()
+            while pending := self.bot_data.get("update_tasks"):
+                await asyncio.gather(*pending, return_exceptions=True)
+        await super().stop()
+
+
 async def start_storage(application):
     from .storage.migrate import SchemaMismatch
     from .storage.store import ChatStore
@@ -313,7 +342,8 @@ async def start_storage(application):
 
 
 async def polling_stopped(application):
-    # PTB runs post_stop only after its update queue and handler tasks have drained.
+    if application.bot_data.get("incomplete_updates") or application.bot_data.get("pending_albums"):
+        return
     await application.bot_data["chat_store"].mark_polling_stopped()
 
 
@@ -373,6 +403,8 @@ def main(argv: list[str] | None = None) -> None:
         .rate_limiter(OutboundRateLimiter())
     )
     if settings.database_url.get_secret_value():
+        if settings.image_edit_enabled:
+            builder.application_class(PollingApplication)
         builder.post_init(start_storage).post_stop(polling_stopped).post_shutdown(stop_storage)
     else:
         builder.post_init(schedule_bot_profile)

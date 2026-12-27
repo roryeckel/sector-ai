@@ -591,7 +591,8 @@ async def _run_turn(
         skill_backend = skill_store(context) if skills_on else None
         skills_snapshot = []
         if activation_scope is not None and skill_backend is not None:
-            skills_snapshot = await skill_backend.list(activation_scope.kind, activation_scope.id)
+            with skill_backend.store.guard_ingestion_read(context) if ingest else contextlib.nullcontext():
+                skills_snapshot = await skill_backend.list(activation_scope.kind, activation_scope.id)
         activation_skill = None
         if skill_command is not None:
             error_text = None

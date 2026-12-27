@@ -316,6 +316,10 @@ class FakeBuilder:
         self.application.rate_limiter = rate_limiter
         return self
 
+    def application_class(self, cls):
+        self.application.application_class = cls
+        return self
+
     def post_init(self, callback):
         self.application.post_init_callback = callback
         return self
@@ -730,7 +734,9 @@ async def test_image_editing_observes_unsupported_visual_media(tmp_path, monkeyp
     monkeypatch.setenv("SECTOR_AI_IMAGE_GENERATION_BASE_URL", "http://desktop:8000")
     monkeypatch.setenv("SECTOR_AI_IMAGE_GENERATION_MODEL", "local")
     monkeypatch.setenv("SECTOR_AI_IMAGE_EDIT_OPENAI_ENABLED", "true")
+    monkeypatch.setenv("SECTOR_AI_DATABASE_URL", "sqlite:///bot.db")
     application = _run_main(tmp_path, monkeypatch)
+    assert application.application_class is entrypoint.PollingApplication
     message = {
         "message_id": 5,
         "date": 1234,

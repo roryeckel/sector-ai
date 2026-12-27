@@ -1704,7 +1704,8 @@ read all group messages. Otherwise, reply to the image or attach it to the
 request: the bot may have missed a more recent photo. The bot remembers
 when it started tracking media in each topic. Starting with editing disabled
 resets that record. Starting without full group visibility resets it for
-groups, and a change to the bot's group membership also starts a new range.
+groups. A change to the bot's membership, including in a channel, also
+starts a new range in every topic of that chat.
 The SQL store marks a clean stop only after Telegram polling has stopped
 and the application has finished handling queued updates. A crash or a
 takeover can lose an acknowledged update. Either resets the range, as does
@@ -2448,6 +2449,9 @@ chat-body snapshot never commits after a newer one. Any failure or cancellation
 in a write or in load recovery trips `_guard_write`, which stops the application
 (`stop_storage` then leaves a marker that makes `main()` exit non-zero);
 `check()` then refuses all work, since memory is already ahead of the database.
+With image editing enabled, a database error loading a topic or reading the
+skill catalog before ingestion also stops polling. Telegram may already have
+acknowledged a photo that this process could not record.
 Both raise `StoreStopped` (a `RuntimeError`). The update whose save or load finds
 out makes no further Telegram call (what it did before, such as answering a tap
 that passed its fence earlier, stays done): `error_handler` logs it without
@@ -2463,6 +2467,11 @@ transaction that then reads bindings, so a newer process fences out an older one
 still running instead of letting the two overwrite each other's diff baselines.
 Because the fence is a row-locking `UPDATE`, a claim waits for a write already in
 flight and then reads its result (`test_takeover_waits_for_an_in_flight_write`).
+With SQL-backed image editing, `PollingApplication` drains updates and the
+album tasks their handlers create before stopping. Only a successful drain
+allows the current owner to leave `polling-stopped` for the next process.
+Otherwise the next owner invalidates automatic image selection for previous
+history, keeping the conversation itself intact.
 `sector-ai-erase-chat` fences by replacing owners the same way. On PostgreSQL it
 first takes `LOCK TABLE sector_owners IN SHARE ROW EXCLUSIVE MODE`: its `UPDATE`
 cannot see an owner row that a first claim commits after the statement starts,

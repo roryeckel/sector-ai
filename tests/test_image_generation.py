@@ -28,6 +28,7 @@ from sector_ai.chat_metadata import IMAGE_REFERENCE
 from sector_ai.coding import edit_image_cmd, image_cmd, svg_cmd
 from sector_ai.debounce import AlbumMessage
 from sector_ai.documents import document_record
+from sector_ai.errors import StoreStopped
 from sector_ai.image_editing import ImageSource, resolve_image
 from sector_ai.image_generation import ImageGenerationError, ImageGenerator, image_generator
 from sector_ai.images import handle_photo, handle_video
@@ -35,6 +36,7 @@ from sector_ai.logging_utils import settings_secrets
 from sector_ai.storage.codec import decode_message, decode_topic, encode_message, encode_topic
 from sector_ai.storage.hooks import load_topic, persist
 from sector_ai.storage.migrate import upgrade
+from sector_ai.storage.skills import SkillStore
 from sector_ai.storage.store import ChatStore
 from tests.test_additional_events import member, membership_update
 from tests.test_agent import SVG, ToolModel, tool_call
@@ -1263,6 +1265,66 @@ async def test_polling_gap_never_falls_back_to_a_stale_photo(
     assert not requests
     request.message.reply_to_message = original.message
     assert resolve_image(restored, request) == ImageSource(10, "alice")
+
+
+@pytest.mark.parametrize("cold", [True, False])
+async def test_failed_ingestion_read_cannot_leave_an_older_image_eligible(
+    cold, make_update, restart_editor, photo, monkeypatch, simulate
+):
+    ctx = await restart_editor()
+    await load_topic(ctx, 7)
+    ctx.bind_topic(7)
+    original = make_update(text=None, photos=[photo("alice")], message_id=10, thread_id=7).message
+    original.chat.type = "supergroup"
+    ctx.save_user_message(original)
+    await persist(ctx)
+    if cold:
+        ctx = await restart_editor()
+    store = ctx.bot_data["chat_store"]
+    broken_read = AsyncMock(side_effect=RuntimeError("database unavailable"))
+    incoming = make_update(text=None, photos=[photo("bob")], message_id=11, thread_id=7)
+    request = make_update(text="/edit_image blue", message_id=12, thread_id=7)
+    for update in (incoming, request):
+        update.effective_chat.type = update.message.chat.type = "supergroup"
+    with monkeypatch.context() as patch:
+        if cold:
+            patch.setattr(store, "_load", broken_read)
+        else:
+            patch.setattr(SkillStore, "list", broken_read)
+        with pytest.raises(StoreStopped):
+            await handle_photo(incoming, ctx)
+        broken_read.assert_awaited_once()
+    requests = simulate()
+    with pytest.raises(StoreStopped):
+        await edit_image_cmd(request, ctx)
+    restored = await restart_editor()
+    await edit_image_cmd(request, restored)
+    assert "Reply to the image" in request.message.last_text()
+    assert not requests
+    restored.bot.get_file.assert_not_awaited()
+
+
+async def test_channel_membership_gaps_invalidate_history_independently_of_group_privacy(
+    make_update, restart_editor, photo
+):
+    context = await restart_editor(full_visibility=False)
+    original = make_update(text=None, photos=[photo("before")], message_id=10)
+    request = make_update(text="paint it blue", message_id=14)
+    for update in (original, request):
+        update.effective_chat.type = update.message.chat.type = "channel"
+    context.save_user_message(original.message)
+    assert resolve_image(context, request) == ImageSource(10, "before")
+    for sequence, (old, new) in enumerate([("administrator", "left"), ("left", "administrator")], 100):
+        change = membership_update(member(old), member(new), update_id=sequence)
+        payload = change.to_dict()
+        payload["my_chat_member"]["chat"]["type"] = "channel"
+        await handle_bot_membership(Update.de_json(payload, None), context)
+    restored = await restart_editor(full_visibility=False)
+    for selected in (None, 10):
+        with pytest.raises(ImageGenerationError):
+            resolve_image(restored, request, selected)
+    request.message.reply_to_message = original.message
+    assert resolve_image(restored, request) == ImageSource(10, "before")
 
 
 @pytest.mark.parametrize("queued", [True, False])

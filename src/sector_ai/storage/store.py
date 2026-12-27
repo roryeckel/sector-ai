@@ -217,7 +217,24 @@ class ChatStore:
                 return
             async with self.lock:
                 self.check()
-                await self._load(context, chat, topic)
+                with self.guard_ingestion_read(context):
+                    await self._load(context, chat, topic)
+
+    @contextmanager
+    def guard_ingestion_read(self, context):
+        """A failed pre-ingestion read may lose a photo that Telegram already considers delivered."""
+        try:
+            yield
+        except StoreStopped:
+            raise
+        except Exception as error:
+            if not context.settings.image_edit_enabled:
+                raise
+            self.failed = True
+            logger.error("Chat database read failed before ingestion (%s). Restart the bot.", type(error).__name__)
+            if getattr(context.application, "running", False):
+                context.application.stop_running()
+            raise StoreStopped("Chat database read failed before ingestion; restart the bot.") from None
 
     async def _load(self, context, chat, topic):
         key = chat, topic

@@ -1487,7 +1487,7 @@ class SectorContext(CallbackContext):
         start = self.conversation_data.get(key)
         if not isinstance(start, dict) or not 0 <= time() - start.get("seen", 0) < IMAGE_HISTORY_IDLE_LIMIT:
             return None
-        if group and start.get("membership") != self._membership_version():
+        if start.get("membership") != self._membership_version():
             return None
         return start["message_id"]
 
@@ -1498,18 +1498,19 @@ class SectorContext(CallbackContext):
             return
         group = getattr(getattr(message, "chat", None), "type", None) in {ChatType.GROUP, ChatType.SUPERGROUP}
         key = "group_image_history_start" if group else "image_history_start"
-        if group:
-            if getattr(self.bot, "can_read_all_group_messages", None) is not True:
-                self.conversation_data.pop(key, None)
-                return
-            # A photo queued before removal can finish ingestion after the bot rejoins.
-            arrival = ARRIVAL.get()
-            if arrival is not None and arrival <= self.chat_data.get("image_membership_cutoff", 0):
-                return
-        start = {"message_id": self.image_history_start(group=group) or identifier, "seen": time()}
-        if group:
-            start["membership"] = self._membership_version()
-        self.conversation_data[key] = start
+        if group and getattr(self.bot, "can_read_all_group_messages", None) is not True:
+            self.conversation_data.pop(key, None)
+            return
+        # A photo queued before removal can finish ingestion after the bot
+        # rejoins a channel or group. Group privacy is a separate constraint.
+        arrival = ARRIVAL.get()
+        if arrival is not None and arrival <= self.chat_data.get("image_membership_cutoff", 0):
+            return
+        self.conversation_data[key] = {
+            "message_id": self.image_history_start(group=group) or identifier,
+            "seen": time(),
+            "membership": self._membership_version(),
+        }
 
     def remember_sent(self, message) -> None:
         """Record a message the bot sent, independent of retained history."""
