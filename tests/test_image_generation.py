@@ -8,7 +8,7 @@ import threading
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -1304,6 +1304,43 @@ async def test_failed_ingestion_read_cannot_leave_an_older_image_eligible(
     restored.bot.get_file.assert_not_awaited()
 
 
+@pytest.mark.parametrize("failure", ["chat_client", "save"])
+async def test_failed_media_turn_cannot_expose_a_previous_users_photo(
+    failure, make_update, restart_editor, photo, monkeypatch, simulate
+):
+    context = await restart_editor()
+    alice = make_update(text=None, photos=[photo("alice")], message_id=10)
+    bob = make_update(text=None, photos=[photo("bob")], message_id=11)
+    request = make_update(text="/edit_image red", message_id=12)
+    for update in (alice, bob, request):
+        update.effective_chat.type = update.message.chat.type = "supergroup"
+    context.save_user_message(alice.message)
+    await persist(context)
+    context = await restart_editor(default_model_vision=False)
+    with monkeypatch.context() as patch:
+        if failure == "chat_client":
+            context.bot_data.pop("llm")
+            error = httpx.InvalidURL("bad chat endpoint")
+            patch.setattr(context, "load_model", Mock(side_effect=error))
+        else:
+            error = RuntimeError("save")
+            patch.setattr(context, "save_user_message", Mock(side_effect=error))
+        with pytest.raises(type(error), match=str(error)):
+            await handle_photo(bob, context)
+    requests = simulate(openai_response())
+    request.message.reply_photo = AsyncMock(return_value=make_update(message_id=13, photos=[photo("result")]).message)
+    await edit_image_cmd(request, context)
+    if failure == "chat_client":
+        context.bot.get_file.assert_awaited_once_with("bob", read_timeout=30, connect_timeout=30)
+        assert len(requests) == 1
+    else:
+        context.bot.get_file.assert_not_awaited()
+        assert not requests
+        assert "Reply to" in request.message.last_text()
+        with pytest.raises(ImageGenerationError):
+            resolve_image(context, request, 10)
+
+
 async def test_channel_membership_gaps_invalidate_history_independently_of_group_privacy(
     make_update, restart_editor, photo
 ):
@@ -1463,6 +1500,56 @@ async def test_command_waiting_for_prior_turn_cannot_select_a_later_delivery(
     assert resolve_image(context, update, 10) == ImageSource(10, "input")
     context.bot.get_file.assert_not_awaited()
     assert not requests
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_correction_cannot_move_the_original_request_past_a_same_second_replacement(
+    explicit, make_update, edit_context, photo, simulate
+):
+    gate = asyncio.Event()
+    call = tool_call("edit_image", "red")
+    if explicit:
+        call.tool_calls[0]["args"]["message_id"] = 10
+    model = GatedModel(
+        responses=[
+            (AIMessage(content="superseded"), gate),
+            (call, None),
+            (AIMessage(content="Please reply to the photo."), None),
+        ]
+    )
+    context = edit_context(model, **OPENAI, image_edit_openai_enabled=True)
+    context.bot.can_read_all_group_messages = True
+    at = datetime.now(UTC).replace(microsecond=0)
+    before = at - timedelta(seconds=5)
+    original = make_update(text=None, photos=[photo("original")], message_id=10, date=before)
+    request = make_update(text="@testbot paint it blue", message_id=11, date=at)
+    changed = make_update(text=None, photos=[photo("replacement")], message_id=10, date=before)
+    corrected = make_update(text="@testbot paint it red", message_id=11, date=at)
+    for sequence, update in enumerate((original, request, changed, corrected), 100):
+        update.update_id = sequence
+        update.effective_chat.type = update.effective_message.chat.type = "supergroup"
+    for update in (original, changed):
+        update.message.from_user.id = update.effective_user.id = 100
+    for update, moment in ((changed, at), (corrected, at + timedelta(seconds=2))):
+        update.edited_message, update.message = update.message, None
+        update.edited_message.edit_date = moment
+    context.save_user_message(original.message)
+    other = type(context)(context.application, chat_id=1, user_id=100)
+    restart = type(context)(context.application, chat_id=1, user_id=99)
+    requests = simulate()
+    asking = asyncio.create_task(run_agent(request, context, debounce=True))
+    try:
+        await until(lambda: len(model.received) == 1)
+        replacing = asyncio.create_task(handle_edited_message(changed, other))
+        await until(lambda: len(context.conversation_data.get("turns", ())) == 2)
+        await finish(handle_edited_message(corrected, restart), replacing)
+    finally:
+        gate.set()
+        await finish(asking)
+    [receipt] = [json.loads(m.content) for m in context.chat_message_history if isinstance(m, ToolMessage)]
+    assert receipt["status"] == "error" and "updated image" in receipt["error"]
+    assert not requests
+    context.bot.get_file.assert_not_awaited()
 
 
 async def test_restarted_edit_cannot_upload_another_users_later_photo(make_update, edit_context, photo, simulate):

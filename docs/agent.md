@@ -1725,6 +1725,10 @@ turn delivers an image while this request is waiting, the bot asks which
 version to use. This also applies when a message edit restarts the request.
 If the selected photo was replaced while the request waited, reply to the
 updated photo. Telegram timestamps and update IDs determine the order.
+Correcting the request preserves its original timestamp and update ID for
+this check. The bot saves incoming media before initializing the chat model.
+If ingestion fails, it requires a direct reply for images at or before the
+missing message.
 When the bot missed a replacement, the edit time on a direct reply must
 be later than the previous recorded edit and earlier than the request
 to resolve a conflict with the saved version.
@@ -2478,10 +2482,10 @@ still running instead of letting the two overwrite each other's diff baselines.
 Because the fence is a row-locking `UPDATE`, a claim waits for a write already in
 flight and then reads its result (`test_takeover_waits_for_an_in_flight_write`).
 With SQL-backed image editing, `PollingApplication` drains updates and the
-album tasks their handlers create before stopping. A failed media, edit or
-membership handler prevents the owner from leaving `polling-stopped` for
-the next process. Failures sending unrelated replies, such as `/help`, do
-not interrupt image tracking.
+album tasks their handlers create before stopping. An unsaved media, edit
+or membership update prevents the owner from leaving `polling-stopped` for
+the next process. Failures after a recorded update, or sending unrelated
+replies such as `/help`, do not interrupt image tracking.
 Without that marker, the next owner invalidates automatic image selection
 for previous history, keeping the conversation itself intact.
 `sector-ai-erase-chat` fences by replacing owners the same way. On PostgreSQL it

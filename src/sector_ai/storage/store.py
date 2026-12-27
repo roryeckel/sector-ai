@@ -197,6 +197,13 @@ class ChatStore:
         if self.failed:
             raise StoreStopped("Chat persistence stopped after a database error; restart the bot.")
 
+    def has_saved_update(self, chat, topic, update_id) -> bool:
+        """Check the last committed snapshot, even if a handler raised after ingestion."""
+        snapshot = self.topics.get((chat, topic))
+        if snapshot is None or snapshot.body is None:
+            return False
+        return ["update", update_id] in unpack(snapshot.body).get("processed_updates", ())
+
     async def load(self, context, topic, *, admitted=False):
         """Hydrate before binding update metadata or registering a debounced turn.
 

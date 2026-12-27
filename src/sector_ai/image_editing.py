@@ -148,12 +148,16 @@ def _live_source(message, record, requested_id) -> ImageSource:
     return _source(identifier, record)
 
 
+def _request_time(update):
+    return utc_timestamp(getattr(update, "original_message_date", getattr(update.effective_message, "date", None)))
+
+
 def _check_version(context, update, message_id: int) -> None:
     """A queued replacement keeps the original ID even if sent after the edit request."""
     receipt = context.conversation_data.get("message_edits", {}).get(message_id)
     if not receipt:
         return
-    requested = utc_timestamp(getattr(update.effective_message, "date", None))
+    requested = _request_time(update)
     edited = receipt.get("at")
     if requested and edited:
         if edited < requested:
@@ -220,7 +224,7 @@ def resolve_image(
             # update ID to break timestamp ties.
             known = receipt.get("at")
             edited = utc_timestamp(getattr(reply, "edit_date", None))
-            requested = utc_timestamp(getattr(message, "date", None))
+            requested = _request_time(update)
             if not (known and edited and requested and known < edited < requested):
                 raise ImageGenerationError("That message has changed. Reply to the updated image.")
         if record := _live_image(reply, reply=True):

@@ -69,7 +69,7 @@ from .errors import StoreStopped
 from .gifs import find_ffmpeg, handle_animation
 from .history import scoped_control
 from .image_generation import image_generator
-from .images import handle_photo, handle_video, image_mode
+from .images import handle_photo, handle_video, has_visual_media, image_mode
 from .interactions import handle_interaction_callback
 from .logging_utils import configure_logging, user_error_text
 from .mcp_tools import MCPRegistry
@@ -312,9 +312,13 @@ class PollingApplication(Application):
             update.my_chat_member
             or update.edited_message
             or update.edited_channel_post
-            or (message and (message.effective_attachment or message.media_group_id))
+            or (message and (has_visual_media(message) or message.media_group_id))
         ):
-            self.bot_data["incomplete_media_updates"] = True
+            store = self.bot_data.get("chat_store")
+            if store is None or not store.has_saved_update(
+                update.effective_chat.id, SectorContext.update_topic(update), update.update_id
+            ):
+                self.bot_data["incomplete_media_updates"] = True
 
     async def stop(self):
         # run_polling has stopped the updater. PTB's stop() flips running

@@ -5,7 +5,7 @@ import json
 import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -790,8 +790,9 @@ async def test_failed_help_reply_preserves_clean_stop_but_lost_media_does_not(
         await application.shutdown()
 
 
+@pytest.mark.parametrize("failed_after_save", [False, True])
 async def test_polling_shutdown_waits_for_album_flush_created_after_hydration(
-    database_url, make_settings, fake_model, telegram_calls, monkeypatch
+    database_url, make_settings, fake_model, telegram_calls, monkeypatch, failed_after_save
 ):
     """Late handlers can create album tasks after PTB has stopped tracking new work."""
     await upgrade(database_url)
@@ -817,6 +818,11 @@ async def test_polling_shutdown_waits_for_album_flush_created_after_hydration(
     await store.start(application.bot_data, can_read_all_group_messages=True)
     application.bot_data["chat_store"] = store
     application.add_handler(MessageHandler(filters.PHOTO, handle_photo, block=False))
+    errors = AsyncMock()
+    application.add_error_handler(errors)
+    if failed_after_save:
+        application.bot_data.pop("llm")
+        monkeypatch.setattr(SectorContext, "load_model", Mock(side_effect=RuntimeError("invalid chat endpoint")))
     admitted, release = asyncio.Event(), asyncio.Event()
     load = store.load
 
@@ -850,6 +856,8 @@ async def test_polling_shutdown_waits_for_album_flush_created_after_hydration(
         await polling_stopped(application)
         assert ctx.conversation_data.get("latest_media_id") == 12
         assert ctx.has_ingested_album_member(11) and ctx.has_ingested_album_member(12)
+        assert errors.await_count == int(failed_after_save)
+        assert not application.bot_data.get("incomplete_media_updates")
         assert not application.bot_data.get("pending_albums")
     finally:
         release.set()

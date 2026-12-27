@@ -862,18 +862,29 @@ async def handle_photo(update, context) -> None:
     await handle_album_item(update, context)
 
 
+_UNHANDLED_VISUAL = ("video", "video_note", "story", "paid_media", "live_photo")
+
+
+def has_visual_media(message) -> bool:
+    return any(
+        getattr(message, kind, None) for kind in (*_UNHANDLED_VISUAL, "photo", "animation", "document", "sticker")
+    )
+
+
 def remember_incoming_media(context, message) -> None:
     """Track the newest visual input independently of pending items that compaction must keep."""
     identifier = getattr(message, "message_id", None)
     if type(identifier) is not int:
         return
     data = context.conversation_data
-    unhandled = any(
-        getattr(message, kind, None) for kind in ("video", "video_note", "story", "paid_media", "live_photo")
-    )
-    if unhandled or any(getattr(message, kind, None) for kind in ("photo", "animation", "document", "sticker")):
-        data["latest_media_id"] = max(data.get("latest_media_id", 0), identifier)
-    if unhandled and context.settings.image_edit_enabled and not album_group(message):
+    if not has_visual_media(message):
+        return
+    data["latest_media_id"] = max(data.get("latest_media_id", 0), identifier)
+    if (
+        context.settings.image_edit_enabled
+        and not album_group(message)
+        and any(getattr(message, kind, None) for kind in _UNHANDLED_VISUAL)
+    ):
         # Standalone unsupported media has no transcript entry to guide an explicit selection.
         data["unhandled_media_id"] = max(data.get("unhandled_media_id", 0), identifier)
 
