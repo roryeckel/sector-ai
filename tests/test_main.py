@@ -277,6 +277,7 @@ class FakeApplication:
         self.bot_data = {}
         self.polling = False
         self.rate_limiter = None
+        self.timeouts = {}
 
     def add_handler(self, handler):
         self.handlers.append(handler)
@@ -300,17 +301,24 @@ class FakeBuilder:
     def context_types(self, context_types):
         return self
 
-    def connect_timeout(self, timeout):
+    def _timeout(self, name, timeout):
+        self.application.timeouts[name] = timeout
         return self
+
+    def connect_timeout(self, timeout):
+        return self._timeout("connect_timeout", timeout)
 
     def read_timeout(self, timeout):
-        return self
+        return self._timeout("read_timeout", timeout)
 
     def write_timeout(self, timeout):
-        return self
+        return self._timeout("write_timeout", timeout)
+
+    def media_write_timeout(self, timeout):
+        return self._timeout("media_write_timeout", timeout)
 
     def pool_timeout(self, timeout):
-        return self
+        return self._timeout("pool_timeout", timeout)
 
     def rate_limiter(self, rate_limiter):
         self.application.rate_limiter = rate_limiter
@@ -516,6 +524,20 @@ def _run_main(tmp_path, monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
     entrypoint.main([])
     return application
+
+
+def test_main_gives_media_uploads_the_same_upload_window(tmp_path, monkeypatch):
+    application = _run_main(tmp_path, monkeypatch)
+
+    # PTB uses media_write_timeout (default 20s) instead of write_timeout for
+    # photo/document uploads; a timed-out send can still have been delivered.
+    assert application.timeouts == {
+        "connect_timeout": 15.0,
+        "read_timeout": 30.0,
+        "write_timeout": 60.0,
+        "media_write_timeout": 60.0,
+        "pool_timeout": 10.0,
+    }
 
 
 def test_interaction_callbacks_are_claimed_before_the_models_picker(tmp_path, monkeypatch):

@@ -417,10 +417,12 @@ def main(argv: list[str] | None = None) -> None:
         .context_types(context_types)
         # Apply the command menus, descriptions and menu button alongside
         # polling, so a slow Telegram call does not delay the first update.
-        # Photo/document uploads need more than the library's 5-second default.
+        # Photo/document uploads ignore write_timeout and use media_write_timeout,
+        # whose library default of 20 seconds can expire while Telegram still posts.
         .connect_timeout(15.0)
         .read_timeout(30.0)
         .write_timeout(60.0)
+        .media_write_timeout(60.0)
         .pool_timeout(10.0)
         # Every handler runs concurrently and a streaming reply repaints as
         # tokens arrive. Throttle sends and edits per chat and group, keep live
