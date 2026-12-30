@@ -47,7 +47,8 @@ dependencies = [
     # Pin the SDK used by the audio endpoint alongside langchain-openai.
     # audio.py uses the SDK's HTTP client (httpx2) for the transport hook.
     "openai==3.74.1",
-    "httpx2>=2.18.2,<3",
+    # CI and Docker use pip, so pin the same release Renovate selects for uv.
+    "httpx2==2.18.2",
     "sqlalchemy[asyncio]==2.1.10",
     "alembic==1.20.1",
     "aiosqlite==0.22.1",
