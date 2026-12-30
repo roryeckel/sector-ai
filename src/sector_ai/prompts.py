@@ -181,6 +181,19 @@ AGENT_SYSTEM_PROMPT = (
 #: Appended only when the speech endpoint is configured, so the model is never
 #: told about a tool it cannot call.
 SPEECH_TOOL_NOTE = " send_voice speaks text as a voice note; its receipt says the audio is delivered."
+IMAGE_TOOL_NOTE = (
+    " Use generate_image for requested raster art or photos and generate_svg for vector graphics and diagrams. "
+    "Give generate_image a self-contained visual description; it only sees that text. A delivered image is already "
+    "visible. Never automatically retry a generation or claim you inspected its pixels."
+)
+IMAGE_EDIT_NOTE = (
+    " For a requested change to an existing image use edit_image. Prefer the replied-to image or attachment. "
+    "Omit message_id for a simple follow-up to the preceding image. Use an ID from this conversation for a "
+    "specific earlier image, album member or delivered variant the user identifies. Use the last edit for "
+    "further changes, or the original when requested. If unclear or delivery is uncertain, ask the user to "
+    "reply to the image. Describe the complete desired result including details to preserve. Never substitute a new "
+    "generation for a missing image. A delivered edit is visible; do not retry it or claim to have seen its pixels."
+)
 
 #: Appended only when image input is available.
 DESCRIBE_TOOL_NOTE = (
@@ -259,6 +272,8 @@ def answered_album_instruction(answered: list[int], others: list[int]) -> str:
 def agent_system_prompt(
     *,
     speech: bool = False,
+    image_generation: bool = False,
+    image_editing: bool = False,
     describe: bool = False,
     source: bool = False,
     skills: bool = False,
@@ -269,6 +284,10 @@ def agent_system_prompt(
     prompt = AGENT_SYSTEM_PROMPT
     if speech and "send_voice" not in disabled:
         prompt += SPEECH_TOOL_NOTE
+    if image_generation and "generate_image" not in disabled:
+        prompt += IMAGE_TOOL_NOTE
+    if image_editing and "edit_image" not in disabled:
+        prompt += IMAGE_EDIT_NOTE
     if describe and "describe_sticker" not in disabled:
         prompt += DESCRIBE_TOOL_NOTE
     if source and "inspect_source" not in disabled:

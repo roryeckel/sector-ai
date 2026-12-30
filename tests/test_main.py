@@ -35,6 +35,8 @@ EXPECTED_COMMANDS = {
     "emoji",
     "code",
     "svg",
+    "image",
+    "edit_image",
     "html",
     "speak",
     "decide",
@@ -275,6 +277,7 @@ class FakeApplication:
         self.bot_data = {}
         self.polling = False
         self.rate_limiter = None
+        self.timeouts = {}
 
     def add_handler(self, handler):
         self.handlers.append(handler)
@@ -298,24 +301,39 @@ class FakeBuilder:
     def context_types(self, context_types):
         return self
 
-    def connect_timeout(self, timeout):
+    def _timeout(self, name, timeout):
+        self.application.timeouts[name] = timeout
         return self
+
+    def connect_timeout(self, timeout):
+        return self._timeout("connect_timeout", timeout)
 
     def read_timeout(self, timeout):
-        return self
+        return self._timeout("read_timeout", timeout)
 
     def write_timeout(self, timeout):
-        return self
+        return self._timeout("write_timeout", timeout)
+
+    def media_write_timeout(self, timeout):
+        return self._timeout("media_write_timeout", timeout)
 
     def pool_timeout(self, timeout):
-        return self
+        return self._timeout("pool_timeout", timeout)
 
     def rate_limiter(self, rate_limiter):
         self.application.rate_limiter = rate_limiter
         return self
 
+    def application_class(self, cls):
+        self.application.application_class = cls
+        return self
+
     def post_init(self, callback):
         self.application.post_init_callback = callback
+        return self
+
+    def post_stop(self, callback):
+        self.application.post_stop_callback = callback
         return self
 
     def post_shutdown(self, callback):
@@ -341,6 +359,7 @@ def test_main_exits_non_zero_after_the_chat_store_stops_polling(tmp_path, monkey
     with pytest.raises(SystemExit) as stopped:
         entrypoint.main([])
     assert stopped.value.code not in (0, None)
+    assert application.post_stop_callback is entrypoint.polling_stopped
     assert application.post_shutdown_callback is entrypoint.stop_storage
 
 
@@ -383,6 +402,39 @@ def test_every_kind_of_album_item_reaches_a_handler(tmp_path, monkeypatch, media
         if isinstance(handler, MessageHandler) and handler.check_update(update)
     ]
     assert matches[:1] == [callback]
+
+
+def test_entityless_image_commands_do_not_fall_through_to_chat(tmp_path, monkeypatch):
+    from telegram import Update
+
+    application = FakeApplication()
+    monkeypatch.setattr(entrypoint, "Application", SimpleNamespace(builder=lambda: FakeBuilder(application)))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    entrypoint.main([])
+    for text, expected in (
+        ("/edit-image@OtherBot red", []),
+        ("/edit_image@OtherBot red", []),
+        ("/edit-image@TestBot red", [entrypoint.edit_image_cmd]),
+        ("/image-to-text@OtherBot example", []),
+        ("/image@OtherBot red", []),
+        ("discuss /edit-image", [entrypoint.handle_message]),
+    ):
+        message = {"message_id": 1, "chat": {"id": 1, "type": "group"}, "date": 1234, "text": text}
+        update = Update.de_json({"update_id": 1, "message": message}, SimpleNamespace(username="TestBot"))
+        assert [handler.callback for handler in application.handlers if handler.check_update(update)] == expected
+    for token, entity, expected in (
+        ("/image", "/image", [entrypoint.image_cmd]),
+        ("/image@TestBot", "/image@TestBot", [entrypoint.image_cmd]),
+        ("/image@OtherBot", "/image@OtherBot", []),
+        ("/image-gen", "/image", []),
+        ("/image-to-text@OtherBot", "/image", []),
+        ("/image@TestBot-extra", "/image@TestBot", []),
+    ):
+        message["text"] = token + " example"
+        message["entities"] = [{"type": "bot_command", "offset": 0, "length": len(entity)}]
+        update = Update.de_json({"update_id": 1, "message": message}, SimpleNamespace(username="TestBot"))
+        assert [handler.callback for handler in application.handlers if handler.check_update(update)] == expected
 
 
 def test_main_registers_every_command(tmp_path, monkeypatch):
@@ -472,6 +524,20 @@ def _run_main(tmp_path, monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
     entrypoint.main([])
     return application
+
+
+def test_main_gives_media_uploads_the_same_upload_window(tmp_path, monkeypatch):
+    application = _run_main(tmp_path, monkeypatch)
+
+    # PTB uses media_write_timeout (default 20s) instead of write_timeout for
+    # photo/document uploads; a timed-out send can still have been delivered.
+    assert application.timeouts == {
+        "connect_timeout": 15.0,
+        "read_timeout": 30.0,
+        "write_timeout": 60.0,
+        "media_write_timeout": 60.0,
+        "pool_timeout": 10.0,
+    }
 
 
 def test_interaction_callbacks_are_claimed_before_the_models_picker(tmp_path, monkeypatch):
@@ -662,6 +728,87 @@ def test_main_cli_overrides_environment(tmp_path, monkeypatch):
     assert settings.log_level == "DEBUG"
     assert settings.llm_provider == "openai"
     assert settings.openai_base_url == "http://lmstudio:1234/v1"
+
+
+def test_main_validates_comfyui_workflow_before_polling(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("SECTOR_AI_IMAGE_GENERATION_PROVIDER", "comfyui")
+    monkeypatch.setenv("SECTOR_AI_IMAGE_GENERATION_BASE_URL", "http://desktop:8188")
+    monkeypatch.setenv("SECTOR_AI_IMAGE_GENERATION_WORKFLOW", "workflow.json")
+    with pytest.raises(SystemExit) as stopped:
+        _run_main(tmp_path, monkeypatch)
+    assert stopped.value.code == 2
+    assert "SECTOR_AI_IMAGE_GENERATION_WORKFLOW" in capsys.readouterr().err
+    (tmp_path / "workflow.json").write_text('{"1":{"class_type":"Custom","inputs":{"text":"%prompt%"}}}')
+    application = _run_main(tmp_path, monkeypatch)
+    assert "image_generator" in application.bot_data
+
+
+async def test_image_editing_observes_unsupported_visual_media(tmp_path, monkeypatch, make_context, make_update):
+    from telegram import Update
+
+    from sector_ai.image_editing import resolve_image
+    from sector_ai.image_generation import ImageGenerationError
+    from sector_ai.images import photo_records
+    from sector_ai.media import media_version
+    from sector_ai.storage.codec import decode_message, encode_message
+
+    monkeypatch.setenv("SECTOR_AI_IMAGE_GENERATION_PROVIDER", "openai")
+    monkeypatch.setenv("SECTOR_AI_IMAGE_GENERATION_BASE_URL", "http://desktop:8000")
+    monkeypatch.setenv("SECTOR_AI_IMAGE_GENERATION_MODEL", "local")
+    monkeypatch.setenv("SECTOR_AI_IMAGE_EDIT_OPENAI_ENABLED", "true")
+    monkeypatch.setenv("SECTOR_AI_DATABASE_URL", "sqlite:///bot.db")
+    application = _run_main(tmp_path, monkeypatch)
+    assert application.application_class is entrypoint.PollingApplication
+    message = {
+        "message_id": 5,
+        "date": 1234,
+        "chat": {"type": "group", "id": -1},
+        "video_note": {"file_id": "v", "file_unique_id": "v", "length": 40, "duration": 3},
+    }
+    update = Update.de_json({"update_id": 3, "message": message}, None)
+    assert [h.callback for h in application.handlers if h.check_update(update)] == [entrypoint.handle_video]
+    # For backward compatibility Telegram includes a top-level photo, too.
+    still = [{"file_id": "preview", "file_unique_id": "frame", "width": 320, "height": 240}]
+    message.pop("video_note")
+    message.update(
+        photo=still,
+        live_photo={
+            "file_id": "clip",
+            "file_unique_id": "movie",
+            "width": 320,
+            "height": 240,
+            "duration": 3,
+            "photo": still,
+        },
+        caption="private live photo",
+    )
+    update = Update.de_json({"update_id": 4, "message": message}, None)
+    matches = [h.callback for h in application.handlers if h.check_update(update)]
+    assert matches[0] == entrypoint.handle_video
+    context = make_context(settings=application.bot_data["settings"], chat_id=-1)
+    await matches[0](update, context)
+    assert not context.chat_message_history
+    assert context.conversation_data["unhandled_media_id"] == 5
+    assert media_version(update.message, context.settings) is None
+    assert not photo_records([update.message], context.settings)
+    context.conversation_data["reply_target"] = update.message
+    assert not await context.ensure_reply_target()
+    assert not context.chat_message_history
+    followup = make_update(message_id=6)
+    with pytest.raises(ImageGenerationError):
+        resolve_image(context, followup)
+    followup.message.reply_to_message = update.message
+    with pytest.raises(ImageGenerationError, match="still PNG"):
+        resolve_image(context, followup)
+    # Vision can still use the preview when editing is off, but its record
+    # must not become an editable still if the operator enables editing later.
+    before = make_context(chat_id=-1)
+    before.save_user_message(update.message)
+    assert before.chat_message_history[0].additional_kwargs["images"][0]["file_id"] == "preview"
+    context.clear_history()
+    context.chat_message_history = [decode_message(encode_message(before.chat_message_history[0]))]
+    with pytest.raises(ImageGenerationError):
+        resolve_image(context, make_update(message_id=7), 5)
 
 
 def test_main_wires_the_speech_endpoint(tmp_path, monkeypatch):

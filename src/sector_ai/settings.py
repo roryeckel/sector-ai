@@ -14,7 +14,9 @@ vLLM or OpenRouter.
 """
 
 import json
+import re
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -39,6 +41,7 @@ from .prompts import (
 LOG_LEVELS = ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG")
 LLM_PROVIDERS = ("ollama", "openai")
 MIN_INTERACTION_TTL_SEC = 60
+MAX_GENERATED_PIXELS = 4096 * 4096
 #: Response formats accepted by OpenAI's ``/audio/speech`` endpoint. Telegram
 #: can take ``opus`` and ``mp3`` directly; other formats need ffmpeg.
 SPEECH_FORMATS = ("opus", "mp3", "aac", "flac", "wav", "pcm")
@@ -134,6 +137,22 @@ class Settings(BaseSettings):
     image_max_attached: int = Field(default=32, ge=0, le=1000)
     # Pixels per image token for local estimates; 28 is conservative for Qwen-VL.
     image_patch_px: int = Field(default=28, ge=8, le=128)
+    # Outbound raster generation is independent of vision, SVG and the chat
+    # endpoint. Only ComfyUI reads a workflow; only OpenAI takes a model ID.
+    image_generation_provider: Literal["", "comfyui", "openai"] = ""
+    image_generation_base_url: str = ""
+    image_generation_api_key: SecretStr = SecretStr("")
+    image_generation_workflow: str = ""
+    image_generation_model: str = ""
+    image_generation_response_format: Literal["", "b64_json"] = ""
+    image_generation_size: str = ""
+    image_generation_timeout: float = Field(default=180.0, gt=0, le=3600)
+    image_generation_max_concurrent: int = Field(default=1, ge=1, le=32)
+    # Editing sends a user's image to the selected server. Require separate opt-in.
+    image_edit_workflow: str = ""
+    image_edit_strength: float = Field(default=0.5, ge=0.05, le=0.95)
+    image_edit_openai_enabled: bool = False
+
     # Telegram sends GIFs as short MP4s; they are sampled into still frames.
     # 0 keeps only the still thumbnail, because the model cannot read video.
     gif_max_frames: int = Field(default=8, ge=0, le=32)
@@ -406,6 +425,70 @@ class Settings(BaseSettings):
         if ttl not in PROMPT_CACHE_TTL:
             raise ValueError(f"must be empty or one of {', '.join(PROMPT_CACHE_TTL[1:])}")
         return ttl
+
+    @property
+    def image_edit_enabled(self) -> bool:
+        return bool(self.image_edit_workflow or self.image_edit_openai_enabled)
+
+    @field_validator("image_generation_provider", "image_generation_response_format", mode="before")
+    @classmethod
+    def _image_generation_option(cls, value):
+        return value.strip().lower() if isinstance(value, str) else value
+
+    @field_validator(
+        "image_generation_base_url", "image_generation_workflow", "image_generation_model", "image_edit_workflow"
+    )
+    @classmethod
+    def _image_generation_text(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("image_generation_size")
+    @classmethod
+    def _image_generation_size(cls, value: str) -> str:
+        size = value.strip().lower()
+        if size:
+            if not re.fullmatch(r"[1-9][0-9]{0,4}x[1-9][0-9]{0,4}", size):
+                raise ValueError("SECTOR_AI_IMAGE_GENERATION_SIZE must be WIDTHxHEIGHT, e.g. 1024x1024")
+            width, height = map(int, size.split("x"))
+            if width * height > MAX_GENERATED_PIXELS:
+                raise ValueError(f"SECTOR_AI_IMAGE_GENERATION_SIZE must be at most {MAX_GENERATED_PIXELS} pixels")
+        return size
+
+    @model_validator(mode="after")
+    def _image_generation(self) -> "Settings":
+        if self.image_edit_workflow and self.image_generation_provider != "comfyui":
+            raise ValueError("SECTOR_AI_IMAGE_EDIT_WORKFLOW requires the ComfyUI provider")
+        if self.image_edit_openai_enabled and self.image_generation_provider != "openai":
+            raise ValueError("SECTOR_AI_IMAGE_EDIT_OPENAI_ENABLED requires the OpenAI provider")
+        if not self.image_generation_provider:
+            return self
+        url = self.image_generation_base_url
+        try:
+            parsed = urlsplit(url)
+            valid = (
+                parsed.scheme in {"http", "https"}
+                and parsed.hostname
+                and parsed.port != 0
+                and parsed.username is None
+                and not re.search(r"[\s\\?#]", url)
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ValueError(
+                "SECTOR_AI_IMAGE_GENERATION_BASE_URL must be an HTTP(S) base URL without credentials or query"
+            )
+        if self.image_generation_provider == "comfyui":
+            if self.image_generation_model or self.image_generation_response_format:
+                raise ValueError("SECTOR_AI_IMAGE_GENERATION_MODEL and RESPONSE_FORMAT are only for OpenAI")
+            if not self.image_generation_workflow:
+                raise ValueError("SECTOR_AI_IMAGE_GENERATION_WORKFLOW is required for ComfyUI")
+        else:
+            if self.image_generation_workflow:
+                raise ValueError("SECTOR_AI_IMAGE_GENERATION_WORKFLOW is only for ComfyUI")
+            if not self.image_generation_model:
+                raise ValueError("SECTOR_AI_IMAGE_GENERATION_MODEL is required for OpenAI")
+        return self
 
     @field_validator("speech_format")
     @classmethod

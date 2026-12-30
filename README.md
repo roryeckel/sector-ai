@@ -5,7 +5,7 @@
 [![Docker](https://img.shields.io/github/v/release/roryeckel/sector-ai?label=ghcr.io&logo=docker&logoColor=white&color=2496ED)](https://github.com/roryeckel/sector-ai/pkgs/container/sector-ai)
 [![License](https://img.shields.io/github/license/roryeckel/sector-ai.svg)](https://github.com/roryeckel/sector-ai/blob/master/LICENSE)
 
-Sector AI is a Telegram bot that brings a chat model into your conversations. LangGraph orchestrates a single bounded agent over LangChain models. It can choose SVG, HTML, generated files, stickers, poll (including quiz mode), reaction, poll closing, and explicitly configured MCP tools, while keeping the existing slash commands. Uploaded documents (PDF, DOCX and text-like files) join the conversation as extracted text. Stickers enter as metadata-only markers; an image-capable model can fetch one on demand to describe it.
+Sector AI is a Telegram bot that brings a chat model into your conversations. LangGraph orchestrates a single bounded agent over LangChain models. It can choose [image generation](#image-generation), SVG, HTML, generated files, stickers, poll (including quiz mode), reaction, poll closing, and explicitly configured MCP tools, while keeping the existing slash commands. Uploaded documents (PDF, DOCX and text-like files) join the conversation as extracted text. Stickers enter as metadata-only markers; an image-capable model can fetch one on demand to describe it.
 
 ## Backends
 
@@ -140,6 +140,72 @@ Photos are ordinary messages in the conversation. They go through the same autor
 - **Off**: with neither, the conversation records `[photo …: image input is unavailable for this model]` so the model knows a photo was sent.
 
 An album is collected until no new photo has arrived for `SECTOR_AI_ALBUM_WAIT` seconds, capped at 10 seconds after its first photo (or the configured wait, if longer), and answered as one turn. Albums of documents or audio files (a GIF sent as a file included) are collected the same way and answered once; a video in an album is one of its items, so its caption counts, though the bot does not otherwise handle videos. Editing an album to replace one file changes only that file, whatever else the album holds. An album is one message with all its captions: every caption is kept in history, so the model sees them all, and a mention of the bot in any caption, or any photo's reply to the bot, addresses the bot; a captionless album is judged on all its items, not only the first. A caption is never read as a command, even one starting with `/`. While an album is still being collected it combines like any message, as each item arrives: a caption that mentions the bot takes over an earlier answer not sent yet, an album takes over its sender's own earlier unanswered messages, and an edit that adds or removes a caption's mention counts at once. A photo that arrives late, before its album's answer has started, still joins it (or, once the album is being stored or decided, or was decided against, is judged as a message of its own, so its mention is answered; that answer is then the album's, and other late photos still waiting become context). Judged on its own, a late photo is still one message with its album: the reply decision reads every other item of the album still in history (its caption and earlier late photos' captions, as edited, even after a bot restart), a mention of the bot in any of them, or a direct reply to the bot (not a reply quoting the bot from another chat), addresses the bot for it whenever it was added and whoever's message took the photo over (a mention counting only while autoreply is on), but only until an answer covering the album has started, since that answer covered the mention; and a late item with nothing of its own to judge, such as a video without a caption, is judged with its album's captions. A photo that arrives after its album's answer started is kept as context without a reply, unless a `/clear` came in between: an album gets one answer, and this holds across a restart, even right after the answer's first message or once an MCP tool it runs has started. In rare cases, when an edit, the restart cap or a failed download coincides with an album being answered, an album can still get a second answer, whose model sees the album's earlier reply in history. An answer stopped before it started (by a `/clear`, a newer message, or the bot stopping) leaves the album unanswered, and a late photo is judged by the album's state when it arrived, even if the album's window expires while it waits. An edit sent before any reply counts in the album's one answer: an edit of any of its items restarts its unsent answer wherever that is held (even by a late photo answering on its own once the album was decided against: a mention the edit adds to the album's caption then addresses the bot for that late photo, and a decision made on the late photo is made again, on the album as edited; this holds even once the history cap or compaction has dropped the album's entry, whose new caption then reaches the answer through the edit's correction, though the album's other captions do not, since a late photo's answer does not keep its album's entry in history), and a late photo already waiting ahead of the restarted answer yields to it, which covers both and reads the edit, within the restart allowance (beyond it the late photo answers in its own place, as any edit beyond the cap leaves the answer it would restart). A late item kept as context never uses up the restart allowance, and owes nothing to a message that took it over (that message is judged on its own). A late video or file is kept in history even without a caption, and editing a late file's caption replaces nothing. A late item that failed to be stored never counts toward its album being answered; and when the album's first photo failed to be stored but a late item of it was, the album still gets one answer, its later photos are context. An album sent after a `/clear` is a new album, even when Telegram gives it the same group as one before it. Photos count toward the context window by size (about one token per `SECTOR_AI_IMAGE_PATCH_PX`² pixels), so compaction triggers on time. Media the bot has not answered yet is kept ahead of the ordinary image-history budget, so another member's photo does not evict a pending question while it is still in history. The hard request cap can still reduce it to a still, or detach it when even one frame does not fit. Compaction keeps `SECTOR_AI_IMAGE_HISTORY_LIMIT` earlier photos attached and turns older ones into text markers; the model's earlier replies about them remain. `SECTOR_AI_IMAGE_MAX_ATTACHED` caps attached photos per request, for servers that limit images per prompt. If the hard cap forces a pending GIF down, it keeps one still frame when the cap has room. An explicitly replied-to media message is re-inserted after compaction, subject to the same image and token limits. Tools that call a model themselves, such as `generate_svg`, see the photo marker and the conversation, not the pixels.
+
+### Image generation
+
+`/image a watercolor of a lighthouse at dusk` sends the description directly to an image server. In chat, the agent can use `generate_image` to write a self-contained prompt and deliver one image. Both work with a text-only chat model. `/svg`, generated stickers and incoming photos keep their existing settings.
+
+Image generation is off by default. Choose **one** provider in `.env`. Each uses the dedicated image URL and optional bearer key. The bot never borrows chat credentials or falls back to another provider.
+
+For a paid image server, set spending limits with the provider. The bot limits concurrent jobs but has no per-user spending quota.
+
+**Editing is a separate opt-in.** It sends the selected photo or image file and your prompt to the configured provider. Use a server you trust with chat images. After you enable it, reply to a photo with `/edit-image a watercolor painting of this scene`, or ask in chat, “Make the cabin snowy.” The agent can select a previously uploaded, generated or edited image in the current topic. Reply to a specific version to remove ambiguity. For photos saved before this feature was installed, reply directly or resend the photo: older history cannot distinguish still photos from live-photo previews.
+
+With SQL storage, automatic selection survives a normal restart. After a crash, 24 hours of inactivity in a topic, or a gap in the bot's access to messages, reply directly to an earlier image or send it again. Telegram keeps undelivered updates for at most 24 hours, so the bot may have missed a newer photo.
+
+If Telegram didn't confirm delivery or the bot lost track of the latest photo or a generated version when shortening the conversation, reply to the version you want or attach it. The bot won't guess from the remaining photos.
+
+If a channel administrator edits an image the bot posted, reply directly to select that image or an earlier one. Telegram can keep the message ID when the administrator replaces the picture.
+
+The bot checks Telegram's current chat protection and, in groups and channels, its membership before downloading an image and again before sending it to the editor. A protected chat or image blocks editing. After the bot leaves and rejoins, send a new request. If the bot was offline and missed the rejoin, reply directly to the image or attach it again so the bot can verify access and resume tracking.
+
+Group history selection requires privacy mode to be off. Even then, [Telegram can omit other bots' posts](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get). The bot must have received or sent the original post and know about every message ID between the image and your request in this topic. If it only saw the image in a reply, or there's a gap, reply directly or attach the image. Activity in another forum topic can also cause a gap. If you change privacy mode in BotFather, remove and re-add the bot to the group before relying on automatic selection.
+
+If Telegram delivered a large result as a document over 20 MiB, resize it and upload a smaller copy before editing it again.
+
+#### ComfyUI on your desktop
+
+1. Run a trusted text-to-image workflow in ComfyUI. Check that it saves the final picture (for example, with **Save Image**). Sector AI takes the first saved image and skips temporary previews.
+2. Choose **File → Export (API)** and save the JSON as `workflows/default.json` relative to the directory where you launch Sector AI. The API export is a mapping of node IDs to nodes with `class_type` and `inputs`. The regular editor export has a different format.
+3. In the exported file, replace the positive prompt text with `"%prompt%"`. You can keep fixed words around it, for example `"text": "Watercolor, %prompt%"`. To vary the seed each time, replace its number with `"%seed%"` **including the quotes**. You can do the same with `"%width%"` and `"%height%"`. Sector AI substitutes these whole values as integers. Leave other inputs as exported, including the checkpoint, sampler, negative prompt and any fixed dimensions.
+4. Set the following values and restart the bot. Leave `SECTOR_AI_IMAGE_GENERATION_MODEL` and `SECTOR_AI_IMAGE_GENERATION_RESPONSE_FORMAT` unset.
+
+```dotenv
+SECTOR_AI_IMAGE_GENERATION_PROVIDER=comfyui
+SECTOR_AI_IMAGE_GENERATION_BASE_URL=http://127.0.0.1:8188
+SECTOR_AI_IMAGE_GENERATION_WORKFLOW=workflows/default.json
+```
+
+The bot reads the file once at startup. To change models or nodes, replace the export and restart. The workflow controls which models and custom nodes ComfyUI runs. Put `%prompt%` only in text inputs intended for chat participants. ComfyUI may retain job history and output files on its host.
+
+To enable edits, export a separate working image-to-image workflow and set:
+
+```dotenv
+SECTOR_AI_IMAGE_EDIT_WORKFLOW=workflows/edit.json
+SECTOR_AI_IMAGE_EDIT_STRENGTH=0.5
+```
+
+Use `"%image%"` as the entire uploaded filename input and `%prompt%` for the desired result. Optional `"%width%"` and `"%height%"` use the source dimensions after orientation correction. Use `"%strength%"` as a numeric input to expose adjustable denoising, or leave the workflow's fixed value in place. The workflow controls the output aspect ratio. The server can retain uploaded images in its input folder even after you clear the chat.
+
+For example, an image-to-image workflow can load the image, scale it to the model's pixel budget, VAE-encode it, use the resulting latent in the sampler, then decode and save. Describe the **finished scene** for a text-to-image model used this way. Higher denoising can change the composition; a whole-image edit can affect areas you wanted to keep. Test strengths with your own model and sampler. The API exports live on disk and are sent with each request, so ComfyUI can restart with no browser window open.
+
+**Docker:** Uncomment the read-only workflow mount under `sector-ai` in `compose.yaml`. Set the workflow path to `/app/workflows/default.json` and use a reachable URL such as `http://host.docker.internal:8188`. Inside a container `127.0.0.1` points to the container itself. A loopback-only desktop service may require a private proxy or a firewall-restricted listener. Keep unauthenticated ComfyUI off the public internet.
+
+#### OpenAI-compatible Images API
+
+Leave `SECTOR_AI_IMAGE_GENERATION_WORKFLOW` unset. Supply the image server's model ID:
+
+```dotenv
+SECTOR_AI_IMAGE_GENERATION_PROVIDER=openai
+SECTOR_AI_IMAGE_GENERATION_BASE_URL=http://127.0.0.1:8000/v1
+SECTOR_AI_IMAGE_GENERATION_MODEL=your-image-model
+```
+
+The bot posts to `/v1/images/generations` and accepts inline `data[0].b64_json`. For servers that otherwise return URLs, set `SECTOR_AI_IMAGE_GENERATION_RESPONSE_FORMAT=b64_json`. Leave it unset for models that return base64 by default and reject `response_format`. The bot never follows image URLs from a response.
+
+Set `SECTOR_AI_IMAGE_EDIT_OPENAI_ENABLED=true` only if that model also supports multipart uploads to `/v1/images/edits`. The bot uses the same endpoint, key, model and inline result format. Edit size is left to the provider. Leave both ComfyUI workflow settings unset.
+
+See [image delivery and timeouts](docs/agent.md#generated-images) for limits, cancellation and history.
 
 ### GIFs
 
@@ -397,6 +463,16 @@ Below is a summary of each command:
 - **Usage**: `/svg [description]` (where `[description]` can be anything from a simple shape to a complex scene)
 - **Output**: The PNG is fitted to the painted artwork, including artwork outside the declared canvas unless it was explicitly clipped. The longest edge is twice the configured base size; the proportions stay intact. If the PNG doesn't fit Telegram's photo limits, it's sent as a PNG document instead.
 
+### Generate an Image (`/image`)
+- **Usage**: `/image <description>`
+- **Output**: One photo, or a PNG document if it exceeds Telegram's photo limits. Requires [image generation](#image-generation). Works with autoreply and agent tools switched off.
+- **Channels**: Post `/image` or `/edit-image` directly in a channel where the bot can post. Forwarded commands, including automatic copies in a linked discussion group, are ignored.
+
+### Edit an Image (`/edit-image`)
+- **Usage**: `/edit-image <description>` or `/edit-image --strength 0.75 <description>` with an adjustable ComfyUI workflow. Telegram's command menu uses `/edit_image` because Telegram disallows hyphens in menu names. Both spellings work when the bot receives the text. In groups with privacy mode, reply directly to the image with `/edit_image@YourBot <description>` so the bot can identify the source.
+- **Source**: Reply to a photo or a still PNG, JPEG or WebP document, or send the command immediately after one image. For a specific album member, reply to that member. A rendered `/svg` image works too; editing it produces a new PNG. Send a natural-language caption with an attachment to use the agent instead.
+- **Output**: A new image in the same chat. The direct command works with agent tools off. See [image generation](#image-generation) to enable editing.
+
 ### Speak a Reply as a Voice Note (`/speak`)
 - **Description**: Synthesizes the given text through the separate speech endpoint and sends it as a Telegram voice note. Works without a model call, even when agent tools are disabled or autoreply is off. If ffmpeg is unavailable for a non-native format, the audio is sent as an audio file instead. Requires `SECTOR_AI_SPEECH_BASE_URL` and `SECTOR_AI_SPEECH_MODEL`.
 - **Usage**: `/speak <text>` (where `<text>` is what the voice note should say)
@@ -418,7 +494,8 @@ Below is a summary of each command:
 - **Usage**: `/autoreply` to toggle the feature
 
 ### Reset Chat Context (`/clear`)
-- **Description**: Resets the context of the conversation, effectively starting a new chat from scratch. Everything sent before `/clear` is forgotten, including messages still waiting for a reply: an answer to them that has not started sending is cancelled as soon as `/clear` arrives, while one already sending finishes. Everything sent after it, even while it waits its turn, is new conversation, and a message to the bot after it always gets a reply, unless it waited more than two minutes, like any message. Messages sent right after a `/clear` or `/characterize` wait for it to finish before the bot handles them: usually for milliseconds, and longer only when it is queued behind an answer already being sent, or while `/characterize` waits for its model call. See [combining around `/clear`](docs/agent.md#debouncing).
+- **Description**: Resets the conversation and cancels answers that have yet to start sending or run an external tool. Already committed answers finish first. Messages sent after `/clear` or `/characterize` wait for the reset, subject to the usual two-minute limit. See [combining around `/clear`](docs/agent.md#debouncing).
+- **Images**: `/clear` can cancel a direct `/image` or `/edit-image` before the Telegram upload starts. The agent tools `generate_image` and `edit_image` commit the turn as soon as they start. Jobs already accepted by the image server can finish in either case.
 - **Usage**: `/clear`
 
 ### Set System Prompt (Admin Only) (`/system`)
@@ -528,6 +605,18 @@ Bot settings come from environment variables, an optional `.env` file in the wor
 | `SECTOR_AI_IMAGE_HISTORY_LIMIT` | `4` | Earlier photos kept attached after a compaction; the newest photo message stays whole when the request cap allows it. |
 | `SECTOR_AI_IMAGE_MAX_ATTACHED` | `32` | Cap on attached photos per request (`0` for none, which requires compaction). Exceeding it detaches older answered photos first; pending GIFs keep a still frame when room remains. |
 | `SECTOR_AI_IMAGE_PATCH_PX` | `28` | Pixels per image token used by the local token estimate. |
+| `SECTOR_AI_IMAGE_GENERATION_PROVIDER` | *empty* | `comfyui` or `openai`. Empty disables raster generation. |
+| `SECTOR_AI_IMAGE_GENERATION_BASE_URL` | *empty* | Required image server URL. Include `/v1` only for OpenAI (added if missing). |
+| `SECTOR_AI_IMAGE_GENERATION_API_KEY` | *empty* | Optional bearer token for the image server. Empty omits `Authorization`. |
+| `SECTOR_AI_IMAGE_GENERATION_WORKFLOW` | *empty* | ComfyUI only: required path to the [API workflow](#comfyui-on-your-desktop). |
+| `SECTOR_AI_IMAGE_EDIT_WORKFLOW` | *empty* | ComfyUI only: optional image-to-image API workflow with `%image%` and `%prompt%`. |
+| `SECTOR_AI_IMAGE_EDIT_STRENGTH` | `0.5` | Default for ComfyUI `%strength%`, from 0.05 to 0.95. |
+| `SECTOR_AI_IMAGE_EDIT_OPENAI_ENABLED` | `false` | OpenAI only: enable edits using the selected image model. |
+| `SECTOR_AI_IMAGE_GENERATION_MODEL` | *empty* | OpenAI only: required image model ID. |
+| `SECTOR_AI_IMAGE_GENERATION_RESPONSE_FORMAT` | *empty* | OpenAI only: `b64_json` to request inline data explicitly. Empty omits the field. |
+| `SECTOR_AI_IMAGE_GENERATION_SIZE` | *empty* | `WIDTHxHEIGHT`, e.g. `832x1216`. OpenAI omits empty size. ComfyUI only replaces dimension placeholders, defaulting to 1024 per dimension. |
+| `SECTOR_AI_IMAGE_GENERATION_TIMEOUT` | `180` | Seconds for queue wait, generation, download and image processing. |
+| `SECTOR_AI_IMAGE_GENERATION_MAX_CONCURRENT` | `1` | Concurrent generation requests per bot process across all chats. |
 | `SECTOR_AI_GIF_MAX_FRAMES` | `8` | Frames sampled from a GIF (`0` keeps only the still thumbnail; max 32). |
 | `SECTOR_AI_GIF_FRAME_SIDE` | `480` | Longest side of a sampled GIF frame in pixels. |
 | `SECTOR_AI_GIF_MAX_BYTES` | `15728640` | Largest GIF clip downloaded for sampling; larger files use the thumbnail. |
@@ -552,7 +641,7 @@ Bot settings come from environment variables, an optional `.env` file in the wor
 | `SECTOR_AI_SPEECH_MAX_CHARS` | `2000` | Longest text one speech request may carry (max 4096). |
 | `SECTOR_AI_SPEECH_INSTRUCTIONS` | *empty* | Optional style instructions for models that support them; omitted when empty. |
 | `SECTOR_AI_ALBUM_WAIT` | `1.5` | Seconds to collect an album before answering it as one turn. |
-| `SECTOR_AI_DEBOUNCE_MAX_RESTARTS` | `3` | How many times a newer message, or an edit, may restart a turn that has not replied yet (`0` disables debouncing). A newer message combines with an unanswered one only if it mentions or replies to the bot, or comes from the same person (so one person's burst while the bot is busy gets one answer, decided on all of it); a message from someone else that does not address the bot gets its own decision after that answer. If the mention is edited away, the other person's message is released to its own decision only while it has not been saved yet, even if a later message took the mention over (every withdrawn mention in a chain releases what it combined); once it has been saved into the combined batch (or its answer was cancelled), the combining stands and one combined answer covers it. A mention edited into a message another one already combined takes over what is unanswered before it, as any mention does. A combined batch stays in history, as stored, until it is answered, so the decision and the answer see all of it, whatever the history cap. A message whose attachment cannot be loaded (a file download error, say) is saved all the same, its caption kept and a failure marker in place of the attachment, and is combined, restarted and answered like any other message: the model sees that the attachment failed, and no error is replied. An edit that only repeats a message's content (Telegram sending it again, even with a later edit time) uses up no restart, and an edit restarts only an answer to messages sent before it: a message sent after the edit that took its answer over reads the edit instead. A turn stays restartable until it sends something to Telegram (an error reply or a command's usage reply included; a usage reply is sent once, never again on a redelivery): a built-in tool still generating (a poll, a picture) is cancelled too, but an MCP tool locks the answer in as soon as it starts, so it is never run twice. |
+| `SECTOR_AI_DEBOUNCE_MAX_RESTARTS` | `3` | How many times a newer message, or an edit, may restart a turn that has not replied yet (`0` disables debouncing). A newer message combines with an unanswered one only if it mentions or replies to the bot, or comes from the same person (so one person's burst while the bot is busy gets one answer, decided on all of it); a message from someone else that does not address the bot gets its own decision after that answer. If the mention is edited away, the other person's message is released to its own decision only while it has not been saved yet, even if a later message took the mention over (every withdrawn mention in a chain releases what it combined); once it has been saved into the combined batch (or its answer was cancelled), the combining stands and one combined answer covers it. A mention edited into a message another one already combined takes over what is unanswered before it, as any mention does. A combined batch stays in history, as stored, until it is answered, so the decision and the answer see all of it, whatever the history cap. A message whose attachment cannot be loaded (a file download error, say) is saved all the same, its caption kept and a failure marker in place of the attachment, and is combined, restarted and answered like any other message: the model sees that the attachment failed, and no error is replied. An edit that only repeats a message's content (Telegram sending it again, even with a later edit time) uses up no restart, and an edit restarts only an answer to messages sent before it: a message sent after the edit that took its answer over reads the edit instead. A turn stays restartable while preparing a poll or SVG. It commits at the first Telegram write (including an error or usage reply) or when an external tool starts, including MCP tools, `generate_image` and `edit_image`. |
 | `SECTOR_AI_OBSERVE_REACTIONS` | `true` | Record user reaction changes as silent context events. Telegram delivers them only in chats where the bot is an administrator, and never for reactions set by bots. |
 | `SECTOR_AI_OBSERVE_REACTION_COUNTS` | `true` | Record anonymous reaction-count snapshots as evolving per-message totals. Identical snapshots are ignored while retained; a trimmed totals event is restored. |
 | `SECTOR_AI_ADMIN_USERNAMES` | `ex0dus` | Comma separated usernames (without `@`) allowed to use admin commands. A username-only admin gets the admin menu after their first private `/start` or `/help`; set `SECTOR_AI_ADMIN_USER_IDS` to try at startup too. |

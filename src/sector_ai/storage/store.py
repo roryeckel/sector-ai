@@ -39,6 +39,10 @@ from .migrate import check_schema, engine_for
 
 logger = logging.getLogger(__name__)
 
+# A live owner is a random hex string. Only a poller that drained all its
+# updates can leave this value for the next owner to consume.
+POLLING_STOPPED = "polling-stopped"
+
 
 class OwnershipLost(RuntimeError):
     """A newer process claimed this bot's database; this one must not write again."""
@@ -120,7 +124,7 @@ class ChatStore:
         self.binding_rows = {}
         self.failed = False
 
-    async def start(self, bot_data):
+    async def start(self, bot_data, *, can_read_all_group_messages=False):
         settings = bot_data["settings"]
         # Absolute timestamps: TTL includes time spent offline.
         registry = InteractionRegistry(
@@ -137,7 +141,10 @@ class ChatStore:
             # Writing first also lets SQLite wait for a running writer instead of
             # refusing a read lock's upgrade with SQLITE_BUSY, and the upsert
             # lets two simultaneous first starts both succeed (the later wins).
-            await self._claim_owner(conn)
+            drained = await self._claim_owner(conn)
+            await self._reset_image_history_starts(
+                conn, editing=settings.image_edit_enabled and drained, full_visibility=can_read_all_group_messages
+            )
             rows = await conn.execute(
                 sa.select(schema.bindings).where(schema.bindings.c.bot_id == self.bot_id).order_by(schema.bindings.c.id)
             )
@@ -164,9 +171,38 @@ class ChatStore:
             bot_data["delete_receipts"] = receipts
             self.binding_rows = await self._save_bindings(conn, _binding_snapshot(bot_data))
 
+    async def _reset_image_history_starts(self, conn, editing, full_visibility):
+        """Invalidate affected ranges before polling, even in topics with no visible updates this run."""
+        if editing and full_visibility is True:
+            return
+        keys = ["group_image_history_start"]
+        if not editing:
+            keys.append("image_history_start")
+        # Read only topic metadata with a marker, never the message history.
+        topics = schema.topics
+        rows = await conn.execute(
+            sa.select(topics).where(
+                topics.c.bot_id == self.bot_id,
+                sa.or_(*(topics.c.body.contains(f'"{key}":', autoescape=True) for key in keys)),
+            )
+        )
+        for row in rows:
+            data = unpack(row.body)
+            for key in keys:
+                data.pop(key, None)
+            scope = dict(bot_id=self.bot_id, chat_id=row.chat_id, topic_id=row.topic_id)
+            await _save_body(conn, topics, scope, row.body, pack(data))
+
     def check(self):
         if self.failed:
             raise StoreStopped("Chat persistence stopped after a database error; restart the bot.")
+
+    def has_saved_update(self, chat, topic, update_id) -> bool:
+        """Check the last committed snapshot, even if a handler raised after ingestion."""
+        snapshot = self.topics.get((chat, topic))
+        if snapshot is None or snapshot.body is None:
+            return False
+        return ["update", update_id] in unpack(snapshot.body).get("processed_updates", ())
 
     async def load(self, context, topic, *, admitted=False):
         """Hydrate before binding update metadata or registering a debounced turn.
@@ -188,7 +224,24 @@ class ChatStore:
                 return
             async with self.lock:
                 self.check()
-                await self._load(context, chat, topic)
+                with self.guard_ingestion_read(context):
+                    await self._load(context, chat, topic)
+
+    @contextmanager
+    def guard_ingestion_read(self, context):
+        """A failed pre-ingestion read may lose a photo that Telegram already considers delivered."""
+        try:
+            yield
+        except StoreStopped:
+            raise
+        except Exception as error:
+            if not context.settings.image_edit_enabled:
+                raise
+            self.failed = True
+            logger.error("Chat database read failed before ingestion (%s). Restart the bot.", type(error).__name__)
+            if getattr(context.application, "running", False):
+                context.application.stop_running()
+            raise StoreStopped("Chat database read failed before ingestion; restart the bot.") from None
 
     async def _load(self, context, chat, topic):
         key = chat, topic
@@ -318,8 +371,32 @@ class ChatStore:
                 raise StoreStopped("Chat database write refused: another process now owns it.") from None
             raise StoreStopped("Chat database write failed; restart the bot.") from None
 
-    async def _claim_owner(self, conn):
+    async def _claim_owner(self, conn) -> bool:
+        # Claim a cleanly stopped poller in one write. A live owner, a
+        # takeover, or a crash may have acknowledged unprocessed updates.
+        owners = schema.owners
+        result = await conn.execute(
+            owners.update()
+            .where(owners.c.bot_id == self.bot_id, owners.c.owner == POLLING_STOPPED)
+            .values(owner=self.owner)
+        )
+        if result.rowcount == 1:
+            return True
         await conn.execute(_claim(conn.dialect.name, self.bot_id, self.owner))
+        return False
+
+    async def mark_polling_stopped(self):
+        """Release our claim only after PTB has drained the update queue and handlers."""
+        async with self.lock:
+            if self.failed:
+                return
+            owners = schema.owners
+            async with self.engine.begin() as conn:
+                await conn.execute(
+                    owners.update()
+                    .where(owners.c.bot_id == self.bot_id, owners.c.owner == self.owner)
+                    .values(owner=POLLING_STOPPED)
+                )
 
     async def _fence(self, conn):
         """Lock this bot's owner row for the transaction and confirm it still names this process."""

@@ -4,6 +4,7 @@
 .venv
 venv
 .env
+workflows
 config.json
 sector-ai.db*
 tests

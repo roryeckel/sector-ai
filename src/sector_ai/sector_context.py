@@ -6,6 +6,7 @@ import math
 import re
 from collections.abc import Callable
 from contextlib import contextmanager
+from datetime import datetime
 from time import monotonic, time
 from typing import Optional
 from urllib.parse import urlsplit
@@ -18,8 +19,8 @@ from langchain_core.prompts import ChatPromptTemplate, SystemMessagePromptTempla
 from langchain_ollama.chat_models import ChatOllama
 from langchain_openai import ChatOpenAI
 from telegram import Chat, Message
-from telegram.constants import MessageLimit
-from telegram.error import BadRequest, NetworkError
+from telegram.constants import ChatType, MessageLimit
+from telegram.error import BadRequest, NetworkError, TelegramError
 from telegram.ext import Application, CallbackContext
 
 from .arrival import (
@@ -37,6 +38,7 @@ from .artifacts import ARTIFACT_SOURCE, ArtifactSource, with_reply_artifact
 from .audio import audio_record, duration_text
 from .chat_metadata import (
     DRAFT_TEXT_OMITTED,
+    IMAGE_REFERENCE,
     actor_metadata,
     context_message,
     context_messages,
@@ -75,11 +77,13 @@ from .images import (
     describe_pending_images,
     detach_images,
     has_image_blocks,
+    has_visual_media,
     image_mode,
     image_signature,
     message_image_tokens,
     message_images,
     photo_records,
+    remember_incoming_media,
     with_images,
 )
 from .logging_utils import register_secrets
@@ -107,6 +111,9 @@ MAX_COMPACTION_SPLITS = 3
 # Full artifact sources are not in normal prompts, so token pressure cannot
 # bound their memory use.
 MAX_RETAINED_ARTIFACT_CHARS = 1_000_000
+# Telegram retains pending updates for at most a day. After a silent
+# interval that long the transcript alone cannot establish continuity.
+IMAGE_HISTORY_IDLE_LIMIT = 24 * 60 * 60
 
 
 #: Per label field, the update that last set it: ``{field: {"at", "sequence"}}``.
@@ -329,7 +336,7 @@ def album_slot(member, settings) -> str:
     placeholder slot; else ``audio`` or ``documents``. The same order as the
     loader's (``agent._load_turn_media``) and the entry's own derivation.
     """
-    if photo_records([member], settings.image_max_side) or animation_record(member):
+    if photo_records([member], settings) or animation_record(member):
         return "images"
     if audio_record(member):
         return "audio"
@@ -386,14 +393,25 @@ class SectorContext(CallbackContext):
         self._turn = None
         # Each update's ticket at the reset barrier, by id: (update, ticket).
         self._reset_tickets = {}
+        self._image_observed_at = None
 
     @staticmethod
     def update_topic(update) -> int:
-        message = update.effective_message
+        return SectorContext._message_topic(update.effective_message)
+
+    @staticmethod
+    def _message_topic(message) -> int:
         # Replies in ordinary supergroups carry a thread ID too, naming the
         # reply chain. Only a forum (or private-chat) topic is a conversation.
         thread = getattr(message, "message_thread_id", None)
         return thread if type(thread) is int and getattr(message, "is_topic_message", False) is True else 0
+
+    def in_conversation(self, message) -> bool:
+        """Check a quoted message before importing its media into this topic."""
+        return (
+            getattr(message, "chat_id", self._chat_id) == self._chat_id
+            and self._message_topic(message) == self._message_thread_id
+        )
 
     def bind_update(self, update) -> None:
         self.bind_topic(self.update_topic(update))
@@ -462,6 +480,17 @@ class SectorContext(CallbackContext):
     def observe_update(self, update) -> None:
         """Publish observed metadata only after a handler accepts this update."""
         self._observe_chat_labels(update)
+        message = getattr(update, "effective_message", None)
+        reply = getattr(message, "reply_to_message", None)
+        if self.settings.image_edit_enabled and reply is not None and self.in_conversation(reply):
+            # A reply can be our first evidence that Telegram protected or
+            # replaced an image. The vision cache may still hold the old file.
+            if getattr(reply, "has_protected_content", None) is True:
+                self.retire_image_history_through(reply.message_id)
+            elif (edited := utc_timestamp(getattr(reply, "edit_date", None))) and has_visual_media(reply):
+                receipt = self.conversation_data.get("message_edits", {}).get(reply.message_id)
+                if not receipt or (edited >= receipt["at"] and not receipt_matches(receipt, reply)):
+                    self.retire_image_history_through(reply.message_id)
         if not is_message_edit(update):
             # An edit of a message sent before /clear must not recreate a route
             # that /clear removed. An applied correction remains findable in
@@ -485,6 +514,11 @@ class SectorContext(CallbackContext):
         ticket = self.next_arrival()
         self._reset_tickets[id(update)] = (update, ticket)
         ARRIVAL.set(ticket)
+        if self.settings.image_edit_enabled:
+            # Never extend the observation window by time spent in the update
+            # queue, waiting for a lock, or finishing a job during shutdown.
+            date = getattr(getattr(update, "effective_message", None), "date", None)
+            self._image_observed_at = min(time(), date.timestamp()) if isinstance(date, datetime) else time()
         return ticket
 
     def take_place(self, update, *, edit_version=None, queues_on_lock=False, answers=False) -> bool:
@@ -1126,7 +1160,7 @@ class SectorContext(CallbackContext):
         if not images:
             images = []
             for member in album or [message]:
-                photos = photo_records([member], self.settings.image_max_side)
+                photos = photo_records([member], self.settings)
                 if photos:
                     images.extend(photos)
                 elif animation := animation_record(member):
@@ -1175,8 +1209,7 @@ class SectorContext(CallbackContext):
         album_ids = [item.message_id for item in album or [] if type(getattr(item, "message_id", None)) is int]
         if len(album_ids) > 1:
             # Every item of an album, in member order, so an edit of any of them
-            # can be matched to this entry. Kept out of the "telegram" envelope:
-            # it is internal routing, not something the model should read.
+            # can be matched to this entry. Image editing can target a specific member.
             additional_kwargs["album_message_ids"] = album_ids
             if len(album_ids) == len(album):
                 # Each item's caption, so an edit of one keeps the others.
@@ -1284,6 +1317,7 @@ class SectorContext(CallbackContext):
         message=None,
         *,
         artifact: ArtifactSource | None = None,
+        image_reference: dict | None = None,
         kind: str | None = None,
         filename: str | None = None,
         source_truncated: bool = False,
@@ -1300,6 +1334,10 @@ class SectorContext(CallbackContext):
         if message is not None:
             self.remember_message_route(getattr(message, "message_id", None))
         kwargs = {"telegram": metadata}
+        if image_reference:
+            kwargs[IMAGE_REFERENCE] = image_reference
+            self.observe_image_history(message)
+            self.conversation_data["last_image_outputs"] = [image_reference["message_id"]]
         if artifact is not None:
             kwargs[ARTIFACT_SOURCE] = artifact
         self.append_history_message(AIMessage(content=content, additional_kwargs=kwargs))
@@ -1450,6 +1488,93 @@ class SectorContext(CallbackContext):
             message_id in item.additional_kwargs.get("album_message_ids", ())
             for item in self.conversation_data.get("message_history", ())
         )
+
+    def image_membership_version(self):
+        membership = self.chat_data.get("bot_membership", {})
+        saved = [membership.get("changed_at", ""), membership.get("sequence", -1)]
+        return max(saved, self.chat_data.get("image_membership_version", saved))
+
+    def _image_request_arrival(self) -> int | None:
+        return (self._turn.original_ticket if self._turn is not None else None) or ARRIVAL.get()
+
+    def image_request_predates_membership(self) -> bool:
+        arrival = self._image_request_arrival()
+        return arrival is not None and arrival <= self.chat_data.get("image_membership_cutoff", 0)
+
+    def retire_image_history_through(self, message_id: int) -> None:
+        """Require a new live selection for this and earlier sources, even after compaction."""
+        data = self.conversation_data
+        data["unhandled_media_id"] = max(data.get("unhandled_media_id", 0), message_id)
+
+    def mark_image_membership_change(
+        self, at: str, sequence: int | None, *, group: bool, resumed_by_request: bool = False
+    ) -> None:
+        """Invalidate every topic before the membership event waits for the root topic's lock."""
+        version = [at, sequence if type(sequence) is int else -1]
+        if version > self.image_membership_version():
+            self.chat_data["image_membership_version"] = version
+            # A verified live selection can establish the first known point
+            # after a missed rejoin. Earlier queued requests remain ineligible.
+            arrival = self._image_request_arrival() if resumed_by_request else None
+            self.chat_data["image_membership_cutoff"] = arrival - 1 if arrival else self.chat_data.get(ARRIVALS, 0)
+            if group:
+                # No topic may start tracking under the previous cached getMe.
+                # Startup also refreshes the profile before accepting updates.
+                self.chat_data["image_visibility_pending"] = True
+
+    def group_images_visible(self) -> bool:
+        return (
+            not self.chat_data.get("image_visibility_pending")
+            and self.chat_data.get("image_visibility_lost") != self.image_membership_version()
+            and getattr(self.bot, "can_read_all_group_messages", None) is True
+        )
+
+    async def verify_group_image_visibility(self, *, membership=None) -> bool:
+        """Recheck BotFather privacy mode. Never certify a later membership with an older lookup."""
+        version = self.image_membership_version()
+        if membership is not None and membership != version:
+            return False
+        try:
+            profile = await self.bot.get_me()
+        except TelegramError:
+            return False
+        if version != self.image_membership_version():
+            return False
+        if membership is not None:
+            self.chat_data.pop("image_visibility_pending", None)
+        if getattr(profile, "can_read_all_group_messages", None) is not True:
+            # A later global profile change can't fill a gap in this chat.
+            self.chat_data["image_visibility_lost"] = version
+        return self.group_images_visible()
+
+    def image_history_start(self, *, group: bool) -> int | None:
+        key = "group_image_history_start" if group else "image_history_start"
+        start = self.conversation_data.get(key)
+        if not isinstance(start, dict) or not 0 <= time() - start.get("seen", 0) < IMAGE_HISTORY_IDLE_LIMIT:
+            return None
+        if start.get("membership") != self.image_membership_version():
+            return None
+        return start["message_id"]
+
+    def observe_image_history(self, message) -> None:
+        """Only select images since the start of uninterrupted media observation."""
+        identifier = getattr(message, "message_id", None)
+        if type(identifier) is not int or identifier <= 0 or not self.settings.image_edit_enabled:
+            return
+        group = getattr(getattr(message, "chat", None), "type", None) in {ChatType.GROUP, ChatType.SUPERGROUP}
+        key = "group_image_history_start" if group else "image_history_start"
+        if group and not self.group_images_visible():
+            self.conversation_data.pop(key, None)
+            return
+        # A photo queued before removal can finish ingestion after the bot
+        # rejoins a channel or group. Group privacy is a separate constraint.
+        if self.image_request_predates_membership():
+            return
+        self.conversation_data[key] = {
+            "message_id": self.image_history_start(group=group) or identifier,
+            "seen": self._image_observed_at if self._image_observed_at is not None else time(),
+            "membership": self.image_membership_version(),
+        }
 
     def remember_sent(self, message) -> None:
         """Record a message the bot sent, independent of retained history."""
@@ -1677,6 +1802,12 @@ class SectorContext(CallbackContext):
         # delayed intermediate snapshot must not recreate cleared content.
         for key in (
             "message_history",
+            "image_history_start",
+            "group_image_history_start",
+            "latest_media_id",
+            "last_image_outputs",
+            "unconfirmed_image_delivery",
+            "unhandled_media_id",
             "context_summary",
             "context_compaction",
             "artifact_compaction_pending",
@@ -2983,6 +3114,8 @@ class SectorContext(CallbackContext):
             SystemMessage(
                 content=agent_system_prompt(
                     speech=bool(getattr(self.settings, "speech_base_url", "").strip()),
+                    image_generation="generate_image" in names and bool(self.settings.image_generation_provider),
+                    image_editing="edit_image" in names and self.settings.image_edit_enabled,
                     describe=image_mode(self.settings) != "off",
                     source="inspect_source" in names,
                     skills=skills_on and "use_skill" in names,
@@ -3028,7 +3161,7 @@ class SectorContext(CallbackContext):
         """Whether a message still has at least one pixel block after a cap pass."""
         for item in self.chat_message_history:
             metadata = item.additional_kwargs.get("telegram") or {}
-            if metadata.get("kind") == "chat_event":
+            if item.type != "human" or metadata.get("kind") == "chat_event":
                 continue
             album_ids = item.additional_kwargs.get("album_message_ids") or []
             images = message_images(item)
@@ -3052,13 +3185,14 @@ class SectorContext(CallbackContext):
 
         reply = self.conversation_data.get("reply_target")
         identifier = getattr(reply, "message_id", None)
-        if reply is None or type(identifier) is not int:
+        if reply is None or type(identifier) is not int or not self.in_conversation(reply):
             return False
         history = self.chat_message_history
         saw_media_entry = False
         for item in history:
             metadata = item.additional_kwargs.get("telegram") or {}
-            if metadata.get("kind") == "chat_event":
+            # An assistant delivery receipt shares the ID but has no media to refresh.
+            if item.type != "human" or metadata.get("kind") == "chat_event":
                 continue
             album_ids = item.additional_kwargs.get("album_message_ids") or []
             if metadata.get("message_id") == identifier or identifier in album_ids:
@@ -3108,14 +3242,17 @@ class SectorContext(CallbackContext):
         from .images import load_photos, message_photos
 
         identifier = getattr(reply, "message_id", None)
-        if type(identifier) is not int:
+        if type(identifier) is not int or not self.in_conversation(reply):
             return False
         history = self.chat_message_history
         for index, item in enumerate(history):
             metadata = item.additional_kwargs.get("telegram") or {}
-            if metadata.get("kind") == "chat_event":
+            if item.type != "human" or metadata.get("kind") == "chat_event":
                 continue
             member_ids = item.additional_kwargs.get("album_message_ids") or [metadata.get("message_id")]
+            slots = item.additional_kwargs.get("album_media")
+            if slots and len(slots) == len(member_ids):
+                member_ids = [mid for mid, slot in zip(member_ids, slots, strict=True) if slot == "images"]
             if identifier not in member_ids:
                 continue
             images = message_images(item)
@@ -3124,28 +3261,35 @@ class SectorContext(CallbackContext):
             position = member_ids.index(identifier)
             target = images[position]
             animation = message_animation(reply)
-            quoted = [animation] if animation is not None else message_photos(reply)
+            quoted = [animation] if animation is not None else message_photos(reply, self.settings)
             if not quoted or target.get("type") == "non_image" or is_gif(target) != (animation is not None):
                 return False
             # The reply can predate a media edit. Match any quoted rendition:
             # a different image_max_side at restart can select another size of
             # the same photo. Older records without either ID can only match by kind.
             stored_id = target.get("id") or target.get("file_id")
-            if stored_id and not any(
+            replaced = stored_id and not any(
                 stored_id in (getattr(media, "file_unique_id", None), getattr(media, "file_id", None))
                 for media in quoted
-            ):
-                return False
-            if target.get("description") or record_data(target):
+            )
+            if replaced:
+                # A live reply can be the first sight of a replacement. Only
+                # advance a cached photo on positive evidence of a newer edit.
+                edited = utc_timestamp(getattr(reply, "edit_date", None))
+                receipt = self.conversation_data.get("message_edits", {}).get(identifier, {})
+                known = max(target.get("edited_at", ""), receipt.get("at", ""))
+                if not self.settings.image_edit_enabled or animation is not None or not edited or edited <= known:
+                    return False
+            elif target.get("description") or record_data(target):
                 return True
             if animation is not None:
                 records = await load_animations([reply], self.settings, image_mode(self.settings))
             else:
                 siblings = images[:position] + images[position + 1 :]
                 records = await load_photos([reply], self.settings, retained=siblings)
-            if not records or not any(record_data(record) for record in records):
+            if not records or (not replaced and not any(record_data(record) for record in records)):
                 # A failed/off-mode refresh must not overwrite a usable still or
-                # description with an empty failure marker.
+                # description. Superseded pixels, however, must never be shown.
                 return False
             updated = with_images(item, [*images[:position], *records, *images[position + 1 :]])
             updated.additional_kwargs["media_pending"] = True
@@ -3178,6 +3322,10 @@ class SectorContext(CallbackContext):
             documents=documents,
             stickers=stickers,
         )
+        # This is the final version, including a queued replacement that left
+        # neither a photo nor a caption and therefore produced no history entry.
+        for member in album or [message]:
+            remember_incoming_media(self, member)
         if event is None:
             return False
         seen = self.conversation_data.setdefault("ingested_messages", [])
@@ -3186,6 +3334,11 @@ class SectorContext(CallbackContext):
             self.remember_message_route(getattr(item, "message_id", None))
         if type(message_id) is int and message_id in seen:
             return True
+        # Only newly received messages start a range. A later caption edit
+        # or a restored reply target cannot certify an older part of history.
+        if self.settings.image_edit_enabled:
+            first = min(album, key=lambda item: getattr(item, "message_id", 0)) if album else message
+            self.observe_image_history(first)
         for item in album or [message]:
             identifier = getattr(item, "message_id", None)
             if type(identifier) is int and identifier not in seen:
@@ -3296,7 +3449,10 @@ class SectorContext(CallbackContext):
         whole: nothing else holds the rest of its text (``whole_corrections``).
         """
         native = image_mode(self.settings) == "native"
-        rendered = [render_prompt_message(message) for message in whole_corrections(self.project_history(messages))]
+        rendered = [
+            render_prompt_message(message, image_editing=self.settings.image_edit_enabled)
+            for message in whole_corrections(self.project_history(messages))
+        ]
         return [attach_images(message) for message in rendered] if native else rendered
 
     def message_exists(self, new_message: ChatMessage) -> bool:
