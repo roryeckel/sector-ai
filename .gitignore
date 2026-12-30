@@ -125,6 +125,8 @@ celerybeat.pid
 
 # Environments
 .env
+# Local ComfyUI workflows may include private prompts and paths.
+/workflows/
 .venv
 env/
 venv/

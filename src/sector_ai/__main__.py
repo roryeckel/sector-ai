@@ -1,13 +1,16 @@
 import argparse
+import asyncio
 import logging
 import os
+import re
 import warnings
+from functools import partial
 from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 from pydantic import ValidationError
 from pydantic_settings import SettingsError
-from telegram import Update
+from telegram import MessageEntity, Update
 from telegram.error import TelegramError
 from telegram.ext import (
     Application,
@@ -58,14 +61,15 @@ from .chat_events import (
     handle_poll_result,
 )
 from .chat_metadata import is_unsupported_conversation
-from .coding import code_cmd, html_cmd, svg_cmd
+from .coding import code_cmd, edit_image_cmd, html_cmd, image_cmd, svg_cmd
 from .decision import decide_cmd
 from .documents import handle_document
 from .emoji import emoji_cmd
 from .errors import StoreStopped
 from .gifs import find_ffmpeg, handle_animation
 from .history import scoped_control
-from .images import handle_photo, handle_video, image_mode
+from .image_generation import image_generator
+from .images import handle_photo, handle_video, has_visual_media, image_mode
 from .interactions import handle_interaction_callback
 from .logging_utils import configure_logging, user_error_text
 from .mcp_tools import MCPRegistry
@@ -166,6 +170,41 @@ class UnsupportedConversationGate(TypeHandler):
         return isinstance(update, Update) and is_unsupported_conversation(update)
 
 
+IMAGE_COMMAND = re.compile(r"^/(image|edit[-_]image)(?:@([a-z0-9_]+))?(?=\s|$)", re.IGNORECASE | re.ASCII)
+CHAT_TEXT = filters.TEXT & ~filters.COMMAND & ~filters.Regex(re.compile(r"^/(?:edit[-_]image|image)\b", re.IGNORECASE))
+QUOTED_COMMAND = {MessageEntity.CODE, MessageEntity.PRE, MessageEntity.BLOCKQUOTE, MessageEntity.EXPANDABLE_BLOCKQUOTE}
+
+
+class ImageCommandHandler(CommandHandler):
+    """Match the whole command token. Telegram can end a command entity at a hyphen."""
+
+    def __init__(self, command, callback, *, block=True):
+        super().__init__(
+            command, callback, filters=filters.UpdateType.MESSAGE | filters.UpdateType.CHANNEL_POST, block=block
+        )
+
+    def check_update(self, update: object):
+        if not isinstance(update, Update) or not (message := update.message or update.channel_post):
+            return None
+        # A channel command belongs only to its original conversation. Its
+        # discussion-group copy can have an unrelated preceding photo.
+        if message.is_automatic_forward or message.forward_origin:
+            return None
+        # Captions always belong to the ordinary media/album turn.
+        text = message.text or ""
+        match = IMAGE_COMMAND.match(text)
+        if not match or match[1].lower().replace("-", "_") not in self.commands:
+            return None
+        if match[2] and match[2].lower() != message.get_bot().username.lower():
+            return None
+        if any(entity.offset < match.end() and entity.type in QUOTED_COMMAND for entity in message.entities):
+            return None
+        if match[1].lower() == "image":
+            # Preserve the normal command-entity requirement for generation.
+            return super().check_update(update)
+        return text.split()[1:], True
+
+
 # Message handler for non-command messages
 async def handle_message(update: Update, context: SectorContext) -> None:
     await run_agent(update, context, debounce=True)
@@ -259,6 +298,50 @@ def settings_from_args(args: argparse.Namespace) -> Settings:
 STORAGE_STOPPED = "chat_store_stopped"
 
 
+class PollingApplication(Application):
+    """Drain update handlers and the album tasks they create before PTB stops tracking new tasks."""
+
+    __slots__ = ()
+
+    def create_task(self, coroutine, update=None, *, name=None):
+        task = super().create_task(coroutine, update=update, name=name)
+        if update is not None:
+            self.bot_data.setdefault("update_tasks", set()).add(task)
+            task.add_done_callback(partial(self._update_finished, update))
+        return task
+
+    def _update_finished(self, update, task):
+        self.bot_data["update_tasks"].discard(task)
+        if not task.cancelled() and task.exception() is None:
+            return
+        # A failed command reply or poll update cannot hide a newer photo.
+        # An edit can remove the attachment, so also count text-only edits.
+        message = update.message or update.channel_post
+        if (
+            update.my_chat_member
+            or update.edited_message
+            or update.edited_channel_post
+            or (message and (has_visual_media(message) or message.media_group_id))
+        ):
+            store = self.bot_data.get("chat_store")
+            if store is None or not store.has_saved_update(
+                update.effective_chat.id, SectorContext.update_topic(update), update.update_id
+            ):
+                self.bot_data["incomplete_media_updates"] = True
+
+    async def stop(self):
+        # run_polling has stopped the updater. PTB's stop() flips running
+        # to false before draining the queue, so handlers created during
+        # that drain, and any album flushes they spawn, would be untracked.
+        if self.running:
+            await self.update_queue.join()
+            while pending := self.bot_data.get("update_tasks"):
+                # wait schedules completion callbacks even for finished tasks.
+                # gather can return synchronously, starving _update_finished.
+                await asyncio.wait(pending)
+        await super().stop()
+
+
 async def start_storage(application):
     from .storage.migrate import SchemaMismatch
     from .storage.store import ChatStore
@@ -267,7 +350,10 @@ async def start_storage(application):
     try:
         store = ChatStore(url, application.bot.id)
         try:
-            await store.start(application.bot_data)
+            await store.start(
+                application.bot_data,
+                can_read_all_group_messages=getattr(application.bot, "can_read_all_group_messages", None),
+            )
         except BaseException:
             await store.engine.dispose()
             raise
@@ -279,6 +365,12 @@ async def start_storage(application):
         ) from None
     application.bot_data["chat_store"] = store
     await schedule_bot_profile(application)
+
+
+async def polling_stopped(application):
+    if application.bot_data.get("incomplete_media_updates") or application.bot_data.get("pending_albums"):
+        return
+    await application.bot_data["chat_store"].mark_polling_stopped()
 
 
 async def stop_storage(application):
@@ -325,10 +417,12 @@ def main(argv: list[str] | None = None) -> None:
         .context_types(context_types)
         # Apply the command menus, descriptions and menu button alongside
         # polling, so a slow Telegram call does not delay the first update.
-        # Photo/document uploads need more than the library's 5-second default.
+        # Photo/document uploads ignore write_timeout and use media_write_timeout,
+        # whose library default of 20 seconds can expire while Telegram still posts.
         .connect_timeout(15.0)
         .read_timeout(30.0)
         .write_timeout(60.0)
+        .media_write_timeout(60.0)
         .pool_timeout(10.0)
         # Every handler runs concurrently and a streaming reply repaints as
         # tokens arrive. Throttle sends and edits per chat and group, keep live
@@ -337,11 +431,23 @@ def main(argv: list[str] | None = None) -> None:
         .rate_limiter(OutboundRateLimiter())
     )
     if settings.database_url.get_secret_value():
-        builder.post_init(start_storage).post_shutdown(stop_storage)
+        if settings.image_edit_enabled:
+            builder.application_class(PollingApplication)
+        builder.post_init(start_storage).post_stop(polling_stopped).post_shutdown(stop_storage)
     else:
         builder.post_init(schedule_bot_profile)
     application = builder.build()
     application.bot_data["settings"] = settings
+    if settings.image_generation_provider:
+        try:
+            image_generator(application.bot_data)
+        except ValueError as error:
+            parser.exit(2, f"{parser.prog}: {error}\n")
+        logger.info("Image generation: /image and generate_image use %s", settings.image_generation_provider)
+        if settings.image_edit_enabled:
+            logger.info("Image editing: /edit-image and edit_image use %s", settings.image_generation_provider)
+    else:
+        logger.info("Image generation: disabled")
     if registry is not None:
         application.bot_data["mcp_registry"] = registry
 
@@ -452,6 +558,8 @@ def main(argv: list[str] | None = None) -> None:
     application.add_handler(CommandHandler("emoji", emoji_cmd, block=False))
     application.add_handler(CommandHandler("code", code_cmd, block=False))
     application.add_handler(CommandHandler("svg", svg_cmd, block=False))
+    application.add_handler(ImageCommandHandler("image", image_cmd, block=False))
+    application.add_handler(ImageCommandHandler("edit_image", edit_image_cmd, block=False))
     application.add_handler(CommandHandler("html", html_cmd, block=False))
     application.add_handler(CommandHandler("speak", speak_cmd, block=False))
     application.add_handler(CommandHandler("decide", decide_cmd, block=False))
@@ -471,12 +579,16 @@ def main(argv: list[str] | None = None) -> None:
     application.add_handler(CommandHandler("autoreply", autoreply_cmd, block=False))
 
     # Add message handler
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message, block=False))
-    # Photos join the same agent turn as text; albums become one turn.
-    application.add_handler(MessageHandler(filters.PHOTO, handle_photo, block=False))
+    application.add_handler(MessageHandler(CHAT_TEXT, handle_message, block=False))
     # A video has no pipeline of its own, but an album's video item is part of
     # the album (its caption may be the only one): it joins the collector.
-    application.add_handler(MessageHandler(filters.VIDEO, handle_video, block=False))
+    video = filters.VIDEO
+    if settings.image_edit_enabled:
+        # Live photos also match PHOTO through Telegram's compatibility preview.
+        video |= filters.VIDEO_NOTE | filters.STORY | filters.PAID_MEDIA | filters.LIVE_PHOTO
+    application.add_handler(MessageHandler(video, handle_video, block=False))
+    # Photos join the same agent turn as text; albums become one turn.
+    application.add_handler(MessageHandler(filters.PHOTO, handle_photo, block=False))
     application.add_handler(MessageHandler(filters.ANIMATION, handle_animation, block=False))
     # Documents (PDF, DOCX and text-like files) join the same agent turn as
     # text; a GIF document is routed to the animation handler inside
@@ -504,7 +616,7 @@ def main(argv: list[str] | None = None) -> None:
     if application.bot_data.get(STORAGE_STOPPED):
         # A database error or a takeover (another process, sector-ai-erase-chat)
         # stopped the bot: exit non-zero so restart-on-failure policies apply.
-        raise SystemExit("Stopped by the chat database (write failure or takeover); see the log above.")
+        raise SystemExit("Stopped by the chat database (database error or takeover); see the log above.")
 
 
 if __name__ == "__main__":

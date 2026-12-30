@@ -36,6 +36,7 @@ LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 #: File downloads put the token in the URL path percent-encoded ("%3A" for the
 #: colon), and httpx logs that URL as is, so both forms must match.
 TOKEN_IN_URL = re.compile(r"bot\d+(?::|%3A)[A-Za-z0-9_-]{30,}", re.IGNORECASE)
+COMFY_VIEW_QUERY = re.compile(r"""/view\?[^"'\s]+""")
 
 # Credentials registered after startup, kept for the process lifetime so a
 # rotated key does not make the previous one loggable again.
@@ -52,6 +53,7 @@ def settings_secrets(settings: Settings | None) -> set[str]:
     secrets = {
         settings.telegram_bot_token.get_secret_value(),
         settings.openai_api_key.get_secret_value(),
+        settings.image_generation_api_key.get_secret_value(),
         settings.transcription_api_key.get_secret_value(),
         settings.speech_api_key.get_secret_value(),
         settings.database_url.get_secret_value(),
@@ -67,16 +69,9 @@ def settings_secrets(settings: Settings | None) -> set[str]:
             if value.lower().startswith("bearer "):
                 value = value.split(None, 1)[1]
             secrets.add(value)
-    # The transcription key is sent stripped, so a value with stray whitespace
-    # (a copied secret with a trailing newline) must be redacted in that form
-    # too, or the key goes out while only the padded version is masked.
-    transcription_key = settings.transcription_api_key.get_secret_value().strip()
-    if transcription_key:
-        secrets.add(transcription_key)
-    # The speech key is sent stripped too, so both forms must be redacted.
-    speech_key = settings.speech_api_key.get_secret_value().strip()
-    if speech_key:
-        secrets.add(speech_key)
+    # These keys are sent stripped. Redact both forms of a pasted secret.
+    for key in (settings.transcription_api_key, settings.speech_api_key, settings.image_generation_api_key):
+        secrets.add(key.get_secret_value().strip())
     # An explicitly configured key is redacted even when it is short; only
     # empty values are ignored.
     return {secret for secret in secrets if secret}
@@ -309,6 +304,8 @@ class TokenRedactingFormatter(logging.Formatter):
         text = super().format(record)
         if getattr(record, _SANITIZED_PROMPT_LOG, False):
             return text
+        # ComfyUI output filenames and subfolders can include prompt text.
+        text = COMFY_VIEW_QUERY.sub("/view?<redacted>", text)
         return _redact_log(text, self._secrets | _REGISTERED_SECRETS)
 
 
@@ -381,15 +378,19 @@ def configure_logging(settings: Settings) -> None:
     # update at DEBUG. Approval cards contain unapproved skill drafts, and
     # replies or updates can quote them, so never let the library's payload
     # loggers run below INFO even when the application log level is DEBUG.
-    telegram_logger = logging.getLogger("telegram")
-    if telegram_logger.getEffectiveLevel() < logging.INFO:
-        telegram_logger.setLevel(logging.INFO)
+    # Pillow also logs EXIF fields (including camera and artist data) at DEBUG.
+    # HTTP transport traces include Content-Disposition filenames, which
+    # ComfyUI workflows can derive from the prompt.
+    for name in ("telegram", "PIL", "httpcore"):
+        library = logging.getLogger(name)
+        if library.getEffectiveLevel() < logging.INFO:
+            library.setLevel(logging.INFO)
     # A child logger with an explicit DEBUG level does not inherit the parent's
-    # INFO cap, so raise existing telegram.* loggers below INFO too.
+    # INFO cap, so raise existing child loggers below INFO too.
     for name, logger_obj in list(logging.root.manager.loggerDict.items()):
         if (
             isinstance(logger_obj, logging.Logger)
-            and name.startswith("telegram.")
+            and name.startswith(("telegram.", "PIL.", "httpcore."))
             and logger_obj.getEffectiveLevel() < logging.INFO
         ):
             logger_obj.setLevel(logging.INFO)

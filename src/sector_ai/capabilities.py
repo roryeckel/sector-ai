@@ -16,7 +16,16 @@ from PIL import Image
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from telegram import Poll
 from telegram.constants import FileSizeLimit, PollLimit
-from telegram.error import BadRequest, NetworkError
+from telegram.error import (
+    BadRequest,
+    ChatMigrated,
+    Conflict,
+    Forbidden,
+    InvalidToken,
+    NetworkError,
+    RetryAfter,
+    TelegramError,
+)
 
 from .artifacts import (
     ARTIFACT_SOURCE,
@@ -36,11 +45,13 @@ from .chat_metadata import (
     render_prompt_message,
     strip_internal_envelope,
 )
-from .debounce import commit_durably
+from .debounce import commit_before_external_effect, commit_durably
 from .documents import flatten_name_text
 from .errors import UserFacingError
 from .gifs import find_ffmpeg
 from .history import plain_history
+from .image_editing import ImageHistory, ImageSource, resolve_image
+from .image_generation import GeneratedImage, ImageGenerationError, image_generator
 from .images import image_mode
 from .interactions import reply_delivered, request_attach_to_delivered
 from .interactions import set_pending_actions as stage_pending_actions
@@ -60,9 +71,10 @@ from .speech import (
     synthesize,
 )
 from .stickers import MAX_STICKER_SIDE, describe_sticker, resolve_sticker, sticker_image, sticker_media_record
+from .storage.hooks import persist
 from .svg_render import SvgRendererUnavailable, render_svg_png, resolve_svg_tools, search_svg_fonts
 from .svg_render import validate_svg as validate_svg
-from .tools import NONE, TELEGRAM, AgentTool
+from .tools import EXTERNAL, NONE, TELEGRAM, AgentTool
 from .usage import record_usage
 
 logger = logging.getLogger(__name__)
@@ -192,9 +204,11 @@ class GeneratedOutput:
 #: or instructions.
 HTML_CAPTION = ""
 SVG_PNG_FILENAME = "Drawing.png"
+PNG_FILENAMES = {"svg": SVG_PNG_FILENAME, "image": "Image.png"}
 
 DELIVERY_NOTES = {
     "svg": "Delivered as an image in this chat; the user can already see it. Do not repeat or restate its content.",
+    "image": "Delivered as a photo in this chat. The user can already see it; do not send it again.",
     "poll": "Delivered as a Telegram poll in this chat; its question and options are already visible. Do not repeat them.",
 }
 
@@ -607,7 +621,7 @@ def delivery_note(kind: str, content: dict) -> str:
     return DELIVERY_NOTES[kind]
 
 
-def _svg_fits_photo(png: BytesIO) -> bool:
+def _png_fits_photo(png: BytesIO) -> bool:
     if png.getbuffer().nbytes > FileSizeLimit.PHOTOSIZE_UPLOAD:
         return False
     with Image.open(png) as image:
@@ -650,7 +664,7 @@ def _checked_poll(content: dict) -> "PollContent":
     return poll
 
 
-async def deliver_output(output: GeneratedOutput, update, context) -> dict:
+async def deliver_output(output: GeneratedOutput, update, context, *, history_text: str | None = None) -> dict:
     """One send attempt. A network error can mean Telegram accepted the send."""
     kind = output.kind
     receipt = (
@@ -683,24 +697,47 @@ async def deliver_output(output: GeneratedOutput, update, context) -> dict:
             logger.warning("Telegram %s delivery failed: %s", output.kind, error)
             result.update(status="delivery_failed", error=f"Could not deliver the generated {kind.upper()}.")
             return result
-    # Its first Telegram write: from here the turn is no longer cancelled
-    # (a /clear or a newer message before it stops it here, rule 1).
-    await commit_durably(context)
+    # SVG has its own delivery contract when raster editing is disabled.
+    track_image = kind == "image" or (kind == "svg" and context.settings.image_edit_enabled)
+    if track_image:
+        # A queued photo may predate the send even if it enters history later.
+        # Save this before uploading: a crash can lose the acknowledgment and
+        # compaction can drop the tool receipt. Direct commands have no tool receipt.
+        previously_unconfirmed = context.conversation_data.get("unconfirmed_image_delivery")
+        context.conversation_data["unconfirmed_image_delivery"] = True
+        try:
+            # Include the marker in the last cancellable save. No await
+            # between winning the turn and starting the Telegram write.
+            await commit_before_external_effect(context)
+        except asyncio.CancelledError:
+            if not previously_unconfirmed:
+                context.conversation_data.pop("unconfirmed_image_delivery", None)
+                await persist(context)
+            raise
+    else:
+        await commit_durably(context)
+    image_reference = None
     try:
         message = update.effective_message
-        as_png_document = kind == "svg" and output.png is not None and not _svg_fits_photo(output.png)
+        as_png_document = kind in PNG_FILENAMES and output.png is not None and not _png_fits_photo(output.png)
         # Pick the upload before the send. Never retry as a document after a
         # photo could already have been accepted.
         # The call ID is stored explicitly: the active one can be cleared first.
         context.conversation_data["side_effect_started"] = {
             "call_id": context.conversation_data.get("active_tool_call_id")
         }
-        if output.kind == "svg":
+        if kind in PNG_FILENAMES:
             if as_png_document:
-                result["filename"] = SVG_PNG_FILENAME
-                sent = await message.reply_document(document=output.png, filename=SVG_PNG_FILENAME)
+                result["filename"] = PNG_FILENAMES[kind]
+                sent = await message.reply_document(document=output.png, filename=result["filename"])
             else:
                 sent = await message.reply_photo(photo=output.png)
+            if track_image:
+                image_reference = telegram_references(sent)
+                if getattr(sent, "has_protected_content", None) is True:
+                    image_reference["has_protected_content"] = True
+                if image_reference.get("message_id", 0) <= 0 or not image_reference.get("file_id"):
+                    raise TelegramError("Missing image delivery reference")
         elif output.kind == "html":
             sent = await message.reply_document(
                 filename=result["filename"],
@@ -722,15 +759,12 @@ async def deliver_output(output: GeneratedOutput, update, context) -> dict:
             "result": result,
         }
         raise
-    except BadRequest as error:
+    except (BadRequest, ChatMigrated, Conflict, Forbidden, InvalidToken, RetryAfter) as error:
         logger.warning("Telegram %s delivery failed: %s", output.kind, error)
         result.update(status="delivery_failed", error=f"Telegram rejected the generated {kind.upper()}.")
-    except NetworkError as error:
-        logger.warning(
-            "Telegram %s delivery was uncertain: %s",
-            output.kind,
-            error,
-        )
+    except TelegramError as error:
+        # Includes a lost connection and PTB's unreadable success response.
+        logger.warning("Telegram %s delivery was uncertain (%s)", output.kind, type(error).__name__)
         result.update(status="delivery_uncertain", error="Telegram delivery is uncertain; do not automatically resend.")
     except ValidationError as error:
         # A validation failure is ours, not Telegram's; the raw pydantic dump
@@ -740,8 +774,15 @@ async def deliver_output(output: GeneratedOutput, update, context) -> dict:
     except UserFacingError as error:
         result.update(status="delivery_failed", error=str(error))
     except Exception as error:
-        logger.warning("Telegram %s delivery failed: %s", output.kind, error)
-        result.update(status="delivery_failed", error=f"Could not deliver the generated {kind.upper()}.")
+        if track_image and "side_effect_started" in context.conversation_data:
+            # Missing result fields can also fail during deserialization after HTTP success.
+            logger.warning("Telegram image delivery was uncertain (%s)", type(error).__name__)
+            result.update(
+                status="delivery_uncertain", error="Telegram delivery is uncertain; do not automatically resend."
+            )
+        else:
+            logger.warning("Telegram %s delivery failed: %s", output.kind, error)
+            result.update(status="delivery_failed", error=f"Could not deliver the generated {kind.upper()}.")
     else:
         # Telegram accepted it. Bookkeeping must never turn that into a
         # reported failure, which could make the model send it again.
@@ -758,7 +799,7 @@ async def deliver_output(output: GeneratedOutput, update, context) -> dict:
             content = output.content
         note = delivery_note(output.kind, content)
         if as_png_document:
-            note = f"Delivered as the {SVG_PNG_FILENAME} document in this chat. Do not repeat or restate its content."
+            note = f"Delivered as the {result['filename']} document in this chat. Do not repeat or restate its content."
         result.update(status="delivered", note=note)
         try:
             if kind in {"svg", "html"}:
@@ -768,9 +809,20 @@ async def deliver_output(output: GeneratedOutput, update, context) -> dict:
             if output.kind == "poll":
                 track_delivered_poll(sent, update, context)
             context.remember_sent(sent)
-            result["telegram"] = telegram_references(sent)
+            result["telegram"] = image_reference or telegram_references(sent)
+            if image_reference and not history_text:
+                context.observe_image_history(sent)
+            if history_text:
+                reference = result["telegram"] if kind == "image" else None
+                if reference and reference.get("message_id"):
+                    history_text += f" (message_id={reference['message_id']})"
+                context.save_assistant_message(history_text, sent, image_reference=reference)
+            if kind in PNG_FILENAMES and result["telegram"].get("message_id"):
+                context.conversation_data.pop("unconfirmed_image_delivery", None)
         except Exception:
             logger.exception("Recording a delivered %s failed", output.kind)
+    if track_image and result["status"] == "delivery_failed" and not previously_unconfirmed:
+        context.conversation_data.pop("unconfirmed_image_delivery", None)
     # The outcome is known now (a cancellation skips this on purpose).
     context.conversation_data.pop("side_effect_started", None)
     return result
@@ -1106,6 +1158,125 @@ def _sent_audio_duration(message) -> float | None:
         if isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration > 0:
             return round(float(duration), 1)
     return None
+
+
+async def generate_and_deliver_image(prompt: str, update, context, *, command: bool = False) -> dict:
+    try:
+        async with image_generator(context.bot_data).generate(prompt) as image:
+            return await _deliver_image(image, update, context, command)
+    except ImageGenerationError as error:
+        return {"status": "execution_uncertain" if error.uncertain else "error", "error": str(error)}
+
+
+async def _deliver_image(image: GeneratedImage, update, context, command: bool, source_id: int | None = None) -> dict:
+    content = {"width": image.width, "height": image.height}
+    if source_id is not None:
+        content["source_message_id"] = source_id
+    output = GeneratedOutput("image", content, "", image.png)
+    label = "Generated image" if source_id is None else f"Edit of message {source_id}"
+    history_text = f"[{label} delivered: {image.width}x{image.height}]" if command else None
+    return await deliver_output(output, update, context, history_text=history_text)
+
+
+async def edit_and_deliver_image(
+    prompt: str,
+    update,
+    context,
+    *,
+    source: ImageSource | None = None,
+    strength: float | None = None,
+    command: bool = False,
+) -> dict:
+    try:
+        source = source or resolve_image(context, update)
+        generator = image_generator(context.bot_data)
+        async with generator.edit(
+            prompt, lambda: source.download(context.bot), strength, check_access=source.check_access
+        ) as image:
+            return await _deliver_image(image, update, context, command, source.message_id)
+    except ImageGenerationError as error:
+        return {"status": "execution_uncertain" if error.uncertain else "error", "error": str(error)}
+
+
+def edit_image_tool(update, context, *, image_outputs=None) -> AgentTool:
+    # An implicit source belongs to the request. Sibling tool calls may add
+    # receipts before the next variant runs; only an explicit ID selects one.
+    history = ImageHistory.capture(context)
+    try:
+        implicit = resolve_image(context, update, history=history)
+    except ImageGenerationError as error:
+        implicit = str(error)
+
+    async def invoke(arguments):
+        source = implicit
+        if arguments.get("message_id") is not None:
+            try:
+                source = resolve_image(
+                    context, update, arguments["message_id"], image_outputs=image_outputs, history=history
+                )
+            except ImageGenerationError as error:
+                return {"status": "error", "error": str(error)}
+        if isinstance(source, str):
+            return {"status": "error", "error": source}
+        return await edit_and_deliver_image(
+            arguments.get("prompt"),
+            update,
+            context,
+            source=source,
+            strength=arguments.get("strength"),
+        )
+
+    properties = {
+        **PROMPT_ONLY_PARAMETERS["properties"],
+        "message_id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Telegram image message in this topic. Omit for a reply, single attachment or simple "
+            "follow-up. Use an ID for a specific earlier image or album member. "
+            "To chain edits, use the message ID of the result you just delivered.",
+        },
+    }
+    if image_generator(context.bot_data).supports_strength:
+        properties["prompt"] = {
+            **properties["prompt"],
+            "description": (
+                "Write a visual description of the finished scene. Lead with the new style or changed feature, "
+                "then the subject and setting. Example: 'Watercolor painting on textured paper, broad washes, "
+                "a red teapot on a pale blue table.' Omit editing instructions like 'transform this' or 'keep the same'."
+            ),
+        }
+        properties["strength"] = {
+            "type": "number",
+            "minimum": 0.05,
+            "maximum": 0.95,
+            "description": "Higher values redraw more. Omit for the operator's tuned default.",
+        }
+    return AgentTool(
+        "edit_image",
+        "Transform one existing photo or image file and send the result here. Describe the desired final image. "
+        "A reply to an image takes precedence. Ask if the source is unclear.",
+        {**PROMPT_ONLY_PARAMETERS, "properties": properties},
+        invoke,
+        max(context.settings.tool_timeout, context.settings.image_generation_timeout + 30.0),
+        effects=EXTERNAL,
+    )
+
+
+def generate_image_tool(update, context) -> AgentTool:
+    async def invoke(arguments):
+        return await generate_and_deliver_image(arguments.get("prompt"), update, context)
+
+    return AgentTool(
+        "generate_image",
+        "Generate one raster image from a self-contained text prompt and send it to this chat. "
+        "Use for photos, paintings and detailed illustrations. The tool cannot edit an existing image.",
+        PROMPT_ONLY_PARAMETERS,
+        invoke,
+        max(context.settings.tool_timeout, context.settings.image_generation_timeout + 30.0),
+        # Submission can queue GPU work or incur a charge even before the
+        # Telegram send. A newer message must not restart that job.
+        effects=EXTERNAL,
+    )
 
 
 def send_voice_tool(update, context) -> AgentTool:
@@ -1681,7 +1852,7 @@ def offer_actions_tool(update, context) -> AgentTool:
     )
 
 
-def builtin_tools(update, context, model, *, topic=False) -> list[AgentTool]:
+def builtin_tools(update, context, model, *, topic=False, image_outputs=None) -> list[AgentTool]:
     tools = []
     artifact = reply_artifact(context.chat_message_history, update.effective_message)
     for name, kind, description, parameters in [
@@ -1757,6 +1928,12 @@ def builtin_tools(update, context, model, *, topic=False) -> list[AgentTool]:
         tools.append(inspect_source_tool(context, root))
     if image_mode(context.settings) != "off":
         tools.append(describe_sticker_tool(update, context, model))
+    if context.settings.image_generation_provider and not getattr(
+        update.effective_message, "is_automatic_forward", None
+    ):
+        tools.append(generate_image_tool(update, context))
+        if context.settings.image_edit_enabled:
+            tools.append(edit_image_tool(update, context, image_outputs=image_outputs))
     if speech_enabled(context.settings):
         tools.append(send_voice_tool(update, context))
     if context.settings.reply_buttons:

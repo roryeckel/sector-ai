@@ -141,6 +141,8 @@ class Turn:
     retired_ids: set[int] = field(default_factory=set, repr=False)
     #: Its update's place at the reset barrier (``SectorContext.wait_for_resets``).
     ticket: int | None = None
+    #: A correction can restart a request, but cannot renew access granted to its original message.
+    original_ticket: int | None = None
     #: A place in line, not a message's turn (``register_place``): a command's
     #: or a button press's answer, or a control's, event's, edit's or reset's place. It holds no
     #: message, never takes over, is never taken over or restarted by an edit.
@@ -879,6 +881,11 @@ def _albums_of_group(context, group: str) -> list:
     return albums
 
 
+def saved_together(context, group: str, first: int, second: int) -> bool:
+    """Both items must belong to one saved album, even if its group ID was reused."""
+    return any({first, second} <= album_items(album) for album in _albums_of_group(context, group))
+
+
 def saved_album_version(context, group: str, message_id: int) -> str | None:
     """The digest of the version of an album item the conversation holds, whether or not its turn has finished."""
     for album in _albums_of_group(context, group):
@@ -1258,6 +1265,7 @@ def restart_of(update, context, turn: Turn, *, restarts: int, place=None) -> Tur
     if replacement is None:
         return None
     replacement.engaged, replacement.owns_engagement = turn.engaged, turn.owns_engagement
+    replacement.original_ticket = turn.original_ticket or turn.ticket
     # It answers the restarted turn's message, whoever edited which message
     # of the batch: a follow-up from that sender may take it over.
     replacement.sender_id = turn.sender_id

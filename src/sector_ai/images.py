@@ -87,8 +87,10 @@ def select_photo_size(sizes, max_side: int):
     return min(sizes, key=rank)
 
 
-def image_record(size) -> dict:
-    record = {}
+def image_record(size, message=None) -> dict:
+    from .chat_metadata import attachment_access
+
+    record = attachment_access(message)
     identifier = getattr(size, "file_unique_id", None)
     if isinstance(identifier, str) and identifier:
         record["id"] = identifier
@@ -96,6 +98,9 @@ def image_record(size) -> dict:
     file_id = getattr(size, "file_id", None)
     if isinstance(file_id, str) and file_id:
         record["file_id"] = file_id
+        if message is not None:
+            # Older records cannot distinguish live-photo previews from stills.
+            record["still_photo"] = not bool(getattr(message, "live_photo", None))
     for key in ("width", "height"):
         value = _int(getattr(size, key, None))
         if value:
@@ -103,33 +108,36 @@ def image_record(size) -> dict:
     return record
 
 
-def message_photos(message):
+def message_photos(message, settings=None):
+    """Still photos, plus Telegram's live-photo preview for vision when editing is off."""
+    if getattr(message, "live_photo", None) and (settings is None or settings.image_edit_enabled):
+        return None
     photos = getattr(message, "photo", None)
     return photos if isinstance(photos, (list, tuple)) and photos else None
 
 
-def photo_records(messages, max_side: int) -> list[dict]:
+def photo_records(messages, settings) -> list[dict]:
     """Metadata-only records, enough to render markers without downloading."""
     records = []
     for message in messages or []:
-        size = select_photo_size(message_photos(message), max_side)
+        size = photo_rendition(message, settings)
         if size is not None:
-            records.append(image_record(size))
+            records.append(image_record(size, message))
     return records
 
 
-def photo_rendition(message, max_side: int, identifier: str | None = None):
+def photo_rendition(message, settings, identifier: str | None = None):
     """The rendition of a message's photo to load, or the one ``identifier`` names if the photo has it.
 
     An earlier record's rendition was chosen under the ``image_max_side`` of
     its time: any rendition of the message's photo identifies the same picture.
     """
-    sizes = message_photos(message)
+    sizes = message_photos(message, settings)
     if identifier:
         for size in sizes or ():
             if getattr(size, "file_unique_id", None) == identifier:
                 return size
-    return select_photo_size(sizes, max_side)
+    return select_photo_size(sizes, settings.image_max_side)
 
 
 def photo_source(size) -> dict:
@@ -178,10 +186,10 @@ async def load_photos(messages, settings, *, kept=(), retained=()) -> list[dict]
     mode = image_mode(settings)
     batch = []
     for message, old in zip_longest(messages or [], kept):
-        size = photo_rendition(message, settings.image_max_side, old.get("id") if old else None)
+        size = photo_rendition(message, settings, old.get("id") if old else None)
         if size is None:
             continue
-        record = {**image_record(size), "source": photo_source(size)}
+        record = {**image_record(size, message), "source": photo_source(size)}
         if old and "measured_size" in old:
             record["measured_size"] = old["measured_size"]
         batch.append((record, size, None if old is None or awaits_room(old) else old))
@@ -856,6 +864,33 @@ async def handle_photo(update, context) -> None:
     await handle_album_item(update, context)
 
 
+_UNHANDLED_VISUAL = ("video", "video_note", "story", "paid_media", "live_photo")
+
+
+def has_visual_media(message) -> bool:
+    return any(
+        getattr(message, kind, None) for kind in (*_UNHANDLED_VISUAL, "photo", "animation", "document", "sticker")
+    )
+
+
+def remember_incoming_media(context, message) -> None:
+    """Track the newest visual input independently of pending items that compaction must keep."""
+    identifier = getattr(message, "message_id", None)
+    if type(identifier) is not int:
+        return
+    data = context.conversation_data
+    if not has_visual_media(message):
+        return
+    data["latest_media_id"] = max(data.get("latest_media_id", 0), identifier)
+    if (
+        context.settings.image_edit_enabled
+        and not album_group(message)
+        and any(getattr(message, kind, None) for kind in _UNHANDLED_VISUAL)
+    ):
+        # Standalone unsupported media has no transcript entry to guide an explicit selection.
+        context.retire_image_history_through(identifier)
+
+
 async def handle_video(update, context) -> None:
     """A video in an album joins it, like any item: its caption (maybe the album's only one) counts.
 
@@ -864,6 +899,10 @@ async def handle_video(update, context) -> None:
     """
     if album_group(update.effective_message):
         await handle_album_item(update, context)
+    elif context.settings.image_edit_enabled:
+        from .image_editing import record_unhandled_media
+
+        await record_unhandled_media(update, context)
 
 
 async def _join_flushed_album(update, context, turn) -> None:

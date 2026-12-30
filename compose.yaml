@@ -28,6 +28,9 @@ services:
     env_file: .env
     volumes:
       - sector-history:/var/lib/sector-ai
+      # Optional ComfyUI API exports. Set SECTOR_AI_IMAGE_GENERATION_WORKFLOW
+      # to /app/workflows/default.json and use a host URL the container can reach.
+      # - ./workflows:/app/workflows:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     logging:

@@ -13,9 +13,11 @@ from .artifacts import (
     split_filename_header,
     unfence_code,
 )
+from .capabilities import edit_and_deliver_image, generate_and_deliver_image
 from .chat_metadata import CODE_ARTIFACT_KIND, instruction_messages, with_context
 from .errors import UserFacingError
 from .history import record_content_command
+from .image_generation import image_generator
 from .logging_utils import log_prompt
 from .message_text import message_refused, message_text, output_was_truncated
 from .sector_context import SectorContext
@@ -148,6 +150,53 @@ async def html_cmd(update: Update, context: SectorContext) -> None:
 
 async def svg_cmd(update: Update, context: SectorContext) -> None:
     await artifact_command(update, context, "svg")
+
+
+@record_content_command
+async def image_cmd(update: Update, context: SectorContext) -> None:
+    """Send a literal text prompt to the image provider without calling the chat model."""
+    message = update.effective_message
+    if not context.settings.image_generation_provider:
+        await message.reply_text(
+            "Image generation is disabled. Configure SECTOR_AI_IMAGE_GENERATION_PROVIDER with comfyui or openai."
+        )
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2:
+        await message.reply_text("Usage: /image <description>")
+        return
+    async with typing(message):
+        result = await generate_and_deliver_image(parts[1].strip(), update, context, command=True)
+    if result["status"] != "delivered":
+        await message.reply_text(result["error"])
+
+
+@record_content_command
+async def edit_image_cmd(update: Update, context: SectorContext) -> None:
+    """Edit one image directly, with the same ordering and redelivery rules as /image."""
+    message = update.effective_message
+    if not context.settings.image_edit_enabled:
+        await message.reply_text("Image editing is disabled. Configure an edit workflow or enable OpenAI image edits.")
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    option = "[--strength 0.05–0.95] " if image_generator(context.bot_data).supports_strength else ""
+    usage = f"Usage: /edit-image {option}<description>. Reply to an image or use the last one."
+    if len(parts) < 2:
+        await message.reply_text(usage)
+        return
+    prompt = parts[1].strip()
+    strength = None
+    if prompt.split(maxsplit=1)[0] == "--strength":
+        try:
+            _, value, prompt = prompt.split(maxsplit=2)
+            strength = float(value)
+        except ValueError:
+            await message.reply_text(usage)
+            return
+    async with typing(message):
+        result = await edit_and_deliver_image(prompt, update, context, command=True, strength=strength)
+    if result["status"] != "delivered":
+        await message.reply_text(result["error"])
 
 
 async def artifact_command(update, context, command: str) -> None:

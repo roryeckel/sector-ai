@@ -300,6 +300,8 @@ def _identifiable(media) -> bool:
 
 def document_record(message) -> dict | None:
     """Metadata-only record, enough to render a marker without downloading."""
+    from .chat_metadata import attachment_access
+
     document = getattr(message, "document", None)
     if document is None or not _identifiable(document) or message_animation(message) is not None:
         return None
@@ -315,8 +317,7 @@ def document_record(message) -> dict | None:
     identifier = getattr(document, "file_unique_id", None) or getattr(document, "file_id", None)
     if isinstance(identifier, str) and identifier:
         record["id"] = identifier
-    # Kept with the record like photos' and GIFs' file_id; nothing re-fetches
-    # it yet (the extracted text, not the original bytes, is what matters).
+    # A later edit can fetch a still image sent as a file.
     file_id = getattr(document, "file_id", None)
     if isinstance(file_id, str) and file_id:
         record["file_id"] = file_id
@@ -337,6 +338,8 @@ def document_record(message) -> dict | None:
     # A supported file stays "pending" until its turn downloads and extracts
     # it; an unsupported one is final, so no download is ever attempted.
     record["status"] = "pending" if fmt is not None else "unsupported"
+    if is_image_document(record):
+        record.update(attachment_access(message))
     return record
 
 
@@ -1404,6 +1407,11 @@ async def download_document(document, *, timeout: float = 30.0, max_bytes: int |
     file = await document.get_file(read_timeout=timeout, connect_timeout=timeout)
     if max_bytes is None:
         return bytes(await file.download_as_bytearray())
+    return await download_telegram_file(file, timeout=timeout, max_bytes=max_bytes)
+
+
+async def download_telegram_file(file, *, timeout: float = 30.0, max_bytes: int) -> bytes:
+    """Download a resolved Telegram file with a hard byte limit."""
     server_size = getattr(file, "file_size", None)
     if type(server_size) is int and server_size > max_bytes:
         raise DocumentTooLarge("document exceeds the byte limit")
@@ -1557,7 +1565,15 @@ async def load_documents(messages, settings, *, measured=()) -> list[dict]:
     return records
 
 
-def document_marker(record: dict) -> str:
+def is_image_document(record: dict) -> bool:
+    """A candidate for image editing, with no document text extraction."""
+    return record.get("status") == "unsupported" and (
+        record.get("mime_type", "").lower() in {"image/png", "image/jpeg", "image/webp"}
+        or record.get("file_name", "").lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
+    )
+
+
+def document_marker(record: dict, *, image_editing=False) -> str:
     """One stable text line per document; it changes only when its state does."""
     name = safe_filename(record.get("file_name") or str(record.get("format", "document")).upper())
     fmt = record.get("format")
@@ -1596,13 +1612,17 @@ def document_marker(record: dict) -> str:
     if status == "failed":
         return f"[document: {name}: could not be read ({record.get('error') or 'unknown error'})]"
     if status == "unsupported":
+        if image_editing and is_image_document(record):
+            if record.get("has_protected_content"):
+                return f"[document: {name}: protected image; editing unavailable]"
+            return f"[document: {name}: image file for editing; no text extracted]"
         return f"[document: {name}: file type not supported]"
     return f"[document: {name}: contents not extracted yet]"
 
 
-def document_markers(records) -> list[str]:
+def document_markers(records, *, image_editing=False) -> list[str]:
     """One marker line per document."""
-    return [document_marker(record) for record in records or []]
+    return [document_marker(record, image_editing=image_editing) for record in records or []]
 
 
 #: A record's fence tag: 16 lowercase hex digits.

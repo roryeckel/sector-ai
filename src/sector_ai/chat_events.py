@@ -3,9 +3,11 @@
 import asyncio
 import json
 import logging
+from functools import partial
 from hashlib import sha256
 
 from langchain_core.messages import HumanMessage
+from telegram.constants import ChatType
 from telegram.ext import filters
 
 from .audio import audio_record, message_audio_records
@@ -49,7 +51,8 @@ from .debounce import (
 )
 from .documents import document_record, is_skill_import_document, message_document_records
 from .history import conversation_event, in_place
-from .images import album_group, message_photos
+from .image_editing import has_image_delivery, track_image_access_changes
+from .images import album_group, message_photos, remember_incoming_media
 from .media import load_items, loads_as, media_version, unloaded_record
 from .poll_tracking import (
     MAX_POLL_OPTIONS,
@@ -247,9 +250,10 @@ def _edit_status(update, context, version, *, waiting=None):
     if (
         waiting is None
         and not version["text"]
-        and not message_photos(message)
+        and not message_photos(message, context.settings)
         and not _in_history(context, message.message_id)
         and message.message_id not in context.conversation_data.get("ingested_messages", ())
+        and not (context.settings.image_edit_enabled and has_image_delivery(context, message.message_id))
     ):
         # A textless edit of something never stored (a live location, a
         # sticker, an inline keyboard) changes nothing the transcript holds.
@@ -555,6 +559,7 @@ def _remember_draft_edit(context, update) -> None:
         context.remember_draft_message(message)
 
 
+@track_image_access_changes
 async def handle_edited_message(update, context):
     """Apply an edit; if it changes a message the bot is still silently working on, restart that turn."""
     await bind_update(context, update)
@@ -660,6 +665,7 @@ async def _edit_in_place(update, context, version, place):
     )
 
 
+@track_image_access_changes
 async def handle_message_edit(update, context) -> bool:
     """Apply a passive correction without starting or restarting a turn."""
     await bind_update(context, update)
@@ -937,6 +943,12 @@ async def _apply_edit(update, context, version) -> bool:
         break
     event["original_in_recent_history"] = found
     context.accept_update(update)
+    remember_incoming_media(context, message)
+    if context.settings.image_edit_enabled and has_image_delivery(context, message_id):
+        # A channel admin can replace a delivered photo or document without
+        # changing its ID. The receipt describes what we sent, not the current
+        # media. Keep the boundary even after edit receipts are evicted.
+        context.retire_image_history_through(message_id)
     if draft_edit:
         event["draft_omitted"] = True
     else:
@@ -1496,7 +1508,23 @@ def membership_state(member):
     return result
 
 
-@conversation_event
+def _admit_membership(update, context):
+    change = getattr(update, "my_chat_member", None)
+    if change is None or change.new_chat_member.user.id != context.bot.id or not context.settings.image_edit_enabled:
+        return
+    if membership_state(change.old_chat_member) != membership_state(change.new_chat_member):
+        context.mark_image_membership_change(
+            utc_timestamp(change.date) or utc_now(),
+            getattr(update, "update_id", None),
+            group=change.chat.type in {ChatType.GROUP, ChatType.SUPERGROUP},
+        )
+
+
+_membership_event = partial(conversation_event, after_bind=_admit_membership)
+
+
+@track_image_access_changes
+@_membership_event
 async def handle_bot_membership(update, context):
     change = getattr(update, "my_chat_member", None)
     if change is None or change.new_chat_member.user.id != context.bot.id:
@@ -1528,3 +1556,9 @@ async def handle_bot_membership(update, context):
         event["restriction_until_changed"] = {"old": old.get("until_date"), "new": new.get("until_date")}
     context.chat_data["bot_membership"] = {**new, "changed_at": at, "sequence": sequence}
     context.record_shared_chat_event(observed_event(event, {"at": at, "source": "my_chat_member"}))
+    if (
+        context.settings.image_edit_enabled
+        and change.chat.type in {ChatType.GROUP, ChatType.SUPERGROUP}
+        and new["status"] not in {"left", "kicked"}
+    ):
+        await context.verify_group_image_visibility(membership=[at, sequence])

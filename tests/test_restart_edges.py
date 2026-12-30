@@ -5,7 +5,7 @@ import json
 import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -14,14 +14,22 @@ from langchain_core.messages import AIMessage
 from sqlalchemy import event
 from sqlalchemy.util import await_only
 from telegram import Update
-from telegram.error import RetryAfter
-from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
+from telegram.error import Forbidden, RetryAfter
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    PollHandler,
+    filters,
+)
 from telegram.request import HTTPXRequest
 
 import sector_ai.agent as agent_module
 import sector_ai.sector_context as sector_context_module
 import sector_ai.storage.erase as erase_module
-from sector_ai.__main__ import error_handler, handle_message
+from sector_ai.__main__ import PollingApplication, error_handler, handle_message, help_cmd, polling_stopped
 from sector_ai.admin import clear_cmd, compact_cmd
 from sector_ai.agent import run_agent
 from sector_ai.characterize import characterize_cmd
@@ -697,7 +705,13 @@ def telegram_calls(monkeypatch):
         method = url.rsplit("/", 1)[1]
         calls.append(method)
         if method == "getMe":
-            result = {"id": 42, "is_bot": True, "first_name": "Bot", "username": "testbot"}
+            result = {
+                "id": 42,
+                "is_bot": True,
+                "first_name": "Bot",
+                "username": "testbot",
+                "can_read_all_group_messages": True,
+            }
         elif method.startswith("send"):
             result = {"message_id": 900, "date": 1795349000, "chat": CHAT}
         else:
@@ -706,6 +720,151 @@ def telegram_calls(monkeypatch):
 
     monkeypatch.setattr(HTTPXRequest, "do_request", api)
     return calls
+
+
+async def test_polling_shutdown_yields_to_finished_handler_callbacks(telegram_calls, monkeypatch):
+    """An open poll's handler returns before its done callbacks get their first chance to run."""
+    application = Application.builder().application_class(PollingApplication).token(TEST_TOKEN).build()
+    application.add_handler(PollHandler(handle_poll_result, block=False))
+    await application.initialize()
+    await application.start()
+    gather = asyncio.gather
+    seen = set()
+
+    def bounded(*tasks, **kwargs):
+        # wait_for cannot stop an event loop spinning on synchronously completed gathers.
+        if tasks and all(task.done() for task in tasks):
+            assert not seen.intersection(tasks), "Shutdown is waiting on the same finished task repeatedly"
+            seen.update(tasks)
+        return gather(*tasks, **kwargs)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "gather", bounded)
+            await application.update_queue.put(poll_update(closed=False))
+            await application.stop()
+        assert not application.bot_data["update_tasks"]
+    finally:
+        if application.running:
+            await asyncio.sleep(0)
+            await application.stop()
+        await application.shutdown()
+
+
+@pytest.mark.parametrize("media", [False, True])
+async def test_failed_help_reply_preserves_clean_stop_but_lost_media_does_not(
+    media, telegram_calls, monkeypatch, make_settings
+):
+    application = (
+        Application.builder()
+        .application_class(PollingApplication)
+        .token(TEST_TOKEN)
+        .context_types(ContextTypes(context=SectorContext))
+        .build()
+    )
+    await application.initialize()
+    application.bot_data["settings"] = make_settings()
+    failed = AsyncMock(side_effect=Forbidden("unavailable"))
+    errors = AsyncMock()
+    application.add_error_handler(errors)
+    msg = {"message_id": 8, "date": int(time.time()), "chat": CHAT, "from": USER}
+    if media:
+        application.add_handler(MessageHandler(filters.PHOTO, failed, block=False))
+        msg["photo"] = [{"file_id": "new", "file_unique_id": "new", "height": 5, "width": 5}]
+    else:
+        application.add_handler(CommandHandler("help", help_cmd, block=False))
+        monkeypatch.setattr(type(application.bot), "send_message", failed)
+        msg.update(text="/help", entities=[{"type": "bot_command", "offset": 0, "length": 5}])
+    try:
+        await application.start()
+        await application.process_update(Update.de_json({"update_id": 8, "message": msg}, application.bot))
+        await application.stop()
+        failed.assert_awaited_once()
+        errors.assert_awaited_once()
+        store = application.bot_data["chat_store"] = AsyncMock()
+        await polling_stopped(application)
+        assert store.mark_polling_stopped.await_count == (0 if media else 1)
+    finally:
+        if application.running:
+            await application.stop()
+        await application.shutdown()
+
+
+@pytest.mark.parametrize("failed_after_save", [False, True])
+async def test_polling_shutdown_waits_for_album_flush_created_after_hydration(
+    database_url, make_settings, fake_model, telegram_calls, monkeypatch, failed_after_save
+):
+    """Late handlers can create album tasks after PTB has stopped tracking new work."""
+    await upgrade(database_url)
+    settings = make_settings(
+        context_length=8192,
+        default_model_vision=False,
+        album_wait=0.05,
+        image_generation_provider="openai",
+        image_generation_base_url="https://example.invalid",
+        image_generation_model="painter",
+        image_edit_openai_enabled=True,
+    )
+    application = (
+        Application.builder()
+        .application_class(PollingApplication)
+        .token(TEST_TOKEN)
+        .context_types(ContextTypes(context=SectorContext))
+        .build()
+    )
+    await application.initialize()
+    store = ChatStore(database_url, uuid4().int % (1 << 60))
+    application.bot_data.update(settings=settings, llm=fake_model("unused"), model_name="fake-model")
+    await store.start(application.bot_data, can_read_all_group_messages=True)
+    application.bot_data["chat_store"] = store
+    application.add_handler(MessageHandler(filters.PHOTO, handle_photo, block=False))
+    errors = AsyncMock()
+    application.add_error_handler(errors)
+    if failed_after_save:
+        application.bot_data.pop("llm")
+        monkeypatch.setattr(SectorContext, "load_model", Mock(side_effect=RuntimeError("invalid chat endpoint")))
+    admitted, release = asyncio.Event(), asyncio.Event()
+    load = store.load
+
+    async def gate(*args, **kwargs):
+        admitted.set()
+        await release.wait()
+        await load(*args, **kwargs)
+
+    ctx = SectorContext(application, chat_id=1)
+    await load_topic(ctx, 0)
+    ctx.chat_autoreply_mode = False
+    await persist(ctx)
+    monkeypatch.setattr(store, "load", gate)
+    try:
+        await application.start()
+        for mid in (11, 12):
+            msg = {
+                "message_id": mid,
+                "date": int(time.time()),
+                "chat": CHAT,
+                "from": USER,
+                "media_group_id": "album",
+                "photo": [{"file_id": str(mid), "file_unique_id": str(mid), "height": 10, "width": 10}],
+            }
+            await application.update_queue.put(Update.de_json({"update_id": mid, "message": msg}, application.bot))
+        await asyncio.wait_for(admitted.wait(), 5)
+        shutdown = asyncio.create_task(application.stop())
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.wait_for(shutdown, 5)
+        await polling_stopped(application)
+        assert ctx.conversation_data.get("latest_media_id") == 12
+        assert ctx.has_ingested_album_member(11) and ctx.has_ingested_album_member(12)
+        assert errors.await_count == int(failed_after_save)
+        assert not application.bot_data.get("incomplete_media_updates")
+        assert not application.bot_data.get("pending_albums")
+    finally:
+        release.set()
+        if application.running:
+            await application.stop()
+        await application.shutdown()
+        await store.engine.dispose()
 
 
 @pytest.mark.parametrize("case", ["tap", "message", "store stops mid-turn"])

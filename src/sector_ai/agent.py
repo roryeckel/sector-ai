@@ -26,6 +26,7 @@ from .autoreply import should_respond
 from .capabilities import builtin_tools
 from .chat_events import accept_queued_edits, flush_deferred_poll_events
 from .chat_metadata import (
+    IMAGE_REFERENCE,
     is_message_edit,
     is_skill_draft_message,
     is_unsupported_conversation,
@@ -37,7 +38,7 @@ from .engagement import album_addresses_bot
 from .errors import ModelResponseError, StoreStopped, UserFacingError, is_model_parse_error
 from .generation import closing_stream
 from .gifs import message_animation
-from .images import describe_pending_images, remember_ingested_album
+from .images import describe_pending_images, has_visual_media, message_photos, remember_ingested_album
 from .interactions import (
     clear_pending_actions,
     interaction_answered_instruction,
@@ -382,6 +383,9 @@ async def run_agent(
                 turn.owns_engagement = bool(force)
         if ingest:
             cleanup.enter_context(context.pending_message_routes(album_updates or [update], turn=turn))
+            if context.settings.image_edit_enabled:
+                # Runs before leave() releases any later edit request waiting for us.
+                cleanup.callback(_guard_unstored_media, context, turn, album_updates or [update])
         # A command's or a button press's answer combines with nothing.
         combines = turn is not None and can_restart and not turn.command
 
@@ -454,6 +458,23 @@ async def run_agent(
             context_only_if=context_only_if,
             skill_command=skill_command,
         )
+
+
+def _guard_unstored_media(context, turn, updates):
+    """An exception before ingestion must not silently select an older participant's photo."""
+    if turn is not None and turn.stored:
+        return
+    for update in updates:
+        message = update.effective_message
+        identifier = getattr(message, "message_id", None)
+        if type(identifier) is not int or context.is_processed(update) or context.has_ingested_album_member(identifier):
+            continue
+        edited = turn.edits.get(identifier) if turn is not None else None
+        if not any(has_visual_media(item) or getattr(item, "media_group_id", None) for item in (message, edited)):
+            continue
+        context.retire_image_history_through(identifier)
+        # No save is guaranteed after the failure, even for a superseded turn.
+        context.bot_data["incomplete_media_updates"] = True
 
 
 @contextlib.asynccontextmanager
@@ -590,7 +611,8 @@ async def _run_turn(
         skill_backend = skill_store(context) if skills_on else None
         skills_snapshot = []
         if activation_scope is not None and skill_backend is not None:
-            skills_snapshot = await skill_backend.list(activation_scope.kind, activation_scope.id)
+            with skill_backend.store.guard_ingestion_read(context) if ingest else contextlib.nullcontext():
+                skills_snapshot = await skill_backend.list(activation_scope.kind, activation_scope.id)
         activation_skill = None
         if skill_command is not None:
             error_text = None
@@ -623,9 +645,6 @@ async def _run_turn(
         # A previous turn may have staged a poll-closed event it never
         # flushed; it is recorded here rather than lost.
         flush_deferred_poll_events(context)
-        model = context.bot_llm
-        context._request_model_name = context.get_model()
-        context._request_model = model
         tools = {}
         bound_model = None
         # Posted on the first visible text; never an empty placeholder.
@@ -643,11 +662,14 @@ async def _run_turn(
         # Typing starts once the turn has committed to responding.
         indicator = contextlib.AsyncExitStack()
         executions = {}
+        image_edit_failed = False
+        # Only confirmed deliveries by this invocation can start a chained edit.
+        # A restart can share the transcript with other turns, even after compaction.
+        image_outputs: dict[int, dict] = {}
         pending_message = None
         # Tool requests and results recorded before the turn's first visible
         # effect: a turn cancelled before it had none, so they are dropped.
         unsent = []
-        model_key = context._model_config(context.get_model())
         unsupported = context.bot_data.setdefault("non_tool_models", set())
         answered_extra: set[int] = set()
         reply_target = None if command else getattr(turn, "reply_target", None)
@@ -692,9 +714,9 @@ async def _run_turn(
             message = update.effective_message
             reply = getattr(message, "reply_to_message", None)
             has_reply_media = reply is not None and (
-                message_animation(reply) is not None or bool(getattr(reply, "photo", None))
+                message_animation(reply) is not None or bool(message_photos(reply, context.settings))
             )
-            if has_reply_media and not command:
+            if has_reply_media and not command and interaction is None and context.in_conversation(reply):
                 # Keep the target even if it was already compacted out of
                 # history; ensure_reply_target() refreshes or inserts it only
                 # once the engagement decision actually answers. A slash
@@ -861,7 +883,7 @@ async def _run_turn(
             await indicator.enter_async_context(typing(update.effective_message))
             if not command:
                 placeholder = LazyReply(context, update.effective_message, allow_buttons=not system_prompt)
-            specs = builtin_tools(update, context, model, topic=command == "topic")
+            specs = builtin_tools(update, context, model, topic=command == "topic", image_outputs=image_outputs)
             agent_tools = context.settings.agent_tools_enabled and model_key not in unsupported and not system_prompt
             if command or agent_tools:
                 if not command and agent_tools and activation_scope is not None and skill_backend is not None:
@@ -1414,7 +1436,7 @@ async def _run_turn(
 
         async def tool_node(state):
             nonlocal pending_message, delivered_any, text_reply, press_answered
-            nonlocal needs_post_tool_check
+            nonlocal needs_post_tool_check, image_edit_failed
             calls = state.get("calls", 0)
             delivered = state.get("delivered", False)
             blocked = state.get("tools_blocked", False)
@@ -1439,6 +1461,11 @@ async def _run_turn(
                     result = executions[signature]
                 elif blocked:
                     result = {"status": "error", "error": "Further tools are blocked after an uncertain side effect."}
+                elif image_edit_failed and call["name"] == "generate_image":
+                    result = {
+                        "status": "error",
+                        "error": "Do not replace a failed edit with a new image. Ask the user.",
+                    }
                 elif calls >= context.settings.agent_max_tool_calls:
                     result = {"status": "error", "error": "Tool call limit reached; do not request more tools."}
                 else:
@@ -1581,9 +1608,23 @@ async def _run_turn(
                 if result.get("status") == "delivered" and call["name"] not in PRESS_NEUTRAL_TOOLS:
                     press_answered = True
                 blocked = blocked or result.get("status") in {"execution_uncertain", "delivery_uncertain"}
+                if call["name"] == "edit_image" and result.get("status") != "delivered":
+                    image_edit_failed = True
                 kwargs = {"telegram": {"kind": "tool_result", "at": utc_now()}}
                 if artifact is not None:
                     kwargs[ARTIFACT_SOURCE] = artifact
+                if (
+                    call["name"] in {"generate_image", "edit_image", "generate_svg"}
+                    and result.get("status") == "delivered"
+                ):
+                    # Keep the full reference even when model-visible tool text is truncated.
+                    reference = result.get("telegram") or {}
+                    if reference.get("message_id"):
+                        kwargs[IMAGE_REFERENCE] = reference
+                        image_outputs[reference["message_id"]] = reference
+                        context.conversation_data["last_image_outputs"] = sorted(image_outputs)
+                    if reference.get("file_id"):
+                        result = {**result, "telegram": {k: v for k, v in reference.items() if k != "file_id"}}
                 record = ToolMessage(
                     name=call["name"],
                     tool_call_id=call["id"],
@@ -1637,6 +1678,12 @@ async def _run_turn(
             # before it could store its message: no error reply for it (rule 1).
             logger.info("Superseded turn could not store its message: %s", error)
             return
+        # Direct image commands use an independent provider. A bad chat
+        # endpoint must not prevent their source photo from being stored.
+        model = context.bot_llm
+        context._request_model_name = context.get_model()
+        context._request_model = model
+        model_key = context._model_config(context.get_model())
         if activation_skill is not None and activation_scope is not None and (turn is None or not turn.superseded):
             user_message_id = getattr(update.effective_message, "message_id", None)
             if not attach_skill_activation(context, activation_skill, activation_scope, message_id=user_message_id):
@@ -1844,7 +1891,9 @@ def with_edit(update, edit):
         members = [message if item.message_id == message.message_id else item for item in answered.album_messages]
         primary = next((item for item in members if item.caption), members[0])
         return _WithMessage(update, debounce_turns.AlbumMessage(primary, members))
-    return edit if getattr(answered, "message_id", None) == message.message_id else update
+    # Keep the original update ID, just as for an edit queued before ingestion.
+    # A correction must not put the request after a same-second photo replacement.
+    return _WithMessage(update, message) if getattr(answered, "message_id", None) == message.message_id else update
 
 
 def _addressed_ids(message, context, username) -> set[int]:
@@ -1951,12 +2000,18 @@ def _remember_structural_drafts(context, update, photos=None, album_updates=None
 
 
 class _WithMessage:
-    """An update whose message was edited before its turn stored it."""
+    """The original update, with its corrected message or combined album."""
 
     def __init__(self, update, message):
-        self._update = update
+        # Repeated corrections keep one original envelope, without retaining
+        # intermediate versions or building a chain of message proxies.
+        self._update = update._update if isinstance(update, _WithMessage) else update
         self.effective_message = message
         self.message = message
+        # A correction may even move the caption to a different album member.
+        self.original_message_date = getattr(self._update.effective_message, "date", None)
+        original_reply = getattr(self._update.effective_message, "reply_to_message", None)
+        self.original_reply_id = getattr(original_reply, "message_id", None)
 
     def __getattr__(self, name):
         return getattr(self._update, name)
